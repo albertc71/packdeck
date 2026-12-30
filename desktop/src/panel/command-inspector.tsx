@@ -1,7 +1,7 @@
 // A slash command's panel: what it does, whether agents have it and what stands in its way, then its folded parts.
 import * as React from "react"
 
-import { canAddCommandToProfile, commandCanDirectToggle, commandIsOn, commandTagKey, entityStateLabel, verifiedCommandAgents } from "./hub-shared"
+import { canAddCommandToProfile, commandCanDirectToggle, commandDuplicateState, commandIsOn, commandTagKey, entityStateLabel, verifiedCommandAgents } from "./hub-shared"
 import { wordList, type Profile, type SlashCommandRecord } from "./model"
 import { AgentsPart, Code, CopyButton, DuplicateBox, Facts, holdsMember, howToTurnOn, Missing, PanelShell, Part, Path, ProfilesPart, ReadText, Said, SourcePart, StateBox, TagsPart } from "./panel-parts"
 import { usePanel } from "./panel-state"
@@ -29,6 +29,7 @@ export function CommandInspector({ commandId }: { commandId: string }) {
   const on = commandIsOn(cmd)
   const canToggle = commandCanDirectToggle(cmd)
   const active = cmd.activeInProfiles ?? []
+  const duplicate = commandDuplicateState(cmd)
   const recipients = verifiedCommandAgents(cmd)
   const verified = recipients ? ` Verified for ${recipients}.` : ""
   const holds = (profile: Profile) => holdsMember(profile, cmd.packId, (m) => m.kind === "command" && (m.memberId ? m.memberId === cmd.id : m.packId === cmd.packId && m.memberName === cmd.name))
@@ -46,9 +47,9 @@ export function CommandInspector({ commandId }: { commandId: string }) {
       )}
       {warningsOf(cmd).map((text) => <StateBox key={text} tone={text.startsWith("Conflict:") ? "bad" : "warn"} title={text.startsWith("Conflict:") ? "Conflict" : "Check this"} detail={text.replace(/^Conflict:\s*/, "")} />)}
       {cmd.skillCollision ? <StateBox tone="warn" title="Same name as a skill" detail={cmd.skillCollision.detail} /> : null}
-      {cmd.duplicateStatus.status === "shadowed"
-        ? <StateBox testId="duplicate-status" title={entityStateLabel("duplicate-name")} detail={cmd.duplicateStatus.detail} />
-        : <DuplicateBox duplicate={cmd.duplicateStatus} />}
+      {duplicate === "duplicate-name"
+        ? <StateBox testId="duplicate-status" title={entityStateLabel(duplicate)} detail={cmd.duplicateStatus.detail} />
+        : <DuplicateBox duplicate={cmd.duplicateStatus} fixable={false} />}
       <AgentsPart note={cmd.loadedBy?.length ? `Native targets: ${cmd.loadedBy.join(", ")}` : undefined} lines={cmd.states.map((s) => ({
         harness: s.harness, on: s.status === "on", text: entityStateLabel(s.status),
         label: `Toggle ${cmd.slashName} for ${labels[s.harness] ?? s.harness}`,

@@ -10,7 +10,7 @@ import { agentName } from "../src/harness-registry.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { homesFromEnv, pluginSlug } from "../src/paths.ts";
 import { fileOnlyEnv } from "./agent-env.ts";
-import { chooseFilter, chooseMenu, closePanel, itemPanel, openItem, openPart, openProfile, panelWindow, setup, tick, waitForDom } from "./panel-setup.ts";
+import { chooseFilter, chooseMenu, closePanel, itemPanel, openItem, openPart, openProfile, panelWindow, setup, showDetails, tick, waitForDom } from "./panel-setup.ts";
 
 function writeFile(filePath: string, content: string) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
@@ -341,6 +341,47 @@ test("the batch bar with an agent chosen leaves a picked tool server and command
     await waitForDom(doc, `${own} off`, () => off().length && doc.querySelector("#app[aria-busy=false]"));
     assert.deepEqual(off(), [own]);
   }
+});
+
+// Command delivery: a shared name does not imply shadowing, and reapplying profiles cannot remove either requested delivery.
+test("command details distinguish a shared name from two profile copies without offering Deduplicate", async (t) => {
+  const { dir, doc, service, nav, refresh } = await setup(t, undefined, (home) => ({ crewEnv: fileOnlyEnv(home) }));
+  const pack = path.join(dir, "notes");
+  const file = "commands/draft-notes.md";
+  const standalone = path.join(dir, "claude", file);
+  writeFile(standalone, "Write the minutes of the last meeting.\n");
+  writeFile(path.join(pack, ".claude-plugin/plugin.json"), JSON.stringify({ name: "notes" }));
+  writeFile(path.join(pack, file), "Summarize changes since the last release.\n");
+  const { id } = service.add(pack);
+  service.createProfile("Notes");
+  service.addToProfile("Notes", id);
+  await showDetails(doc);
+  nav("skills");
+  await waitForDom(doc, "the Library View menu", () => doc.querySelector("#library-view"));
+  await refresh();
+  const commands = () => doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:commands"]');
+  await waitForDom(doc, "Commands in the Library", commands);
+  commands()!.click();
+  const command = service.commands().find((item) => item.packId === id)!;
+  const row = () => doc.querySelector(`[data-command-id="${command.id}"]`);
+  await waitForDom(doc, "the profile command", row);
+  for (const layout of ["List", "Tiles"]) {
+    await chooseMenu(doc, "View", layout);
+    const details = row()!.querySelector('[data-testid="row-details"]')!.textContent!;
+    assert.match(details, /Duplicate name/, layout);
+    assert.doesNotMatch(details, /Hidden by another copy/, layout);
+  }
+
+  fs.unlinkSync(standalone);
+  service.createProfile("Release");
+  service.addToProfile("Release", id);
+  service.on("Notes");
+  service.on("Release");
+  await refresh();
+  await waitForDom(doc, "both profiles deliver the command", () => row()?.textContent?.includes("Loads twice"));
+  const panel = await openItem(doc, row());
+  assert.match(panel.querySelector('[data-testid="duplicate-status"]')!.textContent!, /Loads twice/);
+  assert.equal(Boolean(panel.querySelector('[data-focus-key="panel-deduplicate"]')), false, "Deduplicate cannot remove a profile command");
 });
 
 test("a command whose backup is unverified says so in the Library, and its panel shows route and publication warnings", async (t) => {

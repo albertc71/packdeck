@@ -541,6 +541,9 @@ export function commandIsOn(cmd: SlashCommandRecord, harness = "all"): boolean {
   return !cmd.quarantined
 }
 
+// For commands, a shared name alone says nothing about which copy an agent loads.
+export const commandDuplicateState = (cmd: SlashCommandRecord) => cmd.duplicateStatus.status === "shadowed" ? "duplicate-name" : cmd.duplicateStatus.status
+
 export function verifiedCommandAgents(cmd: SlashCommandRecord): string {
   return cmd.activeHarnesses?.map((id) => id === "codex" ? "Codex as a skill" : agentName(id)).join(", ") ?? ""
 }
@@ -568,8 +571,7 @@ const furtherStates = (part: McpServerRecord | SlashCommandRecord): string[] => 
   "transport" in part
     ? part.sourceKind !== "library" || part.refused || part.approvalStatus !== "allowed" ? "" : part.effectiveActive ? "in-profile" : "not-in-use"
     : part.quarantined && part.activeInProfiles?.length ? "in-profile" : "",
-  part.duplicateStatus.status === "unique" ? ""
-    : !("transport" in part) && part.duplicateStatus.status === "shadowed" ? "duplicate-name" : part.duplicateStatus.status,
+  part.duplicateStatus.status === "unique" ? "" : "transport" in part ? part.duplicateStatus.status : commandDuplicateState(part),
   "skillCollision" in part && part.skillCollision ? "collision" : "",
 ].filter(Boolean)
 export const furtherStateLabels = (part: McpServerRecord | SlashCommandRecord): string[] => furtherStates(part).map(entityStateLabel)
