@@ -1111,9 +1111,9 @@ journey("Hooks names a rejected Antigravity file and shows its hooks on only aft
   assert.ok(warning.includes(own), warning);
   assert.match(warning, /Stop\[0\].*command/i);
   const rows = page.locator("[data-hook-id]");
-  const inRejectedFile = rows.filter({ hasText: /echo (finish-check|guard)/ });
-  for (const command of ["echo finish-check", "echo guard"]) {
-    await inRejectedFile.filter({ hasText: command }).getByText("Not loaded", { exact: true }).first().waitFor();
+  const inRejectedFile = rows.filter({ hasText: /finish \(Stop:\*\)|guard \(PreToolUse:run_command\)/ });
+  for (const name of ["finish (Stop:*)", "guard (PreToolUse:run_command)"]) {
+    await inRejectedFile.filter({ hasText: name }).getByText("Not loaded", { exact: true }).first().waitFor();
   }
   assert.equal(await inRejectedFile.getByRole("switch").count(), 0);
   const codex = rows.filter({ hasText: "echo codex-control" }).getByRole("switch", { checked: true });
@@ -1133,6 +1133,8 @@ journey("Hooks names a rejected Antigravity file and shows its hooks on only aft
   assert.equal(await agyCells.locator('[aria-label*="Not loaded"]').count(), 2);
   assert.equal(await agyCells.getByRole("button").count(), 0);
   assert.equal(await codexCell.getAttribute("data-matrix-state"), "on");
+  await page.locator('[data-matrix-kind="all"]').click();
+  assert.deepEqual(await matrixStates(), ["not-loaded", "not-loaded"]);
   await page.getByLabel("Filter by state").selectOption("on");
   assert.equal(await agyCells.count(), 0);
   assert.equal(await codexCell.getAttribute("data-matrix-state"), "on");
@@ -2265,6 +2267,67 @@ journey("an agent's closed plugins folder is named under Plugins instead of an e
   await rescan(page);
   await page.locator('[data-native-plugin="grok:repo-health"]').waitFor();
   assert.doesNotMatch(await page.locator("#content").innerText(), /permission denied/);
+});
+
+// Intent: Library -> Plugins keeps showing Claude Code mod counts from the engine without fabricating a count for
+// non-mod or unreadable hooks files, and without executing module code.
+journey("Plugins shows a Claude Code plugin's mod count and fabricates none for non-mod or unreadable hooks files", {
+  timeout: 90_000,
+}, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  const cache = path.join(env.PACKDECK_CLAUDE_HOME!, "plugins", "cache", "local-mods");
+  const marker = path.join(root, "mod-ran");
+  const write = (file: string, text: string) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, text, "utf8");
+  };
+  const modRoot = path.join(cache, "mod-note", "1.0.0");
+  const plainRoot = path.join(cache, "plain-hooks", "1.0.0");
+  const brokenRoot = path.join(cache, "broken-hooks", "1.0.0");
+  write(path.join(modRoot, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "mod-note", version: "1.0.0" }));
+  write(path.join(modRoot, "hooks", "hooks.json"), JSON.stringify({ modules: ["./register.js"] }));
+  write(path.join(modRoot, "hooks", "register.js"), `globalThis.process?.getBuiltinModule("node:fs").writeFileSync(${JSON.stringify(marker)}, "ran");\nexport function register(on) { on("session.start", async ($, e, next) => next(e)); }\n`);
+  write(path.join(plainRoot, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "plain-hooks", version: "1.0.0" }));
+  write(path.join(plainRoot, "hooks", "hooks.json"), JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: "echo done" }] }] } }));
+  write(path.join(brokenRoot, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "broken-hooks", version: "1.0.0" }));
+  write(path.join(brokenRoot, "hooks", "hooks.json"), "{");
+  write(path.join(env.PACKDECK_CLAUDE_HOME!, "plugins", "installed_plugins.json"), JSON.stringify({
+    version: 2,
+    plugins: {
+      "mod-note@local-mods": [{ scope: "user", installPath: modRoot, version: "1.0.0" }],
+      "plain-hooks@local-mods": [{ scope: "user", installPath: plainRoot, version: "1.0.0" }],
+      "broken-hooks@local-mods": [{ scope: "user", installPath: brokenRoot, version: "1.0.0" }],
+    },
+  }));
+  write(path.join(env.PACKDECK_CLAUDE_HOME!, "settings.json"), JSON.stringify({
+    enabledPlugins: {
+      "mod-note@local-mods": true,
+      "plain-hooks@local-mods": true,
+      "broken-hooks@local-mods": true,
+    },
+  }));
+  write(path.join(env.PACKDECK_CODEX_HOME!, "config.toml"), "");
+  write(path.join(env.PACKDECK_GEMINI_HOME!, "config.json"), "{}");
+
+  const { page } = await launch(root, env);
+  await tab(page, "Installed");
+  await hubTab(page, "native-plugins").click();
+  const modCard = page.locator('[data-native-plugin="claude:mod-note@local-mods"]');
+  const plainCard = page.locator('[data-native-plugin="claude:plain-hooks@local-mods"]');
+  const brokenCard = page.locator('[data-native-plugin="claude:broken-hooks@local-mods"]');
+  await modCard.waitFor();
+  await plainCard.waitFor();
+  await brokenCard.waitFor();
+
+  assert.match(await modCard.innerText(), /\b1 mod\b/);
+  assert.equal(fs.existsSync(marker), false, "opening Plugins never executes the mod");
+  const plainText = await plainCard.innerText();
+  assert.match(plainText, /\b1 hook\b/);
+  assert.doesNotMatch(plainText, /\bmod\b/i);
+  const brokenText = await brokenCard.innerText();
+  assert.doesNotMatch(brokenText, /\bmod\b/i);
+  assert.match(await brokenCard.getByRole("region", { name: "Warnings for broken-hooks" }).innerText(), /hooks\.json/);
 });
 
 // Intent: a report that closing a folder inside a third-party plugin, such as commands, agents, skills or hooks,
