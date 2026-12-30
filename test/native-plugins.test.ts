@@ -354,6 +354,96 @@ test("a Codex plugin is listed by the first manifest Codex reads, for every mix 
   }
 });
 
+// The ask: the list names the tool servers in an Agent Plugins mcp.json for each agent that loads that format. Every row
+// was read off codex-cli 0.180.0 (mcp list) and agy 1.6.4 (plugin validate) for the same mix of files, but for one: agy
+// follows a link out of the plugin, where Packdeck never reads. Claude Code and Grok Build do not load the format.
+// A file the agent would look at but whose servers are not listed is named in a warning (VISION.md: failures are named, never guessed).
+test("tool servers in mcp.json are listed exactly when the agent reads that file, for every mix of manifest and mcp.json", (t) => {
+  const root = makeTemp(t);
+  const homes = defaultHomes(root);
+  const reads: Record<string, Record<string, string[]>> = {
+    codex: { "root 1.0": ["1.0"], "own beside root 1.0": ["1.0"] },
+    antigravity: {
+      "root 1.0": ["1.0", "no schema", "extra field", "link"],
+      "own 1.0": ["1.0", "no schema", "extra field", "link"],
+      "root 1.1": ["1.1", "no schema"],
+    },
+    claude: {},
+    grok: {},
+  };
+  const agents = {
+    codex: { own: ".codex-plugin", folder: (name: string) => path.join(homes.codex, "plugins", "cache", "mkt", name, "1.0.0") },
+    antigravity: { own: ".antigravity-plugin", folder: (name: string) => path.join(homes.gemini, "plugins", name) },
+    claude: { own: ".claude-plugin", folder: (name: string) => path.join(homes.claude, "plugins", "cache", "mkt", name, "1.0.0") },
+    grok: { own: ".grok-plugin", folder: (name: string) => path.join(homes.grok, "plugins", name) },
+  };
+  const schema = (version: string, file: string) => ({ $schema: `https://agent-plugins.org/schemas/${version}.0/${file}.schema.json` });
+  const plain = { name: "linear-work", version: "1.0.0" };
+  const manifests: Record<string, { root?: object; own?: object }> = {
+    "root 1.0": { root: { ...schema("1.0", "plugin"), ...plain } },
+    "root 1.1": { root: { ...schema("1.1", "plugin"), ...plain } },
+    "root 9.9": { root: { ...schema("9.9", "plugin"), ...plain } },
+    "root plain": { root: plain },
+    "own beside root 1.0": { root: { ...schema("1.0", "plugin"), ...plain }, own: plain },
+    "own 1.0": { own: { ...schema("1.0", "plugin"), ...plain } },
+    "own beside plain root": { root: plain, own: plain },
+  };
+  const servers = { linear: { type: "stdio", command: "node", args: ["server.js"], env: { LINEAR_KEY: SECRET } } };
+  const outside = path.join(root, "outside-mcp.json");
+  writeJson(outside, { ...schema("1.0", "mcp"), mcpServers: servers });
+  const links: Record<string, string> = canLinkFiles(t, root)
+    ? { link: "shared.json", "link to a folder": "servers", "link to nothing": "gone.json", "link to itself": "mcp.json", "link out": outside }
+    : {};
+  const files: Record<string, unknown> = {
+    absent: undefined,
+    "1.0": { ...schema("1.0", "mcp"), mcpServers: servers },
+    "1.1": { ...schema("1.1", "mcp"), mcpServers: servers },
+    "9.9": { ...schema("9.9", "mcp"), mcpServers: servers },
+    "no schema": { mcpServers: servers },
+    "extra field": { ...schema("1.0", "mcp"), mcpServers: servers, note: "team servers" },
+    "no server map": { ...schema("1.0", "mcp"), ...servers },
+    broken: "{ nope",
+    folder: undefined,
+    ...links,
+  };
+
+  const installed: Record<string, unknown> = {};
+  const cases = Object.entries(agents).flatMap(([agent, { own, folder }]) =>
+    Object.entries(manifests).flatMap(([manifest, declared]) =>
+      Object.entries(files).map(([file, content]) => {
+        const name = `${manifest} ${file}`.replace(/[ .]/g, "-");
+        const plugin = folder(name);
+        fs.mkdirSync(plugin, { recursive: true });
+        if (declared.root) writeJson(path.join(plugin, "plugin.json"), declared.root);
+        if (declared.own) writeJson(path.join(plugin, own, "plugin.json"), declared.own);
+        const target = path.join(plugin, "mcp.json");
+        if (file === "folder") fs.mkdirSync(target);
+        else if (links[file]) {
+          writeJson(path.join(plugin, "shared.json"), files["1.0"]);
+          fs.mkdirSync(path.join(plugin, "servers"));
+          fs.symlinkSync(links[file], target);
+        } else if (typeof content === "string") writeText(target, content);
+        else if (content) writeJson(target, content);
+        const pluginId = agent === "codex" || agent === "claude" ? `${name}@mkt` : name;
+        if (agent === "claude") installed[pluginId] = [{ scope: "user", installPath: plugin, version: "1.0.0" }];
+        const read = reads[agent][manifest];
+        const listed = read?.includes(file) ?? false;
+        return { id: `${agent}:${pluginId}`, servers: listed ? ["linear"] : [], skipped: Boolean(read) && !listed && file !== "absent" };
+      }),
+    ),
+  );
+  writeJson(path.join(homes.claude, "plugins", "installed_plugins.json"), { version: 2, plugins: installed });
+
+  const report = scanNativePlugins(homes, homes.packdeck);
+  assert.equal(JSON.stringify(report).includes(SECRET), false);
+  const plugins = new Map(report.plugins.map((plugin) => [plugin.id, plugin]));
+  assert.equal(plugins.size, cases.length);
+  for (const { id, servers: names, skipped } of cases) {
+    const { parts, warnings } = plugins.get(id)!;
+    assert.deepEqual([parts.mcpServers, warnings.some((warning) => warning.includes(" mcp.json"))], [names, skipped], id);
+  }
+});
+
 test("Codex manifest lookup handles symlinks, non-dir manifest parents, empty manifest dirs, closed dirs, and direct cursor layout", (t) => {
   const root = makeTemp(t);
   const homes = defaultHomes(root);
