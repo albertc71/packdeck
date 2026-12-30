@@ -11,6 +11,7 @@ const root = path.resolve(import.meta.dirname, "..");
 const advisories = [
   { id: "GHSA-g3hv-75wg-m249", name: "minimatch", vulnerable: ">= 7.0.0, < 11.0.1" },
   { id: "GHSA-c859-jr93-m5j4", name: "minimatch", vulnerable: ">= 7.4.0, <= 11.0.7" },
+  { id: "GHSA-p9q2-3w37-w9wr", name: "minimatch", vulnerable: ">= 11.0.0, < 11.0.25" },
   { id: "GHSA-c6wh-w8c3-cv3g", name: "glob", vulnerable: "<= 14.0.5" },
   { id: "GHSA-25mm-r35j-6hgm", name: "tar", vulnerable: ">= 7.5.22, < 8.0.0" },
   { id: "GHSA-98v3-7xjr-fg83", name: "tar", vulnerable: ">= 7.5.22, < 8.0.0" },
