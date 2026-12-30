@@ -16,7 +16,7 @@ import {
   type NativeHook,
 } from "./apply.ts";
 import { programKind } from "./checks.ts";
-import { closedBy, folderEntries, outermostClosed, refuseLeftOut, reportClosedEntry } from "./closed-folders.ts";
+import { closedBy, folderEntries, isLeftOut, outermostClosed, refuseLeftOut, reportClosedEntry } from "./closed-folders.ts";
 import {
   antigravityPluginEnabled,
   antigravityRuns,
@@ -288,9 +288,10 @@ function readPiExtensionExclusions(piHome: string): string[] {
   }
 }
 
-function readAllowManagedHooksOnly(homes: Homes): boolean | null {
+function readAllowManagedHooksOnly(homes: Homes, { skipLeftOut = false } = {}): boolean | null {
   let unknown = false;
   for (const file of grokPolicyFiles(homes)) {
+    if (skipLeftOut && isLeftOut(file)) continue;
     const text = safeReadText(file, true);
     if (text && settingsRead(file, () => managedHooksOnly(text), () => false)) return true;
     if (unreadInLibrary(file)) unknown = true;
@@ -2441,8 +2442,13 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
   const homeScope = homes.userHome ?? "";
   const grokDisabledState = readGrokDisabledHooksState(homes.grok, homeScope);
   const grokCompat = readGrokCompatState(path.join(homes.grok, "config.toml"), undefined, homeScope);
-  const allowManagedOnly = readAllowManagedHooksOnly(homes);
-  const grokExists = isOpenFolder(homes.grok);
+  const forReaders = !Array.isArray(records) && records.readBy !== undefined;
+  const allowManagedOnly = readAllowManagedHooksOnly(homes, { skipLeftOut: forReaders });
+  // Count a left-out ~/.grok (emptied, lost or closed) as a reader of Claude Code and Cursor hooks in
+  // hookReaders alone so its returning files keep those hooks, without adding Grok states or skipping
+  // Grok policy files during scanHooks.
+  const grokLeftOut = forReaders && isLeftOut(homes.grok);
+  const grokExists = grokLeftOut || isOpenFolder(homes.grok);
   // The live watcher needs neither the plugins nor who reads the shared folder.
   const wantsReaders = Array.isArray(records) || records.readBy !== undefined;
 
