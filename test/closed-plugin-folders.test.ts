@@ -21,6 +21,7 @@ import { tomlStringArrayItems } from "../src/toml-edit.ts";
 import { fileOnlyEnv } from "./agent-env.ts";
 import { agentFolders, closed, passesThrough } from "./agent-folders.ts";
 import { tree } from "./build-draft-fixture.ts";
+import { codexStandIn } from "./codex-stand-in.ts";
 import { denyEntry, denyList, denyRead, readsEverything } from "./deny-read.ts";
 
 const skip = readsEverything || passesThrough;
@@ -806,16 +807,19 @@ test("a closed subagents folder in a copy whose manifest lists its subagents is 
 });
 
 const CLAUDE = ".claude/plugins/cache/packdeck/pd-daily";
-const COPY_ADVICE = /remove that copy|uninstall the plugin|reinstall the plugin|could not be checked, so Packdeck does not know/;
+const COPY_ADVICE = /remove that copy|uninstall the plugin|reinstall the plugin|codex plugin remove|could not be checked, so Packdeck does not know/;
 const readByNameIn = (copy: string) => [copy, `${copy}/.claude-plugin`, `${copy}/.codex-plugin`, `${copy}/hooks`];
+const antigravityUnchecked = (folder: string) => `Packdeck could not check ${folder}, since it cannot open it; Antigravity's settings were left as they are, and it may still hold hooks or tool servers`;
 
-// Intent: a report that with a generated plugin copy that Codex, Claude Code, Antigravity or Packdeck itself keeps
-// closed, turning a profile on or off, All off and Restore printed 17 or 18 lines per copy, telling the person to remove,
-// uninstall or reinstall it because it is closed. Each must name the closed folder or file once as what Packdeck could not
-// check, with no removal advice because of it.
-// Bounded check of one rule on the real engine: for each of Codex's, Claude Code's, Antigravity's and Packdeck's own copy,
-// every folder closed three ways (denyRead, denyList, denyEntry) and every file unreadable, across switches, All off,
-// Restore and engine.parts(). Claude Code's cache copy stays in oldCopies rather than activeIn / still-active.
+// Intent: with a generated plugin copy that Codex, Claude Code, Antigravity or Packdeck itself keeps closed, turning a
+// profile on or off, All off and Restore must name that closed folder or file once as what Packdeck could not check
+// instead of printing a line for each part, and never tell the person to remove, uninstall or reinstall it because it is
+// closed.
+// Bounded check on the real engine: for Codex's, Claude Code's and Antigravity's copy, every folder closed three ways
+// (denyRead, denyList, denyEntry) and every file closed with denyRead across switches, All off and Restore (with
+// engine.parts() checked on the fully closed copy root); for Packdeck's own copy, the same folders and files across
+// Restore (with engine.parts() on the fully closed copy root). Claude Code's cache copy stays in oldCopies rather than
+// activeIn / still-active.
 test("a switch, All off and Restore name any closed folder or file of Codex's, Claude Code's, Antigravity's or Packdeck's own plugin copy once, without removal advice", { skip }, (t) => {
   const agentCopies = [
     { name: "Codex", rel: `${CODEX}/0.0.0`, claude: false },
@@ -937,7 +941,7 @@ test("a switch, All off and Restore name any closed folder or file of Codex's, C
 // Intent: closed plain parent folders of Codex's, Claude Code's, Antigravity's and Packdeck's own copies must be named once
 // as unchecked rather than repeating per-profile removal advice or 'copies Packdeck cannot list' lines.
 test("beside a closed parent folder of Codex's, Claude Code's, Antigravity's or Packdeck's own copies, switches, All off, Restore and parts name that folder once", { skip }, (t) => {
-  const cases: { label: string; folder: string; claude: boolean; forAllProfiles: boolean; modes: Array<typeof denyRead>; restoreOnly?: boolean; ignoreForeignAgy?: boolean }[] = [
+  const cases: { label: string; folder: string; claude: boolean; forAllProfiles: boolean; modes: Array<typeof denyRead>; restoreOnly?: boolean; antigravity?: boolean }[] = [
     { label: "Codex slug folder", folder: CODEX, claude: false, forAllProfiles: false, modes: [denyRead, denyEntry, denyList] },
     { label: "Codex cache", folder: ".codex/plugins/cache/packdeck", claude: false, forAllProfiles: true, modes: [denyRead, denyEntry, denyList] },
     { label: "Codex plugins/cache", folder: ".codex/plugins/cache", claude: false, forAllProfiles: true, modes: [denyRead, denyEntry] },
@@ -946,7 +950,7 @@ test("beside a closed parent folder of Codex's, Claude Code's, Antigravity's or 
     { label: "Claude cache", folder: ".claude/plugins/cache/packdeck", claude: true, forAllProfiles: true, modes: [denyRead, denyEntry, denyList] },
     { label: "Claude plugins/cache", folder: ".claude/plugins/cache", claude: true, forAllProfiles: true, modes: [denyRead, denyEntry] },
     { label: "Claude plugins", folder: ".claude/plugins", claude: true, forAllProfiles: true, modes: [denyRead, denyEntry] },
-    { label: "Antigravity plugins", folder: ".gemini/config/plugins", claude: false, forAllProfiles: true, modes: [denyRead, denyEntry], ignoreForeignAgy: true },
+    { label: "Antigravity plugins", folder: ".gemini/config/plugins", claude: false, forAllProfiles: true, modes: [denyRead, denyEntry], antigravity: true },
     { label: "Packdeck own plugins", folder: ".packdeck/generated/marketplace/plugins", claude: false, forAllProfiles: true, modes: [denyRead, denyEntry, denyList], restoreOnly: true },
   ];
   for (const item of cases) {
@@ -980,10 +984,15 @@ test("beside a closed parent folder of Codex's, Claude Code's, Antigravity's or 
           const effects = step();
           const label = `${item.label} (${deny.name}) ${stepName}`;
           const auditLines = effects.filter((line) =>
-            (line.includes("Packdeck could not check ") || line.includes("copies Packdeck cannot ") || COPY_ADVICE.test(line))
-            && (!item.ignoreForeignAgy || !line.startsWith("Antigravity's copy at ")),
+            line.includes("Packdeck could not check ")
+            || line.includes("copies Packdeck cannot ")
+            || line.includes("Antigravity's copy at ")
+            || (/EACCES|permission denied/i.test(line)
+              && !(item.folder === ".claude/plugins" && stepName === "Restore" && /installed_plugins\.json|known_marketplaces\.json/.test(line))
+              && !(item.restoreOnly && line.startsWith("Packdeck did not look for plugins of deleted profiles")))
+            || COPY_ADVICE.test(line),
           );
-          assert.deepEqual(auditLines, [unchecked(target)], `${label}:\n${effects.join("\n")}`);
+          assert.deepEqual(auditLines, [item.antigravity ? antigravityUnchecked(target) : unchecked(target)], `${label}:\n${effects.join("\n")}`);
         }
       }, deny);
     }
@@ -1083,7 +1092,6 @@ test("approval rollback and Undo keep safety holds beside closed Codex, Claude C
     assert.equal(recorded(), true, `yes stays recorded beside closed ${rel}`);
   }
 
-  // Undo beside closed Codex copy and closed parent folders above ~/.codex/plugins/cache/packdeck.
   for (const shut of [`${CODEX}/0.0.0`, CODEX, ".codex/plugins/cache/packdeck", ".codex/plugins/cache", ".codex/plugins"]) {
     const world = daily(t, true);
     const { engine, at } = world;
@@ -1098,7 +1106,6 @@ test("approval rollback and Undo keep safety holds beside closed Codex, Claude C
     });
   }
 
-  // Undo beside closed Antigravity copy and closed Antigravity plugins folder.
   for (const shut of [ANTIGRAVITY, ".gemini/config/plugins"]) {
     const world = daily(t, true);
     const { engine, at } = world;
@@ -1109,8 +1116,373 @@ test("approval rollback and Undo keep safety holds beside closed Codex, Claude C
     assert.equal(JSON.parse(fs.readFileSync(agyConfig, "utf8")).plugins["pd-daily"].enabled, false);
     closed([at(shut)], () => {
       const undone = engine.plugins.undo();
-      assert.ok(undone.effects.some((line) => line.includes("Antigravity") && (line.includes("left it as it is") || line.includes("left pd-daily off"))), `${shut}:\n${undone.effects.join("\n")}`);
       assert.equal(JSON.parse(fs.readFileSync(agyConfig, "utf8")).plugins["pd-daily"].enabled, false, `${shut}: Antigravity stayed off`);
+      if (shut === ".gemini/config/plugins") {
+        assert.deepEqual(
+          undone.effects.filter((line) => line.includes("Packdeck could not check ") || line.includes("Antigravity's copy at ") || /EACCES|permission denied/i.test(line)),
+          [antigravityUnchecked(at(shut))],
+          `${shut}:\n${undone.effects.join("\n")}`,
+        );
+      } else {
+        assert.ok(undone.effects.some((line) => line.includes("Antigravity's copy at ") && line.includes("is not the one Packdeck installed")), `${shut}:\n${undone.effects.join("\n")}`);
+        assert.deepEqual(undone.effects.filter((line) => line.includes("Packdeck could not check ")), [unchecked(at(shut))], `${shut}:\n${undone.effects.join("\n")}`);
+      }
     });
+  }
+});
+
+// Intent: with agent commands on, closing a recorded Codex plugin's cache folder or a parent keeps the refusal stop
+// without writing or sending commands, names the closed folder once, and never advises running codex plugin remove.
+test("with agent commands on, a closed Codex cache folder or parent refuses switches and installs without removal advice", { skip }, (t) => {
+  const sent: string[][] = [];
+  let onCodexRun: ((args: string[]) => void) | undefined;
+  const setup = () => {
+    const world = agentFolders(t, {
+      registerWithCli: true,
+      runner: {
+        run: (agent, args) => {
+          if (agent === "codex") {
+            sent.push(args);
+            const result = codexStandIn(world.homes, args);
+            onCodexRun?.(args);
+            return result;
+          }
+          return { code: 0, stdout: "", stderr: "" };
+        },
+      },
+    });
+    const at = (file: string) => path.join(world.home, file);
+    world.skill("team/skills/sprint-notes", "Writes the notes of a sprint");
+    world.snapshot();
+    world.engine.createProfile("Daily");
+    world.engine.addToProfile("Daily", world.engine.add(at("team")).id);
+    world.engine.createProfile("Release");
+    world.engine.addToProfile("Release", "installed:grok", "release-notes");
+    world.engine.on("Daily");
+    return { ...world, at };
+  };
+
+  for (const { folder, modes } of [
+    { folder: CODEX, modes: [denyRead, denyList, denyEntry] },
+    { folder: ".codex/plugins/cache/packdeck", modes: [denyRead, denyEntry] },
+    { folder: ".codex/plugins/cache", modes: [denyRead, denyEntry] },
+    { folder: ".codex/plugins", modes: [denyRead, denyEntry] },
+  ]) {
+    for (const deny of modes) {
+      sent.length = 0;
+      const { engine, at } = setup();
+      const target = at(folder);
+      const config = at(".codex/config.toml");
+      const before = fs.readFileSync(config, "utf8");
+      sent.length = 0;
+      closed([target], () => {
+        const expected = `Packdeck could not check ${target}, since it cannot open it`;
+        const check = engine.plugins.check({ operations: [{ op: "switch", id: "profile:Daily", enabled: false }] });
+        assert.equal(check.refusals.length, 1, `${folder} (${deny.name}) check refusals`);
+        assert.ok(check.refusals[0].text.includes(expected), check.refusals[0].text);
+        assert.doesNotMatch(check.refusals[0].text, COPY_ADVICE, check.refusals[0].text);
+        for (const [stepName, run] of [
+          ["previewed switch", () => engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Daily", enabled: false }] })],
+          ["Daily off", () => engine.off("Daily")],
+          ["Release on", () => engine.on("Release")],
+          ["All off", () => engine.allProfilesOff()],
+        ] as const) {
+          assert.throws(
+            run,
+            (error: Error) => error.message.includes(expected) && !COPY_ADVICE.test(error.message),
+            `${folder} (${deny.name}) ${stepName}`,
+          );
+        }
+        assert.deepEqual(sent, [], `${folder} (${deny.name}) sends no codex command`);
+        assert.equal(fs.readFileSync(config, "utf8"), before, `${folder} (${deny.name}) writes nothing to Codex config`);
+      }, deny);
+      assert.doesNotThrow(() => engine.off("Daily"), `${folder} (${deny.name}) recovers once opened`);
+      assert.doesNotThrow(() => engine.restore(), `${folder} (${deny.name}) restores once opened`);
+    }
+  }
+
+  for (const closeAtRead of [1, 2] as const) {
+    sent.length = 0;
+    const { engine, at } = setup();
+    engine.off("Daily");
+    const cache = at(CODEX);
+    const read = fs.readFileSync;
+    let reads = 0;
+    let reopen: (() => void) | undefined;
+    // Remove the cached copy before the switch so assertCodexCopiesOwned sees none, then recreate and close it during registerCodex.
+    fs.rmSync(cache, { recursive: true, force: true });
+    const spy = t.mock.method(fs, "readFileSync", (target: fs.PathOrFileDescriptor, options?: unknown) => {
+      const value = read(target, options as never);
+      const stack = new Error().stack ?? "";
+      if (stack.includes("readCodexSettings") && stack.includes("registerCodex") && ++reads === closeAtRead) {
+        fs.mkdirSync(path.join(cache, "0.0.0"), { recursive: true });
+        reopen = denyRead(cache);
+      }
+      return value;
+    });
+    sent.length = 0;
+    try {
+      const { effects } = engine.on("Daily");
+      assert.equal(reads, closeAtRead, `branch ${closeAtRead} triggered`);
+      assert.deepEqual(sent, [], `branch ${closeAtRead} did not run codex plugin add`);
+      const checked = effects.filter((line) => line.includes("Packdeck could not check ") || COPY_ADVICE.test(line));
+      assert.deepEqual(checked, [`Packdeck could not check ${cache}, since it cannot open it; Packdeck did not install pd-daily@packdeck over it, and it may still hold hooks or tool servers`], `branch ${closeAtRead}:\n${effects.join("\n")}`);
+    } finally {
+      spy.mock.restore();
+      reopen?.();
+    }
+  }
+
+  {
+    sent.length = 0;
+    let reopen: (() => void) | undefined;
+    const { engine, at } = setup();
+    engine.off("Daily");
+    const cache = at(CODEX);
+    fs.rmSync(cache, { recursive: true, force: true });
+    onCodexRun = (args) => {
+      if (args[1] === "add") reopen = denyRead(cache);
+    };
+    sent.length = 0;
+    try {
+      const { effects } = engine.on("Daily");
+      assert.deepEqual(sent, [["plugin", "add", "pd-daily@packdeck"]], "post-install branch ran codex plugin add");
+      const checked = effects.filter((line) => line.includes("Packdeck could not check ") || COPY_ADVICE.test(line));
+      assert.deepEqual(checked, [`Codex: installed pd-daily@packdeck, but Packdeck could not check ${cache}, since it cannot open it, so Packdeck does not manage it and switches nothing with agent commands on while it stays closed; it may still hold hooks or tool servers, and you can switch again once you can open it`], `post-install:\n${effects.join("\n")}`);
+    } finally {
+      onCodexRun = undefined;
+      reopen?.();
+    }
+  }
+
+  for (const kind of ["file", "symlink", "foreign"] as const) {
+    sent.length = 0;
+    const { engine, at } = setup();
+    const cache = at(CODEX);
+    let reopen: (() => void) | undefined;
+    try {
+      if (kind === "file") {
+        fs.rmSync(cache, { recursive: true, force: true });
+        fs.writeFileSync(cache, "not a folder");
+      } else if (kind === "symlink") {
+        const outside = at("codex-outside-plugins");
+        fs.mkdirSync(outside, { recursive: true });
+        fs.rmSync(at(".codex/plugins"), { recursive: true, force: true });
+        fs.symlinkSync(outside, at(".codex/plugins"));
+        reopen = denyRead(outside);
+      } else {
+        const moved = at("codex-moved-version");
+        fs.renameSync(path.join(cache, "0.0.0"), moved);
+        fs.cpSync(moved, path.join(cache, "0.0.0"), { recursive: true });
+        fs.rmSync(moved, { recursive: true, force: true });
+      }
+      assert.throws(() => engine.off("Daily"), /codex plugin remove pd-daily@packdeck/, `${kind} keeps removal advice`);
+    } finally {
+      reopen?.();
+    }
+  }
+});
+
+// Intent: in a hook-less generated Codex copy, closing an empty hooks folder or hooks/hooks.json must not flag
+// .codex-plugin/plugin.json with removal advice, while a readable broken hooks file or symlinked hooks folder still does.
+test("a closed empty hooks folder in a hook-less Codex copy names only hooks without flagging the Codex manifest", { skip }, (t) => {
+  const makeHookless = () => {
+    const world = agentFolders(t);
+    const at = (file: string) => path.join(world.home, file);
+    world.skill("team/skills/sprint-notes", "Writes the notes of a sprint");
+    world.snapshot();
+    world.engine.createProfile("Daily");
+    world.engine.addToProfile("Daily", world.engine.add(at("team")).id);
+    release(world.engine);
+    world.engine.on("Daily");
+    const copy = at(`${CODEX}/0.0.0`);
+    fs.cpSync(at(OWN), copy, { recursive: true });
+    return { ...world, at, copy };
+  };
+
+  for (const { label, setup, shut, modes } of [
+    {
+      label: "closed empty hooks folder",
+      setup: (copy: string) => fs.mkdirSync(path.join(copy, "hooks"), { recursive: true }),
+      shut: (copy: string) => path.join(copy, "hooks"),
+      modes: [denyRead, denyEntry],
+    },
+    {
+      label: "closed hooks/hooks.json",
+      setup: (copy: string) => {
+        fs.mkdirSync(path.join(copy, "hooks"), { recursive: true });
+        fs.writeFileSync(path.join(copy, "hooks", "hooks.json"), "{}\n");
+      },
+      shut: (copy: string) => path.join(copy, "hooks", "hooks.json"),
+      modes: [denyRead],
+    },
+  ]) {
+    for (const deny of modes) {
+      const { engine, copy } = makeHookless();
+      setup(copy);
+      const target = shut(copy);
+      closed([target], () => {
+        for (const [stepName, effects] of [
+          ["Release on", engine.on("Release").effects],
+          ["Daily off", engine.off("Daily").effects],
+          ["All off", engine.allProfilesOff().effects],
+          ["Restore", engine.restore()],
+        ] as const) {
+          const about = effects.filter((line) => line.includes(copy));
+          assert.deepEqual(about, [unchecked(target)], `${label} (${deny.name}) ${stepName}:\n${about.join("\n")}`);
+          assert.deepEqual(about.filter((line) => COPY_ADVICE.test(line)), [], `${label} (${deny.name}) ${stepName} no advice`);
+        }
+      }, deny);
+    }
+  }
+
+  for (const kind of ["broken", "symlink"] as const) {
+    const { engine, at, copy } = makeHookless();
+    const hooks = path.join(copy, "hooks");
+    const outside = at("outside-hooks");
+    let reopen: (() => void) | undefined;
+    try {
+      if (kind === "broken") {
+        fs.mkdirSync(hooks, { recursive: true });
+        fs.writeFileSync(path.join(hooks, "hooks.json"), "{");
+      } else {
+        fs.mkdirSync(outside, { recursive: true });
+        fs.symlinkSync(outside, hooks);
+        reopen = denyRead(outside);
+      }
+      const { effects } = engine.off("Daily");
+      const manifest = path.join(copy, ".codex-plugin", "plugin.json");
+      assert.ok(effects.some((line) => line.includes(manifest) && line.includes("points an agent elsewhere")), `${kind}:\n${effects.join("\n")}`);
+    } finally {
+      reopen?.();
+    }
+  }
+});
+
+// Intent: closing a recorded Antigravity copy (or a part inside it) or its shared plugins parent with two profiles must
+// emit one combined permission notice per closed path across switches, All off, Undo and Restore, keep settings protected,
+// and recover cleanly once reopened. An unrecorded foreign copy still reports its independent ownership notice.
+test("a recorded Antigravity copy or closed plugins parent combines ownership and audit permission notices into one line", { skip }, (t) => {
+  const seedRecorded = () => {
+    const world = daily(t, true, release);
+    const { homes, engine, at } = world;
+    for (const other of [ANTIGRAVITY, CODEX, CLAUDE]) fs.rmSync(at(other), { recursive: true, force: true });
+    engine.on("Release");
+    const state = loadState(homes.packdeck);
+    for (const slug of ["pd-daily", "pd-release"]) {
+      const src = at(`.packdeck/generated/marketplace/plugins/${slug}`);
+      const copy = at(`.gemini/config/plugins/${slug}`);
+      fs.cpSync(src, copy, { recursive: true });
+      const { key, custody } = grokCustodyOf(homes.packdeck, copy);
+      assert.ok(custody, `custody for ${slug}`);
+      state.antigravityCopies = { ...state.antigravityCopies, [key]: custody };
+    }
+    saveState(homes.packdeck, state);
+    return world;
+  };
+
+  for (const { label, targetRel, modes } of [
+    { label: "recorded copy root", targetRel: ANTIGRAVITY, modes: [denyRead, denyList, denyEntry] },
+    { label: "recorded copy skills folder", targetRel: `${ANTIGRAVITY}/skills`, modes: [denyRead, denyList, denyEntry] },
+    { label: "recorded copy SKILL.md", targetRel: `${ANTIGRAVITY}/skills/meeting-notes/SKILL.md`, modes: [denyRead] },
+    { label: "shared plugins parent", targetRel: ".gemini/config/plugins", modes: [denyRead, denyEntry] },
+  ]) {
+    for (const deny of modes) {
+      const world = seedRecorded();
+      const { engine, at } = world;
+      const target = at(targetRel);
+      const config = at(".gemini/config/config.json");
+      const before = JSON.parse(fs.readFileSync(config, "utf8")) as { plugins?: Record<string, { enabled?: boolean }> };
+      assert.equal(before.plugins?.["pd-daily"]?.enabled, true);
+      assert.equal(before.plugins?.["pd-release"]?.enabled, true);
+      closed([target], () => {
+        for (const [stepName, effects] of [
+          ["Daily off", engine.off("Daily").effects],
+          ["Release off", engine.off("Release").effects],
+          ["All off", engine.allProfilesOff().effects],
+          ["Restore", engine.restore()],
+        ] as const) {
+          const about = effects.filter((line) =>
+            line.includes("Packdeck could not check ")
+            || line.includes("Antigravity's copy at ")
+            || line.includes("could not be read to confirm")
+            || /EACCES|permission denied/i.test(line)
+            || COPY_ADVICE.test(line),
+          );
+          assert.deepEqual(about, [antigravityUnchecked(target)], `${label} (${deny.name}) ${stepName}:\n${effects.join("\n")}`);
+          const after = JSON.parse(fs.readFileSync(config, "utf8")) as { plugins?: Record<string, { enabled?: boolean }> };
+          assert.equal(after.plugins?.["pd-daily"]?.enabled, true, `${label} (${deny.name}) ${stepName} kept pd-daily setting`);
+          if (targetRel === ".gemini/config/plugins") {
+            assert.equal(after.plugins?.["pd-release"]?.enabled, true, `${label} (${deny.name}) ${stepName} kept pd-release setting`);
+          }
+        }
+      }, deny);
+      const restored = engine.restore();
+      const restoredCfg = fs.existsSync(config) ? JSON.parse(fs.readFileSync(config, "utf8")) as { plugins?: Record<string, unknown> } : {};
+      assert.equal(restoredCfg.plugins?.["pd-daily"], undefined, `${label} (${deny.name}) Restore removes pd-daily setting once opened`);
+      if (targetRel === ".gemini/config/plugins") {
+        assert.equal(restoredCfg.plugins?.["pd-release"], undefined, `${label} (${deny.name}) Restore removes pd-release setting once opened`);
+      }
+      assert.deepEqual(
+        restored.filter((line) => line.includes("Packdeck could not check ") || line.includes("could not be read to confirm") || line.includes("is not the one Packdeck installed") || /EACCES|permission denied/i.test(line)),
+        [],
+        `${label} (${deny.name}) Restore leaves no permission or ownership refusal once opened:\n${restored.join("\n")}`,
+      );
+    }
+  }
+
+  {
+    const world = seedRecorded();
+    const { engine, at } = world;
+    switchSet(world, "Daily", false);
+    const config = at(".gemini/config/config.json");
+    assert.equal(JSON.parse(fs.readFileSync(config, "utf8")).plugins["pd-daily"].enabled, false);
+    const target = at(ANTIGRAVITY);
+    closed([target], () => {
+      const undone = engine.plugins.undo();
+      assert.equal(JSON.parse(fs.readFileSync(config, "utf8")).plugins["pd-daily"].enabled, false, "Undo keeps recorded copy's setting protected");
+      const about = undone.effects.filter((line) =>
+        line.includes("Packdeck could not check ")
+        || line.includes("Antigravity's copy at ")
+        || line.includes("could not be read to confirm")
+        || /EACCES|permission denied/i.test(line),
+      );
+      assert.deepEqual(about, [antigravityUnchecked(target)], `Undo recorded copy:\n${undone.effects.join("\n")}`);
+    }, denyRead);
+  }
+
+  {
+    const { engine, at } = daily(t, true);
+    for (const other of [CODEX, CLAUDE]) fs.rmSync(at(other), { recursive: true, force: true });
+    closed([at(ANTIGRAVITY)], () => {
+      const { effects } = engine.off("Daily");
+      assert.ok(effects.includes(`Antigravity's copy at ${at(ANTIGRAVITY)} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`), effects.join("\n"));
+      assert.deepEqual(effects.filter((line) => line.includes("Packdeck could not check ")), [unchecked(at(ANTIGRAVITY))], effects.join("\n"));
+    }, denyRead);
+  }
+});
+
+// Intent: probing closedPart for repeated unreadable entries in the same readable manifest must cache negative results
+// per file within a copy instead of reopening the manifest once per bad route entry.
+test("closedPart probes a readable manifest with many bad route entries at most once per copy", { skip }, (t) => {
+  const { engine, at } = daily(t, true);
+  for (const other of [ANTIGRAVITY, CLAUDE]) fs.rmSync(at(other), { recursive: true, force: true });
+  const copy = at(`${CODEX}/0.0.0`);
+  const manifest = path.join(copy, ".claude-plugin", "plugin.json");
+  const current = JSON.parse(fs.readFileSync(manifest, "utf8")) as Record<string, unknown>;
+  fs.writeFileSync(manifest, JSON.stringify({ ...current, commands: Array.from({ length: 200 }, () => ".") }));
+  const open = fs.openSync;
+  let manifestOpens = 0;
+  const spy = t.mock.method(fs, "openSync", (...args: Parameters<typeof fs.openSync>) => {
+    if (path.resolve(String(args[0])) === path.resolve(manifest)) manifestOpens += 1;
+    return open(...args);
+  });
+  try {
+    const { effects } = engine.off("Daily");
+    assert.ok(effects.some((line) => line.includes(manifest)), "bad route entries are still reported");
+    // Expect 1 open for readPayload and at most 1 open for closedPart across all 200 bad route entries.
+    assert.ok(manifestOpens <= 2, `expected <= 2 openSync calls on ${manifest}, got ${manifestOpens}`);
+  } finally {
+    spy.mock.restore();
   }
 });

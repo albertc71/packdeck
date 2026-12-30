@@ -1967,9 +1967,9 @@ journey("a closed skills folder in Grok Build's copy of a profile's plugin is na
   }
 });
 
-// Intent: a report that with closed copies of a generated plugin kept by Codex, Claude Code and Antigravity, turning a
-// profile on or off from Home, All off and Restore printed 17-18 lines per copy and told the person to remove, uninstall
-// or reinstall them. Each must name each closed folder once as what Packdeck could not check, with no removal advice.
+// Intent: with closed copies of a generated plugin kept by Codex, Claude Code and Antigravity, turning a profile on or
+// off from Home, All off and Restore must name each closed folder once as what Packdeck could not check instead of
+// printing a line per part, and never tell the person to remove, uninstall or reinstall a copy because it is closed.
 journey("beside closed plugin copies in Codex, Claude Code and Antigravity, switches from Home, All off and Restore name each folder once without removal advice", {
   skip: readsEverything || (windows && "Windows lets a path pass through a folder it may not list"), timeout: 90_000 + 3 * SHOT_ROOM_MS,
 }, async (t) => {
