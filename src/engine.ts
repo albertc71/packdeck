@@ -3377,7 +3377,7 @@ export function openEngine(options: EngineOptions) {
       let left: ClosedFolder[] = [];
       const applied = locked(() => leavingClosed((closed) => {
         left = closed;
-        assertPluginsOpen(options.home, registry().homes);
+        assertPluginsOpen(options.home, registry().homes, antigravitySwitchPreview);
         return apply(options.home, options);
       }, named, (once) => `it changed nothing there and kept its record of what it wrote there. ${once}, run packdeck dedupe --fix again.`));
       // Only the folders the fix named are left out, so one that closed since then stops the check by name. The writer

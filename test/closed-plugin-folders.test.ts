@@ -419,6 +419,63 @@ test("Deduplicate checks the agent folder named only by Antigravity's preferred 
   assert.notDeepEqual(files(), before, "the same fix writes once the folder opens");
 });
 
+test("Deduplicate checks a copy that disabling an earlier Antigravity takeover will reveal before changing any file", { skip }, (t) => {
+  const { at, engine, files } = daily(t, true);
+  const earlier = at(".gemini/config/plugins/alpha");
+  const config = at(".gemini/config/config.json");
+  const folder = at(`${ANTIGRAVITY}/review`);
+  fs.mkdirSync(earlier);
+  fs.writeFileSync(path.join(earlier, "plugin.json"), JSON.stringify({ name: "pd-daily" }));
+  fs.mkdirSync(folder);
+  fs.writeFileSync(path.join(folder, "agent.md"), "Review the changes.\n");
+  fs.writeFileSync(at(`${ANTIGRAVITY}/plugin.json`), JSON.stringify({ name: "pd-daily", agents: ["review/agent.md"] }));
+  const enableBoth = () => fs.writeFileSync(config, JSON.stringify({ plugins: { alpha: { enabled: true }, "pd-daily": { enabled: true } } }));
+  enableBoth();
+  closed([folder], () => engine.dedupe({ fix: true }));
+  assert.equal(JSON.parse(fs.readFileSync(config, "utf8")).plugins.alpha.enabled, true, "without a takeover the closed folder stays hidden");
+
+  fs.mkdirSync(at("alpha/skills/helper"), { recursive: true });
+  fs.writeFileSync(at("alpha/skills/helper/SKILL.md"), "---\nname: helper\ndescription: Helps with a review\n---\nReview.\n");
+  engine.createProfile("Alpha");
+  engine.addToProfile("Alpha", engine.add(at("alpha")).id);
+  enableBoth();
+  const before = files();
+  closed([folder], () => {
+    assert.doesNotThrow(() => engine.dedupe(), "the earlier plugin still wins on disk");
+    assert.throws(() => engine.dedupe({ fix: true }), { message: cannotCheck(folder, "Antigravity", " and changed nothing") });
+  });
+  assert.deepEqual(files(), before);
+  engine.dedupe({ fix: true });
+  assert.equal(JSON.parse(fs.readFileSync(config, "utf8")).plugins.alpha.enabled, false, "the same fix reveals the copy once it can be checked");
+});
+
+test("Deduplicate names closed Antigravity skill links, keeps readable siblings and never matches a partial skill", { skip }, (t) => {
+  const { at, engine } = daily(t, true);
+  const root = at(`${ANTIGRAVITY}/published`);
+  const held = at(`${ANTIGRAVITY}/held`);
+  fs.writeFileSync(at(`${ANTIGRAVITY}/plugin.json`), JSON.stringify({ name: "pd-daily", skills: ["published"] }));
+  fs.mkdirSync(held);
+  fs.writeFileSync(path.join(held, "notes"), "Additional instructions.\n");
+  const complete = path.join(root, "complete");
+  const partial = path.join(root, "partial");
+  for (const dir of [complete, partial]) fs.cpSync(at(".gemini/config/skills/screenshots"), dir, { recursive: true });
+  const sibling = path.join(root, "unreadable");
+  const nested = path.join(partial, "extra");
+  fs.symlinkSync(path.join(held, "notes"), sibling);
+  for (const target of [path.join(held, "notes"), held]) {
+    fs.symlinkSync(target, nested);
+    closed([held], () => {
+      for (const fix of [false, true]) {
+        const { activeDuplicates, warnings } = engine.dedupe({ fix });
+        const copies = activeDuplicates.filter((item) => item.harness === "antigravity" && item.kind === "skill");
+        assert.deepEqual(copies.map((item) => item.items[1].path), [complete]);
+        for (const link of [sibling, nested]) assert.ok(warnings.some((w) => w.path === link && w.code === "unreadable-path" && w.message.includes("EACCES")), link);
+      }
+    });
+    fs.unlinkSync(nested);
+  }
+});
+
 // The look before the fix cannot see a folder that closes while the fix runs. The check after it still has to stop, and must
 // not say that nothing changed.
 test("a copy of a profile's plugin that closes while the duplicate fix runs still stops it by name, without a claim that nothing changed", { skip }, (t) => {

@@ -23,7 +23,7 @@ import { claudeInstalls, forgetInstall, forgetInstalls, installsDone, rememberIn
 import { afterPluginCommit, changeForUndo, checkWriteRoute, ensurePluginDirectory, heldFile, heldFolder, isPluginTracked, keepWithWrite, leavePluginCopy, pluginExpectedDigest, pluginWriteActive, preparePluginCopy, refuseWaiting, replacePluginPath, writeDigest, writeNode } from "./plugin-writes.ts";
 import { ownFileText } from "./profile-previews.ts";
 import { PATH_REFUSED, profileOwnFile } from "./quarantine.ts";
-import { skillsKeptByPlugins } from "./native-plugins.ts";
+import { skillsKeptByPlugins, type AntigravityPluginInspection } from "./native-plugins.ts";
 import { assertPlainWritableSettingsTarget, type SettingsAccess } from "./settings-access.ts";
 import { whileLinksSettle } from "./settings-staging.ts";
 import { atomicRemoveSettings, atomicWrite, atomicWriteSettings } from "./transaction.ts";
@@ -7669,12 +7669,17 @@ function takeoverPack(packs: PackRecord[], pluginId: string): PackRecord | undef
 }
 
 // Only a verified copy follows a profile switch. Check its identity and contents once, not once per preview.
-export function antigravitySwitchPreview(home: string, gemini: string, packs: PackRecord[], plugins: Record<string, unknown>, installed: Set<string>) {
+export function antigravitySwitchPreview(home: string, gemini: string, packs: PackRecord[], agy: AntigravityPluginInspection, slugs: Set<string>) {
   const { state, error } = readState(home);
-  if (error) return () => new Map<string, boolean | undefined>();
+  if (error) return () => agy.states;
   const place = placeKey(gemini);
+  const plugins = agy.configPlugins;
+  // A switch can reveal another copy with the same name, or correct a refused entry even without a folder.
+  const names = new Set([...slugs].map((slug) => agy.states.get(slug)?.loadedName));
+  const relevant = new Set([...slugs, ...agy.refused]);
+  for (const [id, entry] of agy.states) if (names.has(entry.loadedName)) relevant.add(id);
   // Apply writes the destination name, not the qualified takeover id. Check ownership of exactly that name.
-  const destinations = new Set([...installed].map((id) => id.split("@")[0]));
+  const destinations = new Set([...relevant].map((id) => id.split("@")[0]));
   const managed = new Set([...destinations].filter((slug) => foreignAntigravityCopy(gemini, place, state, slug) === null));
   const takeovers: StateFile["takeovers"] = [];
   for (const pluginId of Object.keys(plugins)) {
@@ -7688,7 +7693,10 @@ export function antigravitySwitchPreview(home: string, gemini: string, packs: Pa
       const slug = id.split("@")[0];
       if (managed.has(slug)) writes.set(slug, enabled);
     }
-    return writes;
+    return agy.catalog.resolve({
+      ...plugins,
+      ...Object.fromEntries([...writes].map(([slug, enabled]) => [slug, { enabled }])),
+    }, false).states;
   };
 }
 

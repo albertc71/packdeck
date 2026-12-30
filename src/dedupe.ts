@@ -861,13 +861,13 @@ export function canonicalSkillIdentity(
 
   const files: Array<{ rel: string; real: string; full: string; isSymlink: boolean }> = [];
   const activeAncestors = new Set<string>([normalizePath(realRoot)]);
-  let limitHit = false;
+  let incomplete = false;
   const parked = parkedNames();
   // Null once the skill is reached through a link, holds one or has a folder that cannot be listed: it is then read in full.
   let looks: { rel: string; stat: fs.BigIntStats }[] | null = !planned && switchReads && !isSymlink && realRoot === path.resolve(directory) ? [] : null;
 
   const walk = (dir: string, prefix: string): void => {
-    if (limitHit) return;
+    if (incomplete) return;
     let entries: ReturnType<FolderView["list"]>;
     try {
       // Looked at before it is listed, so an entry added after the listing changes what the next look sees.
@@ -876,11 +876,12 @@ export function canonicalSkillIdentity(
     } catch (error) {
       if (planned) throw error;
       looks = null;
+      if (boundary !== undefined) incomplete = true;
       pushWarningOnce(warnings, { code: "unreadable-path", harness, path: dir, message: `${dir} could not be listed (${(error as NodeJS.ErrnoException)?.code ?? "error"})` });
       return;
     }
     for (const entry of entries) {
-      if (limitHit) return;
+      if (incomplete) return;
       if (SKIP_DIRS.has(entry.name) || parked.has(entry.name)) continue;
       const full = path.join(dir, entry.name);
       const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
@@ -892,7 +893,7 @@ export function canonicalSkillIdentity(
       } else if (entry.isFile()) {
         files.push({ rel, real: full, full, isSymlink: false });
         if (files.length > MAX_DIR_FILES) {
-          limitHit = true;
+          incomplete = true;
           pushWarningOnce(warnings, { code: "unreadable-path", harness, path: directory, message: `${directory} exceeds the deduplication file count limit` });
           return;
         }
@@ -909,6 +910,7 @@ export function canonicalSkillIdentity(
           stat = view.stat(target);
         } catch (error) {
           if (planned && !isGone(error) && (error as NodeJS.ErrnoException).code !== "ELOOP") throw error;
+          if (boundary !== undefined) incomplete = true;
           pushLinkWarning(warnings, full, error, harness);
           continue;
         }
@@ -924,7 +926,7 @@ export function canonicalSkillIdentity(
         } else if (stat.isFile()) {
           files.push({ rel, real: target, full, isSymlink: true });
           if (files.length > MAX_DIR_FILES) {
-            limitHit = true;
+            incomplete = true;
             pushWarningOnce(warnings, { code: "unreadable-path", harness, path: directory, message: `${directory} exceeds the deduplication file count limit` });
             return;
           }
@@ -936,7 +938,7 @@ export function canonicalSkillIdentity(
   walk(realRoot, "");
   // A closed folder, or one whose SKILL.md is a link that leads nowhere, shows no SKILL.md here. Two such skills can look
   // the same though they differ, and a profile would then be written without one of them and not say so.
-  if (limitHit || !files.some((file) => file.rel === "SKILL.md")) return null;
+  if (incomplete || !files.some((file) => file.rel === "SKILL.md")) return null;
 
   files.sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
   // Taken before the files are read, so a write during the read leaves a signature the next look does not match.
@@ -3709,6 +3711,7 @@ export function loadedPlugins(
   unopened?: DiscoverOptions["unopened"],
   unopenedPlugin?: UnopenedPlugin,
   formerParts: "hooks" | "all" = "all",
+  afterApply?: (inspection: AntigravityPluginInspection) => Map<string, AntigravityPluginState>,
 ): { plugins: LoadedPlugin[]; grokFallbacks: GrokFallbackStatus[] } {
   const grokPluginsDir = resolveGrokPluginsDir(homes.grok);
   const { state, error: stateError } = readState(home);
@@ -3731,6 +3734,7 @@ export function loadedPlugins(
       extraConfigUnread: readingLibrary() && unreadInLibrary(config),
     });
   })();
+  const projected = agy && !agy.configUnread ? afterApply?.(agy) : undefined;
   const noteAntigravityUnknown = (entry: AntigravityPluginState | undefined, folder: string, slug: string) => {
     if (entry?.state === "unknown") {
       pushWarningOnce(warnings, { code: "unreadable-path", harness: "antigravity", path: folder, message: `${folder}: ${entry.stateDetail}` });
@@ -3752,7 +3756,8 @@ export function loadedPlugins(
     .flatMap((harness) => profiles.flatMap((profile): LoadedPlugin[] => {
       const slug = pluginSlug(profile.name);
       if (harness === "antigravity") {
-        const entry = agy?.states.get(slug);
+        const current = agy?.states.get(slug);
+        const entry = current?.state === "off" ? projected?.get(slug) ?? current : current;
         const folder = entry?.folder ?? path.join(homes.gemini, "plugins", slug);
         // Keep a closed current-profile copy visible so dedupe, hooks and blind-spots report or stop on the closed folder.
         if (entry?.state === "on" || (entry?.state === "unknown" && entry.folder && closedBy(folder))) {
@@ -4135,6 +4140,11 @@ function closedAt(at: string, boundary?: { root: string; realRoot: string }): Cl
 // that check's, since the fix may mend it.
 export function assertPluginsOpen(home: string, registered: Homes): void {
   const homes = whileShowing(() => withPresentAgents(registered));
+  const profiles = loadProfiles(home);
+  const afterApply = (agy: AntigravityPluginInspection) => {
+    const off = profiles.map((profile) => pluginSlug(profile.name)).filter((slug) => agy.states.get(slug)?.state === "off");
+    return off.length ? preview(home, homes.gemini, loadPacks(home), agy, new Set(off))(profiles) : agy.states;
+  };
   const outcome = " and changed nothing";
   for (const { harness, folder, profile, slug } of loadedPlugins(home, homes, loadProfiles(home), undefined, stopAt("grok", outcome)).plugins) {
     if (!profile || (harness !== "grok" && harness !== "antigravity")) continue;

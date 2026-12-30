@@ -2804,7 +2804,7 @@ test("dedupe reads only agents inside the installed plugin from Antigravity's pr
 
 test("dedupe keeps both walks of Antigravity skills and the default agent search inside the plugin", (t) => {
   const { root, homes, panel, add, profileOn } = open(t);
-  if (!canLinkFiles(t, root)) return;
+  if (!canLinkFiles(t, root)) return t.skip("This account cannot make file links");
   add("team", [{ command: "echo guard" }]);
   profileOn();
   const copy = path.join(homes.gemini, "plugins", "pd-work");
@@ -2871,7 +2871,7 @@ test("dedupe warns about invalid agent paths without aborting after Apply", (t) 
 
 test("dedupe distinguishes absent agents from dangling links and loops in both plugin manifests", (t) => {
   const { root, homes, plugin, panel, add, profileOn } = open(t);
-  if (!canLinkFiles(t, root)) return;
+  if (!canLinkFiles(t, root)) return t.skip("This account cannot make file links");
   add("team", [{ command: "echo guard" }]);
   profileOn();
   const copy = path.join(homes.gemini, "plugins", "pd-work");
