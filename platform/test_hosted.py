@@ -72,17 +72,34 @@ class PrivateReport(unittest.TestCase):
         self.assertEqual(after, '\n\n</details>\n')
         self.assertTrue(report_file.is_file())
         self.assertEqual(report_file.stat().st_mode & 0o777, 0o600)
-        file_pem = report_file.read_text(encoding='ascii')
-        self.assertEqual(file_pem, pem.lstrip('\n'))
-        self.assertNotIn('private-', file_pem)
-        opened = self.run_command('openssl', 'cms', '-decrypt', '-binary', '-inform', 'PEM', '-inkey', 'private.pem', data=pem.encode())
-        opened_file = self.run_command('openssl', 'cms', '-decrypt', '-binary', '-inform', 'PEM', '-inkey', 'private.pem', data=file_pem.encode())
+        pem_bytes = pem.lstrip('\n').encode('ascii')
+        file_bytes = report_file.read_bytes()
+        self.assertEqual(file_bytes, pem_bytes)
+        self.assertNotIn(b'private-', file_bytes)
+        opened = self.run_command('openssl', 'cms', '-decrypt', '-binary', '-inform', 'PEM', '-inkey', 'private.pem', data=pem_bytes)
+        opened_file = self.run_command('openssl', 'cms', '-decrypt', '-binary', '-inform', 'PEM', '-inkey', 'private.pem', data=file_bytes)
         expected = dict(owner='maintainer', tested='a' * 40, run='87', attempt='2', incomplete=False,
                         tests=[dict(name=name, file='example.test.ts', line=3) for name in names])
         self.assertEqual(json.loads(opened), expected)
         self.assertEqual(json.loads(opened_file), expected)
+        for suite in ('guards', 'worker', 'portable-release', 'root', 'icons', 'ui', 'e2e'):
+            with self.subTest(suite=suite):
+                secret = f'suite-secret-{suite}'
+                report_file.write_bytes(b'stale-report')
+                suite_records = json.dumps(dict(name=secret, file='/trial/repo/test/x.test.ts', line=1)).encode() + b'\n'
+                suite_summary = self.summary(suite_records, stage='failed ' + suite, report_path=report_file)
+                _, suite_pem, _ = suite_summary.split('```')
+                suite_pem_bytes = suite_pem.lstrip('\n').encode('ascii')
+                suite_file_bytes = report_file.read_bytes()
+                self.assertEqual(report_file.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(suite_file_bytes, suite_pem_bytes)
+                self.assertNotIn(secret, suite_summary)
+                self.assertNotIn(secret.encode('ascii'), suite_file_bytes)
+                suite_opened = self.run_command('openssl', 'cms', '-decrypt', '-binary', '-inform', 'PEM',
+                                                '-inkey', 'private.pem', data=suite_file_bytes)
+                self.assertEqual(json.loads(suite_opened)['tests'], [dict(name=secret, file='x.test.ts', line=1)])
         for field in ['GITHUB_REPOSITORY_OWNER_ID', 'GITHUB_REPOSITORY_ID']:
-            report_file.write_text('stale-report', encoding='ascii')
+            report_file.write_bytes(b'stale-report')
             with patch.dict(os.environ, {field: '99'}):
                 self.assertEqual(self.summary(records, report_path=report_file),
                                  '    CHECK failed root\n\nTest failure assigned to the repository owner.\n'
@@ -134,23 +151,24 @@ class PrivateReport(unittest.TestCase):
         link.symlink_to(victim)
         summary = self.summary(b'{"name":"sensitive-symlink"}', report_path=link)
         _, pem, _ = summary.split('```')
-        self.assertEqual(victim.read_text(encoding='ascii'), 'untouched')
+        pem_bytes = pem.lstrip('\n').encode('ascii')
+        self.assertEqual(victim.read_bytes(), b'untouched')
         self.assertFalse(link.is_symlink())
-        self.assertEqual(link.read_text(encoding='ascii'), pem.lstrip('\n'))
+        self.assertEqual(link.read_bytes(), pem_bytes)
 
         link.unlink()
         link.symlink_to(victim)
         hosted.write_report_file(link, pem.lstrip('\n'))
-        self.assertEqual(victim.read_text(encoding='ascii'), 'untouched')
+        self.assertEqual(victim.read_bytes(), b'untouched')
         self.assertFalse(link.is_symlink())
         self.assertEqual(link.stat().st_mode & 0o777, 0o600)
-        self.assertEqual(link.read_text(encoding='ascii'), pem.lstrip('\n'))
+        self.assertEqual(link.read_bytes(), pem_bytes)
 
         link.unlink()
         link.symlink_to(victim)
         self.summary(None, 0, 'root', report_path=link)
         self.assertFalse(link.exists())
-        self.assertEqual(victim.read_text(encoding='ascii'), 'untouched')
+        self.assertEqual(victim.read_bytes(), b'untouched')
 
         # An unwritable target path (directory) keeps the summary block intact and leaks no path or exception text.
         blocked = self.directory / 'as-dir'
@@ -325,13 +343,13 @@ class PrivateReport(unittest.TestCase):
                 _, pem, _ = summary.split('```')
                 self.assertTrue(report_file.is_file())
                 self.assertEqual(report_file.stat().st_mode & 0o777, 0o600)
-                file_pem = report_file.read_text(encoding='ascii')
-                self.assertEqual(file_pem, pem.lstrip('\n'))
-                self.assertNotIn('secret-assert', file_pem)
-                self.assertNotIn('secret-skip', file_pem)
+                file_bytes = report_file.read_bytes()
+                self.assertEqual(file_bytes, pem.lstrip('\n').encode('ascii'))
+                self.assertNotIn(b'secret-assert', file_bytes)
+                self.assertNotIn(b'secret-skip', file_bytes)
                 # Decrypt with real openssl outside the mock patch.
                 opened = subprocess.run(['openssl', 'cms', '-decrypt', '-binary', '-inform', 'PEM', '-inkey', 'private.pem'],
-                                        cwd=self.directory, input=file_pem.encode(), capture_output=True, check=True).stdout
+                                        cwd=self.directory, input=file_bytes, capture_output=True, check=True).stdout
                 self.assertEqual(json.loads(opened)['tests'], [
                     {'name': 'secret-assert', 'file': 'a.test.ts', 'line': 7},
                     {'name': 'secret-skip', 'unexpectedSkip': True},
@@ -386,44 +404,47 @@ class MacBlocked(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'No supported isolation adapter'):
                     hosted.target()
 
+    def select_matrix_rows(self, workflow, supports_shard, diff_rc):
+        script = textwrap.dedent(workflow.split("python3 -I - <<'PY'\n", 1)[1].split('\n          PY', 1)[0])
+        with tempfile.TemporaryDirectory() as tmp:
+            summary, output = Path(tmp) / 'summary.md', Path(tmp) / 'output.txt'
+            fake_bin = Path(tmp) / 'bin'
+            fake_bin.mkdir()
+            fake_git = fake_bin / 'git'
+            show_body = ('print("--root-shard"); sys.exit(0)' if supports_shard else 'sys.exit(0)')
+            fake_git.write_text(
+                f'#!{sys.executable}\n'
+                'import sys\n'
+                f'if sys.argv[1] == "diff": sys.exit({diff_rc})\n'
+                'if sys.argv[1] == "show" and sys.argv[2].endswith(":platform/check.py"):\n'
+                f'    {show_body}\n'
+                'sys.exit(2)\n',
+                encoding='utf8',
+            )
+            fake_git.chmod(0o755)
+            env = {
+                'PATH': f'{fake_bin}:{os.environ.get("PATH", "/usr/bin:/bin")}',
+                'GITHUB_EVENT_NAME': 'pull_request',
+                'GITHUB_STEP_SUMMARY': str(summary),
+                'GITHUB_OUTPUT': str(output),
+                'BASE': 'a' * 40,
+                'GITHUB_SHA': 'b' * 40,
+            }
+            subprocess.run([sys.executable, '-I', '-c', script], env=env, check=True, capture_output=True, text=True)
+            matrix_line = next(l for l in output.read_text(encoding='utf8').splitlines() if l.startswith('matrix='))
+            return summary.read_text(encoding='utf8'), json.loads(matrix_line.split('=', 1)[1])['include']
+
     def test_workflow_keeps_macos_runners_blocked(self):
         workflow = (Path(__file__).resolve().parent.parent / '.github/workflows/platform.yml').read_text(encoding='utf8')
         self.assertFalse(re.search(r'runs-on:\s*(?:macos-26|xcode-27)\b', workflow))
         self.assertIn('**Blocked, not passed:** Windows Server 2025 x64 (windows-2025), macOS 26 arm64 (macos-26) and macOS 27 arm64 (xcode-27).', workflow)
-        script = textwrap.dedent(workflow.split("python3 -I - <<'PY'\n", 1)[1].split('\n          PY', 1)[0])
         for supports_shard in (False, True):
             for diff_rc in (0, 1):
-                with self.subTest(supports_shard=supports_shard, diff_rc=diff_rc), tempfile.TemporaryDirectory() as tmp:
-                    summary, output = Path(tmp) / 'summary.md', Path(tmp) / 'output.txt'
-                    fake_bin = Path(tmp) / 'bin'
-                    fake_bin.mkdir()
-                    fake_git = fake_bin / 'git'
-                    show_body = ('print("--root-shard"); sys.exit(0)' if supports_shard else 'sys.exit(0)')
-                    fake_git.write_text(
-                        f'#!{sys.executable}\n'
-                        'import sys\n'
-                        f'if sys.argv[1] == "diff": sys.exit({diff_rc})\n'
-                        'if sys.argv[1] == "show" and sys.argv[2].endswith(":platform/check.py"):\n'
-                        f'    {show_body}\n'
-                        'sys.exit(2)\n',
-                        encoding='utf8',
-                    )
-                    fake_git.chmod(0o755)
-                    env = {
-                        'PATH': f'{fake_bin}:{os.environ.get("PATH", "/usr/bin:/bin")}',
-                        'GITHUB_EVENT_NAME': 'pull_request',
-                        'GITHUB_STEP_SUMMARY': str(summary),
-                        'GITHUB_OUTPUT': str(output),
-                        'BASE': 'a' * 40,
-                        'GITHUB_SHA': 'b' * 40,
-                    }
-                    subprocess.run([sys.executable, '-I', '-c', script], env=env, check=True, capture_output=True, text=True)
-                    summary_text = summary.read_text(encoding='utf8')
+                with self.subTest(supports_shard=supports_shard, diff_rc=diff_rc):
+                    summary_text, rows = self.select_matrix_rows(workflow, supports_shard, diff_rc)
                     self.assertIn('**Blocked, not passed:**', summary_text)
                     self.assertIn('macos-26', summary_text)
                     self.assertIn('xcode-27', summary_text)
-                    matrix_line = next(l for l in output.read_text(encoding='utf8').splitlines() if l.startswith('matrix='))
-                    rows = json.loads(matrix_line.split('=', 1)[1])['include']
                     expected_rows = ([dict(node='24', mode='full', shard=f'{i}/4') for i in range(1, 5)]
                                      if supports_shard else [dict(node='24', mode='full')])
                     if diff_rc == 1:
@@ -438,75 +459,100 @@ class MacBlocked(unittest.TestCase):
         self.assertNotIn('upload-artifact', select_job)
         self.assertNotIn('upload-artifact', python_job)
 
-        report_path = '${{ runner.temp }}/encrypted-report/encrypted-test-report.pem'
-        self.assertIn(f'ENCRYPTED_REPORT_FILE: {report_path}', platform_job)
-        self.assertIn('rm -rf "$report_dir"', platform_job)
-
+        stage_step = platform_job.split('      - name: Stage locked archives, then run offline\n', 1)[1].split('      - name: Name encrypted test report\n', 1)[0]
         name_step = platform_job.split('      - name: Name encrypted test report\n', 1)[1].split('      - name: Upload encrypted test report\n', 1)[0]
         upload_step = platform_job.split('      - name: Upload encrypted test report\n', 1)[1]
-        self.assertIn('if: failure()\n', name_step)
+        gate = "failure() && steps.platform-check.outcome == 'failure' && steps.platform-check.outputs.report-file != ''"
+        self.assertIn('id: platform-check\n', stage_step)
+        self.assertNotIn('ENCRYPTED_REPORT_FILE:', stage_step)
+        self.assertIn(f'if: {gate}\n', name_step)
         self.assertIn('id: encrypted-report\n', name_step)
-        self.assertIn("if: failure() && steps.encrypted-report.outcome == 'success'\n", upload_step)
-        self.assertIn('uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2\n', upload_step)
+        self.assertIn(f"if: {gate} && steps.encrypted-report.outcome == 'success'\n", upload_step)
+        self.assertRegex(upload_step, r'(?m)^\s+uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9(?:\s+#.*)?$')
         self.assertIn('name: ${{ steps.encrypted-report.outputs.name }}\n', upload_step)
-        self.assertIn(f'path: {report_path}\n', upload_step)
+        self.assertIn('path: ${{ steps.platform-check.outputs.report-file }}\n', upload_step)
         self.assertIn('if-no-files-found: ignore\n', upload_step)
         self.assertIn('retention-days: 7\n', upload_step)
 
-        select_script = textwrap.dedent(workflow.split("python3 -I - <<'PY'\n", 1)[1].split('\n          PY', 1)[0])
+        # Exercise the staging step's actual report-dir and handoff logic across exit and file-type cases.
+        stage_script = textwrap.dedent(stage_step.split('run: |\n', 1)[1])
+        handoff_script = 'set -eu\ncontroller="$FAKE_CONTROLLER"\n' + stage_script[stage_script.index('report_dir=$(mktemp'):]
+        for label, body, want_rc, want_file in (
+            ('pass-with-file', 'open(os.environ["ENCRYPTED_REPORT_FILE"], "w").write("x"); sys.exit(0)', 0, False),
+            ('fail-no-file', 'sys.exit(1)', 1, False),
+            ('fail-symlink', 't=os.path.join(os.environ["RUNNER_TEMP"], "t"); open(t, "w").write("x"); os.symlink(t, os.environ["ENCRYPTED_REPORT_FILE"]); sys.exit(1)', 1, False),
+            ('fail-directory', 'os.mkdir(os.environ["ENCRYPTED_REPORT_FILE"]); sys.exit(1)', 1, False),
+            ('fail-regular-file', 'open(os.environ["ENCRYPTED_REPORT_FILE"], "w").write("cms"); sys.exit(7)', 7, True),
+        ):
+            with self.subTest(handoff=label), tempfile.TemporaryDirectory() as tmp:
+                runner_temp = Path(tmp) / 'runner-temp'
+                runner_temp.mkdir()
+                step_output = Path(tmp) / 'github-output.txt'
+                step_output.write_text('', encoding='utf8')
+                fake_bin = Path(tmp) / 'bin'
+                fake_bin.mkdir()
+                fake_py = fake_bin / 'python3'
+                fake_py.write_text(f'#!{sys.executable}\nimport os, sys\n{body}\n', encoding='utf8')
+                fake_py.chmod(0o755)
+                env = {
+                    'PATH': f'{fake_bin}:/usr/bin:/bin',
+                    'RUNNER_TEMP': str(runner_temp),
+                    'FAKE_CONTROLLER': str(tmp),
+                    'GITHUB_OUTPUT': str(step_output),
+                }
+                proc = subprocess.run(['/bin/bash', '-c', handoff_script], env=env, capture_output=True, text=True)
+                self.assertEqual(proc.returncode, want_rc)
+                lines = step_output.read_text(encoding='utf8').splitlines()
+                if want_file:
+                    self.assertEqual(len(lines), 1)
+                    self.assertTrue(lines[0].startswith('report-file='))
+                    handed = Path(lines[0].split('=', 1)[1])
+                    self.assertEqual(handed.name, 'encrypted-test-report.pem')
+                    self.assertEqual(handed.parent.parent, runner_temp)
+                    self.assertEqual(handed.parent.stat().st_mode & 0o777, 0o700)
+                    self.assertTrue(handed.is_file() and not handed.is_symlink())
+                else:
+                    self.assertEqual(lines, [])
+
+        env_block = name_step.split('        env:\n', 1)[1].split('        run: |\n', 1)[0]
+        bindings = dict(re.findall(r'^\s+([A-Z_]+): \$\{\{ matrix\.([a-z]+) \}\}$', env_block, re.M))
+        self.assertEqual(bindings, {'NODE': 'node', 'MODE': 'mode', 'ROOT_SHARD': 'shard'})
+
+        expected_names = {
+            ('full', '24', '1/4'): 'encrypted-test-report-full-node-24-shard-1-4',
+            ('full', '24', '2/4'): 'encrypted-test-report-full-node-24-shard-2-4',
+            ('full', '24', '3/4'): 'encrypted-test-report-full-node-24-shard-3-4',
+            ('full', '24', '4/4'): 'encrypted-test-report-full-node-24-shard-4-4',
+            ('full', '24', ''): 'encrypted-test-report-full-node-24',
+            ('unpacked', '24', ''): 'encrypted-test-report-unpacked-node-24',
+            ('cli', '22.18.0', ''): 'encrypted-test-report-cli-node-22.18.0',
+            ('cli', '26', ''): 'encrypted-test-report-cli-node-26',
+        }
         name_script = textwrap.dedent(name_step.split('run: |\n', 1)[1])
+        seen_keys = set()
         for supports_shard in (False, True):
             for diff_rc in (0, 1):
                 with self.subTest(supports_shard=supports_shard, diff_rc=diff_rc), tempfile.TemporaryDirectory() as tmp:
-                    summary, output = Path(tmp) / 'summary.md', Path(tmp) / 'output.txt'
-                    fake_bin = Path(tmp) / 'bin'
-                    fake_bin.mkdir()
-                    fake_git = fake_bin / 'git'
-                    show_body = ('print("--root-shard"); sys.exit(0)' if supports_shard else 'sys.exit(0)')
-                    fake_git.write_text(
-                        f'#!{sys.executable}\n'
-                        'import sys\n'
-                        f'if sys.argv[1] == "diff": sys.exit({diff_rc})\n'
-                        'if sys.argv[1] == "show" and sys.argv[2].endswith(":platform/check.py"):\n'
-                        f'    {show_body}\n'
-                        'sys.exit(2)\n',
-                        encoding='utf8',
-                    )
-                    fake_git.chmod(0o755)
-                    env = {
-                        'PATH': f'{fake_bin}:{os.environ.get("PATH", "/usr/bin:/bin")}',
-                        'GITHUB_EVENT_NAME': 'pull_request',
-                        'GITHUB_STEP_SUMMARY': str(summary),
-                        'GITHUB_OUTPUT': str(output),
-                        'BASE': 'a' * 40,
-                        'GITHUB_SHA': 'b' * 40,
-                    }
-                    subprocess.run([sys.executable, '-I', '-c', select_script], env=env, check=True, capture_output=True, text=True)
-                    matrix_line = next(l for l in output.read_text(encoding='utf8').splitlines() if l.startswith('matrix='))
-                    rows = json.loads(matrix_line.split('=', 1)[1])['include']
+                    _, rows = self.select_matrix_rows(workflow, supports_shard, diff_rc)
                     names = []
                     for row in rows:
                         step_output = Path(tmp) / 'name-output.txt'
                         step_output.write_text('', encoding='utf8')
-                        step_env = {
-                            'PATH': '/usr/bin:/bin',
-                            'NODE': row['node'],
-                            'MODE': row['mode'],
-                            'ROOT_SHARD': row.get('shard', ''),
-                            'GITHUB_OUTPUT': str(step_output),
-                        }
+                        step_env = {'PATH': '/usr/bin:/bin', 'GITHUB_OUTPUT': str(step_output)}
+                        for env_key, matrix_key in bindings.items():
+                            step_env[env_key] = row.get(matrix_key, '')
                         subprocess.run(['/bin/bash', '-c', name_script], env=step_env, check=True, capture_output=True, text=True)
                         name_line = step_output.read_text(encoding='utf8').strip()
                         self.assertTrue(name_line.startswith('name='))
                         artifact_name = name_line.split('=', 1)[1]
-                        expected = f"encrypted-test-report-{row['mode']}-node-{row['node']}"
-                        if row.get('shard'):
-                            expected += f"-shard-{row['shard'].replace('/', '-')}"
-                        self.assertEqual(artifact_name, expected)
+                        key = (row['mode'], row['node'], row.get('shard', ''))
+                        self.assertEqual(artifact_name, expected_names[key])
                         self.assertIsNone(re.search(r'["*:<>|?\r\n/\\]', artifact_name))
                         self.assertLessEqual(len(artifact_name), 255)
+                        seen_keys.add(key)
                         names.append(artifact_name)
                     self.assertEqual(len(names), len(set(names)))
+        self.assertEqual(seen_keys, set(expected_names))
 
 
 if __name__ == '__main__':
