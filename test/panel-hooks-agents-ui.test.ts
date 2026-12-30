@@ -461,6 +461,19 @@ test("A hook's panel shows a hidden character in its command before the yes", as
   assert.ok(itemPanel(doc)!.querySelector('[data-focus-key="hook-approve"]'));
 });
 
+// A tile shows two lines of a hook's command, which a character that turns text around would reorder.
+test("A hook tile's command preview names its hidden characters", async (t) => {
+  const { doc, nav } = await setupHub(t, { packHook: "echo \u202eelif eht daer\u200b" });
+  nav("skills");
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:hooks"]')!.click();
+  await chooseMenu(doc, "View", "Tiles");
+  const code = () => [...doc.querySelectorAll("[data-hook-id] code")].find((node) => node.textContent!.includes("elif"));
+  await waitForDom(doc, "the pack hook's tile", code);
+  const named = /echo '?\\u\{202e\}elif'? eht '?daer\\u\{200b\}'?$/;
+  assert.match(code()!.textContent!, named);
+  assert.match(code()!.closest("[data-hook-id]")!.querySelector<HTMLElement>('[data-focus-key*="-inspect:"]')!.title, named);
+});
+
 test("Hook Test Run Stop cancels a running hook cleanly via packdeck.hook.cancel", async (t) => {
   const { doc, nav, calls } = await setupHub(t, { slowHook: true });
 
