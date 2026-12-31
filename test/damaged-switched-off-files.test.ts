@@ -4,7 +4,8 @@
 // Rule (bounded check): whatever disabled/entities.json holds, Restore goes through and puts back the agents' settings and
 //   each switched-off file the record still tells how to put back. When that is not every one, it names the record and
 //   what is wrong with it, and leaves the rest of the record and the moved files as they were, so that Restore puts them
-//   back once the record is right.
+//   back once the record is right. The list Restore shows first says the same, as README.md promises: it names "what it
+//   leaves as it is, with the reason", and a Restore held to that list goes through.
 // Bound: a record of a subagent, a slash command and a linked subagent as Packdeck saves it, with each value of an entry
 //   swapped for every other kind of JSON value and each field left out; the whole file swapped the same way; texts that
 //   are no JSON; and a file that cannot be read.
@@ -13,11 +14,14 @@ import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { restoreAllQuarantinedEntities } from "../src/quarantine.ts";
+import { RestoreRun, type RestoreChange } from "../src/restore-plan.ts";
 import type { EntityQuarantineEntry } from "../src/types.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
 import { except, hookedLibrary } from "./hooked-library.ts";
 
 const RECORD = "disabled/entities.json", ADVICE = "fix it or put back a working copy in the Packdeck folder";
+const LISTED = "switched-off hook, subagent and command files";
+const keptIn = (changes: RestoreChange[]) => changes.filter((change) => change.group === "kept" && change.name === LISTED);
 const oneWrong = (entry: string) => `${RECORD} has an entry Packdeck cannot use (${entry}); fix it in the Packdeck folder`;
 
 function library(t: TestContext) {
@@ -67,7 +71,9 @@ test("bounded check: Restore puts the agents' settings back beside a record of s
     switchSettings();
     assert.notDeepEqual(agents(), settings, what);
     const repair = damage();
-    const lines = engine.restore(true);
+    const list = engine.restorePlan();
+    assert.deepEqual(keptIn(list.changes), [{ group: "kept", name: LISTED, reason: wrong }], what);
+    const lines = engine.restore(true, { expect: list.sha256 });
     repair();
     assert.deepEqual(said(lines), [`Packdeck could not put back switched-off hook, subagent or command files: ${wrong}. Then run Restore again; until then what it moved and could not put back stays in ${at("disabled")}.`], what);
     assert.deepEqual([agents(), moved()], [settings, files], what);
@@ -86,6 +92,7 @@ test("bounded check: Restore puts the agents' settings back beside a record of s
   if (!readsEverything) check("it may not be read", unread(process.platform === "win32" ? "EPERM" : "EACCES"), () => denyRead(record));
   assert.equal(fs.readFileSync(record, "utf8"), saved);
 
+  assert.deepEqual(keptIn(engine.restorePlan().changes), []);
   assert.deepEqual(said(engine.restore(true)), []);
   assert.deepEqual([agents(), moved(), fs.existsSync(record)], [whole, new Map(), false]);
 });
@@ -102,6 +109,11 @@ test("bounded check: beside an entry Restore cannot use every other switched-off
     assert.deepEqual([agents(), moved()], [off, files]);
   };
   const restore = () => { const { failed, unread } = restoreAllQuarantinedEntities(homes.packdeck, [root]); return [failed, unread]; };
+  const listed = () => {
+    const run = new RestoreRun(true);
+    restoreAllQuarantinedEntities(homes.packdeck, [root], run);
+    return run.changes.map(({ group, name, reason }) => [group, name, reason]);
+  };
   // The rest of an entry is what the lists show.
   const shown = ["harness", "rootId", "packId", "relativePath", "metadata"];
   const kindOf = (value: unknown) => Array.isArray(value) ? "a list" : { object: "an object", boolean: "true", string: "text" }[typeof value as string]!;
@@ -115,6 +127,9 @@ test("bounded check: beside an entry Restore cannot use every other switched-off
         switchedOff();
         fs.writeFileSync(record, JSON.stringify(entries.with(place, damaged as EntityQuarantineEntry)));
         const usable = shown.includes(field) || (field === "harnesses" && change === "left out");
+        const back = entries.filter((other) => usable ? true : other !== entry).map((other) => `${other.entityKind} ${other.name}`);
+        const stays = usable ? [] : [["kept", LISTED, oneWrong(field === "name" ? `number ${place + 1}` : entry.name)]];
+        assert.deepEqual([listed(), agents()], [[...back.reverse().map((name) => ["folder", name, undefined]), ...stays], off], what);
         assert.deepEqual(restore(), [[], usable ? undefined : oneWrong(field === "name" ? `number ${place + 1}` : entry.name)], what);
         assert.deepEqual(agents(), usable ? backBut() : backBut(entry.name), what);
         if (usable) continue;

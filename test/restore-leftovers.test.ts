@@ -866,15 +866,16 @@ test("a foreign Antigravity copy with no unexpected parts is named from its sett
   assert.ok(leftovers.details.some((line) => line.includes(copy) && line.includes("not the one Packdeck installed")));
 });
 
+// Intent: a damaged record of switched-off files does not stop Restore, which names it beside what else stayed behind.
 test("a blocked skill stays in the summary and Full details when the later command record is unreadable", (t) => {
   const { engine, homes, mineDir } = openLeftoverScratch(t);
   fs.writeFileSync(path.join(homes.packdeck, "disabled", "entities.json"), "[");
   assert.throws(() => engine.restore(true), (error) => {
     assert.ok(error instanceof Error && "detail" in error && isRestoreLeftoverDetail(error.detail));
-    assert.ok(error instanceof SyntaxError);
-    assert.match(error.detail.headline, /JSON/);
+    assert.match(error.message, /^Restored settings, but 1 quarantined folder\(s\) stayed in disabled: /);
     assert.ok(error.detail.folders.some((item) => item.folder === mineDir && !item.removable));
     assert.ok(error.detail.details.some((line) => line.includes(mineDir!) && line.includes("already exists")));
+    for (const lines of [error.detail.other, error.detail.details]) assert.equal(lines.filter((line) => line.includes("disabled/entities.json is not valid JSON")).length, 1);
     return true;
   });
 });

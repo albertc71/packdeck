@@ -1130,6 +1130,7 @@ export function restoreAllQuarantinedEntities(
       run?.note("kept", name, entry.originalPath, (error as Error).message);
     }
   }
+  if (unread) run?.note("kept", "switched-off hook, subagent and command files", undefined, unread);
   return { restored, failed, ...(unread ? { unread } : {}) };
 }
 
