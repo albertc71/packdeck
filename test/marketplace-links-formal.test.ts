@@ -251,7 +251,7 @@ test("bounded check: mid-switch link swaps during marketplace and plugin publica
     const { target, sentinelRoot } = seedSentinelTarget(f.root, POSITIONS[0], "existing target", "mid-gen");
     const beforeTarget = contents(sentinelRoot);
     const generated = path.join(f.realPackdeck, "generated");
-    // Remove the empty folder ensureHome created so ensurePlainDirectoryBelowBase creates it during the switch.
+    // Remove the empty folder ensureHome created so ensurePlainDirectory creates it during the switch.
     fs.rmdirSync(generated);
     const mkdir = fs.mkdirSync;
     let swapped = false;

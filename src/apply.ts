@@ -1913,7 +1913,7 @@ function plainHome(home: string, display: string): { base: string; check: (place
   return { base, check: plainUnder(base) };
 }
 
-function ensurePlainDirectory(base: string, check: (place: string) => void, segments: readonly string[]): string {
+function ensurePlainDirectory(base: string, check: (place: string) => void, segments: readonly string[]): void {
   if (!fs.lstatSync(base, { throwIfNoEntry: false })) fs.mkdirSync(base, { recursive: true });
   let current = base;
   for (const segment of segments) {
@@ -1927,7 +1927,6 @@ function ensurePlainDirectory(base: string, check: (place: string) => void, segm
     }
     check(current);
   }
-  return current;
 }
 
 function writePlainMarketplaceFile(base: string, check: (place: string) => void, segments: readonly string[], text: string): void {
@@ -4049,10 +4048,6 @@ export function writeProfilePlugins(home: string, approvals: Approval[], invento
         writtenSlugs?.add(slug);
         return said;
       } catch (error) {
-        if (keepGoing && error instanceof PackdeckError && /reached through a link/.test(error.message)) {
-          kept?.delete(slug);
-          return [`Packdeck left ${path.join(plugins, slug)} as it is: ${errorMessage(error)}`];
-        }
         // Any other failure stops the rewrite part way through this plugin; Restore then names the whole generated
         // plugins folder as not finished, so this plugin is not said to be left as it was.
         if (!(route && error instanceof RouteChanged)) throw error;
