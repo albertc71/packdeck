@@ -619,7 +619,7 @@ test("bounded check: Undo refuses untouched across links, read-only, foreign own
 
   // 3. Simulated macOS/Windows ensurePrivateStaging refusal on capture() and on undoNewest() writes zero settings bytes and rolls back cleanly.
   {
-    const { files, init, engine, dirs } = makeWorkspace(t, true);
+    const { homes, files, init, engine, dirs } = makeWorkspace(t, true);
     let wroteStagingBytes = false;
     const lockOwnerFds = new Set<number>();
     const packdeckHome = path.resolve(homes.packdeck);
