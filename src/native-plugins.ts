@@ -1140,7 +1140,7 @@ export function resolveManifestSubpath(
   rel: string,
   realRoot: string,
   convention: "portable" | "native" = "portable",
-): { status: "inside"; full: string; realPath: string } | { status: "outside" } | { status: "gone" } | { status: "closed"; folder: string; error: NodeJS.ErrnoException } | { status: "invalid" } {
+): (PluginPathResolution & { full: string }) | { status: "invalid" } {
   const native = convention === "native";
   const normalized = native ? path.normalize(rel) : path.posix.normalize(rel.replaceAll("\\", "/"));
   if (path.isAbsolute(normalized) || ((!native || process.platform === "win32") && /^[A-Za-z]:/.test(normalized))) {
@@ -1152,8 +1152,7 @@ export function resolveManifestSubpath(
   }
   const full = native ? path.resolve(root, normalized) : path.resolve(root, ...normalized.split("/"));
   if ((native && full === path.resolve(root)) || !insideRoot(full, [root])) return { status: "invalid" };
-  const resolved = resolveWithinPlugin(full, root, realRoot);
-  return resolved.status === "inside" ? { status: "inside", full, realPath: resolved.realPath } : resolved;
+  return { ...resolveWithinPlugin(full, root, realRoot), full };
 }
 
 // A plugin folder Packdeck could not look in is named as one that may declare a mod.

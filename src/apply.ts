@@ -7678,11 +7678,9 @@ function antigravitySettings(text: string, place: string, state: StateFile, desi
 export function antigravitySwitchPreview(home: string, gemini: string, packs: PackRecord[], agy: AntigravityPluginInspection) {
   const file = placeIf(path.join(gemini, "config.json"), [gemini]);
   if (!file) return () => agy.states;
-  // Only Deduplicate's preflight projects unread settings, including files too large for the native reader.
-  const text = agy.configText ?? (agy.configUnread ? settingsEdit(file, () => readIf(file)) : "");
-  const config = agy.configUnread && text.trim() ? settingsEdit(file, () => parseAntigravityConfig(text)) : agy.config;
-  const plugins = config?.settings.plugins ?? {};
-  if ((!config && text.trim()) || !isRecord(plugins)) return () => agy.states;
+  const text = agy.configText ?? "";
+  const plugins = agy.config?.settings.plugins ?? {};
+  if ((!agy.config && text.trim()) || !isRecord(plugins)) return () => agy.states;
   const takeovers: StateFile["takeovers"] = [];
   for (const pluginId of Object.keys(plugins)) {
     const pack = takeoverPack(packs, pluginId);

@@ -2898,13 +2898,14 @@ for (const [owner, part] of [["current", "hooks.json"], ["former", "hooks.json"]
     const report = scan();
     assert.equal(report.zeroActiveDuplicates, true);
     assert.equal(report.clean, false);
-    const warning = report.warnings.find((item) => item.path === link && item.harness === "antigravity");
+    // A rejected skill root keeps the spelling of its manifest.
+    const warning = report.warnings.find((item) => [link, path.resolve(copy, "skills\\declared")].includes(item.path!) && item.harness === "antigravity");
     assert.ok(warning, link);
     assert.equal(warning.code, code);
     assert.match(warning.message, reason);
   };
   for (const [target, code, reason] of [
-    [outside, "unreadable-path", /outside the plugin/],
+    [outside, "unreadable-path", /outside/],
     [path.join(copy, "absent"), "broken-symlink", /broken symbolic link/],
     [link, "unreadable-path", /could not be read/],
   ] as const) {
