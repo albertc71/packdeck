@@ -623,6 +623,26 @@ export function antigravityRefusedEntries(plugins: unknown): string[] {
     .map(([id]) => id);
 }
 
+// The entries and keys to correct before agy uses the plugin settings in config.json again. JSON.parse keeps only the
+// last of repeated plugins sections, but Packdeck writes to the first, so check every section for refused entries.
+export function antigravityConfigFaults(text: string): { refused: string[]; repeated?: AntigravityRepeatedKeys } {
+  const refused = new Set<string>();
+  for (const { key, span } of jsonObjectEntries(text)) {
+    if (key !== "plugins") continue;
+    for (const id of antigravityRefusedEntries(JSON.parse(text.slice(span.valueStart, span.valueEnd)))) refused.add(id);
+  }
+  return { refused: [...refused], repeated: antigravityRepeatedKeys(text) };
+}
+
+// The file can hold any text as a plugin ID, so each caller escapes and shortens it for where it is shown.
+export function antigravityRepeatedKeyLabels({ fields, pluginIds, enabledIn }: AntigravityRepeatedKeys, quote: (id: string) => string): string[] {
+  return [
+    ...Array.from(fields, (key) => `"${key}"`),
+    ...Array.from(pluginIds, quote),
+    ...Array.from(enabledIn).filter((id) => !pluginIds.has(id)).map((id) => `"enabled" in ${quote(id)}`),
+  ];
+}
+
 // Grok Build's own list goes by a skill's name and Antigravity's by its folder's name, whoever brings the skill, so they
 // also hold off the copy a profile's plugin gives the agent. That copy's folder has the skill's name.
 export function profileCopiesHeldOff(homes: Homes): (harness: HarnessId, name: string) => boolean {
