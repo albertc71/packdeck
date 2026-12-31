@@ -5,6 +5,7 @@ import type { ActiveSend, SendOutcome, SendScope } from "../../../src/panel-requ
 import type { PermissionAsk } from "../../../src/types.ts"
 import type { AgentSwitch, SharedAgentSwitch } from "../../../src/agents.ts"
 import { HARNESSES } from "../../../src/harness-registry"
+import { closedPluginWarningCovered } from "../../../src/closed-plugin-notice"
 import { createSnapshotHolder } from "../../../src/snapshot-parts"
 import { joinNotices } from "./notice-rule"
 import { flushSync } from "react-dom"
@@ -1349,14 +1350,16 @@ function usePanelState() {
         const counts = dedupeIssueCounts(res)
         const effects = (res?.applied?.effects ?? []) as string[]
         // What the check could not read may still hold a duplicate.
-        const unread = ((res?.warnings ?? []) as DedupeReport["warnings"]).filter(({ code }) => code === "unreadable-path").map(({ message }) => message)
+        const unread = ((res?.warnings ?? []) as DedupeReport["warnings"]).filter(({ code }) => code === "unreadable-path")
         const checked = unread.length ? " in what Packdeck could check" : ""
         const summary = counts.activeDuplicates === 0 && counts.leakedFallbacks === 0
           ? counts.shadowed > 0
             ? `Deduplication applied. Zero active duplicates remain${checked}; ${count(counts.shadowed, "manual on-disk shadow")} left untouched for your review.`
             : `Deduplication complete: no active duplicate loads remain${checked}.`
           : `Deduplication applied. ${count(counts.activeDuplicates, "duplicate load")} and ${count(counts.shadowed, "shadowed item")} remain. Open Home to see why.`
-        const unsaid = unread.filter((message) => !effects.some((line) => line.includes(message)))
+        const unsaid = unread
+          .filter((warn) => !effects.some((line) => line.includes(warn.message)) && !closedPluginWarningCovered(warn, effects))
+          .map(({ message }) => message)
         // The notice scrolls in a small window, so what stays in view must be the result and what it could not check.
         return { effects: [summary, ...unsaid, ...effects], commands: res?.applied?.commands ?? [] }
       }, "Running deduplication"),

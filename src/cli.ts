@@ -33,6 +33,7 @@ import { formatBlindSpotsText } from "./blind-spots.ts";
 import { formatLoadoutText } from "./loadout.ts";
 import { couldNotOpen, whileShowing } from "./closed-folders.ts";
 import { STAGED_LIMITS } from "./staged-sets.ts";
+import { closedPluginWarningCovered } from "./closed-plugin-notice.ts";
 import { RestoreChanged, restorePlanLines, RestoreRun, type RestorePlan } from "./restore-plan.ts";
 
 let args: string[] = [];
@@ -1090,22 +1091,14 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       emit(report);
     } else {
       const effects = report.applied?.effects ?? [];
-      const closedPluginNoticeFor = (place: string) => effects.some((line) =>
-        ((line.startsWith(`Packdeck could not open ${place} (`) || line.startsWith(`Packdeck could not open ${place}, `))
-          && (line.includes(", so it changed nothing there and left Antigravity's settings for unchecked profile plugins")
-            || line.includes(", so it changed nothing there and could not check ")))
-        || ((line.startsWith(`Packdeck could not list ${place} (`) || line.startsWith(`Packdeck could not list ${place}, `))
-          && line.includes(", so it could not check all of "))
-      );
       const coveredByApplied = (warn: { code: string; path?: string; message: string }) => {
         if (warn.code !== "unreadable-path" || !warn.path) return false;
-        if (!warn.message.startsWith(`${warn.path} could not be read (`) && !warn.message.startsWith(`${warn.path} could not be listed (`)) return false;
         const places = [warn.path];
         try {
           const real = fs.realpathSync.native(warn.path);
           if (real !== warn.path) places.push(real);
         } catch {}
-        return places.some(closedPluginNoticeFor);
+        return closedPluginWarningCovered(warn, effects, places);
       };
       // The applied notices already name a closed plugins folder in plain words; omit its duplicate scan warning on stdout.
       const shownWarnings = effects.length
