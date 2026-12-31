@@ -24,11 +24,12 @@ import { chromium, type Browser, type Locator, type Page } from "playwright-core
 import { agentName } from "../../src/harness-registry.ts";
 import { LOCK_WAIT_MS, openAccounts } from "../../src/accounts.ts";
 import { findAgy } from "../../src/antigravity.ts";
+import { grokCustodyOf } from "../../src/apply.ts";
 import { CHECK_TIMEOUT_MS, STOP_CONFIRM_MS } from "../../src/claude-code.ts";
 import { engineFromEnv } from "../../src/engine.ts";
 import { defaultHomes, packFilesRoot } from "../../src/paths.ts";
 import { createSnapshotHolder } from "../../src/snapshot-parts.ts";
-import { saveProfiles } from "../../src/store.ts";
+import { loadState, saveProfiles, saveState } from "../../src/store.ts";
 import { addMessage, closeThread, createThread } from "../../src/threads.ts";
 import { stripAgentEnv } from "../../test/agent-env.ts";
 import { denyRead, readsEverything } from "../../test/deny-read.ts";
@@ -7438,6 +7439,117 @@ journey("staying in the tray tells of a waiting Antigravity permission question,
   const quitAt = Date.now();
   await tray.press("Quit Packdeck");
   await waitForQuit(t, app, quitAt);
+});
+
+journey("profile switches name the invalid entry or repeated key that makes Antigravity ignore the write", { timeout: 120_000 + QUIT_ROOM_MS + 6 * SHOT_ROOM_MS }, async (t) => {
+  const setup = (label: string) => {
+    const root = scratchRoot(t, `packdeck-antigravity-switch-${label}-`);
+    const env = scratch(root);
+    const engine = engineFromEnv(env);
+    const pack = engine.add(path.join(root, "matt"));
+    engine.createProfile("Work");
+    engine.addToProfile("Work", pack.id);
+    engine.on("Work");
+    const copy = path.join(env.PACKDECK_GEMINI_HOME!, "plugins", "pd-work");
+    fs.cpSync(path.join(env.PACKDECK_HOME!, "generated", "marketplace", "plugins", "pd-work"), copy, { recursive: true });
+    const { key, custody } = grokCustodyOf(env.PACKDECK_HOME!, copy);
+    assert.ok(custody, "the copy must be recognized as Packdeck's own");
+    saveState(env.PACKDECK_HOME!, { ...loadState(env.PACKDECK_HOME!), antigravityCopies: { [key]: custody } });
+    const config = path.join(env.PACKDECK_GEMINI_HOME!, "config.json");
+    const setTeamLint = (entry: unknown) => {
+      const settings = JSON.parse(fs.readFileSync(config, "utf8"));
+      settings.plugins["team-lint"] = entry;
+      fs.writeFileSync(config, JSON.stringify(settings));
+    };
+    // A written object cannot hold the same key twice, so repeat it in the text.
+    const repeatTeamLint = () => {
+      const text = fs.readFileSync(config, "utf8");
+      assert.equal(text.split('"team-lint":').length, 2);
+      fs.writeFileSync(config, text.replace('"team-lint":', '"team-lint":{"enabled":true},"team-lint":'));
+    };
+    const expectRepeated = () => assert.equal(fs.readFileSync(config, "utf8").split('"team-lint":').length, 3);
+    setTeamLint(false);
+    const expectSettings = (enabled: boolean, entry: unknown) => {
+      const { plugins } = JSON.parse(fs.readFileSync(config, "utf8"));
+      assert.deepEqual(plugins["pd-work"], { enabled });
+      assert.deepEqual(plugins["team-lint"], entry);
+      assert.deepEqual(grokCustodyOf(env.PACKDECK_HOME!, copy).custody, custody);
+    };
+    return { root, env, setTeamLint, repeatTeamLint, expectRepeated, expectSettings };
+  };
+
+  const ignored = /Antigravity ignores the plugin settings Packdeck wrote to config\.json\./;
+  const entryToCorrect = /Under plugins, correct the invalid value for "team-lint"\./;
+  const keyToCorrect = /config\.json\. Keep only one copy of the repeated key "team-lint"\./;
+  const desktopFixture = setup("desktop");
+  const { page } = await launch(desktopFixture.root, desktopFixture.env);
+  await tab(page, "Home");
+  const messages = page.locator("#messages");
+  const shotsAtBothWidths = async (name: string) => {
+    if (!shots) return;
+    for (const width of [1440, 760]) {
+      await page.setViewportSize({ width, height: 900 });
+      await settled(page);
+      await shot(page, `${name}-${width}`);
+    }
+  };
+  for (const [enabled, location] of [[false, "home"], [true, "profile"]] as const) {
+    if (location === "profile") await openProfile(page, "Work");
+    const toggle = profileSwitch(page, "Work");
+    assert.equal(await toggle.getAttribute("aria-checked"), String(!enabled));
+    await toggle.click();
+    await confirmImpactIfOpen(page);
+    await settled(page);
+    assert.equal(await toggle.getAttribute("aria-checked"), String(enabled));
+    desktopFixture.expectSettings(enabled, false);
+    const notice = await messages.innerText();
+    assert.match(notice, ignored);
+    assert.match(notice, entryToCorrect);
+    await shotsAtBothWidths(`antigravity-${location}-${enabled ? "on" : "off"}`);
+  }
+  const valid = { enabled: false };
+  desktopFixture.setTeamLint(valid);
+  await profileSwitch(page, "Work").click();
+  await confirmImpactIfOpen(page);
+  await settled(page);
+  assert.equal(await profileSwitch(page, "Work").getAttribute("aria-checked"), "false");
+  desktopFixture.expectSettings(false, valid);
+  assert.doesNotMatch(await messages.innerText(), ignored);
+
+  desktopFixture.repeatTeamLint();
+  await profileSwitch(page, "Work").click();
+  await confirmImpactIfOpen(page);
+  await settled(page);
+  assert.equal(await profileSwitch(page, "Work").getAttribute("aria-checked"), "true");
+  desktopFixture.expectSettings(true, valid);
+  desktopFixture.expectRepeated();
+  const repeatNotice = await messages.innerText();
+  assert.match(repeatNotice, ignored);
+  assert.match(repeatNotice, keyToCorrect);
+  await shotsAtBothWidths("antigravity-profile-repeated-key");
+
+  const cliFixture = setup("cli");
+  const cli = (direction: "on" | "off") => {
+    const result = spawnSync(process.execPath, [path.resolve(desktop, "../src/cli.ts"), direction, "Work"], { env: cliFixture.env, encoding: "utf8" });
+    if (result.error) throw result.error;
+    assert.equal(result.status, 0, result.stderr);
+    return result.stderr;
+  };
+  for (const enabled of [false, true]) {
+    const stderr = cli(enabled ? "on" : "off");
+    assert.match(stderr, ignored);
+    assert.match(stderr, entryToCorrect);
+    cliFixture.expectSettings(enabled, false);
+  }
+  cliFixture.setTeamLint(valid);
+  assert.doesNotMatch(cli("off"), ignored);
+  cliFixture.expectSettings(false, valid);
+  cliFixture.repeatTeamLint();
+  const repeatStderr = cli("on");
+  assert.match(repeatStderr, ignored);
+  assert.match(repeatStderr, keyToCorrect);
+  cliFixture.expectSettings(true, valid);
+  cliFixture.expectRepeated();
 });
 
 // Stays last: journey() refuses any journey declared after this reads its list.
