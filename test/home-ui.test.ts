@@ -7,10 +7,12 @@ import { agentName } from "../src/harness-registry.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { createSnapshotHolder } from "../src/snapshot-parts.ts";
+import type { Homes } from "../src/types.ts";
 import { installStandIns } from "./agent-env.ts";
 import { passesThrough } from "./agent-folders.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
 import { chooseMenu, confirmButton, confirmProfileImpact, confirmRestore, restoreButton, fixtures, openProfile, panelWindow, profileSwitch, reloadSteps, setup, tick, waitForDom, type Answer } from "./panel-setup.ts";
+import { restoreAgentRunner, writeRestoreToolkitPack, writeSkillFolder } from "./restore-leftovers-fixture.ts";
 
 const DESKTOP = agentName("cursor");
 
@@ -818,6 +820,198 @@ test("Restore says settings are back only when nothing was left undone", async (
   trouble = false;
   await restore();
   assert.equal(doc.querySelector('[data-testid="undo-message"]')?.textContent, "Agent settings are back to before Packdeck");
+});
+
+// Intent: when Restore finishes with leftovers, the Restore window shows one short summary with each
+// leftover folder named once, keeping the title and buttons readable, and the full detail stays available.
+async function setupRestoreLeftovers(
+  t: TestContext,
+  { blockedSkill = true, secondProfile = false, unverifiedInsideCache = false, refused = { agent: "" } } = {},
+) {
+  const panel = await setup(t, undefined, (root) => {
+    const cursorSkills = path.join(root, "cursor", "skills");
+    if (blockedSkill) writeSkillFolder(cursorSkills, "mine");
+    const homes: Homes = {
+      packdeck: path.join(root, "packdeck"),
+      claude: path.join(root, "claude"),
+      codex: path.join(root, "codex"),
+      gemini: path.join(root, "gemini"),
+      grok: path.join(root, "grok"),
+      cursor: path.join(root, "cursor"),
+      skillRoots: [{ id: "cursor", path: cursorSkills, harnesses: ["cursor"], configHarnesses: [] }],
+    };
+    return {
+      registerWithCli: true,
+      homes,
+      runner: restoreAgentRunner(homes, refused),
+    };
+  });
+  const { dir, doc, requests, refresh } = panel;
+  const pack = path.join(dir, "toolkit");
+  writeRestoreToolkitPack(pack);
+  requests["packdeck.add"]({ source: pack, folders: [] });
+  requests["packdeck.profile.create"]({ name: "Daily" });
+  requests["packdeck.profile.add"]({ name: "Daily", pack: "toolkit" });
+  if (secondProfile) {
+    const packWork = path.join(dir, "toolkit-work");
+    writeRestoreToolkitPack(packWork, { name: "toolkit-work", skill: "check-docs", guardScript: "lint.js", formatScript: "check.js", serverName: "docs-srv" });
+    requests["packdeck.add"]({ source: packWork, folders: [] });
+    requests["packdeck.profile.create"]({ name: "Work" });
+    requests["packdeck.profile.add"]({ name: "Work", pack: "toolkit-work" });
+  }
+  for (const part of requests["packdeck.parts"]({})) if ("hash" in part && part.hash) requests["packdeck.part.allow"]({ id: part.id, hash: part.hash });
+  requests["packdeck.profile.switch"]({ name: "Daily", enabled: true });
+  if (secondProfile) requests["packdeck.profile.switch"]({ name: "Work", enabled: true });
+
+  let mineDir: string | undefined;
+  if (blockedSkill) {
+    const mine = requests["packdeck.snapshot"]().installed.find((item: { name: string }) => item.name === "mine");
+    assert.ok(mine);
+    requests["packdeck.installed.toggle"]({ pack: mine.packId, path: mine.relativePath, enabled: false });
+    mineDir = writeSkillFolder(path.join(dir, "cursor", "skills"), "mine", "Replacement.");
+  }
+  const cacheDir = path.join(dir, "claude", "plugins", "cache", "packdeck");
+  const dailyCopy = path.join(cacheDir, "pd-daily", "0.0.0");
+  const workCopy = path.join(cacheDir, "pd-work", "0.0.0");
+  const linkedCopy = unverifiedInsideCache ? path.join(cacheDir, "linked-copy") : undefined;
+  if (linkedCopy) fs.symlinkSync(pack, linkedCopy, process.platform === "win32" ? "junction" : "dir");
+  refresh();
+  await waitForDom(doc, "Daily is on", () => doc.querySelector('#app[aria-busy=false] [data-focus-key="profile-switch:Daily"][aria-checked="true"]'));
+  return { ...panel, mineDir, cacheDir, dailyCopy, workCopy, linkedCopy };
+}
+
+test("the Restore window summarizes leftovers once per folder and keeps full details expandable", async (t) => {
+  const { doc, button, mineDir, cacheDir, dailyCopy, workCopy } = await setupRestoreLeftovers(t, { secondProfile: true });
+
+  button("Restore agent settings").click();
+  await waitForDom(doc, "Restore list ready", () => restoreButton(doc)?.disabled === false);
+  const body = doc.querySelector<HTMLElement>('[data-testid="sheet-body"]')!;
+  body.scrollTop = 300;
+  restoreButton(doc)!.click();
+  await waitForDom(doc, "leftover summary appears", () => doc.querySelector('#app[aria-busy=false]') && doc.querySelector('[data-testid="restore-leftovers"]'));
+
+  const dialog = doc.querySelector('[role="dialog"]')!;
+  assert.equal(body.scrollTop, 0, "the result starts at the top even after reading the preview to the end");
+  const heading = dialog.querySelector("h2")!;
+  const cancelBtn = [...dialog.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Cancel")!;
+  const confirmBtn = restoreButton(doc)!;
+  assert.equal(heading.textContent, "Restore agent settings?");
+  assert.ok(cancelBtn);
+  assert.ok(confirmBtn);
+  assert.ok(!body.contains(heading), "dialog title stays outside scrolling body");
+  assert.ok(!body.contains(cancelBtn), "Cancel stays outside scrolling body");
+  assert.ok(!body.contains(confirmBtn), "Restore stays outside scrolling body");
+  assert.ok(!doc.querySelector("#messages .error"), "Notices behind the dialog does not repeat the refusal");
+
+  const paths = [...dialog.querySelectorAll('[data-testid="restore-leftover-folders"] [data-leftover-path]')].map((el) => el.getAttribute("data-leftover-path"));
+  assert.equal(paths.length, 3, `expected 3 distinct leftover folders, got ${JSON.stringify(paths)}`);
+  assert.equal(new Set(paths).size, 3);
+  assert.ok(paths.includes(mineDir!));
+  assert.ok(paths.includes(dailyCopy));
+  assert.ok(paths.includes(workCopy));
+  const cacheGroup = dialog.querySelector('[data-leftover-cache]')!;
+  assert.ok(cacheGroup, "two copies under one clean cache share a common cache group");
+  assert.equal(cacheGroup.getAttribute("data-leftover-cache"), cacheDir);
+  assert.ok(cacheGroup.textContent!.includes(path.join("pd-daily", "0.0.0")));
+  assert.ok(cacheGroup.textContent!.includes(path.join("pd-work", "0.0.0")));
+  assert.equal(cacheGroup.textContent!.match(/delete this cache folder/g)?.length, 1);
+  const summaryRowsText = [...dialog.querySelectorAll('[data-testid="restore-leftover-folders"] li')].map((el) => el.textContent ?? "").join("\n");
+  assert.doesNotMatch(summaryRowsText, /Packdeck has no verified plugin to replace that copy with/);
+
+  const details = dialog.querySelector<HTMLDetailsElement>('[data-testid="restore-leftovers-details"]')!;
+  assert.ok(details);
+  assert.equal(details.open, false, "Full details starts collapsed");
+  const summary = details.querySelector("summary")!;
+  assert.match(summary.textContent!, /^Full details \(\d+ notices\)$/);
+  summary.click();
+  assert.equal(details.open, true, "clicking Full details opens the disclosure");
+  const detailLines = [...details.querySelectorAll("li")].map((li) => li.textContent ?? "");
+  assert.ok(detailLines.length >= 30, `expected >= 30 full notices, got ${detailLines.length}`);
+  assert.ok(detailLines.some((line) => line.includes(mineDir!) && line.includes("already exists")));
+  assert.ok(detailLines.some((line) => line.includes("Claude Code clears old plugin copies")));
+  assert.ok(detailLines.some((line) => line.includes("hooks.json") && line.includes("Packdeck has no verified plugin")));
+  assert.ok(detailLines.some((line) => line.includes(".mcp.json") && line.includes("Packdeck has no verified plugin")));
+});
+
+test("the Restore window stays open with the short summary when Restore completes normally with leftovers", async (t) => {
+  const { doc, button, dailyCopy, cacheDir } = await setupRestoreLeftovers(t, { blockedSkill: false });
+
+  button("Restore agent settings").click();
+  await waitForDom(doc, "Restore list ready", () => restoreButton(doc)?.disabled === false);
+  restoreButton(doc)!.click();
+  await waitForDom(doc, "leftover summary appears on normal return", () => doc.querySelector('#app[aria-busy=false]') && doc.querySelector('[data-testid="restore-leftovers"]'));
+
+  const dialog = doc.querySelector('[role="dialog"]')!;
+  assert.equal(dialog.querySelector("h2")?.textContent, "Restore agent settings?");
+  assert.ok(!doc.querySelector("#messages .notice"), "Notices behind the dialog does not dump the raw leftover wall");
+  assert.ok(!doc.querySelector('[data-testid="undo-message"]'), "clean-success message stays hidden when leftovers remain");
+
+  const paths = [...dialog.querySelectorAll('[data-testid="restore-leftover-folders"] [data-leftover-path]')].map((el) => el.getAttribute("data-leftover-path"));
+  assert.deepEqual(paths, [dailyCopy]);
+  const group = dialog.querySelector("[data-leftover-cache]");
+  assert.ok(group && group.textContent && group.textContent.includes(cacheDir));
+  assert.ok(group.textContent.includes(path.join("pd-daily", "0.0.0")));
+  assert.equal(group.textContent.match(/delete this cache folder/g)?.length, 1);
+  const details = dialog.querySelector<HTMLDetailsElement>('[data-testid="restore-leftovers-details"]')!;
+  assert.equal(details.open, false);
+  details.querySelector("summary")!.click();
+  assert.equal(details.open, true);
+  assert.ok(details.querySelectorAll("li").length >= 19);
+
+  // Closing the dialog preserves the Claude Code reload step in Needs you.
+  [...dialog.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Cancel")!.click();
+  await waitForDom(doc, "Restore window closes", () => !doc.querySelector('[role="dialog"]'));
+  assert.ok((await reloadSteps(doc)).includes("Claude Code: run /reload-plugins"), "reload step stays recorded after normal return with leftovers");
+});
+
+test("the Restore window never advises removing an unverified folder inside Claude Code's cache", async (t) => {
+  const { doc, button, mineDir, cacheDir, linkedCopy } = await setupRestoreLeftovers(t, { unverifiedInsideCache: true });
+
+  button("Restore agent settings").click();
+  await waitForDom(doc, "Restore list ready", () => restoreButton(doc)?.disabled === false);
+  restoreButton(doc)!.click();
+  await waitForDom(doc, "leftover summary appears", () => doc.querySelector('#app[aria-busy=false]') && doc.querySelector('[data-testid="restore-leftovers"]'));
+
+  const rows = [...doc.querySelectorAll('[data-testid="restore-leftover-folders"] [data-leftover-path]')].map((li) => ({
+    summary: li.querySelector("span")?.textContent ?? "",
+    folder: li.getAttribute("data-leftover-path") ?? "",
+  }));
+  assert.equal(new Set(rows.map((r) => r.folder)).size, rows.length, "each folder named once");
+  for (const unsafe of [mineDir!, cacheDir, linkedCopy!]) {
+    const row = rows.find((r) => r.folder === unsafe);
+    assert.ok(row, `row exists for ${unsafe}`);
+    assert.doesNotMatch(row.summary, /\b(?:remove|delete|reinstall)\b/i, `${unsafe}: ${row.summary}`);
+  }
+  const details = doc.querySelector<HTMLDetailsElement>('[data-testid="restore-leftovers-details"]')!;
+  details.querySelector("summary")!.click();
+  const earlier = [...details.querySelectorAll("li")].find((item) => item.textContent?.includes("you can delete that folder"));
+  assert.ok(earlier && earlier.textContent && earlier.textContent.includes(cacheDir));
+  assert.match(earlier.textContent, /^Keep this folder\..*no longer applies\..*you can delete that folder/s);
+  assert.ok(!doc.querySelector("#messages .error"));
+  const cancel = [...doc.querySelectorAll('[role="dialog"] button')].find((b) => b.textContent?.trim() === "Cancel") as HTMLButtonElement;
+  cancel.click();
+  await waitForDom(doc, "Notices shows the refusal after Cancel", () => doc.querySelector("#messages .error"));
+  const notice = doc.querySelector("#messages .error")!.textContent!;
+  assert.ok(notice.includes(cacheDir));
+  assert.match(notice, /Keep this folder\..*no longer applies\..*you can delete that folder/s);
+  assert.equal(notice.match(/you can delete that folder/g)?.length, 1);
+});
+
+test("the Restore window keeps additional instructions in Full details, not in the summary", async (t) => {
+  const refused = { agent: "" };
+  const { doc, button } = await setupRestoreLeftovers(t, { refused });
+  refused.agent = "claude";
+  button("Restore agent settings").click();
+  await waitForDom(doc, "Restore list ready", () => restoreButton(doc)?.disabled === false);
+  restoreButton(doc)!.click();
+  await waitForDom(doc, "leftover summary appears", () => doc.querySelector('#app[aria-busy=false]') && doc.querySelector('[data-testid="restore-leftovers"]'));
+  const alert = doc.querySelector('[data-testid="restore-leftovers"]')!;
+  const details = alert.querySelector("details")!;
+  const collapsed = alert.textContent!.replace(details.textContent!, "");
+  assert.match(collapsed, /other notice/);
+  assert.doesNotMatch(collapsed, /claude plugin uninstall/);
+  details.querySelector("summary")!.click();
+  assert.match(details.textContent!, /claude plugin uninstall pd-daily@packdeck/);
 });
 
 // A pack with one item of each kind. Two such packs share every name, and their files differ.

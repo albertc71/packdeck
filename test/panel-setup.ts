@@ -62,11 +62,21 @@ export function panelWindow(t: import('node:test').TestContext) {
     if (errors.length) throw new AggregateError(errors, 'Uncaught panel errors');
   });
   const mount = (dispatch: (name: keyof ReturnType<typeof createPanelRequests>, input: never) => Promise<unknown>) => {
-    dom.window.packdeckRequest = (name: Parameters<typeof dispatch>[0], input: never) => {
-      const call = dispatch(name, input);
+    const track = <T>(call: Promise<T>): Promise<T> => {
       pending.add(call);
       return call.finally(() => pending.delete(call));
     };
+    dom.window.packdeckRequest = (name: Parameters<typeof dispatch>[0], input: never) => track(dispatch(name, input));
+    // Mirrors Electron's preload bridge: plain structured-cloneable outcome instead of custom Error properties.
+    dom.window.packdeckRequestOutcome = (name: Parameters<typeof dispatch>[0], input: never) =>
+      track(dispatch(name, input).then(
+        (value) => ({ ok: true as const, value }),
+        (error: unknown) => {
+          const message = error instanceof Error ? error.message : String(error);
+          const raw = error && typeof error === "object" && "detail" in error ? (error as { detail?: unknown }).detail : undefined;
+          return raw === undefined ? { ok: false as const, message } : { ok: false as const, message, detail: JSON.parse(JSON.stringify(raw)) };
+        },
+      ));
     panelScript.runInContext(dom.getInternalVMContext());
   };
   return { dir, dom, mount };
