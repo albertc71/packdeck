@@ -12,7 +12,7 @@ import { AGENT_PLUGIN_MCP_FILE, AGENT_PLUGIN_SCHEMA_1_0, AGENT_PLUGIN_SCHEMA_PRE
 import { closedBy } from "./closed-folders.ts";
 import { givenHarnesses } from "./copy-switches.ts";
 import { agentName } from "./harness-registry.ts";
-import { antigravityRefusedEntries } from "./harness-state.ts";
+import { antigravityRefusedEntries, parseAntigravityConfig } from "./harness-state.ts";
 import { jsonObjectEntries, wellFormedJsonStrings } from "./json-edit.ts";
 import { pluginMods, type Mod, type PluginFolder } from "./mods.ts";
 import { insideRoot, isPluginSlug, resolveHarnessHomes } from "./paths.ts";
@@ -2110,16 +2110,46 @@ function evaluateAntigravityPlugins(
   const settingsBoundary = userHome ? [geminiHome, userHome] : [geminiHome];
   const configFile = path.join(geminiHome, "config.json");
   const { value: configJson, unread: configUnread } = readAgentSettings("antigravity", scan, (warnings) => {
-    const parsed = safeReadJson(configFile, settingsBoundary, warnings, "config.json", "agent-settings");
-    if (parsed && parsed.plugins !== undefined && !isRecord(parsed.plugins)) {
+    const raw = safeReadText(configFile, settingsBoundary, MAX_JSON_BYTES, warnings, "config.json", "agent-settings");
+    if (raw === null) return null;
+    let parsed;
+    try {
+      parsed = parseAntigravityConfig(raw);
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      warnings.push("Invalid JSON in config.json");
+      return null;
+    }
+    if (!parsed) warnings.push("Expected a JSON object in config.json");
+    else if (!parsed.repeated?.fields.has("plugins") && parsed.settings.plugins !== undefined && !isRecord(parsed.settings.plugins)) {
       warnings.push("config.json has an unrecognized plugins field");
     }
     return parsed;
   });
-  const configPlugins = isRecord(configJson?.plugins) ? configJson.plugins : {};
+  const repeated = configJson?.repeated;
+  const mapRepeated = repeated?.fields.has("plugins") ?? false;
+  const entries = configJson?.settings.plugins;
+  const configPlugins = !mapRepeated && isRecord(entries) ? entries : {};
   const refused = antigravityRefusedEntries(configPlugins);
-  const more = refused.length > 1 ? ` and ${refused.length - 1} more` : "";
-  const ignored = `Antigravity ignores every entry in config.json plugins because of an invalid value for "${safeString(refused[0], 100) ?? ""}"${more}`;
+  const hasIgnored = refused.length > 0 || !!repeated;
+  for (const key of repeated?.fields ?? []) {
+    scan.warnings.push(`Antigravity: config.json repeats "${key}". Antigravity ignores every entry in config.json plugins until it is corrected`);
+  }
+  const ignoredParts: string[] = [];
+  if (refused.length > 0) {
+    const more = refused.length > 1 ? ` and ${refused.length - 1} more` : "";
+    ignoredParts.push(`an invalid value for "${safeString(refused[0], 100) ?? ""}"${more}`);
+  }
+  if (repeated) {
+    const labels = Array.from(repeated.fields, (key) => `"${key}"`);
+    for (const id of repeated.pluginIds) labels.push(`"${safeString(id, 100) ?? ""}"`);
+    for (const id of repeated.enabledIn) {
+      if (!repeated.pluginIds.has(id)) labels.push(`"enabled" in "${safeString(id, 100) ?? ""}"`);
+    }
+    const more = labels.length > 1 ? ` and ${labels.length - 1} more` : "";
+    ignoredParts.push(`a repeated key (${labels[0]}${more})`);
+  }
+  const ignored = `Antigravity ignores every entry in config.json plugins because of ${ignoredParts.join(" and ")}`;
 
   const pluginsDir = path.join(geminiHome, "plugins");
   const skippedPlugins = new Set<string>();
@@ -2136,7 +2166,7 @@ function evaluateAntigravityPlugins(
     const folder = folderMap.get(pluginId) ?? null;
     const installationUnknown = pluginsDirUnchecked || skippedPlugins.has(pluginId);
     const entry = Object.hasOwn(configPlugins, pluginId) ? configPlugins[pluginId] : undefined;
-    const entryIgnored = entry !== undefined && refused.length > 0;
+    const entryIgnored = hasIgnored && (entry !== undefined || mapRepeated);
     const enabled = !entryIgnored && isRecord(entry) ? entry.enabled : undefined;
     let manifest: Record<string, unknown> | null = null;
     let parts = EMPTY_PARTS();
@@ -2152,6 +2182,11 @@ function evaluateAntigravityPlugins(
       warnings.push("Listed in config.json plugins without a folder in plugins/");
     }
     if (refused.includes(pluginId)) warnings.push("Invalid value in config.json plugins. Antigravity ignores every entry there until it is corrected");
+    if (repeated?.pluginIds.has(pluginId)) {
+      warnings.push("Repeated key in config.json plugins. Antigravity ignores every entry there until it is corrected");
+    } else if (repeated?.enabledIn.has(pluginId)) {
+      warnings.push('Repeated "enabled" key in config.json plugins. Antigravity ignores every entry there until it is corrected');
+    }
 
     let stateKind: NativePluginState = "unknown";
     let stateDetail: string;
