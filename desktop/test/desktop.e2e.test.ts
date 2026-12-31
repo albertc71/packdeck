@@ -1644,7 +1644,7 @@ journey("Undo in Plugins handles a closed Grok Build plugin folder cleanly insid
 
   await tab(page, "Settings");
   await click(page, "Restore settings");
-  await click(page, "Confirm restore");
+  await click(page, "Restore");
   await idle(page);
   assert.equal(fs.existsSync(dailyPlugin), false, "Restore removes pd-daily once reopened");
   assert.equal(fs.readFileSync(claudeSettings, "utf8"), original[0]);
