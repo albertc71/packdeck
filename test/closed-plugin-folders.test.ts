@@ -915,23 +915,43 @@ test("packdeck on, off, dedupe --fix and restore name a closed Antigravity or Co
       let result!: ReturnType<typeof runCli>;
       closed([target], () => { result = runCli(world.home, ...args); }, deny);
       assert.equal(result.status, 0, `${args.join(" ")} beside ${folder}: stderr=${result.stderr}`);
-      const combined = [result.stdout, result.stderr].filter(Boolean).join("\n");
-      const lines = combined.split("\n").map((line) => line.trim()).filter(Boolean);
-      assert.doesNotMatch(combined, /permission denied|lstat|readdir/i, `${args.join(" ")} beside ${folder}: ${combined}`);
-      assert.doesNotMatch(combined, /remove that copy|reinstall the plugin there/i, `${args.join(" ")} beside ${folder}: ${combined}`);
-      const prefix = deny === denyList ? `Packdeck could not list ${target} (EACCES), so ` : `Packdeck could not open ${target} (EACCES), so `;
-      const closedHits = lines.filter((line) => line.startsWith(prefix));
-      assert.equal(closedHits.length, 1, `${args.join(" ")} beside ${folder}: ${JSON.stringify(lines)}`);
-      if (deny === denyList) assert.doesNotMatch(closedHits[0], /changed nothing there/i, closedHits[0]);
-      if (deny === denyList && args[0] === "restore") {
-        assert.ok(lines.some((line) => line.includes(path.join(target, "pd-daily", "0.0.0"))), combined);
+      const checkLines = (lines: string[], stream: string) => {
+        const text = lines.join("\n");
+        assert.doesNotMatch(text, /permission denied|lstat|readdir/i, `${args.join(" ")} beside ${folder} (${stream}): ${text}`);
+        assert.doesNotMatch(text, /remove that copy|reinstall the plugin there/i, `${args.join(" ")} beside ${folder} (${stream}): ${text}`);
+        const prefix = deny === denyList ? `Packdeck could not list ${target} (EACCES), so ` : `Packdeck could not open ${target} (EACCES), so `;
+        const closedHits = lines.filter((line) => line.startsWith(prefix));
+        assert.equal(closedHits.length, 1, `${args.join(" ")} beside ${folder} (${stream}): ${JSON.stringify(lines)}`);
+        if (deny === denyList) assert.doesNotMatch(closedHits[0], /changed nothing there/i, closedHits[0]);
+        if (deny === denyList && args[0] === "restore") {
+          assert.ok(lines.some((line) => line.includes(path.join(target, "pd-daily", "0.0.0"))), text);
+        } else {
+          const hits = lines.filter((line) => line.includes(target));
+          assert.equal(hits.length, 1, `${args.join(" ")} beside ${folder} (${stream}): ${JSON.stringify(hits)}`);
+          assert.ok(!lines.some((line) => line.includes(`${target}${path.sep}`)), text);
+        }
+      };
+      if (args[0] === "on" || args[0] === "off") {
+        // on and off emit JSON on stdout (including effects) and print the human-readable notices on stderr.
+        const parsed = JSON.parse(result.stdout) as { effects: string[] };
+        checkLines(parsed.effects, "stdout JSON effects");
+        checkLines(result.stderr.split("\n").map((line) => line.trim()).filter(Boolean), "stderr");
       } else {
-        const hits = lines.filter((line) => line.includes(target));
-        assert.equal(hits.length, 1, `${args.join(" ")} beside ${folder}: ${JSON.stringify(hits)}`);
-        assert.ok(!lines.some((line) => line.includes(`${target}${path.sep}`)), combined);
+        const combined = [result.stdout, result.stderr].filter(Boolean).join("\n");
+        checkLines(combined.split("\n").map((line) => line.trim()).filter(Boolean), "stdout+stderr");
       }
       assert.deepEqual(tree(target), before, `${args.join(" ")} left ${folder} unchanged`);
     }
+  }
+  // restore --dry-run beside a closed Antigravity plugins folder uses plain words with no raw system error.
+  {
+    const world = daily(t, true, release);
+    const target = world.at(ABOVE_ANTIGRAVITY);
+    let preview!: ReturnType<typeof runCli>;
+    closed([target], () => { preview = runCli(world.home, "restore", "--dry-run"); });
+    assert.equal(preview.status, 0, preview.stderr);
+    assert.doesNotMatch(`${preview.stdout}\n${preview.stderr}`, /permission denied|lstat|readdir/i, preview.stdout);
+    assert.ok(preview.stdout.includes(target), preview.stdout);
   }
   // Unrelated warnings stay printed on stdout during dedupe --fix, and --json keeps the structured warnings intact.
   const world = daily(t, true, release);
