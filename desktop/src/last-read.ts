@@ -40,6 +40,7 @@ export function createLastRead(reads: () => RebuildReads) {
   let read = new Map<string, string>();
   let claudeJson = "";
   return {
+    forget(): void { read.clear(); },
     // Runs a rebuild, and holds each listed file that stayed as it was from before the rebuild until after it. Any
     // other may have been read halfway, so a change to it still refreshes.
     during<T>(rebuild: () => T): T {

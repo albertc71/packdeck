@@ -314,8 +314,10 @@ function watching(t: TestContext, reads: () => RebuildReads, { refreshes = false
 }
 
 // Rule: every way a listed file can change is reported under the path on the list, wherever the file is kept.
-// Fewer paths at a time than one report holds, so none is left out for that reason.
-const AT_ONCE = 40;
+// Leave room in a report for the folder and other listed paths when the system omits names.
+const AT_ONCE = 8;
+// A batch stays in one group, whose targets and folder fit in a single report.
+const TARGETS_PER_FOLDER = 56;
 
 for (const [layout, options] of Object.entries(LAYOUTS)) {
   test(`bounded check: each listed file and hook script made, edited, replaced and removed is reported, plain or linked: ${layout}`, async (t) => {
@@ -352,13 +354,14 @@ for (const [layout, options] of Object.entries(LAYOUTS)) {
     if (!canLinkFiles(t, home)) return;
     const targets = new Map<string, string>();
     await inBatches((file) => {
-      const target = path.join(elsewhere, `${made++}-${path.basename(file)}`);
+      const target = path.join(elsewhere, `group-${Math.floor(made / TARGETS_PER_FOLDER)}`, `${made++}-${path.basename(file)}`);
       put(target, "kept elsewhere");
       targets.set(file, target);
       fs.rmSync(file);
       fs.symlinkSync(target, file);
     }, "linked");
     watcher.refresh();
+    assert.equal(watcher.isLimited(), false, "link targets fit within the watcher limit");
     await delay(4 * DEBOUNCE_MS);
     await inBatches((file) => ways.replaced(targets.get(file)!), "replaced where its link leads");
   });
