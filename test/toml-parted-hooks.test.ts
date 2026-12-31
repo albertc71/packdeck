@@ -974,6 +974,8 @@ test("restoring a stashed nested-table group keeps it separate from an existing 
   const second = engine.hooks({ harness: "grok" }).find((h) => h.timeout === 22)!;
   engine.toggleHook(second.id, false);
   assert.equal(loadStashedHooks(homes.packdeck)[0]?.removedGroup, true);
+  // Force the reinsertion merge path rather than byte-for-byte snapshot restore.
+  fs.appendFileSync(configFile, '\n[ui]\ntheme = "light"\n');
   engine.toggleHook(second.id, true);
 
   const restored = engine.hooks({ harness: "grok" });
