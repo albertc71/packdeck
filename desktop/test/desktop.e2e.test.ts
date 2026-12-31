@@ -1449,7 +1449,14 @@ journey("closing an agent's own folder between check and Apply refuses naming th
 
   const { page } = await launch(root, env);
   const dialog = page.getByTestId("switch-preview");
+  // The panel re-checks an open preview soon after a folder changes, and a slow click would then meet a check that already
+  // knows the folder is closed. A hidden window puts that re-check off until it shows, so the press meets the earlier check.
+  const hide = (hidden: boolean) => page.evaluate((value) => {
+    Object.defineProperty(document, "hidden", { configurable: true, value });
+    document.dispatchEvent(new Event("visibilitychange"));
+  }, hidden);
   await tab(page, "Home");
+  await hide(true);
   await profileSwitch(page, "Daily").click();
   await dialog.waitFor();
   await dialog.locator('[data-focus-key="confirm-switch"]:not([disabled])').waitFor();
@@ -1466,6 +1473,7 @@ journey("closing an agent's own folder between check and Apply refuses naming th
     assert.ok(!reason.includes("is no longer in") && !reason.includes("can no longer be read"), `no-scan dialog: ${reason}`);
     assert.equal(fs.readFileSync(codexSettings, "utf8"), codexBefore, "refused Apply leaves Codex settings untouched");
     await shot(page, "closed-mid-check-profile-no-scan");
+    await hide(false);
     await dialog.locator('[data-focus-key="confirm-switch"]:not([disabled])').waitFor();
     await dialog.locator('[data-focus-key="confirm-switch"]').click();
     await dialog.waitFor({ state: "detached" });
