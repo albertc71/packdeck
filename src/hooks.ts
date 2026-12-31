@@ -1682,7 +1682,7 @@ function writeStashSwitch(home: string, { sourceFile, place, text, entries, enab
     // An atomic undo publishes a new file even when it restores the exact bytes. Follow only a successful
     // sibling's replacement of this step's own publication, never a fresh stat of a possibly replaced path.
     const sibling = restored?.get(place);
-    if (sibling && publishedFile?.identity === sibling.previous) publishedFile.identity = sibling.current;
+    if (publishedFile && sameSavedFile(sibling?.previous, publishedFile.identity)) publishedFile.identity = sibling!.current;
     transition(enabled, text[1], text[0], "inverse", false);
     const problems = cleanupCreatedDirs();
     if (problems.length > 0) throw new PackdeckError(problems.join("; "));

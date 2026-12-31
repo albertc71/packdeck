@@ -593,6 +593,27 @@ test("a hook switch that cannot be saved puts settings back over its own file wi
   assert.equal(fs.readFileSync(file, "utf8"), off);
 });
 
+test("hooks switched together and stopped by a new reader put settings back over their own files with a creation time Windows carried over", (t) => {
+  carryCreationTimes(t);
+  const { root, file, open, emptyFolder } = setup(t);
+  const before = JSON.stringify({ hooks: { PreToolUse: ["one", "two", "three"].map((name) => ({ matcher: "Bash", hooks: [{ type: "command", command: `echo ${name}` }] })) } });
+  fs.writeFileSync(file, before);
+  const engine = open();
+  const ids = engine.hooks().filter(({ command }) => command?.startsWith("echo ")).map(({ id }) => id);
+  assert.equal(ids.length, 3);
+  emptyFolder()();
+  const { renameSync } = fs;
+  let written = 0;
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    renameSync(from, to);
+    // Grok Build reads Claude Code's hooks too, so once it is there the third hook has a reader nobody confirmed.
+    if (to === file && ++written === 2) fs.mkdirSync(path.join(root, ".grok"));
+  });
+  const { needsConfirmation, changed } = engine.toggleHooksMany(ids.map((id) => ({ id, enabled: false, harness: "claude" })), { askShared: true });
+  assert.deepEqual({ changed, asked: needsConfirmation?.map(({ readers }) => readers) }, { changed: false, asked: ids.map(() => ["claude", "grok"]) });
+  assert.equal(fs.readFileSync(file, "utf8"), before);
+});
+
 // Intent: the same ask, for the record a later Restore removes the profile's plugin by. The whole engine needs Windows' own file
 // modes, so only Windows runs this one.
 test("a profile deleted, cleared by Restore and made again at once keeps its plugin record", { skip: process.platform !== "win32" && "needs Windows" }, (t) => {
