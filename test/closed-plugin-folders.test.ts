@@ -943,21 +943,26 @@ test("packdeck on, off, dedupe --fix and restore name a closed Antigravity or Co
       assert.deepEqual(tree(target), before, `${args.join(" ")} left ${folder} unchanged`);
     }
   }
-  // restore --dry-run beside a closed Antigravity plugins folder uses plain words with no raw system error.
+  // restore --dry-run beside a closed Antigravity plugins folder names the folder's explanation once and gives each plugin row a short reason.
   {
     const world = daily(t, true, release);
+    world.engine.on("Release");
     const target = world.at(ABOVE_ANTIGRAVITY);
     let preview!: ReturnType<typeof runCli>;
     closed([target], () => { preview = runCli(world.home, "restore", "--dry-run"); });
     assert.equal(preview.status, 0, preview.stderr);
     assert.doesNotMatch(`${preview.stdout}\n${preview.stderr}`, /permission denied|lstat|readdir/i, preview.stdout);
-    assert.ok(preview.stdout.includes(target), preview.stdout);
+    assert.equal(preview.stdout.split(target).length - 1, 1, `expected 1 occurrence of ${target} in restore --dry-run:\n${preview.stdout}`);
+    assert.equal(preview.stdout.split("Packdeck could not open it (EACCES)").length - 1, 1, preview.stdout);
+    assert.equal(preview.stdout.split("its copy could not be checked, so Packdeck leaves it and its settings").length - 1, 2, preview.stdout);
   }
-  // Unrelated warnings stay printed on stdout during dedupe --fix, and --json keeps the structured warnings intact.
+  // Unrelated warnings (broken symlinks and unreadable skills folders inside plugin copies) stay printed on stdout during dedupe --fix, while --json keeps structured warnings intact.
   const world = daily(t, true, release);
   const brokenLink = path.join(world.homes.claude, "skills", "broken-link");
   fs.symlinkSync(path.join(world.home, "missing-skill-target"), brokenLink);
-  const shut = [world.at(ABOVE_ANTIGRAVITY), world.at(ABOVE_CODEX[0])];
+  const codexCopySkills = world.at(`${CODEX}/0.0.0/skills`);
+  assert.ok(fs.existsSync(codexCopySkills), "Codex copy holds a skills folder");
+  const shut = [world.at(ABOVE_ANTIGRAVITY), codexCopySkills];
   let plain!: ReturnType<typeof runCli>;
   let json!: ReturnType<typeof runCli>;
   closed(shut, () => {
@@ -965,18 +970,26 @@ test("packdeck on, off, dedupe --fix and restore name a closed Antigravity or Co
     json = runCli(world.home, "dedupe", "--fix", "--json");
   });
   assert.equal(plain.status, 0, plain.stderr);
-  assert.match(plain.stdout, /^Warnings: 1$/m, plain.stdout);
+  assert.match(plain.stdout, /^Warnings: 2$/m, plain.stdout);
   assert.ok(plain.stdout.includes(`warning   [broken-symlink]: ${brokenLink}`), plain.stdout);
+  assert.ok(plain.stdout.includes(`warning   [unreadable-path]: Packdeck could not open ${codexCopySkills} (EACCES)`), plain.stdout);
   const combined = `${plain.stdout}\n${plain.stderr}`;
-  for (const folder of shut) {
-    assert.equal(combined.split("\n").filter((line) => line.includes(folder)).length, 1, `${folder}: ${combined}`);
-  }
+  assert.equal(combined.split("\n").filter((line) => line.includes(world.at(ABOVE_ANTIGRAVITY))).length, 1, combined);
   assert.equal(json.status, 0, json.stderr);
   const parsed = JSON.parse(json.stdout) as { warnings: Array<{ code: string; path?: string }>; applied?: { effects: string[] } };
   assert.ok(parsed.warnings.some((warn) => warn.code === "broken-symlink" && warn.path === brokenLink), json.stdout);
-  for (const folder of shut) {
-    assert.ok(parsed.warnings.some((warn) => warn.code === "unreadable-path" && warn.path === folder), `${folder} kept in JSON warnings`);
-    assert.ok(parsed.applied?.effects.some((line) => line.startsWith(`Packdeck could not open ${folder} (EACCES), so `)), `${folder} in JSON applied.effects`);
+  assert.ok(parsed.warnings.some((warn) => warn.code === "unreadable-path" && warn.path === codexCopySkills), json.stdout);
+  assert.ok(parsed.warnings.some((warn) => warn.code === "unreadable-path" && warn.path === world.at(ABOVE_ANTIGRAVITY)), "Antigravity plugins folder kept in JSON warnings");
+  assert.ok(parsed.applied?.effects.some((line) => line.startsWith(`Packdeck could not open ${world.at(ABOVE_ANTIGRAVITY)} (EACCES), so `)), "Antigravity plugins folder in JSON applied.effects");
+  // Also verify closing both Antigravity and Codex whole plugins folders together keeps each named once across stdout and stderr.
+  const bothShut = [world.at(ABOVE_ANTIGRAVITY), world.at(ABOVE_CODEX[0])];
+  let bothPlain!: ReturnType<typeof runCli>;
+  closed(bothShut, () => { bothPlain = runCli(world.home, "dedupe", "--fix"); });
+  assert.equal(bothPlain.status, 0, bothPlain.stderr);
+  assert.match(bothPlain.stdout, /^Warnings: 1$/m, bothPlain.stdout);
+  const bothCombined = `${bothPlain.stdout}\n${bothPlain.stderr}`;
+  for (const folder of bothShut) {
+    assert.equal(bothCombined.split("\n").filter((line) => line.includes(folder)).length, 1, `${folder}: ${bothCombined}`);
   }
 });
 
@@ -1037,8 +1050,20 @@ test("Undo, Restore with recorded Codex installs and closed Claude plugins folde
     cliEngine.on("Release");
     sent.length = 0;
     const target = world.at(ABOVE_CODEX[0]);
+    let plan!: ReturnType<typeof cliEngine.restorePlan>;
     let first: string[] = [];
-    closed([target], () => { first = cliEngine.restore(); });
+    closed([target], () => {
+      plan = cliEngine.restorePlan();
+      first = cliEngine.restore();
+    });
+    const folderRows = plan.changes.filter((change) => change.file === target);
+    assert.equal(folderRows.length, 1, JSON.stringify(plan.changes));
+    assert.match(folderRows[0].reason ?? "", /^Packdeck could not open it \(EACCES\), so /, JSON.stringify(folderRows[0]));
+    const codexPluginRows = plan.changes.filter((change) => change.name.startsWith("Codex plugin pd-"));
+    assert.equal(codexPluginRows.length, 2, JSON.stringify(plan.changes));
+    for (const row of codexPluginRows) {
+      assert.equal(row.reason, "its copy could not be checked, so Packdeck leaves it and its settings", JSON.stringify(row));
+    }
     assert.deepEqual(sent, [], "Restore sends no codex remove while ~/.codex/plugins is closed");
     const hits = first.filter((line) => line.includes(target));
     assert.equal(hits.length, 1, first.join("\n"));
@@ -1154,5 +1179,69 @@ test("Undo, Restore with recorded Codex installs and closed Claude plugins folde
     assert.equal(hits.length, 1, effects.join("\n"));
     assert.ok(hits[0].startsWith(`Packdeck could not open ${target} (EACCES), so `), hits[0]);
     assert.doesNotMatch(effects.join("\n"), /remove that copy|uninstall the plugin/i);
+  }
+});
+
+// Intent: packdeck parts and packdeck parts <profile> must still list whole closed Antigravity, Codex and Claude Code
+// plugins/cache folders (while scoping a single profile's closed copy folder to that profile alone), and linked Codex or
+// Claude Code plugin caches must keep their per-cache and per-plugin lines unchanged.
+test("parts lists whole closed plugin folders for every profile while linked caches keep per-plugin lines", { skip }, (t) => {
+  const unknownPlaces = (items: ReturnType<ReturnType<typeof daily>["engine"]["parts"]>) =>
+    items.flatMap((item) => item.kind === "unknown" ? [...(item.activeIn ?? []), ...(item.oldCopies ?? [])] : []);
+  for (const [folder, deny, claude] of [
+    [ABOVE_ANTIGRAVITY, denyRead, false],
+    [ABOVE_CODEX[0], denyRead, false],
+    [ABOVE_CODEX[1], denyRead, false],
+    [ABOVE_CODEX[2], denyRead, false],
+    [ABOVE_CODEX[2], denyList, false],
+    [".claude/plugins", denyRead, true],
+  ] as const) {
+    const world = daily(t, true, release);
+    if (claude) fs.mkdirSync(world.at(".claude/plugins/cache/packdeck"), { recursive: true });
+    const target = world.at(folder);
+    closed([target], () => {
+      for (const scope of [undefined, "Daily", "Release"] as const) {
+        const places = unknownPlaces(world.engine.parts(scope));
+        assert.equal(places.filter((place) => place === target).length, 1, `${folder} (${deny.name}) in parts(${scope ?? "all"}): ${JSON.stringify(places)}`);
+      }
+    }, deny);
+  }
+  // A single profile's closed copy folder appears for all packs and for that profile, not for an unrelated profile.
+  {
+    const world = daily(t, true, release);
+    const target = world.at(CODEX);
+    closed([target], () => {
+      assert.ok(unknownPlaces(world.engine.parts()).includes(target), "all parts includes closed pd-daily copy");
+      assert.ok(unknownPlaces(world.engine.parts("Daily")).includes(target), "Daily parts includes closed pd-daily copy");
+      assert.ok(!unknownPlaces(world.engine.parts("Release")).includes(target), "Release parts omits closed pd-daily copy");
+    });
+  }
+  // Linked Codex and Claude Code caches keep per-cache and per-plugin lines on switches and in packdeck parts <profile>.
+  {
+    const world = daily(t, true, release);
+    const codexPlugins = world.at(ABOVE_CODEX[0]);
+    const claudePlugins = world.at(".claude/plugins");
+    fs.rmSync(codexPlugins, { recursive: true, force: true });
+    fs.rmSync(claudePlugins, { recursive: true, force: true });
+    const codexExt = world.at("codex-plugins-ext");
+    const claudeExt = world.at("claude-plugins-ext");
+    fs.mkdirSync(codexExt, { recursive: true });
+    fs.mkdirSync(claudeExt, { recursive: true });
+    fs.symlinkSync(codexExt, codexPlugins, "dir");
+    fs.symlinkSync(claudeExt, claudePlugins, "dir");
+    const codexCache = path.join(codexPlugins, "cache", "packdeck");
+    const claudeCache = path.join(claudePlugins, "cache", "packdeck");
+    const { effects } = world.engine.on("Release");
+    for (const cache of [codexCache, claudeCache]) {
+      for (const expected of [cache, path.join(cache, "pd-daily"), path.join(cache, "pd-release")]) {
+        assert.ok(effects.some((line) => line.includes(expected)), `switch effects missing linked ${expected}:\n${effects.join("\n")}`);
+      }
+    }
+    const dailyPlaces = unknownPlaces(world.engine.parts("Daily"));
+    const releasePlaces = unknownPlaces(world.engine.parts("Release"));
+    for (const cache of [codexCache, claudeCache]) {
+      assert.ok(dailyPlaces.includes(path.join(cache, "pd-daily")), `Daily parts missing linked ${cache}/pd-daily: ${JSON.stringify(dailyPlaces)}`);
+      assert.ok(releasePlaces.includes(path.join(cache, "pd-release")), `Release parts missing linked ${cache}/pd-release: ${JSON.stringify(releasePlaces)}`);
+    }
   }
 });

@@ -3774,7 +3774,7 @@ export function openEngine(options: EngineOptions) {
       // nothing an agent may run is missing from the list. A profile's list names only copies of that profile's plugin, and
       // a closed plugins folder, which may hold one.
       const slug = profileName === undefined ? null : pluginSlug(profileName);
-      const unknown = unlistedParts(active.filter(({ id, where, copy, unopened }) => !listed.has(id) && (slug === null || (unopened && copy === undefined) || where.split(/[\\/]/).includes(slug))));
+      const unknown = unlistedParts(active.filter(({ id, where, copy, unopened, closed }) => !listed.has(id) && (slug === null || ((unopened || closed) && copy === undefined) || where.split(/[\\/]/).includes(slug))));
       // What is at a generated plugin's staging name is no copy agents load: it is listed as kept, with the
       // profile whose plugin that name is for.
       const kept = audited.filter((item) => item.kept && (slug === null || item.slug === slug));
