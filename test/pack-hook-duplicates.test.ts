@@ -2869,13 +2869,20 @@ test("dedupe warns about invalid agent paths without aborting after Apply", (t) 
   }
 });
 
-for (const part of ["hooks.json", "skill root"]) test(`dedupe names broken Antigravity ${part} links without opening outside targets`, (t) => {
-  const { root, homes, panel, add, profileOn } = open(t);
+for (const [owner, part] of [["current", "hooks.json"], ["former", "hooks.json"], ["current", "skill root"]]) test(`dedupe names broken ${part} links in a ${owner} Antigravity copy and opens an outside target only for a current copy's hooks.json`, (t) => {
+  const { root, homes, plugin, panel, add, profileOn } = open(t);
   if (!canLinkFiles(t, root)) return t.skip("This account cannot make file links");
   add("team", [{ command: "echo guard" }]);
   profileOn();
   const copy = path.join(homes.gemini, "plugins", "pd-work");
   const hooks = part === "hooks.json";
+  const followed = hooks && owner === "current";
+  if (owner === "former") {
+    fs.cpSync(plugin, copy, { recursive: true });
+    fs.rmSync(path.join(copy, "hooks.json"), { force: true });
+    panel["packdeck.profile.switch"]({ name: "Work", enabled: false });
+    panel["packdeck.profile.rename"]({ name: "Work", nextName: "Daily" });
+  }
   const link = path.join(copy, hooks ? part : "skills/declared");
   const outside = path.join(root, "outside");
   const inside = path.join(copy, "held", "target");
@@ -2902,10 +2909,11 @@ for (const part of ["hooks.json", "skill root"]) test(`dedupe names broken Antig
     [link, "unreadable-path", /could not be read/],
   ] as const) {
     pointTo(target);
-    check(code, reason);
+    if (target === outside && followed) assert.equal(scan().clean, true, "a sound outside target needs no warning");
+    else check(code, reason);
     if (target === outside) {
       const calls = hooks ? read.mock.calls : list.mock.calls;
-      assert.ok(!calls.some(({ arguments: [file] }) => file === outside || file === link), "outside target not opened");
+      assert.equal(calls.some(({ arguments: [file] }) => file === outside || file === link), followed, "outside target opened");
     }
     fs.unlinkSync(link);
   }

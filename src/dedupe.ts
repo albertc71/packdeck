@@ -2052,7 +2052,8 @@ function pathInsidePlugin(
   if (checked.status === "inside") return true;
   if (checked.status === "closed") {
     const { error } = checked;
-    // Only a current profile's subagent lookup can stop the check after Apply. Other links warn and leave siblings visible.
+    // Only the lookup of a current profile's subagent inside a folder can stop the check after Apply. Others warn and leave
+    // siblings visible.
     if (stopOnClosed && error.code !== "ENAMETOOLONG" && error.code !== "EINVAL" && closedAround(error)) throw error;
     pushLinkWarning(warnings, file, error, harness, false);
   } else if (checked.status === "gone") {
@@ -2077,8 +2078,8 @@ function scanAgentDirectory(
   within?: string,
   boundary?: { root: string; realRoot: string; current: boolean },
 ): void {
-  const checkBound = (target: string) => !boundary || pathInsidePlugin(
-    target, resolveWithinPlugin(target, boundary.root, boundary.realRoot), warnings, harness, boundary.current,
+  const checkBound = (target: string, stopOnClosed = false) => !boundary || pathInsidePlugin(
+    target, resolveWithinPlugin(target, boundary.root, boundary.realRoot), warnings, harness, stopOnClosed && boundary.current,
   );
   if (!checkBound(dir)) return;
   const dirLstat = within !== undefined ? lstatIf(dir) : fs.lstatSync(dir, { throwIfNoEntry: false });
@@ -2110,7 +2111,7 @@ function scanAgentDirectory(
   }
   const scanNestedAgent = (parent: string, fallbackName: string): void => {
     const nested = path.join(parent, "agent.md");
-    if (!checkBound(nested)) return;
+    if (!checkBound(nested, true)) return;
     try {
       if (fs.lstatSync(nested, { throwIfNoEntry: false }) === undefined) return;
     } catch (error) {
@@ -2128,7 +2129,7 @@ function scanAgentDirectory(
     const full = path.join(dir, entry.name);
     if (SKIP_DIRS.has(entry.name) || isLeftOut(full)) continue;
     if (entry.isDirectory()) {
-      if (!checkBound(full)) continue;
+      if (!checkBound(full, true)) continue;
       scanNestedAgent(full, entry.name);
       continue;
     }
