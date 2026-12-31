@@ -37,7 +37,7 @@ Packdeck then reads Claude Code's list again rather than trust the command's ans
 
 A failed uninstall never stops the Restore. Packdeck stops at the first one that fails, since each could take the whole time limit, and names the rest.
 
-Restore deletes no copy in Claude Code's `plugins/cache/packdeck`. Claude Code marks a copy when its plugin is uninstalled and clears it about two weeks later, but only while some plugin is installed. When none is, Restore names that folder, and you can delete it.
+Restore deletes no copy in Claude Code's `plugins/cache/packdeck`. Claude Code marks a copy when its plugin is uninstalled and clears it about two weeks later, but only while some plugin is installed. When none is installed, Restore names the cache folder. You can delete it if it contains only old Packdeck plugin copies. If Packdeck cannot check the contents or finds unrelated files or folders, keep the cache. The Restore window marks the earlier deletion advice in Full details as no longer applicable.
 
 ## How agent commands are held
 

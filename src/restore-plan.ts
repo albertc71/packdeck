@@ -4,17 +4,10 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { RESTORE_GROUPS, type RestoreChange, type RestoreGroup, type RestorePlan } from "./restore-groups.ts";
+import { appendRestoreOther, briefly, summarizeRestoreLeftovers, type RestoreLeftoverDetail, type RestoreLeftoverEntry, type RestoreLeftoverObserved } from "./restore-leftovers.ts";
 
 export { RESTORE_GROUPS, type RestoreChange, type RestoreGroup, type RestorePlan };
-
-// The list shows an item's name and file beside its reason, so the reason repeats neither.
-function briefly(reason: string, file: string | undefined): string {
-  const said = reason.replace(/^(?:Cannot restore|Packdeck could not restore|Packdeck did not change|Packdeck left)\b[^,;]*?: /, "");
-  if (file === undefined) return said;
-  if (said === `${file} already exists`) return "something else is already there";
-  // A path inside the file's folder names something else, so it stays whole.
-  return said.replace(`: ${file}`, "").split(file).reduce((text, after) => text + (after.startsWith(path.sep) ? file : "it") + after);
-}
+export { appendRestoreOther, type RestoreLeftoverDetail, type RestoreLeftoverEntry, type RestoreLeftoverObserved };
 
 export class RestoreRun {
   readonly changes: RestoreChange[] = [];
@@ -26,13 +19,66 @@ export class RestoreRun {
 
   // Settings files whose record a listing emptied while another record still named them.
   private readonly waiting = new Set<string>();
+  // Leftovers observed during a real Restore, kept apart from dry-run listing state so sha256 never depends on them.
+  private readonly leftoverEntries: RestoreLeftoverEntry[] = [];
+  private readonly coveredNotices = new Set<string>();
+  private readonly caches = new Set<string>();
+  readonly copyAliases = new Map<string, string>();
+  private auditFailed = false;
 
   constructor(dry: boolean) {
     this.dry = dry;
   }
 
+  leftover(entry: RestoreLeftoverEntry, notice?: string): void {
+    if (this.dry) return;
+    if (entry.kind === "claude-cache") this.caches.add(entry.folder);
+    this.leftoverEntries.push(entry);
+    if (notice !== undefined) this.coveredNotices.add(notice);
+  }
+
+  // A skills-only version has no part findings but is still a copy in a cache Restore reported.
+  cacheEntry(cache: string, entry: RestoreLeftoverEntry): void {
+    if (this.caches.has(cache)) this.leftover(entry);
+  }
+
+  copyName(folder: string): string {
+    return this.copyAliases.get(folder) ?? folder;
+  }
+
+  coverNotice(notice: string): void {
+    if (this.dry) return;
+    this.coveredNotices.add(notice);
+  }
+
+  markAuditFailed(): void {
+    if (this.dry) return;
+    this.auditFailed = true;
+  }
+
+  rewriteNotice(before: string, after: string): void {
+    if (this.dry || before === after || !this.coveredNotices.has(before)) return;
+    this.coveredNotices.delete(before);
+    this.coveredNotices.add(after);
+  }
+
+  leftovers(details: readonly string[], baseHeadline?: string, ignoreOther?: ReadonlySet<string>): RestoreLeftoverDetail | undefined {
+    if (this.dry) return undefined;
+    const other = details.filter((line) => !this.coveredNotices.has(line) && !ignoreOther?.has(line));
+    if (this.leftoverEntries.length === 0 && other.length === 0) return undefined;
+    return summarizeRestoreLeftovers({
+      // Inventory and custody refusals can predate the second probe. Keep notices in their original spelling.
+      entries: this.copyAliases.size ? this.leftoverEntries.map((entry) => ({ ...entry, folder: this.copyName(entry.folder) })) : this.leftoverEntries,
+      other,
+      details,
+      baseHeadline,
+      auditFailed: this.auditFailed,
+      sep: path.sep === "\\" ? "\\" : "/",
+    });
+  }
+
   note(group: RestoreGroup, name: string, file?: string, reason?: string): void {
-    const change: RestoreChange = { group, name, ...(file === undefined ? {} : { file }), ...(reason === undefined ? {} : { reason: briefly(reason, file) }) };
+    const change: RestoreChange = { group, name, ...(file === undefined ? {} : { file }), ...(reason === undefined ? {} : { reason: briefly(reason, file, path.sep === "\\" ? "\\" : "/") }) };
     const key = JSON.stringify(change);
     if (this.seen.has(key)) return;
     this.seen.add(key);
@@ -98,6 +144,11 @@ export class RestoreChanged extends Error {
       : `What Restore would do has changed since that list, so it put nothing back. Before it found that, it ${done.join(" and ")}.`);
     this.name = "RestoreChanged";
   }
+}
+
+export function withRestoreDetail<T extends Error>(error: T, detail: RestoreLeftoverDetail | undefined): T {
+  if (detail !== undefined) (error as T & { detail?: RestoreLeftoverDetail }).detail = detail;
+  return error;
 }
 
 export function restorePlanLines(plan: RestorePlan): string[] {

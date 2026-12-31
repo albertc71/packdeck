@@ -513,11 +513,12 @@ function usePanelState() {
     try {
       const value = await action()
       const result = report(value, state.data?.agents)
-      done.notice = result.notice
+      const hasLeftovers = Boolean(value && typeof value === "object" && "leftovers" in value && (value as { leftovers?: unknown }).leftovers)
+      done.notice = hasLeftovers ? "" : result.notice
       done.reload = result.reload
       done.skipped = result.skipped
       // A message with no Undo says only that all went well, so it stays away when the result names something that did not.
-      if (undo && (undo.back || !result.notice)) done.undo = { ...undo }
+      if (undo && (undo.back || (!result.notice && !hasLeftovers))) done.undo = { ...undo }
       // The snapshot asked for next is read after every change heard of so far, so it covers them.
       const heard = watchPending.current
       watchPending.current = false

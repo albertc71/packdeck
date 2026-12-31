@@ -2341,8 +2341,8 @@ function leavesOutCodexHooks(manifest: string, route: string, copy: Payload, lay
 // copy whose list is missing or wrong is still checked. own accepts a manifest that differs from the expected one only by
 // another of Packdeck's own layouts, see ownLayout, and in an idle copy a hook with a yes that is left out now only for an
 // agent that loads it itself. In a copy an agent runs, that hook runs twice, so it is named.
-export function unexpectedPayload(copy: Payload, expected: Payload, textAnywhere = false, own?: OwnLayouts): { what: string; file: string }[] {
-  const found = [...copy.unreadable];
+export function unexpectedPayload(copy: Payload, expected: Payload, textAnywhere = false, own?: OwnLayouts): { what: string; file: string; observed?: "manifest" | "parts" | "files" }[] {
+  const found: ReturnType<typeof unexpectedPayload> = [...copy.unreadable];
   // A manifest can send an agent to another file than Packdeck's for the same parts, such as another agent's form, and
   // one taken away lets an agent fall back to another manifest or its usual places, so a copy's manifests must be the
   // ones Packdeck writes and route as Packdeck's do. A copy an installer moved keeps only the manifests that installer
@@ -2352,8 +2352,8 @@ export function unexpectedPayload(copy: Payload, expected: Payload, textAnywhere
     for (const manifest of manifests) {
       const route = copy.routes?.get(manifest);
       if (route === undefined) {
-        if (!copy.unreadable.some((item) => item.file === manifest)) found.push({ what: "a missing plugin manifest, so an agent looks elsewhere than Packdeck writes", file: manifest });
-      } else if (own ? !ownLayout(manifest, route, expected.routes.get(manifest), own) || leavesOutCodexHooks(manifest, route, copy, own.layouts) : expected.routes.get(manifest) !== route) found.push({ what: "a plugin manifest that points an agent elsewhere than Packdeck writes", file: manifest });
+        if (!copy.unreadable.some((item) => item.file === manifest)) found.push({ what: "a missing plugin manifest, so an agent looks elsewhere than Packdeck writes", file: manifest, observed: "manifest" });
+      } else if (own ? !ownLayout(manifest, route, expected.routes.get(manifest), own) || leavesOutCodexHooks(manifest, route, copy, own.layouts) : expected.routes.get(manifest) !== route) found.push({ what: "a plugin manifest that points an agent elsewhere than Packdeck writes", file: manifest, observed: "manifest" });
     }
   }
   // A reference decides which server a command or subagent starts, so it is matched in the file that declares it even
@@ -2366,10 +2366,15 @@ export function unexpectedPayload(copy: Payload, expected: Payload, textAnywhere
     const count = left.get(place(item)) ?? 0;
     if (count > 0) left.set(place(item), count - 1);
     else {
-      found.push({ what: `${item.name} ${known.has(item.text) ? "beyond what Packdeck writes there" : item.reference ? "that Packdeck does not write there" : "without a current yes"}`, file: item.file });
+      const knownText = known.has(item.text);
+      found.push({
+        what: `${item.name} ${knownText ? "beyond what Packdeck writes there" : item.reference ? "that Packdeck does not write there" : "without a current yes"}`,
+        file: item.file,
+        ...(!knownText && !item.reference ? { observed: "parts" } : {}),
+      });
     }
   }
-  for (const [file, digest] of copy.files) if (expected.files.get(file) !== digest) found.push({ what: "a file no part with a current yes brings", file });
+  for (const [file, digest] of copy.files) if (expected.files.get(file) !== digest) found.push({ what: "a file no part with a current yes brings", file, observed: "files" });
   return found;
 }
 
