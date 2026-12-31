@@ -7680,12 +7680,9 @@ export function antigravitySwitchPreview(home: string, gemini: string, packs: Pa
   if (!file) return () => agy.states;
   // Only Deduplicate's preflight projects unread settings, including files too large for the native reader.
   const text = agy.configText ?? (agy.configUnread ? settingsEdit(file, () => readIf(file)) : "");
-  let plugins = agy.configPlugins;
-  if (agy.configUnread && text.trim()) {
-    const parsed: unknown = settingsEdit(file, () => JSON.parse(text));
-    if (!isRecord(parsed) || (parsed.plugins !== undefined && !isRecord(parsed.plugins))) return () => agy.states;
-    plugins = parsed.plugins ?? {};
-  }
+  const config = agy.configUnread && text.trim() ? settingsEdit(file, () => parseAntigravityConfig(text)) : agy.config;
+  const plugins = config?.settings.plugins ?? {};
+  if ((!config && text.trim()) || !isRecord(plugins)) return () => agy.states;
   const takeovers: StateFile["takeovers"] = [];
   for (const pluginId of Object.keys(plugins)) {
     const pack = takeoverPack(packs, pluginId);
@@ -7711,9 +7708,8 @@ export function antigravitySwitchPreview(home: string, gemini: string, packs: Pa
       // A repeated plugins key can parse as an object but refuse the edit at its first occurrence. Apply then rolls back.
       return agy.states;
     }
-    if (Buffer.byteLength(next) > MAX_JSON_BYTES) return agy.catalog.resolve({}, true, { configJsonPresent: false }).states;
-    const entries = jsonValue(next, [], "plugins");
-    return agy.catalog.resolve(isRecord(entries) ? entries : {}, false).states;
+    if (Buffer.byteLength(next) > MAX_JSON_BYTES) return agy.catalog.resolve(null, true).states;
+    return agy.catalog.resolve(parseAntigravityConfig(next), false).states;
   };
 }
 

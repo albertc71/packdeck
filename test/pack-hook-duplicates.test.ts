@@ -3921,9 +3921,10 @@ test("shared Antigravity config.json rules, hooks.json schema checks and skipped
     const bigConfig = `${JSON.stringify({ plugins: { "pd-work": { enabled: true } } })}${" ".repeat(300 * 1024)}`;
     const jsoncConfig = '// comment\n{"plugins":{"pd-work":{"enabled":true}}}\n';
 
-    const configCases: Array<{ name: string; setup: () => void }> = [
+    // agy 1.6.6 starts with default settings when the file is not valid JSON, so the copy follows its own manifest there.
+    const configCases: Array<{ name: string; setup: () => void; defaults?: true }> = [
       { name: "oversized-300kib", setup: () => write(configFile, bigConfig) },
-      { name: "jsonc", setup: () => write(configFile, jsoncConfig) },
+      { name: "jsonc", setup: () => write(configFile, jsoncConfig), defaults: true },
     ];
     if (canLinkFiles(t, root)) {
       const outsideConfig = path.join(root, "outside-config.json");
@@ -3935,24 +3936,26 @@ test("shared Antigravity config.json rules, hooks.json schema checks and skipped
       write(path.join(copy, "plugin.json"), JSON.stringify(manifestMode === "disabled" ? { name: "pd-work", disabled: true } : { name: "pd-work" }));
       for (const cfg of configCases) {
         const where = `${manifestMode}:${cfg.name}`;
+        const runs = Boolean(cfg.defaults) && manifestMode === "sound";
+        const active = runs ? 1 : 0;
         fs.rmSync(configFile, { force: true });
         cfg.setup();
         const native = scanNativePlugins(homes, homes.packdeck).plugins.find((p) => p.id === "antigravity:pd-work")!;
         assert.equal(native.state, "unknown", `native ${where}`);
-        assert.deepEqual(panel["packdeck.hooks.list"]({}).filter((h) => h.duplicateStatus.status === "active-duplicate"), [], `hooks ${where}`);
+        assert.equal(panel["packdeck.hooks.list"]({}).some((h) => h.duplicateStatus.status === "active-duplicate"), runs, `hooks ${where}`);
         const dedupe = panel["packdeck.dedupe"]({});
-        assert.deepEqual(dedupe.activeDuplicates.filter((d) => d.kind === "hook"), [], `dedupe dups ${where}`);
-        assert.equal(dedupe.clean, false, `dedupe not clean ${where}`);
-        assert.ok(dedupe.warnings.some((w) => w.path === copy), `dedupe warning ${where}`);
+        assert.equal(dedupe.activeDuplicates.filter((d) => d.kind === "hook").length, active, `dedupe dups ${where}`);
+        assert.equal(dedupe.clean, Boolean(cfg.defaults) && !runs, `dedupe clean ${where}`);
+        assert.equal(dedupe.warnings.some((w) => w.path === copy), !cfg.defaults, `dedupe warning ${where}`);
         const loadout = computeLoadout(homes, homes.packdeck);
         const agy = loadout.agents.find((a) => a.harness === "antigravity")!;
-        assert.equal(agy.totals.loaded, 1, `loadout loaded ${where}`);
-        assert.equal(agy.totals.duplicate, 0, `loadout dup ${where}`);
+        assert.equal(agy.totals.loaded, 1 + active, `loadout loaded ${where}`);
+        assert.equal(agy.totals.duplicate, active, `loadout dup ${where}`);
         assert.ok(loadout.warnings.some((w) => w.path === configFile), `loadout warning ${where}`);
         const snap = panel["packdeck.snapshot"]();
-        assert.deepEqual(snap.hooks.filter((h) => h.duplicateStatus.status === "active-duplicate"), [], `snapshot hooks ${where}`);
-        assert.deepEqual(snap.dedupe.activeDuplicates.filter((d) => d.kind === "hook"), [], `snapshot dedupe dups ${where}`);
-        assert.equal(snap.dedupe.clean, false, `snapshot dedupe not clean ${where}`);
+        assert.equal(snap.hooks.some((h) => h.duplicateStatus.status === "active-duplicate"), runs, `snapshot hooks ${where}`);
+        assert.equal(snap.dedupe.activeDuplicates.filter((d) => d.kind === "hook").length, active, `snapshot dedupe dups ${where}`);
+        assert.equal(snap.dedupe.clean, dedupe.clean, `snapshot dedupe clean ${where}`);
       }
     }
   }

@@ -10,7 +10,7 @@ import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter
 import { HARNESSES, agentName, harnessSpec, loadsSkillAt } from "./harness-registry.ts";
 import { closedBy, couldNotOpen, folderEntries, isLeftOut, isShowing, leavingOut, noteSkippedWhileShowing, outermostClosed, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { isOpenFolder, withPresentAgents } from "./harnesses.ts";
-import { antigravityExcludes, buildInstalledInventory, isExactExcludeMatch, normalizePath, readJsonSettings, skillKey, unknownSetting, type SettingsReader } from "./harness-state.ts";
+import { antigravityExcludes, buildInstalledInventory, isExactExcludeMatch, normalizePath, readAntigravitySettings, readJsonSettings, skillKey, unknownSetting, type SettingsReader } from "./harness-state.ts";
 import { normalizeHookEvent } from "./hook-blocking.ts";
 import { plainlyQuoted, readHookHome, unknownHome, withoutComments, type HomeReading, type HookHome } from "./hook-home.ts";
 import { readAntigravityPluginLoads, resolveManifestSubpath, resolveWithinPlugin } from "./native-plugins.ts";
@@ -1494,22 +1494,18 @@ export function isInterpreterName(token: string): boolean {
   return interpreterName(token) !== null;
 }
 
-function readJsonTextSafe(filePath: string, warnings: DedupeWarning[] | undefined, harness?: HarnessId, within?: string, planned?: PlannedSkills): string | null {
+function readJsonSafe(filePath: string, warnings: DedupeWarning[], harness?: HarnessId, within?: string, planned?: PlannedSkills): Record<string, unknown> | null {
   const lstat = planned ? undefined : within !== undefined ? lstatIf(filePath) : fs.lstatSync(filePath, { throwIfNoEntry: false });
   if (!planned && !lstat) return null;
+  let text: string;
   try {
     const source = planned?.textAt(filePath) ?? filePath;
-    return typeof source === "string" ? readRegularText(source) : source.toString("utf8");
+    text = typeof source === "string" ? readRegularText(source) : source.toString("utf8");
   } catch (error) {
     if (planned && !isGone(error)) throw error;
-    if (warnings && lstat) pushLinkWarning(warnings, filePath, error, harness, lstat.isSymbolicLink());
+    if (lstat) pushLinkWarning(warnings, filePath, error, harness, lstat.isSymbolicLink());
     return null;
   }
-}
-
-function readJsonSafe(filePath: string, warnings: DedupeWarning[], harness?: HarnessId, within?: string, planned?: PlannedSkills): Record<string, unknown> | null {
-  const text = readJsonTextSafe(filePath, warnings, harness, within, planned);
-  if (text === null) return null;
   try {
     const raw = JSON.parse(text);
     return raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : null;
@@ -3740,7 +3736,7 @@ export function loadedPlugins(
     const userHome = resolveHarnessHomes(homes).userHome;
     const config = path.join(homes.gemini, "config.json");
     // Retain Library's settingsError notice while keeping the native 256 KiB, boundary and JSON rules authoritative.
-    if (readingLibrary()) readJsonSettings(config);
+    if (readingLibrary()) readAntigravitySettings(config);
     return antigravityPluginStates(homes.gemini, userHome, {
       extraConfigUnread: readingLibrary() && unreadInLibrary(config),
     });

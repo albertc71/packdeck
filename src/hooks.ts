@@ -4709,7 +4709,7 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[], rea
     let states = antigravityHomes.get(agentHome);
     if (!states) {
       const config = path.join(agentHome, "config.json");
-      if (readingLibrary()) auditedJson(config, readJsonSettings);
+      if (readingLibrary()) auditedJson(config, readAntigravitySettings);
       states = antigravityPluginStates(agentHome, userHome, {
         extraConfigUnread: readingLibrary() && unreadInLibrary(config),
       }).states;
