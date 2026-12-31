@@ -10,7 +10,7 @@ import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter
 import { HARNESSES, agentName, harnessSpec, loadsSkillAt } from "./harness-registry.ts";
 import { closedBy, couldNotOpen, folderEntries, isLeftOut, isShowing, outermostClosed, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { isOpenFolder, withPresentAgents } from "./harnesses.ts";
-import { antigravityExcludes, antigravityRefusedEntries, buildInstalledInventory, isExactExcludeMatch, normalizePath, readJsonSettings, skillKey, unknownSetting, type SettingsReader } from "./harness-state.ts";
+import { antigravityExcludes, antigravityRefusedEntries, buildInstalledInventory, isExactExcludeMatch, normalizePath, readAntigravitySettings, readJsonSettings, skillKey, unknownSetting, type SettingsReader } from "./harness-state.ts";
 import { normalizeHookEvent } from "./hook-blocking.ts";
 import { plainlyQuoted, readHookHome, unknownHome, withoutComments, type HomeReading, type HookHome } from "./hook-home.ts";
 import { readAntigravityPluginLoads, resolveManifestSubpath, resolveWithinPlugin } from "./native-plugins.ts";
@@ -1432,16 +1432,20 @@ export function isInterpreterName(token: string): boolean {
   return interpreterName(token) !== null;
 }
 
-function readJsonSafe(filePath: string, warnings: DedupeWarning[], harness?: HarnessId, within?: string): Record<string, unknown> | null {
+function readJsonTextSafe(filePath: string, warnings: DedupeWarning[] | undefined, harness?: HarnessId, within?: string): string | null {
   const lstat = within !== undefined ? lstatIf(filePath) : fs.lstatSync(filePath, { throwIfNoEntry: false });
   if (!lstat) return null;
-  let text: string;
   try {
-    text = fs.readFileSync(filePath, "utf8");
+    return fs.readFileSync(filePath, "utf8");
   } catch (error) {
-    pushLinkWarning(warnings, filePath, error, harness, lstat.isSymbolicLink());
+    if (warnings) pushLinkWarning(warnings, filePath, error, harness, lstat.isSymbolicLink());
     return null;
   }
+}
+
+function readJsonSafe(filePath: string, warnings: DedupeWarning[], harness?: HarnessId, within?: string): Record<string, unknown> | null {
+  const text = readJsonTextSafe(filePath, warnings, harness, within);
+  if (text === null) return null;
   try {
     const raw = JSON.parse(text);
     return raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : null;
@@ -3473,12 +3477,13 @@ export function loadedPlugins(
   const grokFallbacks = evaluateGrokFallbacks(homes, profiles, recordedGrokSlugs, warnings, unopened);
   const inGrok = new Set(grokFallbacks.filter((item) => !item.inGrokDisabled && (item.inGrokEnabled || item.sources.includes("recorded"))).map((item) => item.slug));
   const config = path.join(homes.gemini, "config.json");
-  const agySettings = (readingLibrary() ? readJsonSettings(config) : readJsonSafe(config, [], "antigravity", homes.userHome ?? ""))?.plugins;
+  const agyConfig = readAntigravitySettings(config, readingLibrary() ? undefined :
+    (file) => readJsonTextSafe(file, undefined, "antigravity", homes.userHome ?? "") ?? "");
   const generated = path.join(home, "generated", "marketplace", "plugins");
   const places: Record<CopyHarness, { root: string; loads: (slug: string, on: boolean) => boolean }> = {
     claude: { root: generated, loads: (_, on) => on },
     codex: { root: generated, loads: (_, on) => on },
-    antigravity: { root: path.join(homes.gemini, "plugins"), loads: (slug) => !unreadInLibrary(config) && antigravityPluginEnabled(agySettings, slug) },
+    antigravity: { root: path.join(homes.gemini, "plugins"), loads: (slug) => !unreadInLibrary(config) && antigravityPluginEnabled(agyConfig.plugins, slug) },
     grok: { root: grokPluginsDir, loads: (slug, on) => on && inGrok.has(slug) },
   };
   const plugins: LoadedPlugin[] = COPY_HARNESSES
