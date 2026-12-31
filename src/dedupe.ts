@@ -1604,11 +1604,41 @@ function boundedFolderView(realRoot: string, warn: (place: string) => void): Fol
   };
 }
 
+interface PublishedBoundary {
+  root: string;
+  realRoot: string;
+  warnings: DedupeWarning[];
+  harness: HarnessId;
+  unopenedPlugin?: UnopenedPlugin;
+  manifestWarnings: Set<DedupeWarning>;
+}
+
+function publishedManifestPath(boundary: PublishedBoundary, rel: string): string | undefined {
+  const checked = resolveManifestSubpath(boundary.root, rel, boundary.realRoot);
+  if (checked.status === "inside") return checked.full;
+  if (checked.status === "gone") return undefined;
+  // The diagnostic retains the manifest spelling. It may not be a native path, or even an allowed route.
+  const at = path.resolve(boundary.root, rel);
+  const warning: DedupeWarning = {
+    code: "unreadable-path",
+    harness: boundary.harness,
+    path: at,
+    message: checked.status === "closed"
+      ? `${at} could not be opened (${checked.error.code ?? "error"})`
+      : `${rel} points outside ${boundary.root}`,
+  };
+  pushWarningOnce(boundary.warnings, warning);
+  boundary.manifestWarnings.add(warning);
+  if (checked.status === "closed") boundary.unopenedPlugin?.(checked.folder, checked.error);
+  return undefined;
+}
+
 function publishedSkillDirs(
   pluginDir: string,
   manifest: Record<string, unknown> | null,
   slug: string,
-  boundary?: { root: string; realRoot: string; warnings: DedupeWarning[]; harness: HarnessId },
+  boundary?: PublishedBoundary,
+  unopened?: (closed: ClosedFolder) => void,
 ) {
   const rawSkillRoots = manifest?.skills;
   const skillRoots = typeof rawSkillRoots === "string"
@@ -1626,29 +1656,11 @@ function publishedSkillDirs(
       })
     : undefined;
   for (const relRoot of skillRoots) {
-    let absRoot = path.resolve(pluginDir, relRoot);
-    if (boundary) {
-      const checked = resolveManifestSubpath(pluginDir, relRoot, boundary.realRoot);
-      if (checked.status !== "inside") {
-        if (checked.status === "outside" || checked.status === "invalid" || checked.status === "closed") {
-          pushWarningOnce(boundary.warnings, {
-            code: "unreadable-path",
-            harness: boundary.harness,
-            path: absRoot,
-            message: checked.status === "closed"
-              ? `${absRoot} could not be opened (${checked.error.code ?? "error"})`
-              : `${relRoot} points outside ${pluginDir}`,
-          });
-        }
-        continue;
-      }
-      absRoot = checked.full;
-    } else if (!insideRoot(absRoot, [pluginDir])) {
-      continue;
-    }
+    const absRoot = boundary ? publishedManifestPath(boundary, relRoot) : path.resolve(pluginDir, relRoot);
+    if (absRoot === undefined || (!boundary && !insideRoot(absRoot, [pluginDir]))) continue;
     try {
-      if (!fs.existsSync(absRoot)) continue;
-      for (const skill of discoverSkills(absRoot, `published:${slug}`, `published:${slug}`, true, undefined, {
+      const met: ClosedFolder[] = [];
+      const skills = discoverSkills(absRoot, `published:${slug}`, `published:${slug}`, true, undefined, {
         keepUnreadable: true,
         ...(view ? { view } : {}),
         ...(boundary ? {
@@ -1661,8 +1673,13 @@ function publishedSkillDirs(
               message: `${place} could not be opened (${error.code ?? "error"})`,
             });
           },
-        } : {}),
-      })) {
+        } : { unopened: (folder: string, error: NodeJS.ErrnoException) => met.push({ path: folder, error }) }),
+      });
+      // The identity check reports a closed folder inside a skill we found. Only missing skills need a warning here.
+      for (const folder of met) {
+        if (!skills.some((skill) => insideSource(folder.path, skill.directory))) unopened?.(outermostClosed(folder.path) ?? folder);
+      }
+      for (const skill of skills) {
         if (boundary) {
           if (skill.unreadable) {
             const file = path.join(skill.directory, "SKILL.md");
@@ -1936,6 +1953,8 @@ function scanAgentDirectory(
   harness?: HarnessId,
   within?: string,
   boundary?: { root: string; realRoot: string },
+  // A write must not take a closed folder for empty. A published copy is only checked for duplicates.
+  passOver = isShowing(),
 ): void {
   if (boundary) {
     const checked = resolveWithinPlugin(dir, boundary.root, boundary.realRoot);
@@ -1978,7 +1997,7 @@ function scanAgentDirectory(
     try {
       if (fs.lstatSync(nested, { throwIfNoEntry: false }) === undefined) return;
     } catch (error) {
-      if (!boundary && !isShowing()) throw error;
+      if (!boundary && !passOver) throw error;
       pushWarningOnce(warnings, { code: "unreadable-path", harness, path: parent, message: `${parent} could not be opened (${(error as NodeJS.ErrnoException).code ?? "error"})` });
       return;
     }
@@ -3530,10 +3549,11 @@ function scanPublishedPluginForHarness(
   slug: string,
   harness: CopyHarness,
   warnings: DedupeWarning[],
-  options: { itemsManifest?: Record<string, unknown> | null; enforceBoundary?: boolean; scanItems?: boolean } = {},
+  options: { itemsManifest?: Record<string, unknown> | null; enforceBoundary?: boolean; scanItems?: boolean; unopenedPlugin?: UnopenedPlugin } = {},
 ): DedupeItem[] {
   if (!fs.existsSync(pluginDir)) return [];
   const items: DedupeItem[] = [];
+  const known = warnings.length;
   const enforceBoundary = options.enforceBoundary === true;
   let realRoot: string | undefined;
   if (enforceBoundary) {
@@ -3544,7 +3564,10 @@ function scanPublishedPluginForHarness(
       return [];
     }
   }
-  const boundary = enforceBoundary && realRoot ? { root: pluginDir, realRoot, warnings, harness } : undefined;
+  const boundary = enforceBoundary && realRoot ? {
+    root: pluginDir, realRoot, warnings, harness,
+    unopenedPlugin: options.unopenedPlugin, manifestWarnings: new Set<DedupeWarning>(),
+  } : undefined;
   const manifestRel = harness === "codex"
     ? ".codex-plugin/plugin.json"
     : harness === "antigravity"
@@ -3568,7 +3591,9 @@ function scanPublishedPluginForHarness(
 
   // 1. Published skills from the harness's manifest roots.
   if (scanItems) {
-    for (const { absRoot, skill } of publishedSkillDirs(pluginDir, itemsManifest, slug, boundary)) {
+    const uncheckable = (closed: ClosedFolder) =>
+      pushWarningOnce(warnings, { code: "unreadable-path", harness, path: closed.path, message: `${couldNotOpen(closed)}, so it cannot check which skills ${agentName(harness)} loads from there` });
+    for (const { absRoot, skill } of publishedSkillDirs(pluginDir, itemsManifest, slug, boundary, uncheckable)) {
       const identity = canonicalSkillIdentity(skill.directory, warnings, harness, absRoot, undefined, boundary?.realRoot);
       if (!identity) continue;
       items.push({
@@ -3609,24 +3634,8 @@ function scanPublishedPluginForHarness(
       : null;
     if (rawAgents !== null) {
       for (const relAgent of rawAgents) {
-        let agentPath = path.resolve(pluginDir, relAgent);
-        if (boundary) {
-          const checked = resolveManifestSubpath(pluginDir, relAgent, boundary.realRoot);
-          if (checked.status !== "inside") {
-            if (checked.status === "outside" || checked.status === "invalid" || checked.status === "closed") {
-              pushWarningOnce(warnings, {
-                code: "unreadable-path",
-                harness,
-                path: agentPath,
-                message: checked.status === "closed"
-                  ? `${agentPath} could not be opened (${checked.error.code ?? "error"})`
-                  : `${relAgent} points outside ${pluginDir}`,
-              });
-            }
-            continue;
-          }
-          agentPath = checked.full;
-        }
+        const agentPath = boundary ? publishedManifestPath(boundary, relAgent) : path.resolve(pluginDir, relAgent);
+        if (agentPath === undefined) continue;
         try {
           if (fs.lstatSync(agentPath, { throwIfNoEntry: false }) === undefined) continue;
         } catch (error) {
@@ -3660,6 +3669,7 @@ function scanPublishedPluginForHarness(
         harness,
         undefined,
         boundary ? { root: boundary.root, realRoot: boundary.realRoot } : undefined,
+        true,
       );
       for (let i = before; i < items.length; i++) {
         items[i].sourceKind = "profile";
@@ -3670,6 +3680,14 @@ function scanPublishedPluginForHarness(
     }
   }
 
+  if (scanItems && options.unopenedPlugin) {
+    for (const warning of warnings.slice(known)) {
+      if (boundary?.manifestWarnings.has(warning)) continue;
+      const at = warning.path;
+      const closed = at === undefined ? undefined : closedAt(at, boundary);
+      if (closed) options.unopenedPlugin(closed.path, closed.error);
+    }
+  }
   return items;
 }
 
@@ -3693,6 +3711,26 @@ function publishedTwinDetail(harness: CopyHarness, twin: DedupeItem, pub: Dedupe
 function closedAround(error: unknown): ClosedFolder | undefined {
   const { path: at } = error as NodeJS.ErrnoException;
   return at === undefined ? undefined : outermostClosed(at);
+}
+
+// The closed folder a warning about something in a plugin is due to, or undefined when only a file could not be read, or a
+// link leads back to itself. outermostClosed passes over a folder that refuses its listing alone.
+function closedAt(at: string, boundary?: { root: string; realRoot: string }): ClosedFolder | undefined {
+  // A former copy can warn about a route it rejected. Never list that route to explain the warning.
+  if (boundary) {
+    const checked = resolveWithinPlugin(at, boundary.root, boundary.realRoot);
+    if (checked.status === "closed") return { path: checked.folder, error: checked.error };
+    if (checked.status !== "inside") return undefined;
+    at = checked.realPath;
+  }
+  const closed = outermostClosed(at);
+  if (closed) return closed.error.code === "ELOOP" ? undefined : closed;
+  try {
+    fs.readdirSync(at);
+    return undefined;
+  } catch (error) {
+    return isGone(error) ? undefined : { path: at, error: error as NodeJS.ErrnoException };
+  }
 }
 
 // For the duplicate fix, before it writes anything: the check after it stops at a closed folder in a plugin an agent loads,
@@ -3719,7 +3757,8 @@ export function runDedupeCheck(
   registered: Homes,
   // While showing, unopened hears of Grok Build's plugins folder and unopenedPlugin of a profile's plugin, a folder in it or
   // one above it, that could not be looked inside. A check that does not only show stops there instead, except at the copy
-  // installed in Codex, one kept for a former profile or a folder above Codex's or Antigravity's copy. It warns there instead.
+  // installed in Codex, one kept for a former profile, a folder above Codex's or Antigravity's copy, or a folder of skills
+  // or subagents in any copy. It warns about those and goes on.
   options?: { verifyGrok?: boolean; grokBin?: string; unopened?: DiscoverOptions["unopened"]; unopenedPlugin?: UnopenedPlugin },
 ): DedupeReport {
   // A skill folder that cannot be opened must not stop a report that writes nothing. Only this look passes over it: the
@@ -3837,13 +3876,15 @@ export function runDedupeCheck(
             agyLoad.manifestStatus === "checked" &&
             agyLoad.manifest !== null,
           );
+          const unopenedPlugin = isShowing() ? options?.unopenedPlugin : undefined;
           const items = isFormerAgy
             ? scanPublishedPluginForHarness(folder, profile, slug, copyHarness, warnings, {
                 itemsManifest: agyAdmitted ? agyLoad!.manifest : null,
                 enforceBoundary: true,
                 scanItems: agyAdmitted,
+                unopenedPlugin,
               })
-            : scanPublishedPluginForHarness(folder, profile, slug, copyHarness, warnings);
+            : scanPublishedPluginForHarness(folder, profile, slug, copyHarness, warnings, { unopenedPlugin });
           // A command written as a skill for Codex or Antigravity can share a switched-off skill's name, and it is not that
           // skill. Keep each record local so one copy cannot hide a sibling copy's skill.
           const commandSkills = isFormerAgy && !agyAdmitted ? new Set<string>() : readCopyCommandSkills(folder, isFormerAgy);

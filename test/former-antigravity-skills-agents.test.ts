@@ -13,7 +13,7 @@ import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes, entityAllowRoots } from "../src/paths.ts";
 import { COMMANDS_RECORD, PARTS_RECORD } from "../src/plugin-parts.ts";
 import { loadState, saveState } from "../src/store.ts";
-import type { AgentRecord, Homes } from "../src/types.ts";
+import type { AgentRecord, Homes, UnopenedFolder } from "../src/types.ts";
 import { fileOnlyEnv } from "./agent-env.ts";
 import { plainFolder } from "./scratch-folder.ts";
 
@@ -61,6 +61,7 @@ function fixture(t: test.TestContext) {
     dedupe: { activeDuplicates: DedupeOverlap[]; warnings: Array<{ code: string; path?: string; message: string }> };
     skillsLoaded: Partial<Record<string, string[]>>;
     subagents: AgentRecord[];
+    unopenedFolders: UnopenedFolder[];
   };
   const personalSkillDir = path.join(homes.gemini, "skills", SKILL);
   const personalAgentFile = path.join(homes.gemini, "agents", AGENT, "agent.md");
@@ -705,8 +706,41 @@ test("command record paths stay local to each former copy and reject escaping or
   assert.equal(engine.dedupe({}).clean, false);
 });
 
+for (const route of ["portable", "absolute"]) {
+  test(`former copy Library notices follow the manifest check for ${route} skills and agent paths`, {
+    skip: process.platform === "win32" || process.getuid?.() === 0,
+  }, (t) => {
+    const { homes, engine, snapshot, copyDir } = fixture(t);
+    engine.createProfile("Work");
+    engine.deleteProfile("Work");
+    write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: { "pd-work": { enabled: true } } }));
+    writeCopy(copyDir, { agentRel: "agents/review.md" });
+    const portable = route === "portable";
+    const skills = portable ? `skills\\${SKILL}` : path.join(copyDir, "skills", SKILL);
+    const agent = portable ? "agents\\review.md" : path.join(copyDir, "agents", "review.md");
+    write(path.join(copyDir, "plugin.json"), JSON.stringify({ name: "pd-work", skills: [skills], agents: [agent] }));
+    const folders = [path.join(copyDir, "agents"), path.join(copyDir, "skills")];
+    let snap: ReturnType<typeof snapshot>;
+    try {
+      for (const folder of folders) fs.chmodSync(folder, 0o000);
+      snap = snapshot();
+    } finally {
+      for (const folder of folders) fs.chmodSync(folder, 0o755);
+    }
+    const { dedupe, unopenedFolders } = snap;
+    for (const rel of [skills, agent]) {
+      const at = path.resolve(copyDir, rel);
+      const message = portable ? `${at} could not be opened (EACCES)` : `${rel} points outside ${copyDir}`;
+      assert.ok(dedupe.warnings.some((warning) => warning.path === at && warning.message === message), message);
+    }
+    assert.deepEqual(unopenedFolders.sort((a, b) => a.path.localeCompare(b.path)),
+      portable ? folders.map((folder) => ({ path: folder, code: "EACCES", profilePlugin: true })) : [],
+      `Library notices for ${route} paths`);
+  });
+}
+
 test("incomplete former copy scan warns and marks dedupe not clean while keeping readable siblings", (t) => {
-  const { root, homes, engine, personalSkillDir, personalAgentFile, copyDir } = fixture(t);
+  const { root, homes, engine, snapshot, personalSkillDir, personalAgentFile, copyDir } = fixture(t);
   engine.createProfile("Work");
   engine.deleteProfile("Work");
   write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: { "pd-work": { enabled: true } } }));
@@ -726,6 +760,7 @@ test("incomplete former copy scan warns and marks dedupe not clean while keeping
       assert.deepEqual(report.activeDuplicates.map((item) => item.kind).sort(), ["agent", "skill"]);
       assert.ok(report.warnings.some((warning) => warning.path === badSkill));
       assert.ok(report.warnings.some((warning) => warning.path === closedSub));
+      assert.deepEqual(snapshot().unopenedFolders, [{ path: closedSub, code: "EACCES", profilePlugin: true }], "the Library names the closed folder, not the unreadable file");
 
       // Remove personal copies so activeDuplicates is empty and only the incomplete-scan warnings can keep clean false.
       fs.rmSync(personalSkillDir, { recursive: true, force: true });
