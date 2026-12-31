@@ -10,7 +10,7 @@ import { givenHarnesses } from "./copy-switches.ts";
 import { AGENT_ROOTS, antigravityCopyHooks, antigravityPluginSetting, antigravityRuns, buildApplyDedupePlan, codexRuns, comparableHookIdentity, formerAntigravityCopies, homeWrittenOut, HOOK_ROOTS, isInterpreterName, normalizeLauncher, qualifyPackHookWords, type DedupeWarning } from "./dedupe.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { agentName, HARNESSES, harnessSpec, isAgentNamed, loadsSkillAt, reloadLine } from "./harness-registry.ts";
-import { antigravityExcludes, antigravityRefusedEntries, auditSettingsReader, buildInstalledInventory, CODEX_DESCRIPTION_CHARS, CODEX_OMITS_DESCRIPTIONS, codexPluginSkillFile, codexPluginSkillName, isExactExcludeMatch, profileCopiesHeldOff, readCodexSkillDescriptions } from "./harness-state.ts";
+import { antigravityExcludes, antigravityRefusedEntries, auditSettingsReader, buildInstalledInventory, CODEX_DESCRIPTION_CHARS, CODEX_OMITS_DESCRIPTIONS, codexPluginSkillFile, codexPluginSkillName, isExactExcludeMatch, parseAntigravityConfig, profileCopiesHeldOff, readCodexSkillDescriptions } from "./harness-state.ts";
 import { readHookHome, type HomeReading, type HookHome } from "./hook-home.ts";
 import { installedCommandFiles } from "./commands.ts";
 import { closedAgentFolders, closedBy, emptiedAgentFolders, insideClosed, whileShowing, type ClosedFolder } from "./closed-folders.ts";
@@ -948,15 +948,28 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-// Absent files mean no explicit disable or part file, whereas unreadable, oversized or non-object files cannot prove
-// the copy is enabled or clean and must warn instead of falling back to defaults.
-function antigravityJson(file: string, warnings: LoadoutWarning[], what = "Antigravity plugin hooks"): Record<string, unknown> | null {
+type AntigravityConfig = NonNullable<ReturnType<typeof parseAntigravityConfig>>;
+
+// Only a missing settings file establishes the default. The hook reader also accepts JSONC, which cannot establish
+// the native plugin state for skills, subagents and servers.
+function readAntigravityCopyConfig(file: string, warnings: LoadoutWarning[]): (AntigravityConfig & { hooksOnly?: boolean }) | null {
   let missing = false;
   const read = safeReadUtf8(file, MAX_READ_BYTES, undefined, "user", () => { missing = true; });
-  if (missing) return {};
-  const value = read && read.size <= MAX_READ_BYTES ? parseJsonOrJsonc(read.text)?.value : null;
-  if (isRecord(value)) return value;
-  warnings.push({ scope: "user", path: file, message: `Could not check ${what}` });
+  if (missing) return { settings: {} };
+  if (read && read.size <= MAX_READ_BYTES) {
+    try {
+      const parsed = parseAntigravityConfig(read.text);
+      if (parsed) return parsed;
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      const settings = parseJsonOrJsonc(read.text)?.value;
+      if (isRecord(settings)) {
+        warnings.push({ scope: "user", path: file, message: "Could not verify installed skills, subagents or tool servers: invalid JSON in config.json" });
+        return { settings, hooksOnly: true };
+      }
+    }
+  }
+  warnings.push({ scope: "user", path: file, message: "Could not check Antigravity plugin settings" });
   return null;
 }
 
@@ -1180,7 +1193,9 @@ function antigravityCopies(
   const items: { slug: string; isHook: boolean; hookEnabled?: boolean; entry: RawLoadoutEntry }[] = [];
   const configFile = path.join(gemini, "config.json");
   let plugins: Record<string, unknown> | undefined;
-  let refusedEntries: string[] = [];
+  let repeated: AntigravityConfig["repeated"];
+  let hooksOnly = false;
+  let refusal: string | undefined;
 
   // Evaluate every folder in Antigravity's URL-escaped load order so earlier non-profile plugins claiming the same
   // manifest name block later profile copies, and switch projections can recompute the winner.
@@ -1216,19 +1231,21 @@ function antigravityCopies(
     }
 
     if (!plugins) {
-      const config = antigravityJson(configFile, warnings, "Antigravity plugin settings");
+      const config = readAntigravityCopyConfig(configFile, warnings);
       if (!config) break;
-      if (config.plugins !== undefined && !isRecord(config.plugins)) {
+      repeated = config.repeated;
+      hooksOnly = !!config.hooksOnly;
+      const entries = config.settings.plugins;
+      if (!repeated?.fields.has("plugins") && entries !== undefined && !isRecord(entries)) {
         warnings.push({ scope: "user", path: configFile, message: "Could not read Antigravity plugin settings" });
         break;
       }
-      plugins = config.plugins ?? {};
-      refusedEntries = antigravityRefusedEntries(plugins);
+      plugins = isRecord(entries) ? entries : {};
+      const refused = repeated?.fields.has("plugins") ? [] : antigravityRefusedEntries(plugins);
+      if (refused.length || repeated) refusal = antigravityPluginsRefusalMessage(refused, repeated);
     }
     const rawSetting = Object.hasOwn(plugins, slug) ? plugins[slug] : undefined;
-    if (isProfileCopy && refusedEntries.length > 0) {
-      pushWarningOnce({ scope: "user", path: configFile, message: antigravityPluginsRefusalMessage(refusedEntries) });
-    }
+    if (isProfileCopy && refusal) pushWarningOnce({ scope: "user", path: configFile, message: refusal });
     let limitHit = false;
     const source = folderSource(copyDir, () => {
       if (limitHit) return;
@@ -1292,7 +1309,7 @@ function antigravityCopies(
     }
 
     // Antigravity only loads skills, subagents and tool servers from a folder with an accepted manifest.
-    if (manifestInfo.status !== "checked" || !manifestInfo.manifest || manifestInfo.fault || limitHit) continue;
+    if (hooksOnly || manifestInfo.status !== "checked" || !manifestInfo.manifest || manifestInfo.fault || limitHit) continue;
     const manifest = manifestInfo.manifest;
 
     // Antigravity loads both skills and translated command skills from manifest.skills (default ./skills/), never commands/.
@@ -1534,8 +1551,13 @@ function antigravityCopies(
         if (projected !== undefined) effectivePlugins[slug] = { enabled: projected };
       }
     }
-    const effectiveRefused = antigravityRefusedEntries(effectivePlugins);
-    const ignored = effectiveRefused.length ? antigravityPluginsRefusalMessage(effectiveRefused) : undefined;
+    // A switch replaces an entire plugin entry. That can remove a repeated enabled key, but not a repeated
+    // plugin id, settings field or key in an entry that Packdeck leaves untouched.
+    const mapRepeated = repeated?.fields.has("plugins");
+    const stillRepeated = repeated && (repeated.fields.size || repeated.pluginIds.size
+      || [...repeated.enabledIn].some((id) => desired?.get(id) === undefined)) ? repeated : undefined;
+    const effectiveRefused = mapRepeated ? [] : antigravityRefusedEntries(effectivePlugins);
+    const ignored = effectiveRefused.length || stillRepeated ? antigravityPluginsRefusalMessage(effectiveRefused, stillRepeated) : undefined;
     const loadedNames = new Set<string>();
     const states = new Map<string, { state: "on" | "off" | "unknown"; detail: string }>();
     for (const contender of contenders) {
@@ -1546,7 +1568,7 @@ function antigravityCopies(
         manifest: contender.manifest,
         manifestStatus: contender.manifestStatus,
         entry,
-        ignored: entry !== undefined ? ignored : undefined,
+        ignored: entry !== undefined || mapRepeated ? ignored : undefined,
         loadedNames,
       });
       states.set(contender.slug, {

@@ -2783,6 +2783,41 @@ test("Antigravity copy keeps disabled server spellings without hiding the enable
   }
 });
 
+test("Antigravity copy ignores repeated settings until a switch actually removes the repetition", (t) => {
+  const { homes, panel, write, profileOn } = openLoadoutFixture(t);
+  profileOn();
+  const copy = path.join(homes.gemini, "plugins", "pd-work");
+  const config = path.join(homes.gemini, "config.json");
+  write(path.join(copy, "plugin.json"), "{}");
+  write(path.join(copy, "skills", "archive", "SKILL.md"), "---\nname: archive\ndescription: Save a copy\n---\n");
+  const { key, custody } = grokCustodyOf(homes.packdeck, copy);
+  assert.ok(custody);
+  saveState(homes.packdeck, { ...loadState(homes.packdeck), antigravityCopies: { [key]: custody } });
+  const read = () => computeLoadout(homes, homes.packdeck).agents.find((a) => a.harness === "antigravity")!;
+  for (const [text, loadedAfterOff] of [
+    ['{"plugins":{"pd-work":{"enabled":true,"enabl\\u0065d":false}}}', 0],
+    ['{"plugins":{"other":{"enabled":true,"enabled":false},"pd-work":{"enabled":false}}}', 1],
+    ['{"plugins":{"pd-work":{},"pd-work":{"enabled":false}}}', 1],
+    ['{"plugins":{},"plugins":{"pd-work":{"enabled":false}}}', 1],
+  ] as const) {
+    write(config, text);
+    const report = computeLoadout(homes, homes.packdeck);
+    const agy = report.agents.find((a) => a.harness === "antigravity")!;
+    assert.equal(agy.totals.loaded, 1, text);
+    assert.ok(report.warnings.some((w) => w.path === config && w.message.includes("repeated key")), text);
+    assert.equal(agy.profileImpacts[0].deltaLoadedCount, loadedAfterOff - 1, text);
+    panel["packdeck.profile.switch"]({ name: "Work", enabled: false });
+    assert.equal(read().totals.loaded, loadedAfterOff, text);
+    panel["packdeck.profile.switch"]({ name: "Work", enabled: true });
+  }
+  write(config, '{"plugins":{"pd-work":{"other":1,"other":2,"enabled":false}}}');
+  assert.equal(read().totals.loaded, 0);
+  write(config, '{/* invalid in config.json */ "plugins":{}}');
+  const malformed = computeLoadout(homes, homes.packdeck);
+  assert.equal(malformed.agents.find((a) => a.harness === "antigravity")!.totals.loaded, 0);
+  assert.ok(malformed.warnings.some((w) => w.path === config && w.message.includes("invalid JSON")));
+});
+
 test("Antigravity copy warns once for hooks skipped under a null switch, not for empty groups", (t) => {
   const { homes, panel, write, declared } = openLoadoutFixture(t);
   panel["packdeck.profile.create"]({ name: "Work" });
