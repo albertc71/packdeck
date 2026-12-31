@@ -240,6 +240,22 @@ for (const action of ["rewrite", "switch", "approve on", "approve off", "change 
   assert.ok(fs.existsSync(record));
 });
 
+function redirectOnRename(t: TestContext, at: string, configured: string, other: string) {
+  const rename = fs.renameSync;
+  let redirected = false;
+  const mock = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    rename(from, to);
+    if (redirected || to !== at) return;
+    redirected = true;
+    fs.unlinkSync(configured);
+    fs.symlinkSync(other, configured, "junction");
+  });
+  return () => {
+    mock.mock.restore();
+    assert.ok(redirected);
+  };
+}
+
 for (const action of ["deny at plugin rename", "deny at record rename", "package runners", "named hook", "server switch"] as const) test(`${action} keeps withdrawal in the original library after a home redirect`, (t) => {
   const { root, homes, target, engine, packId, folder, record } = setup(t, "linked home");
   const other = setup(t, "plain");
@@ -268,26 +284,80 @@ for (const action of ["deny at plugin rename", "deny at record rename", "package
   engine.allowPart(part.id, part.hash);
   assert.ok(fs.existsSync(path.join(folder, config)));
 
-  const rename = fs.renameSync;
-  let redirected = false;
-  const mock = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
-    rename(from, to);
-    if (redirected || to !== (action === "deny at plugin rename" ? folder : record)) return;
-    redirected = true;
-    fs.unlinkSync(homes.packdeck);
-    fs.symlinkSync(other.target, homes.packdeck, "junction");
-  });
+  const checkRedirect = redirectOnRename(t, action === "deny at plugin rename" ? folder : record, homes.packdeck, other.target);
   const report = hook ? engine.switchNamedHooks([part.id], false)
     : action === "package runners" ? engine.setPackageRunners(false)
     : action === "server switch" ? engine.toggleMcpServer(part.id, false)
     : engine.denyPart(part.id);
-  mock.mock.restore();
-  assert.equal(redirected, true);
+  checkRedirect();
   assert.equal(fs.readFileSync(sentinel, "utf8"), "sentinel\n");
   assert.equal(writeDigest(other.target), before);
   assert.deepEqual(loadApprovals(target), []);
   assert.equal(fs.existsSync(path.join(folder, config)), false);
   assert.match(report.effects.join("\n"), /could not refresh .*moved while Packdeck was writing it/);
+});
+
+for (const action of ["one server", "server set", "one hook", "hook set", "mixed hooks"] as const) test(`${action} stops at the original library after a home redirect`, (t) => {
+  const first = setup(t, "linked home");
+  const other = setup(t, "plain");
+  const hook = action.includes("hook");
+  if (hook) {
+    const bin = path.join(first.root, "bin");
+    writeExecutableStandIn(bin, "node");
+    t.after(scopeExecutableSearch(bin));
+  }
+  const approve = ({ target, engine, packId }: typeof first) => {
+    const pack = path.join(target, "library", packId, "files");
+    if (hook) {
+      fs.mkdirSync(path.join(pack, "hooks"));
+      fs.writeFileSync(path.join(pack, "hooks", "check.mjs"), "process.exit(0);\n");
+      const entries = ["Bash", "Edit"].map((matcher) => ({ matcher, hooks: [{ type: "command", command: "node ${CLAUDE_PLUGIN_ROOT}/hooks/check.mjs" }] }));
+      fs.writeFileSync(path.join(pack, "hooks", "hooks.json"), JSON.stringify({ hooks: { PreToolUse: entries } }));
+    } else {
+      const mcpServers = Object.fromEntries(["docs", "notes"].map((name) => [name, { type: "http", url: `https://${name}.example.com/mcp` }]));
+      fs.writeFileSync(path.join(pack, ".mcp.json"), JSON.stringify({ mcpServers }));
+    }
+    for (const part of engine.parts()) {
+      if (part.kind === (hook ? "hook" : "server") && "id" in part && "hash" in part) engine.allowPart(part.id, part.hash);
+    }
+    return loadApprovals(target).map(({ id }) => id);
+  };
+  const ids = approve(first);
+  assert.equal(ids.length, 2);
+  assert.deepEqual(approve(other), ids);
+  fs.writeFileSync(path.join(other.folder, "commands", "sentinel.md"), "sentinel\n");
+  const before = writeDigest(other.target);
+  const { engine, homes, record } = first;
+  let items = ids.map((id) => ({ id, enabled: false }));
+  if (action === "mixed hooks") {
+    fs.writeFileSync(path.join(homes.codex, "hooks.json"), '{"hooks":{"PostToolUse":[{"hooks":[{"type":"command","command":"echo local"}]}]}}');
+    const own = engine.hooks({ sourceKind: "installed", harness: "codex" }).find((item) => item.command === "echo local");
+    assert.ok(own);
+    items = [{ id: own.id, enabled: false }, items[0]];
+  }
+  const checkRedirect = redirectOnRename(t, record, homes.packdeck, other.target);
+  const moved = /moved while Packdeck was writing it/;
+  if (action === "hook set") {
+    assert.throws(() => engine.toggleHooksMany(items), moved);
+  } else {
+    const report = action === "one server" ? engine.toggleMcpServer(ids[0], false)
+      : action === "server set" ? engine.toggleMcpServersMany(items)
+      : action === "one hook" ? engine.toggleHook(ids[0], false)
+      : engine.toggleHooksMany(items);
+    assert.match(report.effects.join("\n"), moved);
+    if ("errors" in report) {
+      assert.deepEqual(report.errors.map(({ id }) => id), [ids[1]]);
+      assert.match(report.errors[0].error, moved);
+    }
+    if ("hooks" in report) assert.ok(report.hooks.find(({ id }) => id === items[0].id)?.stashed);
+    const withdrawn = "mcp" in report ? report.mcp : "hook" in report ? report.hook
+      : "results" in report ? report.results[0].mcp : report.hooks.find(({ id }) => id === ids[0]);
+    assert.equal(withdrawn?.approvalStatus, "needs-yes");
+  }
+  checkRedirect();
+  assert.deepEqual(loadApprovals(first.target).map(({ id }) => id), ids.slice(1));
+  assert.deepEqual(loadApprovals(other.target).map(({ id }) => id), ids);
+  assert.equal(writeDigest(other.target), before);
 });
 
 test("saved plugin checks reject a redirected generated folder under a linked Packdeck home", (t) => {

@@ -303,7 +303,9 @@ export function publicationHome(configured: string, base = resolvedPlace(configu
   const check = () => {
     if (!current()) throw new PackdeckError(`${configured} is reached through a link or moved while Packdeck was writing it`);
   };
-  return { base, configured, current, check };
+  // A completed switch still needs its result after a refusal, but never from the replacement library.
+  const forRead = () => current() ? configured : base;
+  return { base, configured, current, check, forRead };
 }
 
 // Saved copies name the configured library. Discover their manifests and read their skills from the same pinned

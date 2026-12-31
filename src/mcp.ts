@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { activeCopies, discoverTakeovers, placesOf, unlistedParts, settingsPlace, type ApplyOptions } from "./apply.ts";
+import { activeCopies, discoverTakeovers, placesOf, publicationHome, unlistedParts, settingsPlace, type ApplyOptions } from "./apply.ts";
 import { approvedNow, loadApprovals } from "./approvals.ts";
 import { refuseLeftOut } from "./closed-folders.ts";
 import { libraryCommandId } from "./commands.ts";
@@ -1851,8 +1851,9 @@ export function toggleMcpServer(
   harness?: HarnessId,
   partActions?: McpPartActions,
 ): McpToggleResult {
+  const destination = publicationHome(home);
   const done = switchMcpServer(home, options, scanMcpServers(options.homes, home), id, enabled, harness, partActions);
-  return done.changed ? asNowListed(done, id, scanMcpServers(options.homes, home)) : done;
+  return done.changed ? asNowListed(done, id, scanMcpServers(options.homes, destination.forRead())) : done;
 }
 
 function asNowListed(done: McpToggleResult, id: string, servers: McpServerRecord[]): McpToggleResult {
@@ -2374,6 +2375,7 @@ export function toggleMcpServersMany(
     denyPart?: (partId: string) => { effects: string[] };
   },
 ): { results: McpToggleResult[]; effects: string[]; errors: Array<{ id: string; error: string }> } {
+  const destination = publicationHome(home);
   const results: McpToggleResult[] = [];
   const errors: Array<{ id: string; error: string }> = [];
   const asked = new Set<string>();
@@ -2386,6 +2388,7 @@ export function toggleMcpServersMany(
     }
     asked.add(id);
     try {
+      destination.check();
       servers ??= scanMcpServers(options.homes, home);
       results.push(switchMcpServer(home, options, servers, id, enabled, harness, { ...partActions, ...(approvalHash ? { approvalHash } : {}) }));
     } catch (error) {
@@ -2394,7 +2397,7 @@ export function toggleMcpServersMany(
   }
   let listed: McpServerRecord[] = [];
   try {
-    if (results.some(({ changed }) => changed)) listed = scanMcpServers(options.homes, home);
+    if (results.some(({ changed }) => changed)) listed = scanMcpServers(options.homes, destination.forRead());
   } catch {
     // The files are already written, so a failed look must not report a switch as failed: each result keeps the record it holds.
   }
