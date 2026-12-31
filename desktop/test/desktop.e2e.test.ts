@@ -1748,9 +1748,19 @@ journey("the closed folder of one profile's plugin is named in the Library, ever
 
     await tab(page, "Home");
     await click(page, "Show duplicates");
+    const fix = page.locator('[data-focus-key="dedupe-fix"]');
+    await fix.waitFor();
     const before = agentFiles();
     reopen = denyRead(plugin);
-    await page.locator('[data-focus-key="dedupe-fix"]').click();
+    // Home drops the button once it reads the closed folder, which can happen before a click lands. The command palette
+    // offers Deduplicate whatever Home found, so it can still be run here.
+    await rescan(page);
+    const details = await openHomeDuplicates(page);
+    await details.getByText("deploy-checks", { exact: true }).waitFor();
+    assert.equal(await fix.count(), 0, "Home offers no Deduplicate that the closed folder would refuse");
+    await page.keyboard.press("Control+k");
+    await page.getByLabel("Command palette search").fill("Deduplicate");
+    await page.getByRole("option", { name: /Deduplicate skills, hooks and agents/ }).click();
     await messages.getByText(`Packdeck could not open ${plugin} (EACCES), so it cannot check what Grok Build terminal loads from there and changed nothing. Once you can open that folder, try again.`).waitFor();
     await idle(page);
     await shot(page, "closed-profile-plugin-folder-deduplicate");
@@ -1765,8 +1775,8 @@ journey("the closed folder of one profile's plugin is named in the Library, ever
     await click(page, "Refresh");
     await closedNotice(page, "Profile plugin").waitFor({ state: "detached" });
     await tab(page, "Home");
-    if (!await page.locator('[data-focus-key="dedupe-fix"]').isVisible()) await click(page, "Show duplicates");
-    await page.locator('[data-focus-key="dedupe-fix"]').click();
+    if (!await fix.isVisible()) await click(page, "Show duplicates");
+    await fix.click();
     await messages.getByText("Deduplication applied.").waitFor();
     assert.notDeepEqual(agentFiles(), before, "Deduplicate goes through once the folder opens");
   } finally {
