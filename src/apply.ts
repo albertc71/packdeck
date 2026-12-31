@@ -5947,6 +5947,7 @@ export function dedupeCopyChange(home: string, base: ApplyOptions): DedupeCopyCh
       assertPluginsOpen(home, base.homes);
       assertCommandsStopped(home, { readOnly: true });
       checkProfileOwnership(home, options, profiles, state);
+      assertPlainGeneratedMarketplace(home, profiles);
       state.takeovers = discoverTakeovers(homes, packs, read, settingsEdit);
       ({ codexPlace } = writeAgentSettings(home, edit, options, state, profiles, packs, marketplace, state.takeovers, switches, singleSkillSwitch, mayChange,
         undefined, [], undefined, grokMode, undefined, undefined, (place, id) => switched.add(`${place}\0${id}`)));

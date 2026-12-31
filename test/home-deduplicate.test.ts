@@ -689,6 +689,31 @@ test("bounded check: Home offers Deduplicate exactly when running it changes a l
         write(path.join(newCommandRecord(homes.packdeck), process.platform === "win32" ? "job" : "group"), "");
       },
     },
+    ...[
+      { name: "marketplace-link", place: "." },
+      { name: "plugins-link", place: "plugins" },
+      { name: "other-profile-plugin-link", place: "plugins/pd-other" },
+      { name: "staging-link", place: "plugins/pd-work.next" },
+    ].map(({ name, place }) => ({
+      name,
+      expected: false,
+      refusal: /reached through a link/,
+      setupCase(box: ReturnType<typeof makeSandbox>) {
+        const pack = box.engine.add(hookPack(box.root, "guard", "echo hi"));
+        box.allowAllHooks();
+        box.engine.createProfile("Other");
+        box.engine.createProfile("Work");
+        box.engine.addToProfile("Work", pack.id);
+        box.engine.on("Work");
+        write(path.join(box.homes.claude, "settings.json"), JSON.stringify({ hooks, enabledPlugins: { "pd-leaked@packdeck": true } }));
+        assert.equal(offersDeduplicate(box.homeDedupe()), true, "the same setup offers a repair before the link");
+        const link = path.join(box.homes.packdeck, "generated", "marketplace", place);
+        const moved = path.join(box.root, "moved");
+        if (fs.existsSync(link)) fs.renameSync(link, moved);
+        else fs.mkdirSync(moved);
+        fs.symlinkSync(moved, link, "junction");
+      },
+    })),
     {
       name: "blocked-grok-config-symlink",
       refusal: /writes no agent settings through a link/,
