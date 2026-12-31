@@ -3715,7 +3715,9 @@ function hiddenAntigravitySlug(
 // it writes for Antigravity runs nowhere: only a copy installed there earlier counts, and only while Antigravity accepts
 // its manifest, no earlier loaded plugin shares its name and Antigravity's config allows it (needing { enabled: true }
 // when the manifest sets disabled: true), not the profile's switch. Such a copy stays under its old name when its
-// profile is renamed or deleted, and still counts while those same rules load it.
+// profile is renamed or deleted, and still counts while those same rules load it. unopenedCopies holds each folder that
+// hides whether Antigravity loads a current profile's copy. No such copy is in plugins, so a check that may write has to
+// stop at those folders.
 export function loadedPlugins(
   home: string,
   homes: Homes,
@@ -3725,7 +3727,7 @@ export function loadedPlugins(
   unopenedPlugin?: UnopenedPlugin,
   formerParts: "hooks" | "all" = "all",
   afterApply?: (inspection: AntigravityPluginInspection) => Map<string, AntigravityPluginState>,
-): { plugins: LoadedPlugin[]; grokFallbacks: GrokFallbackStatus[] } {
+): { plugins: LoadedPlugin[]; grokFallbacks: GrokFallbackStatus[]; unopenedCopies: ClosedFolder[] } {
   const grokPluginsDir = resolveGrokPluginsDir(homes.grok);
   const { state, error: stateError } = readState(home);
   // Only state.json tells Packdeck's folders from someone else's. While it cannot be read, each folder there by a profile's
@@ -3748,8 +3750,15 @@ export function loadedPlugins(
     });
   })();
   const projected = agy && afterApply?.(agy);
-  const noteAntigravityUnknown = (entry: AntigravityPluginState | undefined, folder: string, slug: string) => {
+  const unopenedCopies: ClosedFolder[] = [];
+  const noteAntigravityUnknown = (entry: AntigravityPluginState | undefined, folder: string, slug: string, former = false) => {
     if (entry?.state === "unknown" && entry.folder) {
+      const closed = entry.unopenedFolders.flatMap((item) => closedAt(item.path) ?? []);
+      for (const item of closed) unopenedPlugin?.(item.path, item.error);
+      if (closed.length && !former) {
+        unopenedCopies.push(...closed);
+        return;
+      }
       pushWarningOnce(warnings, { code: "unreadable-path", harness: "antigravity", path: folder, message: `${folder}: ${entry.stateDetail}` });
       return;
     }
@@ -3772,10 +3781,7 @@ export function loadedPlugins(
         const current = agy?.states.get(slug);
         const entry = current?.state === "off" ? projected?.get(slug) ?? current : current;
         const folder = entry?.folder ?? path.join(homes.gemini, "plugins", slug);
-        // Keep a closed current-profile copy visible so dedupe, hooks and blind-spots report or stop on the closed folder.
-        if (entry?.state === "on" || (entry?.state === "unknown" && entry.folder && closedBy(folder))) {
-          return [{ harness, profile, slug, folder, installedInCodex: false, manifest: entry.state === "on" ? entry.manifest : null }];
-        }
+        if (entry?.state === "on") return [{ harness, profile, slug, folder, installedInCodex: false, manifest: entry.manifest }];
         noteAntigravityUnknown(entry, folder, slug);
         return [];
       }
@@ -3794,7 +3800,7 @@ export function loadedPlugins(
     // If a known enabled plugin cannot be looked up, listing for older copies would only warn again for the same folder.
     if (denied && hidden) {
       tellOfHiddenCopy("antigravity", homes.gemini, path.join(root, hidden), { path: root, error: denied }, warnings, unopenedPlugin);
-      return { plugins, grokFallbacks };
+      return { plugins, grokFallbacks, unopenedCopies };
     }
     const onClosed = unopenedPlugin && ((slug: string, folder: string, error: NodeJS.ErrnoException) => {
       if (enabled(slug)) unopenedPlugin(folder, error);
@@ -3805,7 +3811,7 @@ export function loadedPlugins(
         pushWarningOnce(warnings, { code: "unreadable-path", harness: "antigravity", path: folder, message: message.includes(slug) ? message : `${slug}: ${message}` });
       }
       if (entry?.state === "on") plugins.push({ harness: "antigravity", slug, folder, installedInCodex: false, manifest: entry.manifest });
-      else noteAntigravityUnknown(entry, folder, slug);
+      else noteAntigravityUnknown(entry, folder, slug, true);
     }
     if (agy?.catalog.pluginsDirWarning && !closedBy(homes.gemini)) {
       const pluginsDir = path.join(homes.gemini, "plugins");
@@ -3814,7 +3820,7 @@ export function loadedPlugins(
       }
     }
   }
-  return { plugins, grokFallbacks };
+  return { plugins, grokFallbacks, unopenedCopies };
 }
 
 function pluginHooksFile(pluginDir: string, harness: CopyHarness, manifest: Record<string, unknown> | null, manifestUnread = false): string {
@@ -3905,8 +3911,6 @@ function scanPublishedPluginForHarness(
   const enforceBoundary = harness === "antigravity";
   let realRoot: string | undefined;
   if (enforceBoundary) {
-    const closed = profile && closedBy(pluginDir);
-    if (closed) throw closed;
     try {
       realRoot = resolveLinks(pluginDir);
     } catch (error) {

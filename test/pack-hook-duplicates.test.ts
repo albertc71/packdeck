@@ -3856,12 +3856,10 @@ test("bounded check: earlier same-name Antigravity folders, renamed/deleted prof
     closed([preferred], () => {
       assert.equal(scanNativePlugins(homes, homes.packdeck).plugins.find((p) => p.id === "antigravity:pd-work")?.state, "unknown");
       assert.deepEqual(panel["packdeck.hooks.list"]({}).filter((h) => h.duplicateStatus.status === "active-duplicate"), []);
-      const dedupeClosed = panel["packdeck.dedupe"]({});
-      assert.deepEqual(dedupeClosed.activeDuplicates.filter((d) => d.kind === "hook"), []);
-      assert.ok(dedupeClosed.warnings.some((w) => w.path === copy));
+      assert.throws(() => panel["packdeck.dedupe"]({}), (error: Error) => error.message.startsWith(`Packdeck could not open ${preferred} (EACCES), so it cannot check what Antigravity loads from there.`));
       const loadoutClosed = computeLoadout(homes, homes.packdeck);
       assert.equal(loadoutClosed.agents.find((a) => a.harness === "antigravity")!.totals.loaded, 1);
-      assert.ok(loadoutClosed.warnings.some((w) => w.path === copy));
+      assert.deepEqual(loadoutClosed.warnings.filter((w) => w.path?.startsWith(copy)).map((w) => w.path), [preferred]);
     });
     fs.rmSync(preferred, { recursive: true, force: true });
   }
