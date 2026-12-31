@@ -7486,6 +7486,15 @@ function assertCodexCopiesOwned(options: ApplyOptions, state: StateFile, place: 
   }
 }
 
+// Without agent commands the generated plugin changes but Codex's cache does not. With them, one unverified
+// copy stops the whole switch, not just the install of that profile.
+export function codexPluginUpdates(home: string, options: ApplyOptions): "off" | "blocked" | "on" {
+  if (!options.registerWithCli || !options.runner) return "off";
+  const place = bookKey(path.join(options.homes.codex, "config.toml"));
+  const book = loadState(home).files[place];
+  return loadProfiles(home).some(({ name }) => foreignCodexCopy(book, path.dirname(place), `${pluginSlug(name)}@packdeck`)) ? "blocked" : "on";
+}
+
 // A copy is there and not the one Packdeck's install left, from one reading of the cache: a copy Packdeck cannot check
 // is there and not Packdeck's.
 function foreignCodexCopy(book: FileJournal | undefined, codex: string, id: string): boolean {
