@@ -1600,11 +1600,40 @@ function boundedFolderView(realRoot: string, warn: (place: string) => void): Fol
   };
 }
 
+interface PublishedBoundary {
+  root: string;
+  realRoot: string;
+  warnings: DedupeWarning[];
+  harness: HarnessId;
+  unopenedPlugin?: UnopenedPlugin;
+  manifestWarnings: Set<DedupeWarning>;
+}
+
+function publishedManifestPath(boundary: PublishedBoundary, rel: string): string | undefined {
+  const checked = resolveManifestSubpath(boundary.root, rel, boundary.realRoot);
+  if (checked.status === "inside") return checked.full;
+  if (checked.status === "gone") return undefined;
+  // The diagnostic retains the manifest spelling. It may not be a native path, or even an allowed route.
+  const at = path.resolve(boundary.root, rel);
+  const warning: DedupeWarning = {
+    code: "unreadable-path",
+    harness: boundary.harness,
+    path: at,
+    message: checked.status === "closed"
+      ? `${at} could not be opened (${checked.error.code ?? "error"})`
+      : `${rel} points outside ${boundary.root}`,
+  };
+  pushWarningOnce(boundary.warnings, warning);
+  boundary.manifestWarnings.add(warning);
+  if (checked.status === "closed") boundary.unopenedPlugin?.(checked.folder, checked.error);
+  return undefined;
+}
+
 function publishedSkillDirs(
   pluginDir: string,
   manifest: Record<string, unknown> | null,
   slug: string,
-  boundary?: { root: string; realRoot: string; warnings: DedupeWarning[]; harness: HarnessId },
+  boundary?: PublishedBoundary,
   unopened?: (closed: ClosedFolder) => void,
 ) {
   const rawSkillRoots = manifest?.skills;
@@ -1623,26 +1652,8 @@ function publishedSkillDirs(
       })
     : undefined;
   for (const relRoot of skillRoots) {
-    let absRoot = path.resolve(pluginDir, relRoot);
-    if (boundary) {
-      const checked = resolveManifestSubpath(pluginDir, relRoot, boundary.realRoot);
-      if (checked.status !== "inside") {
-        if (checked.status === "outside" || checked.status === "invalid" || checked.status === "closed") {
-          pushWarningOnce(boundary.warnings, {
-            code: "unreadable-path",
-            harness: boundary.harness,
-            path: absRoot,
-            message: checked.status === "closed"
-              ? `${absRoot} could not be opened (${checked.error.code ?? "error"})`
-              : `${relRoot} points outside ${pluginDir}`,
-          });
-        }
-        continue;
-      }
-      absRoot = checked.full;
-    } else if (!insideRoot(absRoot, [pluginDir])) {
-      continue;
-    }
+    const absRoot = boundary ? publishedManifestPath(boundary, relRoot) : path.resolve(pluginDir, relRoot);
+    if (absRoot === undefined || (!boundary && !insideRoot(absRoot, [pluginDir]))) continue;
     try {
       const met: ClosedFolder[] = [];
       const skills = discoverSkills(absRoot, `published:${slug}`, `published:${slug}`, true, undefined, {
@@ -3548,7 +3559,10 @@ function scanPublishedPluginForHarness(
       return [];
     }
   }
-  const boundary = enforceBoundary && realRoot ? { root: pluginDir, realRoot, warnings, harness } : undefined;
+  const boundary = enforceBoundary && realRoot ? {
+    root: pluginDir, realRoot, warnings, harness,
+    unopenedPlugin: options.unopenedPlugin, manifestWarnings: new Set<DedupeWarning>(),
+  } : undefined;
   const manifestRel = harness === "codex"
     ? ".codex-plugin/plugin.json"
     : harness === "antigravity"
@@ -3615,24 +3629,8 @@ function scanPublishedPluginForHarness(
       : null;
     if (rawAgents !== null) {
       for (const relAgent of rawAgents) {
-        let agentPath = path.resolve(pluginDir, relAgent);
-        if (boundary) {
-          const checked = resolveManifestSubpath(pluginDir, relAgent, boundary.realRoot);
-          if (checked.status !== "inside") {
-            if (checked.status === "outside" || checked.status === "invalid" || checked.status === "closed") {
-              pushWarningOnce(warnings, {
-                code: "unreadable-path",
-                harness,
-                path: agentPath,
-                message: checked.status === "closed"
-                  ? `${agentPath} could not be opened (${checked.error.code ?? "error"})`
-                  : `${relAgent} points outside ${pluginDir}`,
-              });
-            }
-            continue;
-          }
-          agentPath = checked.full;
-        }
+        const agentPath = boundary ? publishedManifestPath(boundary, relAgent) : path.resolve(pluginDir, relAgent);
+        if (agentPath === undefined) continue;
         try {
           if (fs.lstatSync(agentPath, { throwIfNoEntry: false }) === undefined) continue;
         } catch (error) {
@@ -3678,7 +3676,9 @@ function scanPublishedPluginForHarness(
   }
 
   if (scanItems && options.unopenedPlugin) {
-    for (const { path: at } of warnings.slice(known)) {
+    for (const warning of warnings.slice(known)) {
+      if (boundary?.manifestWarnings.has(warning)) continue;
+      const at = warning.path;
       const closed = at === undefined ? undefined : closedAt(at, boundary);
       if (closed) options.unopenedPlugin(closed.path, closed.error);
     }
