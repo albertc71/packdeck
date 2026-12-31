@@ -10,11 +10,11 @@ import path from "node:path";
 import { setImmediate as yieldTurn } from "node:timers/promises";
 import { needsPreview, switchClashes } from "./profile-preview-rule.ts";
 import { forgetPreviewed, markPreviewed, previewedUnchanged, profileScope } from "./profile-previews.ts";
-import { GROK_EFFECT, profileOmissions, savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, allProfileClashes, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, clashes, codexSkillAvailability, switchOffCodexSkill, grokCopies, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, finishRestore, grokSkillsOff, keepStoppedWrite, settingsReloads, profileOutcome, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, refreshWithdrawnGrokCopies, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, watchAgentFolders, writeProfilePlugins, writtenSkillOffs, type ApplyOptions, type GrokPluginOverrides, type PluginWrites } from "./apply.ts";
+import { GROK_EFFECT, profileOmissions, savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, allProfileClashes, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, clashes, codexPluginUpdates, codexSkillAvailability, switchOffCodexSkill, grokCopies, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, finishRestore, grokSkillsOff, keepStoppedWrite, settingsReloads, profileOutcome, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, refreshWithdrawnGrokCopies, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, watchAgentFolders, writeProfilePlugins, writtenSkillOffs, type ApplyOptions, type GrokPluginOverrides, type PluginWrites } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { jobLauncher, launcherEnv, POWERSHELL_LIMITED, powershellLimitedNote } from "./windows-job.ts";
 import { isSavedCopy } from "./copy-switches.ts";
-import { assertPluginsOpen, closedSubagentFolders, runDedupeCheck, type DedupeReport, type UnopenedPlugin } from "./dedupe.ts";
+import { assertPluginsOpen, closedSubagentFolders, runDedupeCheck, type DedupeReport, type UnopenedGrokFolder, type UnopenedPlugin } from "./dedupe.ts";
 import {
   listBindingViews,
   prepareBindingProfileDelete,
@@ -41,7 +41,7 @@ import { crewBadge, crewScanner, crewSource, crewState, infinitaryDataFolder, re
 import { CREW_ID, CREW_LABEL, CREW_RELOAD, CREW_ROOTS, type CrewBadge, type CrewConfig, type CrewCopy } from "./crew-reader-contract.ts";
 import { checkQuarantineRestore, isStrictDescendant, orderQuarantineRestores, pruneQuarantinedAncestors, quarantineSkill, restoreAllQuarantined, restoreAllQuarantinedEntities, restoreQuarantinedSkill, skillQuarantinePaths, SkillStaysOnError, switchRoutes, undoMergedRestore, type MergeRestoreUndo } from "./quarantine.ts";
 import { publicHookRecord } from "./hook-env.ts";
-import { LIBRARY_HOOK_HARNESSES, readHookSource, restoreAllStashedHooks, scanHooks, switchNamedHooks, toggleHook, toggleHooksMany, type HookBatchItem, type HookSourceRead, type HookSwitchMode, type HookToggleResult, type HooksToggleManyResult } from "./hooks.ts";
+import { LIBRARY_HOOK_HARNESSES, readHooks, readHookSource, restoreAllStashedHooks, scanHooks, switchNamedHooks, toggleHook, toggleHooksMany, type HookBatchItem, type HookSourceRead, type HookSwitchMode, type HookToggleResult, type HooksToggleManyResult } from "./hooks.ts";
 import { hookGuardrails, previewHookGuardrails, previewHookTest, removeHookGuardrail, runHookTest, saveHookGuardrail, verifyHookGuardrails, type HookGuardrailInput, type HookRunOptions, type HookTestOptions, type HookTestPreview, type HookTestResult } from "./hook-runner.ts";
 import { LIBRARY_AGENT_HARNESSES, readAgentSource, scanAgents, toggleAgent, toggleAgentsMany, type AgentSourceRead, type AgentToggleResult } from "./agents.ts";
 import { scanNativePlugins, skillsKeptByPlugins, type NativePluginReport } from "./native-plugins.ts";
@@ -3159,7 +3159,7 @@ export function openEngine(options: EngineOptions) {
         }
       });
     },
-    dedupe(opts?: { fix?: boolean; verifyGrok?: boolean; grokBin?: string; unopened?: DiscoverOptions["unopened"]; unopenedPlugin?: UnopenedPlugin }): DedupeReport & { applied?: ApplyReport } {
+    dedupe(opts?: { fix?: boolean; verifyGrok?: boolean; grokBin?: string; unopened?: UnopenedGrokFolder; unopenedPlugin?: UnopenedPlugin }): DedupeReport & { applied?: ApplyReport } {
       const check = (homes: Homes) => runDedupeCheck(options.home, homes, { verifyGrok: opts?.verifyGrok, grokBin: opts?.grokBin, unopened: opts?.unopened, unopenedPlugin: opts?.unopenedPlugin });
       // The desktop snapshot already names unopened folders and shares its scan with the rest of the Library.
       // A standalone report needs its own warnings, not a clean bill of health for a partial scan; runDedupeCheck leaves
@@ -3342,6 +3342,19 @@ export function openEngine(options: EngineOptions) {
     },
     fingerprint() {
       return fingerprint(registry().homes.skillRoots);
+    },
+    readPanelHooks(
+      unopened: DiscoverOptions["unopened"],
+      rejectedAntigravityFile?: (issue: AntigravityHookFileRejection) => void,
+    ) {
+      const finish = readHooks(options.homes, options.home, { unopened, rejectedAntigravityFile });
+      return (harnesses?: DedupeReport["harnesses"]) => {
+        let codex: ReturnType<typeof codexPluginUpdates> | undefined;
+        return finish(harnesses && {
+          harnesses,
+          codex: () => codex ??= harnesses.some(({ harness }) => harness === "codex") ? codexPluginUpdates(options.home, options) : "off",
+        }).map(publicHookRecord);
+      };
     },
     hooks(
       filters?: { harness?: HarnessId; sourceKind?: HookRecord["sourceKind"]; event?: string },
