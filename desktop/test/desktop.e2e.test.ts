@@ -2211,12 +2211,12 @@ journey("a closed skills folder in Grok Build's copy of a profile's plugin is na
     await namesClosed(page, "Profile plugin", skills, "opening the Library");
     await shot(page, "closed-profile-plugin-skills-folder");
     reopen();
-    await click(page, "Refresh");
+    await rescan(page);
     await closedNotice(page, "Profile plugin").waitFor({ state: "detached" });
 
     const before = agentFiles();
     reopen = denyRead(skills);
-    await click(page, "Refresh");
+    await rescan(page);
     await closedNotice(page, "Profile plugin").waitFor();
     await namesClosed(page, "Profile plugin", skills, "Refresh with the folder closed again");
     await tab(page, "Home");
