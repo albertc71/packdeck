@@ -1052,10 +1052,15 @@ test("Undo, Restore with recorded Codex installs and closed Claude plugins folde
     const target = world.at(ABOVE_CODEX[0]);
     let plan!: ReturnType<typeof cliEngine.restorePlan>;
     let first: string[] = [];
+    let codexLeftovers: Parameters<NonNullable<Parameters<typeof cliEngine.restore>[1]>["leftovers"]>[0] | undefined;
     closed([target], () => {
       plan = cliEngine.restorePlan();
-      first = cliEngine.restore();
+      first = cliEngine.restore(false, { leftovers: (detail) => { codexLeftovers = detail; } });
     });
+    assert.ok(codexLeftovers, "Restore window summary names the closed Codex plugins folder");
+    assert.deepEqual(codexLeftovers.folders.map(({ folder, removable }) => ({ folder, removable })), [{ folder: target, removable: false }], JSON.stringify(codexLeftovers));
+    assert.deepEqual(codexLeftovers.other, [], JSON.stringify(codexLeftovers));
+    assert.equal(codexLeftovers.details.filter((line) => line.includes(target)).length, 1, JSON.stringify(codexLeftovers));
     const folderRows = plan.changes.filter((change) => change.file === target);
     assert.equal(folderRows.length, 1, JSON.stringify(plan.changes));
     assert.match(folderRows[0].reason ?? "", /^Packdeck could not open it \(EACCES\), so /, JSON.stringify(folderRows[0]));
@@ -1104,12 +1109,32 @@ test("Undo, Restore with recorded Codex installs and closed Claude plugins folde
     sent.length = 0;
     const cache = world.at(ABOVE_CODEX[2]);
     let notices: string[] = [];
-    closed([cache], () => { notices = cliEngine.restore(); }, denyList);
+    let listLeftovers: Parameters<NonNullable<Parameters<typeof cliEngine.restore>[1]>["leftovers"]>[0] | undefined;
+    closed([cache], () => { notices = cliEngine.restore(false, { leftovers: (detail) => { listLeftovers = detail; } }); }, denyList);
     assert.deepEqual(sent, [["plugin", "remove", "pd-daily@packdeck"]]);
     const hits = notices.filter((line) => line.includes(cache));
     assert.equal(hits.length, 1, notices.join("\n"));
     assert.ok(hits[0].startsWith(`Packdeck could not list ${cache} (EACCES), so `), hits[0]);
     assert.doesNotMatch(hits[0], /changed nothing there/i, hits[0]);
+    assert.ok(listLeftovers, "Restore window summary names an enterable-only cache folder");
+    assert.deepEqual(listLeftovers.folders.map(({ folder, removable }) => ({ folder, removable })), [{ folder: cache, removable: false }], JSON.stringify(listLeftovers));
+    assert.match(listLeftovers.folders[0].summary, /could not list/i, JSON.stringify(listLeftovers.folders[0]));
+    assert.doesNotMatch(listLeftovers.folders[0].summary, /left it as it is/i, JSON.stringify(listLeftovers.folders[0]));
+    assert.deepEqual(listLeftovers.other, [], JSON.stringify(listLeftovers));
+  }
+  {
+    // Restore window summary names a closed Antigravity plugins folder once with removable: false and no child plugin paths.
+    const world = daily(t, true, release);
+    world.engine.on("Release");
+    const target = world.at(ABOVE_ANTIGRAVITY);
+    let agyLeftovers: Parameters<NonNullable<Parameters<typeof world.engine.restore>[1]>["leftovers"]>[0] | undefined;
+    closed([target], () => { world.engine.restore(false, { leftovers: (detail) => { agyLeftovers = detail; } }); });
+    assert.ok(agyLeftovers, "Restore window summary names the closed Antigravity plugins folder");
+    assert.equal(agyLeftovers.headline, "Restored settings, with 1 leftover folder.", JSON.stringify(agyLeftovers));
+    assert.deepEqual(agyLeftovers.folders.map(({ folder, removable }) => ({ folder, removable })), [{ folder: target, removable: false }], JSON.stringify(agyLeftovers));
+    assert.deepEqual(agyLeftovers.other, [], JSON.stringify(agyLeftovers));
+    assert.equal(agyLeftovers.details.filter((line) => line.includes(target)).length, 1, JSON.stringify(agyLeftovers));
+    assert.ok(!agyLeftovers.details.some((line) => line.includes(`${target}${path.sep}`)), JSON.stringify(agyLeftovers));
   }
   {
     // A later settings write failure during Restore must still name each closed folder once across collected notices and stillActive.
@@ -1146,16 +1171,25 @@ test("Undo, Restore with recorded Codex installs and closed Claude plugins folde
     failOn = Object.values(loadState(world.homes.packdeck).files).at(-1)!.path;
     const shut = [world.at(ABOVE_ANTIGRAVITY), world.at(ABOVE_CODEX[0])];
     let message = "";
+    let errorDetail: { folders: Array<{ folder: string; removable: boolean }>; other: string[]; details: string[] } | undefined;
     closed(shut, () => {
       assert.throws(() => cliEngine.restore(), (error: unknown) => {
         assert.ok(error instanceof Error);
         message = error.message;
+        errorDetail = (error as Error & { detail?: typeof errorDetail }).detail;
         return /simulated write failure/.test(message);
       });
     });
     for (const folder of shut) {
       assert.equal(message.split(folder).length - 1, 1, `${folder} repeated in Restore error: ${message}`);
     }
+    assert.ok(errorDetail, "Restore write failure carries leftover summary detail");
+    assert.deepEqual(
+      errorDetail.folders.map(({ folder, removable }) => ({ folder, removable })).sort((a, b) => a.folder.localeCompare(b.folder)),
+      shut.map((folder) => ({ folder, removable: false })).sort((a, b) => a.folder.localeCompare(b.folder)),
+      JSON.stringify(errorDetail),
+    );
+    assert.deepEqual(errorDetail.other, [], JSON.stringify(errorDetail));
     assert.doesNotMatch(message, /permission denied|lstat/i, message);
     assert.match(message, /a later packdeck restore removes them only once Packdeck can open that folder/, message);
   }

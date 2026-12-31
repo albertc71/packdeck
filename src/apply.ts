@@ -731,7 +731,19 @@ export function restoreLines(items: ReturnType<typeof activeCopies>, unverified:
       return line;
     };
     if (item.unopened) return emit("unverified", unopenedLine(item));
-    if (item.closed) return emit("unverified", closedActiveLine({ where: item.where, closed: item.closed }));
+    if (item.closed) {
+      const line = closedActiveLine({ where: item.where, closed: item.closed });
+      if (item.closed.listing) {
+        const reason = item.closed.agent === "codex"
+          ? "Packdeck could not list this folder, so it could not check all of Codex's plugin copies; any copy there may still hold hooks or tool servers."
+          : item.closed.agent === "claude"
+            ? "Packdeck could not list this folder, so it could not check all of Claude Code's plugin copies."
+            : "Packdeck could not list this folder, so Packdeck does not know what it holds.";
+        run?.leftover({ kind: "kept", folder, reason }, line);
+        return line;
+      }
+      return emit("unverified", line);
+    }
     if (item.unverified) return emit("unverified", `${item.id} at ${item.where} could not be checked, so Packdeck does not know what it holds`);
     if (item.kept) return emit("kept", keptLine(item));
     const { unfinished: partly, left } = placed.get(item)!;
@@ -1174,6 +1186,7 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
       if (refusal.closedFolder) {
         noteClosed(refusal.closedFolder, refusal.notice);
         run?.note("kept", "Antigravity's plugins folder", refusal.closedFolder, refusal.notice);
+        run?.leftover({ kind: "unverified", folder: refusal.closedFolder }, refusal.notice);
       } else leftCopy(refusal.notice);
     }
     if (copy === null || refusal) continue;
@@ -7794,7 +7807,7 @@ function sameFile(a: string, b: string): boolean {
 
 // A generated plugin name may also name an existing native plugin. Protect its setting unless its copy still matches
 // Packdeck's historical ownership record, and refuse a redirected home before any settings write.
-function foreignAntigravityCopy(configured: string, home: string, state: StateFile, slug: string): { status: "unchecked" | "foreign"; notice: string; closedFolder?: string } | null {
+function foreignAntigravityCopy(configured: string, home: string, state: StateFile, slug: string): { status: "unchecked" | "foreign"; copy: string; notice: string; closedFolder?: string } | null {
   // The copy is looked at from the home's place down, by the rule the audit reads copies by: a link on the way, even
   // one leading to a copy Packdeck installed, leaves it unchecked. The home itself is checked for every name, a native
   // plugin's too, so a takeover or release never switches a plugin in another home; only the ownership rule below is
@@ -7815,7 +7828,7 @@ function foreignAntigravityCopy(configured: string, home: string, state: StateFi
     const code = (error as NodeJS.ErrnoException).code;
     if (code === "ENOENT" && missingPlainly(copy, plugins)) return null;
     const closed = closedOnRoute(plugins, home);
-    if (closed) return { status: "unchecked", closedFolder: closed.path, notice: closedAntigravityPluginsNotice(closed.path, closed.error.code) };
+    if (closed) return { status: "unchecked", copy, closedFolder: closed.path, notice: closedAntigravityPluginsNotice(closed.path, closed.error.code) };
     if (reachedThroughLink(copy, home)) return refuse("unchecked", "could not be checked, since a folder on the way to it is a link or could not be checked");
     return refuse("unchecked", `could not be checked (${code ?? errorMessage(error)})`);
   }
@@ -8228,6 +8241,7 @@ function restoreCodex(home: string, options: ApplyOptions, state: StateFile, boo
       notices.push(notice);
     }
     run?.note("kept", closed.path === path.join(codex, "plugins") ? "Codex's plugins folder" : "Codex's plugin cache folder", closed.path, notice);
+    run?.leftover({ kind: "unverified", folder: closed.path }, notice);
     for (const id of installs) run?.note("kept", `Codex plugin ${id}`, book.path, "its copy could not be checked, so Packdeck leaves it and its settings");
     return [...installs];
   }
