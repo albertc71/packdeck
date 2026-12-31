@@ -7,6 +7,7 @@ import { resolveSafeMcpFile } from "../src/mcp.ts";
 import { defaultHomes, entityAllowRoots, packFilesRoot } from "../src/paths.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 import { linearSpec, linearUrl, translationSettings } from "./mcp-translate-fixture.ts";
+import { lateReader } from "./windows-files.ts";
 
 // Intent: one spec names environment variables only, and a harness that cannot refer to them is skipped with its reason.
 test("translation shows each supported bearer reference without reading an environment value", (t) => {
@@ -137,6 +138,31 @@ test("Restore takes a translated server back even after switching it off in the 
   const notices = engine.restore();
   assert.ok(notices.every((line) => !line.includes("could not restore") && !line.includes("kept the ownership record")), notices.join("\n"));
   assert.deepEqual(Object.values(files).map((file) => fs.readFileSync(file, "utf8")), Object.values(current));
+});
+
+// Intent: a virus scanner reading settings Packdeck just wrote must not stop the next change to them on Windows.
+for (const when of ["while Restore reads them", "before Restore writes them"]) test(`Restore takes a translated server back when a program closes the settings ${when}`, (t) => {
+  const { homes, files, current } = translationSettings(scratchFolder(t, "packdeck-translate-late-"));
+  let armed = false;
+  const close = lateReader(t, (place) => path.dirname(place) === path.dirname(files.claude) && place.endsWith(".tmp"));
+  const closeNow = () => {
+    armed = false;
+    close(files.claude);
+  };
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: entityAllowRoots(homes), beforeWrite(file) {
+    if (armed && file === files.claude && when.startsWith("before")) closeNow();
+  } });
+  engine.applyMcpTranslation(linearSpec, engine.previewMcpTranslation(linearSpec).sha256);
+  const { fstatSync, lstatSync, readSync } = fs;
+  t.mock.method(fs, "readSync", (...args: Parameters<typeof fs.readSync>) => {
+    if (armed && when.startsWith("while") && fstatSync(args[0]).ino === lstatSync(files.claude).ino) closeNow();
+    return readSync(...args);
+  });
+  armed = true;
+  const notices = engine.restore();
+  assert.equal(armed, false);
+  assert.ok(notices.every((line) => !line.includes("kept the ownership record")), notices.join("\n"));
+  assert.equal(fs.readFileSync(files.claude, "utf8"), current.claude);
 });
 
 // VISION.md: a native path swap must never redirect Restore to the replacement file.

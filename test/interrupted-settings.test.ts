@@ -673,7 +673,7 @@ const FILE_CALLS = ["lstatSync", "statSync", "fstatSync", "openSync", "readSync"
 // The settings in use are checked last, so an edit of the private copy can be missed for this many calls. It then becomes the settings.
 const LAST_LOOKS = 12;
 const everyStep = process.platform === "win32" ? 4 : 1;
-for (const [route, settled] of Object.entries({ direct: pending, "change set": pending, rollback: original, "next write": '{"theme":"light"}\n', "next removal": undefined, "next rollback": original })) {
+for (const [route, settled] of Object.entries({ direct: pending, "change set": pending, rollback: original, "next write": '{"theme":"light"}\n', "next removal": undefined, "next rollback": original, "next removal rollback": pending })) {
   for (const edited of [false, true]) test(`bounded check: a ${route} ${edited ? "never overwrites an edit made as" : "finishes whenever"} a program reading a removed settings copy closes it`, (t) => {
     const next = route.startsWith("next"), rollsBack = route.endsWith("rollback"), text = route === "rollback" ? original : pending;
     const edit = text.replace("dark", "dusk");
@@ -686,7 +686,7 @@ for (const [route, settled] of Object.entries({ direct: pending, "change set": p
       const reads = (place: string) => path.dirname(place) === folder && (route === "rollback" ? isBackupName(path.basename(place)) : place.endsWith(".tmp"));
       const close = lateReader(t, reads);
       let copy = "", step = -1, replacing = -1, inode = 0n, closed = false;
-      const named = () => [copy, file].find((place) => inode && real.lstatSync(place, { bigint: true, throwIfNoEntry: false })?.ino === inode);
+      const named = () => [copy, ...real.readdirSync(folder).map((name) => path.join(folder, name))].find((place) => inode && real.lstatSync(place, { bigint: true, throwIfNoEntry: false })?.ino === inode);
       const follow = (place: string) => {
         copy = place;
         real.utimesSync(copy, 1000, 1000);
@@ -715,15 +715,24 @@ for (const [route, settled] of Object.entries({ direct: pending, "change set": p
         });
       }
       const confirm = () => assert.equal(fs.readFileSync(file, "utf8"), pending, "the settings changed");
-      const change = () => {
+      const undoes = route === "next removal rollback";
+      const write = () => {
         atomicWriteSettings(file, pending);
         if (next) follow(file);
+      };
+      const change = () => {
+        if (!undoes) write();
         if (route === "next write") atomicWriteSettings(file, settled!, { confirm });
-        if (route === "next removal") atomicRemoveSettings(file, { confirm });
+        if (route.startsWith("next removal")) atomicRemoveSettings(file, { confirm });
         if (rollsBack) throw new Error("stop after publication");
       };
       let stopped = "";
-      try { withWriteLock(home, () => route === "change set" || rollsBack ? withPluginWrites(home, change) : change()); }
+      try {
+        withWriteLock(home, () => {
+          if (undoes) write();
+          return route === "change set" || rollsBack ? withPluginWrites(home, change) : change();
+        });
+      }
       catch (error) { stopped = (error as Error).message; }
       const kept = named();
       inode = 0n;

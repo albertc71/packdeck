@@ -990,9 +990,11 @@ function restore(step: Step, record: () => void): void {
     return { curLive: verifyLiveSettings(liveStat), curBackup };
   };
   const checked = verifySettingsRecovery();
+  const confirmSettings = (source = recoverySource, backupStat = checked?.curBackup) =>
+    whileLinksSettle([file, source], [checked?.curLive, backupStat], ([live, copy]) => verifySettingsRecovery(live, copy, source));
   step.phase = "restoring";
   record();
-  if (step.settingsAccess && old !== ABSENT && !step.backupStage) verifySettingsRecovery(checked?.curLive, checked?.curBackup);
+  if (step.settingsAccess && old !== ABSENT && !step.backupStage) confirmSettings();
   // Retire a new directory whole before restoring its predecessor. A recursive removal may fail part way through.
   if (now !== ABSENT && (parked || old === ABSENT)) {
     const retired = step.returnTo ?? `${backup}.discard`;
@@ -1012,7 +1014,7 @@ function restore(step: Step, record: () => void): void {
         checkWriteRoute(file);
         checkWriteRoute(preparedPub.source);
         if (step.folderNode && node(path.dirname(file)) !== step.folderNode) throw new ChangedOutside(`the folder containing ${file} changed during recovery`);
-        if (step.settingsAccess) whileLinksSettle([file, preparedPub.source], [checked?.curLive, preparedPub.stat], ([liveStat, backupStat]) => verifySettingsRecovery(liveStat, backupStat, preparedPub.source));
+        if (step.settingsAccess) confirmSettings(preparedPub.source, preparedPub.stat);
         else verifyLiveSettings(checked?.curLive);
       };
       confirmRecovery();
@@ -1022,7 +1024,7 @@ function restore(step: Step, record: () => void): void {
         checkWriteRoute(file);
         checkWriteRoute(backup);
         if (step.folderNode && node(path.dirname(file)) !== step.folderNode) throw new ChangedOutside(`the folder containing ${file} changed during recovery`);
-        verifySettingsRecovery(checked?.curLive, checked?.curBackup);
+        confirmSettings();
       } : undefined);
     }
   }
