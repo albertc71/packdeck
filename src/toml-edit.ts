@@ -1390,6 +1390,7 @@ export function parseTomlHookLayout(text: string, userHome?: string): TomlHookLa
   let currentEventBlock: EventGroupBlock | null = null;
   // Mirrors pre-fix main, where another event's child did not clear the active header.
   let legacyEventBlock: EventGroupBlock | null = null;
+  let legacyLastChildRawEnd = -1;
   let lastKimiHook: ParsedTomlHook | null = null;
   let lastHookRawEnd = -1;
   // The last group of each event and that group's last hook, which any later table under either still belongs to.
@@ -1561,6 +1562,7 @@ export function parseTomlHookLayout(text: string, userHome?: string): TomlHookLa
     if (!isArray && segs.length === 1 && segs[0] === "hooks") {
       currentEventBlock = null;
       legacyEventBlock = null;
+      legacyLastChildRawEnd = -1;
       lastHookRawEnd = -1;
       const stmts = statementSpans(body);
       for (const stmt of stmts) {
@@ -1582,6 +1584,7 @@ export function parseTomlHookLayout(text: string, userHome?: string): TomlHookLa
     if (isArray && segs.length === 1 && segs[0] === "hooks") {
       currentEventBlock = null;
       legacyEventBlock = null;
+      legacyLastChildRawEnd = -1;
       const event = typeof fields.event === "string" ? fields.event : "PreToolUse";
       const matcher = typeof fields.matcher === "string" ? fields.matcher : "";
       const command = typeof fields.command === "string" ? fields.command : undefined;
@@ -1676,6 +1679,7 @@ export function parseTomlHookLayout(text: string, userHome?: string): TomlHookLa
         parted: false,
       };
       legacyEventBlock = currentEventBlock;
+      legacyLastChildRawEnd = -1;
       const group = tableKeys(body);
       lastGroups.set(event, { group, block: currentEventBlock });
       lastHookRawEnd = -1;
@@ -1808,6 +1812,7 @@ export function parseTomlHookLayout(text: string, userHome?: string): TomlHookLa
       const matcher = ownMatcher ?? ownerBlock?.matcher ?? "";
       const legacyParentMatch = legacyEventBlock && legacyEventBlock.event === event ? legacyEventBlock : null;
       const legacyLostMatcher = ownMatcher === undefined && !legacyParentMatch && matcher !== "";
+      if (legacyParentMatch) legacyLastChildRawEnd = block.end;
       const groupIndex = ownerBlock ? ownerBlock.groupIndex : (eventGroupCounts.get(event) ?? 0);
       // Count every nested handler before skipping non-command/url entries so both group removal and legacy guardrail hookIndex stay aligned.
       const hookIndex = ownerBlock ? ownerBlock.hookIndex++ : 0;
@@ -1916,8 +1921,19 @@ export function parseTomlHookLayout(text: string, userHome?: string): TomlHookLa
     }
 
     // Subtable belonging directly to the preceding TOML hook block (headers, http_headers, env, etc.).
+    let legacyAttachedPromptChild = false;
     if (!isArray && segs[0] === "hooks") {
       let attachedPromptChild = false;
+      if (
+        legacyEventBlock &&
+        segs.length >= 4 &&
+        segs[1] === legacyEventBlock.event &&
+        segs[2] === "hooks" &&
+        legacyLastChildRawEnd === block.start
+      ) {
+        legacyLastChildRawEnd = block.end;
+        legacyAttachedPromptChild = true;
+      }
       if (
         currentEventBlock &&
         segs.length >= 4 &&
@@ -1955,7 +1971,10 @@ export function parseTomlHookLayout(text: string, userHome?: string): TomlHookLa
     }
 
     currentEventBlock = null;
-    legacyEventBlock = null;
+    if (!legacyAttachedPromptChild) {
+      legacyEventBlock = null;
+      legacyLastChildRawEnd = -1;
+    }
     lastHookRawEnd = -1;
   }
 
