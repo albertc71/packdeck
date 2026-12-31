@@ -111,6 +111,7 @@ export function HookInspector({ hookId }: { hookId: string }) {
   const isOn = hookIsOn(hook)
   const notLoaded = hook.states.find((s) => s.status === "not-loaded")
   const library = hook.sourceKind === "library"
+  const shared = hook.states.some((s) => sharedHookAgents(hook, s.harness).length > 0)
   const holds = (profile: Profile) => holdsMember(profile, hook.packId, (m) => m.kind === "hook" && (m.memberId === hook.id || (m.packId === hook.packId && m.memberName === hook.name)))
   // Deduplicate leaves a pack's hook out of the plugins Packdeck delivers, drops unapproved still-active copies from
   // them on rebuild, or has it stand by there. It leaves alone two starts of one script by different programs, which
@@ -139,12 +140,12 @@ export function HookInspector({ hookId }: { hookId: string }) {
       )}
       <DuplicateBox duplicate={hook.duplicateStatus} fixable={fixable} />
       {library ? null : runs}
-      <AgentsPart lines={hook.states.map((s) => {
+      <AgentsPart note={shared ? `These agents ${hook.stashed || hook.quarantined ? "read this hook from one file when it was switched off" : "read this hook from one file"}. Before a switch here changes another agent, Packdeck checks who reads it now and asks.` : undefined} lines={hook.states.map((s) => {
         const on = s.status === "on" || s.status === "allowed" || s.status === "enforced"
         return {
           harness: s.harness, on, text: [entityStateLabel(s.status), s.detail].filter(Boolean).join(" · "),
           label: `Toggle ${title} for ${labels[s.harness] ?? s.harness}`,
-          onToggle: s.canToggle && !library && !hook.enforced && s.status !== "not-loaded" ? () => actions.toggleHook(hook.id, !on, s.harness) : null,
+          onToggle: s.canToggle && !library && !hook.enforced && s.status !== "not-loaded" ? () => actions.toggleHook(hook.id, !on, s.harness, { singleAgent: true }) : null,
           ...(library ? { fixed: "Runs with your profiles once you allow it" } : {}),
         }
       })} />

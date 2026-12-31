@@ -10,7 +10,7 @@ import { joinNotices } from "./notice-rule"
 import { flushSync } from "react-dom"
 
 import { needsPreview, switchClashes } from "../../../src/profile-preview-rule"
-import { buildCatalogSkills, count, findOpenHook, frontMatter, grokOnly, keptByLink, notesOf, packTitle, report, request, requestWithNotes, restorable, skillFile, type AgentSourceRead, type CatalogSkill, type Clash, type CommandSourceRead, type DraftSummary, type DuplicateStatus, type HarnessId, type HealthReport, type HookLeftOut, type HookRecord, type HookSourceRead, type InstalledSkill, type McpSourceRead, type PartItem, type Profile, type ProfileMemberKind, type Reload, type SkillDetails, type Snapshot, type TerminalTestTarget, type TrayCommand } from "./model"
+import { buildCatalogSkills, count, findOpenHook, frontMatter, grokOnly, keptByLink, notesOf, packTitle, report, request, requestWithNotes, restorable, skillFile, type AgentSourceRead, type CatalogSkill, type Clash, type CommandSourceRead, type DraftSummary, type DuplicateStatus, type HarnessId, type HealthReport, type HookLeftOut, type HookRecord, type HookSharedReaders, type HookSourceRead, type InstalledSkill, type McpSourceRead, type PartItem, type Profile, type ProfileMemberKind, type Reload, type SkillDetails, type Snapshot, type TerminalTestTarget, type TrayCommand } from "./model"
 import { buildSkillDuplicateMap, dedupeIssueCounts, hookTitle } from "./hub-shared"
 import { NO_FILTERS, type LibraryFilters } from "./library-model"
 import { clashVersions, homeNeeds, impactSwitches, skillSwitchedText, undoSwitches, type ProfileImpactRequest, type ProfileSwitch } from "./home-model"
@@ -1151,6 +1151,34 @@ function usePanelState() {
     )
   }
 
+  const runSharedHookSwitch = (
+    send: () => Promise<unknown>,
+    activity: string,
+    opts: {
+      enabled: boolean
+      requestedHarness?: HarnessId
+      batchTargets?: Array<{ id: string; enabled: boolean; harness?: HarnessId }>
+      confirming?: boolean
+    },
+  ) =>
+    void run(send, activity, undefined, undefined, ({ value, error }) => {
+      if (error) return opts.confirming ? { confirmSharedHook: null } : undefined
+      const raw = (value as { needsConfirmation?: HookSharedReaders | HookSharedReaders[] } | undefined)?.needsConfirmation
+      const items = Array.isArray(raw) ? raw : raw ? [raw] : []
+      if (items.length && (opts.requestedHarness || items[0]?.requestedHarness)) {
+        return {
+          confirmSharedHook: {
+            enabled: opts.enabled,
+            requestedHarness: opts.requestedHarness ?? items[0]!.requestedHarness,
+            items,
+            ...(opts.batchTargets ? { batch: { targets: opts.batchTargets } } : {}),
+            ...(opts.confirming ? { readersChanged: true } : {}),
+          },
+        }
+      }
+      return opts.confirming ? { confirmSharedHook: null } : undefined
+    })
+
   // Where the keyboard goes back to when the panel closes. An item opened from inside the panel keeps the first place.
   const rememberTrigger = () => {
     const from = document.activeElement
@@ -1173,13 +1201,13 @@ function usePanelState() {
       }))
     },
     // The panel holds one item of the type on screen, so it closes with it.
-    setHubTab: (hubTab: HubTab) => set((s) => ({ ...openType(s, hubTab), confirmPack: "", ...(hubTab === s.hubTab ? {} : { reader: null }) })),
+    setHubTab: (hubTab: HubTab) => set((s) => ({ ...openType(s, hubTab), confirmPack: "", confirmSharedHook: null, ...(hubTab === s.hubTab ? {} : { reader: null }) })),
     // Opens the Library at one pack's heading. Whatever narrows the list could hide that pack, so it is cleared.
     showPack: (pack: string, also: Partial<State> = {}) => {
       librarySearch.set("")
       set((s) => ({
         view: "skills", hubTab: "skills", ...NOT_PICKING, skillsMode: "packs", skillsLayout: s.skillsLayout === "matrix" ? "list" : s.skillsLayout,
-        filters: NO_FILTERS, filtersOpen: false, onlyOn: false, packAim: pack, confirmPack: "", reader: null, ...also,
+        filters: NO_FILTERS, filtersOpen: false, onlyOn: false, packAim: pack, confirmPack: "", confirmSharedHook: null, reader: null, ...also,
       }))
     },
     // Opens the Library to pick skills for one profile, from all there are.
@@ -1187,7 +1215,7 @@ function usePanelState() {
       librarySearch.set("")
       set((s) => ({
         view: "skills", ...openType(s, "skills"), skillsMode: "packs", skillsLayout: s.skillsLayout === "matrix" ? "list" : s.skillsLayout,
-        filters: NO_FILTERS, filtersOpen: false, onlyOn: false, target: profile, addTo: profile, picking: true, confirmPack: "", reader: null,
+        filters: NO_FILTERS, filtersOpen: false, onlyOn: false, target: profile, addTo: profile, picking: true, confirmPack: "", confirmSharedHook: null, reader: null,
       }))
     },
     setShowDetails: (showDetails: boolean) => {
@@ -1232,7 +1260,7 @@ function usePanelState() {
       const change: ChangeSet = { operations: switches.map((item) => ({ op: "switch", id: `profile:${item.name}`, enabled: item.enabled })) }
       void run(() => applyChecked(change).catch(actions.refreshAfterSwitchRefusal), "Undoing the switch", undoOf("Undone", back.profiles))
     },
-    openProfile: (name: string) => set({ view: "profiles", profileOpen: name, selected: name, target: name, reader: null, create: false, confirmPack: "" }),
+    openProfile: (name: string) => set({ view: "profiles", profileOpen: name, selected: name, target: name, reader: null, create: false, confirmPack: "", confirmSharedHook: null }),
     addMember: (name: string, pack: string, skill: string, relativePath?: string) => {
       void run(
         () => request("packdeck.profile.add", { name, pack, skill, ...(relativePath ? { relativePath } : {}) }),

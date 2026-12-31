@@ -114,6 +114,7 @@ function MatrixCellView({
     `${row.name} · ${harnessDisplay}: ${row.kind === "command" && cell.state === "shadowed" ? cell.label : MATRIX_STATE_META[cell.state].label}`,
     cell.detail,
     cell.sharedFolder ? SHARED_FOLDER_WARNING : "",
+    cell.sharedNotice ?? "",
     cell.canToggle && row.toggle ? `Press to turn it ${cell.nextEnabled ? "on" : "off"}` : cell.state === "needs-approval" || cell.state === "refused" ? "Press to open it" : "",
   ].filter(Boolean).join("\n")
 

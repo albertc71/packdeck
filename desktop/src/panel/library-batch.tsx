@@ -111,8 +111,8 @@ function batchOf(kind: LibraryKind, picked: LibraryEntry[], all: LibraryEntry[],
     const hooks = records(kind)
     const on = selectBatchHookTargets(hooks, true, only), off = selectBatchHookTargets(hooks, false, only)
     return {
-      on: on.targets.length ? () => actions.toggleHooksBatch(on.targets, true) : null,
-      off: off.targets.length ? () => actions.toggleHooksBatch(off.targets, false) : null,
+      on: on.targets.length ? () => actions.toggleHooksBatch(on.targets, true, only) : null,
+      off: off.targets.length ? () => actions.toggleHooksBatch(off.targets, false, only) : null,
       notes: [...own(on.skippedLibrary, "hook from a pack", "hooks from packs"), ...(on.skippedEnforced ? [{ locked: true, text: `${count(on.skippedEnforced, "hook")} enforced by a policy: only the policy switches ${on.skippedEnforced === 1 ? "it" : "them"}.` }] : [])],
       members: () => hooks.filter(canAddHookToProfile).map((hook) => member("hook", hook)),
     }

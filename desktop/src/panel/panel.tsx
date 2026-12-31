@@ -124,7 +124,7 @@ function CommandPalette() {
   React.useEffect(() => {
     if (!on) return
     const onKeyDown = (event: KeyboardEvent) => {
-      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || state.confirmOff || state.terminalTarget) return
+      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || state.confirmOff || state.confirmSharedHook || state.terminalTarget) return
       if (event.key.toLowerCase() === "f" && state.view === "skills" && !state.paletteOpen && !state.terminalTarget) {
         const search = document.querySelector<HTMLInputElement>("#skills-search")
         if (search) {
@@ -140,7 +140,7 @@ function CommandPalette() {
     }
     window.addEventListener("keydown", onKeyDown)
     return () => window.removeEventListener("keydown", onKeyDown)
-  }, [set, state.view, state.confirmOff, state.paletteOpen, state.terminalTarget, on])
+  }, [set, state.view, state.confirmOff, state.confirmSharedHook, state.paletteOpen, state.terminalTarget, on])
 
   return state.paletteOpen && on ? <PaletteDialog /> : null
 }
@@ -272,6 +272,7 @@ function Panel() {
         {draft ? <DraftFiles /> : null}
         {state.confirmPack ? <RemovePack /> : null}
         {typeof state.confirmOff === "string" ? <ConfirmOff what={state.confirmOff} /> : state.confirmOff ? <SwitchOffAnyway skill={state.confirmOff} /> : null}
+        {state.confirmSharedHook ? <SharedHookSwitchDialog confirm={state.confirmSharedHook} /> : null}
         {state.profileImpact ? <ProfileImpact /> : null}
         {state.create ? <CreateProfileDialog /> : null}
         {state.restoreOpen ? <RestoreDialog /> : null}
