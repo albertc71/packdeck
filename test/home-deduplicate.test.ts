@@ -537,11 +537,15 @@ test("bounded check: Home offers Deduplicate exactly when running it changes a l
     ...[
       { name: "owned-off-antigravity", on: false, owned: true, expected: true },
       { name: "ignored-antigravity-switch", on: false, owned: true, ignored: true, expected: false },
+      { name: "repeated-antigravity-key", on: false, owned: true, expected: false,
+        config: '{"plugins":{"pd-work":{"enabled":true},"team-lint":{"enabled":true},"team-lint":{"enabled":true}}}' },
+      { name: "repeated-antigravity-setting-replaced", on: false, owned: true, expected: true,
+        config: '{"plugins":{"pd-work":{"enabled":true,"enabled":true}}}' },
       { name: "foreign-off-antigravity", on: false, owned: false, expected: false },
       { name: "active-antigravity", on: true, owned: true, expected: false },
       { name: "active-antigravity-takeover", on: true, owned: true, native: true, expected: true },
       { name: "foreign-antigravity-takeover", on: true, owned: false, native: true, expected: false },
-    ].map(({ name, on, owned, ignored, native, expected }) => ({
+    ].map(({ name, on, owned, ignored, native, config, expected }) => ({
       name, expected,
       setupCase(box: ReturnType<typeof makeSandbox>) {
         const pack = box.engine.add(hookPack(box.root, "guard", "echo hi"));
@@ -563,7 +567,7 @@ test("bounded check: Home offers Deduplicate exactly when running it changes a l
           ...(ignored && { "team-lint": false }),
           ...(native && { guard: { enabled: true } }),
         };
-        write(path.join(box.homes.gemini, "config.json"), JSON.stringify({ plugins }));
+        write(path.join(box.homes.gemini, "config.json"), config ?? JSON.stringify({ plugins }));
         write(path.join(box.homes.gemini, "hooks.json"), declared);
       },
     })),

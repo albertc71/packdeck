@@ -13,7 +13,7 @@ import { blockedByPlainFile, configHarnessesForRoot, entityAllowRoots, insideRoo
 import { HARNESSES, reloadLine, type HarnessSpec } from "./harness-registry.ts";
 import { couldNotOpen, emptiedAgentFolders, foldersToLeaveOut, isLeftOut, leavingOut, leftOutAt, placesBesideJournals, refuseLeftOut, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { absentAgents, blockedSettingsAgents, isFolder, readersOfRoot, withPresentAgents } from "./harnesses.ts";
-import { antigravityConfigFaults, antigravityRepeatedKeyLabels, normalizePath, readGrokDisabled, readJsonSettings, type SettingsReader } from "./harness-state.ts";
+import { antigravityConfigFaults, antigravityRepeatedKeyLabels, normalizePath, readAntigravitySettings, readGrokDisabled, type SettingsReader } from "./harness-state.ts";
 import { modLeftOut, modsBesideParts } from "./mods.ts";
 import { antigravityHookGrouped, byName, COMMANDS_RECORD, commandSkill, literal, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, lostWith, packParts, PART_WORDS, PARTS_RECORD, readPayload, targetEntry, toolsAsList, unexpectedPayload, unreadMayBe, unreadMayHold, unsearchedFolders, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
 import { discoverSkills, frontmatter, isGone, listSkillFiles, readSkillText, skillTextFile } from "./skills.ts";
@@ -5950,7 +5950,7 @@ export function dedupeCopyChange(home: string, base: ApplyOptions): DedupeCopyCh
       state.takeovers = discoverTakeovers(homes, packs, read, settingsEdit);
       ({ codexPlace } = writeAgentSettings(home, edit, options, state, profiles, packs, marketplace, state.takeovers, switches, singleSkillSwitch, mayChange,
         undefined, [], undefined, grokMode, undefined, undefined, (place, id) => switched.add(`${place}\0${id}`)));
-      if (!homes.inactiveAgents?.includes("antigravity")) antigravityPlugins = readJsonSettings(path.join(homes.gemini, "config.json"), read).plugins;
+      if (!homes.inactiveAgents?.includes("antigravity")) antigravityPlugins = readAntigravitySettings(path.join(homes.gemini, "config.json"), read).plugins;
     } catch {
       return () => undefined;
     }
