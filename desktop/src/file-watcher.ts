@@ -440,7 +440,13 @@ export function createLiveWatcher(options: LiveWatcherOptions) {
       // On macOS, under heavy activity, that one event can stand for changes anywhere below the folder, so other
       // watched folders are compared too.
       if (waitForStream) reportDifferences();
-      else reportName(folder, "");
+      else {
+        // Windows can discard a full change buffer and report only the folder.
+        reportName(folder, "");
+        for (const { name, counts } of folder.names.values()) {
+          if (counts === "any" || changedSinceSeen(folder, name)) reportName(folder, name);
+        }
+      }
       return;
     }
     const name = listedName(folder, filename);
