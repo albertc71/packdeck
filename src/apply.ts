@@ -5284,7 +5284,7 @@ export function safeUndoGrokSettings(
   file: string,
   text: string,
   heldGrokPaths: ReadonlySet<string>,
-): { text: string; held: boolean; extraClosed: Array<{ dest: string; closed: ClosedFolder }>; journal?: FileJournal } {
+): { text: string; held: boolean; journal?: FileJournal } {
   const active = undoSettingsText(file);
   const itemsOf = (source: string, key: "enabled" | "disabled") => tomlStringArrayItems(source, "plugins", key);
   const setOf = (source: string, key: "enabled" | "disabled") => new Set(itemsOf(source, key).map(({ value }) => value));
@@ -5305,22 +5305,8 @@ export function safeUndoGrokSettings(
     return sameFile(parent, pluginsDir) || placeKey(parent) === pluginsRoot;
   };
   const heldSlugs = new Set([...heldGrokPaths].filter(inThisPlugins).map((dest) => path.basename(dest)));
-  const held = new Set<string>();
-  const extraClosed: Array<{ dest: string; closed: ClosedFolder }> = [];
-  for (const slug of changedSlugs) {
-    if (heldSlugs.has(slug)) {
-      held.add(slug);
-      continue;
-    }
-    const recordedDest = Object.keys(state.grokPlugins ?? {}).find((dest) => path.basename(dest) === slug && inThisPlugins(dest));
-    if (!recordedDest) continue;
-    const found = grokUndoUnopened(home, recordedDest, false);
-    if (found) {
-      held.add(slug);
-      extraClosed.push({ dest: recordedDest, closed: found.closed });
-    }
-  }
-  if (held.size === 0) return { text, held: false, extraClosed: [] };
+  const held = new Set([...changedSlugs].filter((slug) => heldSlugs.has(slug)));
+  if (held.size === 0) return { text, held: false };
 
   const book = state.files[bookKey(file)];
   let result = text;
@@ -5377,7 +5363,7 @@ export function safeUndoGrokSettings(
     });
     if (entries.length > 0) journal = { ...book, entries };
   }
-  return { text: result, held: true, extraClosed, journal };
+  return { text: result, held: true, journal };
 }
 
 // Like stillActive for Undo, collapsing unverified audit rows under a closed Grok Build plugin folder (or closed

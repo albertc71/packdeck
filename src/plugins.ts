@@ -945,7 +945,7 @@ export interface Host {
   isGrokSettings(file: string): boolean;
   undoOwnership(reverting: ReadonlySet<string>, heldGrok?: ReadonlySet<string>): ReturnType<typeof undoNativeOwnership>;
   safeUndoAgentSettings(agent: NonNullable<Target["agentSettings"]>, file: string, text: string): { text: string; held: string[]; journal?: StateFile["files"][string] };
-  safeUndoGrokSettings(file: string, text: string, heldGrokPaths: ReadonlySet<string>): { text: string; held: boolean; extraClosed: Array<{ dest: string; closed: ClosedFolder }>; journal?: StateFile["files"][string] };
+  safeUndoGrokSettings(file: string, text: string, heldGrokPaths: ReadonlySet<string>): { text: string; held: boolean; journal?: StateFile["files"][string] };
   confirmUndoAntigravitySettings(file: string, text: string): void;
   // Why taking some packs away, bringing others back and putting this older profiles.json in place would break something
   // made since the set, or null.
@@ -1577,10 +1577,6 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
     putBackSettings(entry.targets, copies, (item) => !reverted(item) || !isGrokSettings(item), (item, copyBytes) => {
       const text = copyBytes === undefined ? "" : copyBytes.toString("utf8");
       const checked = host.safeUndoGrokSettings(item.path, text, heldGrokPaths);
-      for (const { dest, closed } of checked.extraClosed) {
-        if (!hasClosedKey(dest)) closedGrok.set(dest, { key: dest, closed });
-        heldGrokKeys.add(dest);
-      }
       if (!checked.held) return undefined;
       if (checked.journal) ownership.files[checked.journal.path] = checked.journal;
       return checked.text;
