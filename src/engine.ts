@@ -10,7 +10,7 @@ import path from "node:path";
 import { setImmediate as yieldTurn } from "node:timers/promises";
 import { needsPreview, switchClashes } from "./profile-preview-rule.ts";
 import { forgetPreviewed, markPreviewed, previewedUnchanged, profileScope } from "./profile-previews.ts";
-import { GROK_EFFECT, profileOmissions, savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, allProfileClashes, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, checkDedupeFix, clashes, codexPluginUpdates, codexSkillAvailability, switchOffCodexSkill, grokCopies, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, finishRestore, grokSkillsOff, keepStoppedWrite, settingsReloads, profileOutcome, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, refreshWithdrawnGrokCopies, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, watchAgentFolders, writeProfilePlugins, writtenSkillOffs, type ApplyOptions, type GrokPluginOverrides, type PluginWrites } from "./apply.ts";
+import { GROK_EFFECT, profileOmissions, savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, allProfileClashes, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, checkDedupeFix, clashes, codexSkillAvailability, switchOffCodexSkill, grokCopies, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, finishRestore, grokSkillsOff, keepStoppedWrite, settingsReloads, profileOutcome, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, refreshWithdrawnGrokCopies, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, watchAgentFolders, writeProfilePlugins, writtenSkillOffs, type ApplyOptions, type GrokPluginOverrides, type PluginWrites } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { jobLauncher, launcherEnv, POWERSHELL_LIMITED, powershellLimitedNote } from "./windows-job.ts";
 import { isSavedCopy } from "./copy-switches.ts";
@@ -3357,13 +3357,11 @@ export function openEngine(options: EngineOptions) {
       rejectedAntigravityFile?: (issue: AntigravityHookFileRejection) => void,
     ) {
       const finish = readHooks(options.homes, options.home, { unopened, rejectedAntigravityFile });
-      return (harnesses?: DedupeReport["harnesses"]) => {
-        let codex: ReturnType<typeof codexPluginUpdates> | undefined;
-        return finish(harnesses && {
-          harnesses,
-          codex: () => codex ??= harnesses.some(({ harness }) => harness === "codex") ? codexPluginUpdates(options.home, options) : "off",
-        }).map(publicHookRecord);
-      };
+      return (harnesses?: DedupeReport["harnesses"]) => finish(harnesses && {
+        harnesses,
+        // Without agent commands the generated plugin changes but Codex's cache does not.
+        installsInCodex: Boolean(options.registerWithCli && options.runner) && harnesses.some(({ harness }) => harness === "codex"),
+      }).map(publicHookRecord);
     },
     hooks(
       filters?: { harness?: HarnessId; sourceKind?: HookRecord["sourceKind"]; event?: string },

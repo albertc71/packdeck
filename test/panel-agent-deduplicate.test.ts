@@ -121,7 +121,7 @@ function refusalBox(t: TestContext) {
 }
 type RefusalBox = ReturnType<typeof refusalBox>;
 
-test("bounded check: both Inspectors offer Deduplicate exactly where the whole fix goes on", (t) => {
+test("bounded check: neither Inspector offers Deduplicate where a check or agent settings edit would stop the fix", (t) => {
   const moveBehindLink = (place: string, root: string, kind: "junction" | "file") => {
     const moved = path.join(root, "moved");
     if (fs.existsSync(place)) fs.renameSync(place, moved);

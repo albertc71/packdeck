@@ -4138,7 +4138,7 @@ function scanOpenCodePlugins(opencodeHome: string, records: HookRecord[] | Found
 
 interface HookDedupePlan {
   harnesses: readonly HarnessDedupeSelection[];
-  codex: () => "off" | "blocked" | "on";
+  installsInCodex: boolean;
 }
 
 interface LoadedPackHooks {
@@ -4215,8 +4215,8 @@ function loadedPackHooks(
     // Checking ownership can read the whole plugin. Do it once per folder, only for a possible fix.
     let owned: boolean | undefined;
     const canReplace = (plan: HookDedupePlan) => {
-      if (harness === "antigravity" || plan.codex() === "blocked") return false;
-      if (installedInCodex) return plan.codex() === "on";
+      if (harness === "antigravity") return false;
+      if (installedInCodex) return plan.installsInCodex;
       if (harness !== "grok") return true;
       if (owned === undefined) {
         const { custody, recorded } = grokCustodyOf(home, folder);
