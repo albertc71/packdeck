@@ -5333,7 +5333,8 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
   const homeBase = placeKey(home);
   const generated = path.join(homeBase, "generated", "marketplace", "plugins");
   const { profiles, error: profilesError }: ReturnType<typeof readProfiles> = written ? { profiles: written } : readProfiles(home);
-  const { state, error: stateError } = readState(home);
+  // Restore says a folder can be deleted only after a complete audit, so there an unread record fails the audit.
+  const { state, error: stateError }: ReturnType<typeof readState> = restore ? { state: loadState(home) } : readState(home);
   if (stateError !== undefined) found.push({ id: `copies in an agent home used before, which it cannot look for (${stateError})`, where: path.join(home, STATE_FILE), unverified: true, unlisted: true });
   // Every Codex, Antigravity, Grok Build and Claude Code home a plugin went to, since the library may be opened with other homes later. The
   // earlier ones are the places they were when written to, taken as they are rather than looked up again.
