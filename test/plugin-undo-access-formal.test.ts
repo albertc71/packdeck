@@ -619,13 +619,34 @@ test("bounded check: Undo refuses untouched across links, read-only, foreign own
   {
     const { homes, files, init, engine, dirs } = makeWorkspace(t, true);
     let wroteStagingBytes = false;
+    const lockOwnerFds = new Set<number>();
+    const packdeckHome = path.resolve(homes.packdeck);
+    const origOpenSync = fs.openSync;
+    const origCloseSync = fs.closeSync;
     const origWriteSync = fs.writeSync;
     t.mock.method(settingsAclOps, "ensurePrivateStaging", (sourceFile: string) => {
       throw new Error(`Packdeck could not ensure private staging access for ${sourceFile}`);
     });
-    t.mock.method(fs, "writeSync", ((...args: unknown[]) => {
-      wroteStagingBytes = true;
-      return (origWriteSync as (...a: unknown[]) => unknown)(...args);
+    // Library lock acquisition writes .lock-*/owner.json with flag "wx" before capture() runs.
+    t.mock.method(fs, "openSync", ((target: fs.PathLike, ...rest: unknown[]) => {
+      const fd = (origOpenSync as (...a: unknown[]) => number)(target, ...rest);
+      const resolved = path.resolve(String(target));
+      if (
+        path.basename(resolved) === "owner.json" &&
+        path.dirname(path.dirname(resolved)) === packdeckHome &&
+        /^\.lock-[A-Za-z0-9]{6}$/.test(path.basename(path.dirname(resolved)))
+      ) {
+        lockOwnerFds.add(fd);
+      }
+      return fd;
+    }) as typeof fs.openSync);
+    t.mock.method(fs, "closeSync", (fd: number) => {
+      lockOwnerFds.delete(fd);
+      return origCloseSync(fd);
+    });
+    t.mock.method(fs, "writeSync", ((fd: number, ...rest: unknown[]) => {
+      if (!lockOwnerFds.has(fd)) wroteStagingBytes = true;
+      return (origWriteSync as (...a: unknown[]) => unknown)(fd, ...rest);
     }) as typeof fs.writeSync);
     assert.throws(
       () => engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Daily", enabled: true }] }),

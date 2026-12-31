@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -11,17 +10,19 @@ import { engineFromEnv } from "../src/engine.ts";
 import { packFilesRoot } from "../src/paths.ts";
 import { LOCK_WAIT_MS, withWriteLock } from "../src/transaction.ts";
 import { pluginRootOf, SUPPORT_LIMITS } from "../src/plugin-parts.ts";
+import { stripAgentEnv } from "./agent-env.ts";
 import { caseSensitive } from "./case-folders.ts";
 import { localGitTransport } from "./local-git-transport.ts";
 import { localGithubFixture, stageLocalGithub } from "./local-git.ts";
+import { plainFolder } from "./scratch-folder.ts";
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const cli = path.resolve(root, "../src/cli.ts");
 const fixture = path.join(root, "fixtures", "matt");
 
 function workspace() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-staged-"));
-  const env = { ...process.env, PACKDECK_ACCOUNTS_HOME: path.join(dir, "accounts"), PACKDECK_HOME: path.join(dir, "library"), PACKDECK_CLAUDE_HOME: path.join(dir, "claude"), PACKDECK_CODEX_HOME: path.join(dir, "codex"), PACKDECK_GEMINI_HOME: path.join(dir, "gemini"), PACKDECK_GROK_HOME: path.join(dir, "grok"), PACKDECK_AGENTS_SKILLS: path.join(dir, "agents"), PACKDECK_REGISTER_CLI: "0" };
+  const dir = plainFolder("packdeck-staged-");
+  const env = { ...stripAgentEnv(), HOME: dir, USERPROFILE: dir, PACKDECK_ACCOUNTS_HOME: path.join(dir, "accounts"), PACKDECK_HOME: path.join(dir, "library"), PACKDECK_CLAUDE_HOME: path.join(dir, "claude"), PACKDECK_CODEX_HOME: path.join(dir, "codex"), PACKDECK_GEMINI_HOME: path.join(dir, "gemini"), PACKDECK_GROK_HOME: path.join(dir, "grok"), PACKDECK_AGENTS_SKILLS: path.join(dir, "agents"), PACKDECK_REGISTER_CLI: "0" };
   return { dir, env };
 }
 

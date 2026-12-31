@@ -206,11 +206,15 @@ function traced(run: () => void): { seen: Set<string>; listed: Set<string>; glan
 
 const inside = (file: string, folder: string) => file === folder || file.startsWith(folder + path.sep);
 
+const lockFolder = (file: string, packdeck: string) =>
+  path.dirname(file) === packdeck && /^\.(?:lock-[A-Za-z0-9]{6}|retired-lock-[0-9a-f-]{36}|write-lock)$/.test(path.basename(file));
+
 // Read in every rebuild and never changed by a person or an agent: Packdeck's own program files, and the lock and
 // scratch names a rebuild makes for itself.
 const ownWork = (file: string, packdeck: string) =>
   inside(file, path.resolve(import.meta.dirname, "..")) ||
-  (path.dirname(file) === packdeck && /^\.(?:lock|retired-lock|write-lock)/.test(path.basename(file)));
+  lockFolder(file, packdeck) ||
+  (path.basename(file) === "owner.json" && lockFolder(path.dirname(file), packdeck));
 
 // What the panel asks for after a change: the snapshot, the draft list, the tray menu's small answer, and what a screen
 // that is open asks for again each time a snapshot arrives.

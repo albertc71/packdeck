@@ -25,9 +25,31 @@ function busy(): never {
   throw new Error("Packdeck is writing this library; try again. If no Packdeck process is running, inspect .write-lock in the Packdeck folder");
 }
 
-// How many writes this process is running. A lock this process owns while it runs none is one a finished write
-// could not release, so the next write retires it as it would a dead process's.
-let held = 0;
+// Active lock tokens held by this process. A lock this process owns whose token is no longer active is one
+// a finished write could not release, so the next write retires it as it would a dead process's.
+const activeLocks = new Set<string>();
+const OPEN_LOCK_OWNER = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+
+function ownsLock(target: string, token: string): boolean {
+  let fd: number;
+  try {
+    if (!fs.lstatSync(target, { throwIfNoEntry: false })?.isDirectory()) return false;
+    const ownerPath = path.join(target, "owner.json");
+    if (!fs.lstatSync(ownerPath, { throwIfNoEntry: false })?.isFile()) return false;
+    fd = fs.openSync(ownerPath, OPEN_LOCK_OWNER);
+  } catch {
+    return false;
+  }
+  try {
+    if (!fs.fstatSync(fd).isFile()) return false;
+    const owner = JSON.parse(fs.readFileSync(fd, "utf8")) as { pid?: unknown; token?: unknown };
+    return owner.pid === process.pid && owner.token === token;
+  } catch {
+    return false;
+  } finally {
+    try { fs.closeSync(fd); } catch { /* read-only verification already read the descriptor */ }
+  }
+}
 
 // Settings can live outside the library. Attribute their staging records to the lock that serializes
 // the write, even when another library is being written while a yielding operation waits.
@@ -59,6 +81,7 @@ function recoverDeadWriter(home: string, lock: string): boolean | typeof BUSY | 
   const claim = path.join(lock, "recovery");
   let fd: number;
   try {
+    if (!fs.lstatSync(lock, { throwIfNoEntry: false })?.isDirectory()) return BUSY;
     fd = fs.openSync(claim, "wx");
   } catch {
     return BUSY;
@@ -73,19 +96,22 @@ function recoverDeadWriter(home: string, lock: string): boolean | typeof BUSY | 
     try { fs.closeSync(fd); } catch { /* the move or the claim's removal below reports what it stops */ }
   };
   try {
+    const ownerPath = path.join(lock, "owner.json");
+    if (!fs.lstatSync(ownerPath, { throwIfNoEntry: false })?.isFile()) return BUSY;
     let raw: string;
     try {
-      raw = fs.readFileSync(path.join(lock, "owner.json"), "utf8");
+      raw = fs.readFileSync(ownerPath, "utf8");
     } catch (error) {
       // A holder that releases .write-lock after the claim opens vanishes before owner.json is read;
       // treat ENOENT as BUSY so polling retries (and a truly broken lock still refuses as busy at the deadline).
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return BUSY;
       throw error;
     }
-    const owner = JSON.parse(raw) as { pid: number };
+    const owner = JSON.parse(raw) as { pid: number; token?: unknown };
     if (!Number.isSafeInteger(owner.pid) || owner.pid <= 0) return BUSY;
-    if (owner.pid === process.pid && held > 0) return SELF_BUSY;
-    if (owner.pid !== process.pid && alive(owner.pid)) return BUSY;
+    if (owner.pid === process.pid) {
+      if (typeof owner.token === "string" && activeLocks.has(owner.token)) return SELF_BUSY;
+    } else if (alive(owner.pid)) return BUSY;
     const retired = path.join(home, `.retired-lock-${randomUUID()}`);
     close();
     try {
@@ -122,21 +148,21 @@ export const LOCK_WARNING = "Packdeck could not finish releasing its write lock;
 // recovery restores a file only while it still holds the bytes the set wrote, so it cannot bring back what the
 // carried-on write changed.
 export function withWriteLock<T>(home: string, operation: () => T, onReleaseTrouble?: (result: T) => T, onRecoveryTrouble?: (error: unknown) => void, beforeRecovery?: () => void): T {
-  return withLibraryLock(home, (candidate) => {
+  return withLibraryLock(home, (candidate, lockHome) => {
     beforeRecovery?.();
-    prepareWrite(home, candidate, onRecoveryTrouble);
-    return writingHome.run(home, operation);
+    prepareWrite(lockHome, candidate, onRecoveryTrouble);
+    return writingHome.run(lockHome, operation);
   }, onReleaseTrouble);
 }
 
 // Code withdrawal must precede even interrupted-write recovery. No other library
 // changes may use the bare lock: ordinary writes need the recovery above.
-export function withLibraryLock<T>(home: string, operation: (candidate: string) => T, onReleaseTrouble?: (result: T) => T): T {
-  const { candidate, release } = takeLibraryLock(home);
+export function withLibraryLock<T>(home: string, operation: (candidate: string, lockHome: string) => T, onReleaseTrouble?: (result: T) => T): T {
+  const { lockHome, candidate, release } = takeLibraryLock(home);
   let finished = false;
   let result: T;
   try {
-    result = operation(candidate);
+    result = operation(candidate, lockHome);
     finished = true;
   } finally {
     result = released(release, finished, result!, onReleaseTrouble);
@@ -189,13 +215,18 @@ function isDestinationRaceError(error: unknown): boolean {
 }
 
 function takeLibraryLock(home: string) {
-  const lock = path.join(home, ".write-lock");
-  const candidate = fs.mkdtempSync(path.join(home, ".lock-"));
+  // Pin the real library directory at acquisition time so redirecting a linked home during the write
+  // still retires only this library's lock and never touches another library's lock.
+  const lockHome = fs.realpathSync.native(home);
+  const lock = path.join(lockHome, ".write-lock");
+  const candidate = fs.mkdtempSync(path.join(lockHome, ".lock-"));
+  const token = randomUUID();
   // Set when a write that finishes leaves its lock, or a dead writer's retired lock, for the next write to remove.
   let troubled = false;
+  let acquired = false;
   const deadline = Date.now() + LOCK_WAIT_MS;
   try {
-    fs.writeFileSync(path.join(candidate, "owner.json"), JSON.stringify({ pid: process.pid }));
+    fs.writeFileSync(path.join(candidate, "owner.json"), JSON.stringify({ pid: process.pid, token }), { flag: "wx" });
     let checkedRecovery = false;
     let retriedVanished = false;
     const shouldRetryVanished = (error: unknown): boolean => {
@@ -206,6 +237,7 @@ function takeLibraryLock(home: string) {
     for (;;) {
       try {
         fs.renameSync(candidate, lock);
+        acquired = true;
         break;
       } catch (error) {
         if (!fs.existsSync(lock)) {
@@ -219,12 +251,13 @@ function takeLibraryLock(home: string) {
         // polling with renameSync avoids holding an open file inside a live lock on Windows.
         if (!checkedRecovery || remaining <= 0) {
           checkedRecovery = true;
-          const recovered = recoverDeadWriter(home, lock);
+          const recovered = recoverDeadWriter(lockHome, lock);
           if (recovered === SELF_BUSY) return busy();
           if (recovered !== BUSY) {
             troubled = recovered;
             try {
               fs.renameSync(candidate, lock);
+              acquired = true;
               break;
             } catch (next) {
               if (!fs.existsSync(lock)) {
@@ -238,30 +271,34 @@ function takeLibraryLock(home: string) {
         sleepSync(Math.min(LOCK_POLL_MS, Math.max(0, deadline - Date.now())));
       }
     }
-    held += 1;
+    activeLocks.add(token);
     const release = () => {
-      held -= 1;
-      const retired = path.join(home, `.retired-lock-${randomUUID()}`);
+      activeLocks.delete(token);
+      if (!ownsLock(lock, token)) throw new Error("Packdeck could not verify its write lock before releasing it");
+      const retired = path.join(lockHome, `.retired-lock-${randomUUID()}`);
       fs.renameSync(lock, retired);
+      if (!ownsLock(retired, token)) throw new Error("Packdeck could not verify its retired write lock before removing it");
       fs.rmSync(retired, { recursive: true, force: true });
       return troubled;
     };
-    return { candidate, release };
+    return { lockHome, candidate, release };
   } finally {
     // Once the lock is taken the candidate is gone. One left after a refusal must not replace its reason; the next
     // write removes it.
-    try { fs.rmSync(candidate, { recursive: true, force: true }); } catch { /* the next write tries again */ }
+    if (!acquired) {
+      try { fs.rmSync(candidate, { recursive: true, force: true }); } catch { /* the next write tries again */ }
+    }
   }
 }
 
 // As withWriteLock, for an operation that awaits while it holds the lock.
 export async function withWriteLockYielding<T>(home: string, operation: () => Promise<T>, onReleaseTrouble?: (result: T) => T): Promise<T> {
-  const { candidate, release } = takeLibraryLock(home);
+  const { lockHome, candidate, release } = takeLibraryLock(home);
   let finished = false;
   let result: T;
   try {
-    prepareWrite(home, candidate);
-    result = await writingHome.run(home, operation);
+    prepareWrite(lockHome, candidate);
+    result = await writingHome.run(lockHome, operation);
     finished = true;
   } finally {
     result = released(release, finished, result!, onReleaseTrouble);
@@ -327,7 +364,7 @@ export function atomicWrite(file: string, contents: string | Buffer, confirm?: (
 export interface AtomicWriteSettingsOptions {
   confirm?: () => void;
   checkFolder?: () => void;
-  onPublishedStat?: (stat: fs.BigIntStats) => void;
+  onPublishedStat?: (stat: fs.BigIntStats, prior: fs.BigIntStats | undefined) => void;
   createMode?: number;
   restoreAccess?: SettingsAccess;
   expectedAccess?: SettingsAccess;
@@ -422,7 +459,7 @@ export function atomicWriteSettings(file: string, contents: string | Buffer, opt
       ...(options.owner ? { owner: options.owner } : {}),
     });
     stage?.finish();
-    options.onPublishedStat?.(stagedStat);
+    options.onPublishedStat?.(stagedStat, priorStat);
     return priorAccess;
   } catch (error) { refuse(error); }
 }

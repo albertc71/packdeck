@@ -1,19 +1,19 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { loadProfiles } from "../src/store.ts";
+import { plainFolder } from "./scratch-folder.ts";
 
 const matt = fileURLToPath(new URL("fixtures/matt/", import.meta.url));
 
 // Intent: a finished pack add or profile switch must not look like a failure because lock cleanup failed.
 for (const action of ["add", "on", "off"] as const) for (const refused of [false, true]) for (const cleanup of ["normal", "rename", "remove"]) {
   test(`${action} keeps its ${refused ? "refusal" : "success"} with ${cleanup} lock cleanup`, (t) => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-release-"));
+    const root = plainFolder("packdeck-release-");
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     const homes = defaultHomes(root);
     const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root] });
