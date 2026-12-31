@@ -1311,7 +1311,7 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
     const taken = removeGrokPlugin(options, state, dest, undefined, run?.dry);
     if (taken.notice) {
       run?.note("kept", `Grok Build plugin ${path.basename(dest)}`, dest, taken.notice);
-      run?.leftover({ kind: "grok-plugin", folder: dest }, taken.notice);
+      run?.leftover({ kind: "grok-plugin", folder: taken.place ?? dest }, taken.notice);
       notices.push(taken.notice);
     }
     if (taken.gone && existed) {
@@ -1581,7 +1581,7 @@ function foreignGrokFolder(options: ApplyOptions, state: StateFile, slug: string
   const recorded = state.grokPlugins?.[copyKey(dest)];
   if (sameCustody(antigravityCopy(dest), recorded ?? null)) return null;
   const unopened = unopenedGrokCopy(dest, recorded);
-  if (unopened) return { notice: leftUnopened(unopened, slug, "run Restore"), folder: dest };
+  if (unopened) return { notice: leftUnopened(unopened, slug, "run Restore"), folder: closedPlace(unopened, dest) };
   return { notice: `Packdeck left ${slug} as ${GROK_NAME} has it in config.toml: the folder at ${dest} is not one Packdeck published`, folder: dest };
 }
 
@@ -5597,6 +5597,10 @@ function unopenedGrokCopy(dest: string, recorded: Custody | undefined): ClosedFo
   return unopenedIn(dest);
 }
 
+// The folder Restore's summary names for a copy it could not open. The audit names a copy for whatever is closed in it, so
+// this does too. A closed folder above it hides whether the copy is there at all, so only that folder is named.
+const closedPlace = (closed: ClosedFolder, dest: string): string => insideRoot(closed.path, [dest]) ? dest : closed.path;
+
 const leftUnopened = (closed: ClosedFolder, slug: string, retry: "switch" | "run Restore"): string =>
   `${couldNotOpen(closed)}, so it left ${slug} in ${GROK_NAME} as it is. Once you can open it, ${retry} again.`;
 
@@ -5929,8 +5933,9 @@ function publishGrokPlugin(home: string, options: ApplyOptions, state: StateFile
 }
 
 // What removing a Grok plugin folder found: gone when a folder Packdeck published is now taken away or was already
-// gone, a notice when it left one, neither when Packdeck never published one there.
-type Taken = { gone: boolean; notice?: string };
+// gone, a notice when it left one, neither when Packdeck never published one there. place is the folder the notice is about
+// when that is not the plugin's own.
+type Taken = { gone: boolean; notice?: string; place?: string };
 
 // Takes away a folder Packdeck published, only while it is still the one it recorded. A folder it did not publish is
 // named and left, never counted as taken. With changes the folder is set aside until the switch succeeds, so a failed
@@ -5951,7 +5956,7 @@ function removeGrokPlugin(options: ApplyOptions, state: StateFile, dest: string,
   }
   if (!sameCustody(antigravityCopy(dest), recorded)) {
     const unopened = unopenedGrokCopy(dest, recorded);
-    if (unopened) return { gone: false, notice: leftUnopened(unopened, path.basename(dest), changes ? "switch" : "run Restore") };
+    if (unopened) return { gone: false, notice: leftUnopened(unopened, path.basename(dest), changes ? "switch" : "run Restore"), place: closedPlace(unopened, dest) };
     return { gone: false, notice: `Packdeck left ${dest} in ${GROK_NAME}'s plugins: it is no longer exactly what Packdeck published there` };
   }
   assertGrokDest(options, dest, recorded);

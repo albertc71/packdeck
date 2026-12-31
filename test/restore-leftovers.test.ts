@@ -654,6 +654,36 @@ test("a modified Grok Build plugin associates its settings refusal and folder no
   assert.ok(detail.details.some((line) => line.includes("Packdeck left") && line.includes(grokPlugin)));
 });
 
+// Intent: the summary names each leftover folder once (see the top of this file), and VISION.md's "failures are named, never
+// guessed": Grok Build's settings can list a plugin that was never there, which its closed plugins folder hides.
+test("with Grok Build's plugins folder closed, Restore's summary names that folder alone, and with part of one plugin closed, that plugin alone", { skip: readsEverything || passesThrough }, (t) => {
+  for (const [shut, named] of [["plugins", "plugins"], ["plugins/pd-daily/skills", "plugins/pd-daily"]]) {
+    const { home, homes, engine } = agentFolders(t);
+    writeRestoreToolkitPack(path.join(home, "toolkit"));
+    engine.add(path.join(home, "toolkit"));
+    engine.createProfile("Daily");
+    engine.addToProfile("Daily", "toolkit");
+    const settings = path.join(homes.claude, "settings.json");
+    fs.writeFileSync(settings, JSON.stringify({ ...JSON.parse(fs.readFileSync(settings, "utf8")), enabledPlugins: { "pd-retired@packdeck": true } }));
+    engine.on("Daily");
+    const plugins = path.join(homes.grok, "plugins");
+    assert.ok(fs.existsSync(path.join(plugins, "pd-daily", "skills")), "Packdeck published the profile's plugin");
+    assert.ok(!fs.existsSync(path.join(plugins, "pd-retired")), "the listed plugin was never there");
+    assert.match(fs.readFileSync(path.join(homes.grok, "config.toml"), "utf8"), /"pd-retired"/);
+    closed([path.join(homes.grok, shut)], () => {
+      let detail: RestoreLeftoverDetail | undefined;
+      engine.restore(true, { leftovers: (value) => { detail = value; } });
+      assert.ok(detail, shut);
+      assert.deepEqual(detail.folders.map((item) => item.folder), [path.join(homes.grok, named)], JSON.stringify(detail.folders));
+      assert.equal(detail.headline, "Restored settings, with 1 leftover folder.", JSON.stringify(detail.other));
+      assert.equal(detail.folders[0].removable, false);
+      const left = detail.details.filter((line) => line.includes("could not open") && line.includes(path.join(homes.grok, shut)));
+      assert.ok(left.some((line) => line.includes("it left pd-daily in")), detail.details.join("\n"));
+      assert.equal(left.some((line) => line.includes("it left pd-retired in")), shut === "plugins", detail.details.join("\n"));
+    });
+  }
+});
+
 // A refused orphan used to cause a disk lookup against every ancestor of every unrelated part.
 test("Restore compares unrelated orphan folders once per audit, not once per part", (t) => {
   const { homes, dailyCopy } = openLeftoverScratch(t, { blockedSkill: false });
