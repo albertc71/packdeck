@@ -11,10 +11,11 @@ import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { filesInLostFolders, foldersAwaitingCleanup, takeRecoveryNotes, withPluginWrites } from "../src/plugin-writes.ts";
 import { settingsAclOps } from "../src/settings-access.ts";
-import { atomicWriteSettings, withWriteLock } from "../src/transaction.ts";
+import { atomicRemoveSettings, atomicWriteSettings, withWriteLock } from "../src/transaction.ts";
 import { stripAgentEnv } from "./agent-env.ts";
 import { canLinkFiles } from "./link-swap.ts";
 import { plainFolder, scratchFolder } from "./scratch-folder.ts";
+import { carryCreationTimes, lateReader } from "./windows-files.ts";
 import { writtenPath } from "./written-path.ts";
 
 const original = '{"theme":"dark"}\n';
@@ -165,7 +166,10 @@ const interruptionPoints = {
 };
 
 for (const [route, points] of Object.entries(interruptionPoints)) for (const step of points) {
-  test(`${route}: the next switch or Restore cleans up an emptied settings folder at ${step}`, (t) => {
+  // Windows will not move the staging folder while Packdeck holds the copy in it open, so nobody can empty the settings folder at
+  // these points there. The killed-writer tests stop a write at both on Windows too.
+  const skip = process.platform === "win32" && /empty|access/.test(step) && "Windows does not let the folder be emptied while its copy is open";
+  test(`${route}: the next switch or Restore cleans up an emptied settings folder at ${step}`, { skip }, (t) => {
     for (const retryWhileEmpty of [false, true]) for (const action of ["switch", "Restore"]) {
       const label = `${step}, retry while empty: ${retryWhileEmpty}, ${action}`;
       const { root, home, folder, file, open, emptyFolder } = setup(t);
@@ -188,8 +192,7 @@ for (const [route, points] of Object.entries(interruptionPoints)) for (const ste
         if (putBack) return;
         copies = fs.readdirSync(folder).map((entry) => path.join(folder, entry)).filter((place) => place !== other && (place.endsWith(".tmp") || isBackup(place) || isStageCell(path.basename(place))));
         assert.ok(copies.includes(staging) || copies.includes(path.dirname(staging)), label);
-        const expectEmpty = step.endsWith("empty") || (process.platform === "win32" && step.endsWith("access"));
-        assert.equal(fs.readFileSync(staging).length === 0, expectEmpty, label);
+        assert.equal(fs.readFileSync(staging).length === 0, step.endsWith("empty"), label);
         putBack = emptyFolder();
       };
       const { ensurePrivateStaging, applyAcl } = settingsAclOps;
@@ -520,6 +523,221 @@ for (const route of ["direct", "change set"]) test(`${route} switches and restor
     assert.deepEqual(fs.readdirSync(folder), ["settings.json"]);
     assert.ok(refused >= (route === "direct" ? 3 : 5));
   } finally { links.mock.restore(); }
+});
+
+// Intent: on Windows a standard user can turn a profile on and off when the settings files already exist, however soon after the file
+// was last moved or removed. A file at the name that Packdeck did not write is still left alone, even with the same time and text.
+for (const [settings, restored] of [["its own", true], ["its own twice written", true], ["an identical", false]] as const) test(`a stopped change set ${restored ? "puts settings back over" : "leaves alone"} ${settings} file with a creation time Windows carried over`, (t) => {
+  carryCreationTimes(t);
+  const { home, folder, file, emptyFolder } = setup(t);
+  emptyFolder()();
+  assert.throws(() => withWriteLock(home, () => withPluginWrites(home, () => {
+    if (settings === "its own twice written") atomicWriteSettings(file, '{"theme":"light"}\n');
+    atomicWriteSettings(file, pending);
+    if (!restored) {
+      fs.writeFileSync(path.join(home, "identical"), pending);
+      fs.renameSync(file, path.join(home, "published"));
+      fs.renameSync(path.join(home, "identical"), file);
+    }
+    throw new Error("stop after publication");
+  })), /stop after publication/);
+  assert.equal(fs.readFileSync(file, "utf8"), restored ? original : pending);
+  assert.equal(fs.readdirSync(folder).some(isBackupName), !restored);
+});
+
+for (const route of ["direct", "change set"]) test(`a ${route} stopped just after publication is finished once the folder's files return, whatever creation time Windows gives them`, (t) => {
+  carryCreationTimes(t);
+  const { root, home, folder, file, emptyFolder } = setup(t);
+  emptyFolder()();
+  const { renameSync } = fs;
+  const away = path.join(root, "away");
+  let putBack = () => {};
+  const stop = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    renameSync(from, to);
+    if (to !== file) return;
+    if (route === "direct") putBack = emptyFolder();
+    else {
+      const backup = path.join(folder, fs.readdirSync(folder).find(isBackupName)!);
+      fs.renameSync(backup, away);
+      putBack = () => fs.renameSync(away, backup);
+    }
+    throw new Error("stop after publication");
+  });
+  const write = () => atomicWriteSettings(file, pending);
+  try { assert.throws(() => withWriteLock(home, () => route === "direct" ? write() : withPluginWrites(home, write)), /stop after publication/); }
+  finally { stop.mock.restore(); }
+  withWriteLock(home, () => {});
+  if (route === "change set") assert.equal(fs.readFileSync(file, "utf8"), pending, "the settings wait for their backup");
+  putBack();
+  withWriteLock(home, () => {});
+  assert.equal(fs.readFileSync(file, "utf8"), route === "direct" ? pending : original);
+  assert.deepEqual(fs.readdirSync(folder), ["settings.json"]);
+  assert.deepEqual(fs.readdirSync(home).filter((name) => /^\.(settings-write|plugin-w)/.test(name)), []);
+});
+
+test("a hook switch that cannot be saved puts settings back over its own file with a creation time Windows carried over", (t) => {
+  carryCreationTimes(t);
+  const { home, file, open, emptyFolder } = setup(t);
+  fs.writeFileSync(file, JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "echo mine" }] }] } }));
+  const engine = open();
+  const { id } = engine.hooks().find(({ command }) => command === "echo mine")!;
+  engine.toggleHook(id, false);
+  const off = fs.readFileSync(file, "utf8");
+  emptyFolder()();
+  const { renameSync } = fs;
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (to === path.join(home, "disabled-hooks.json")) throw new Error("the record cannot be saved");
+    renameSync(from, to);
+  });
+  assert.throws(() => engine.toggleHook(id, true), (error: Error) => error.message.startsWith("the record cannot be saved") && !error.message.includes("replaced"));
+  assert.equal(fs.readFileSync(file, "utf8"), off);
+});
+
+// Intent: the same ask, for the record a later Restore removes the profile's plugin by. The whole engine needs Windows' own file
+// modes, so only Windows runs this one.
+test("a profile deleted, cleared by Restore and made again at once keeps its plugin record", { skip: process.platform !== "win32" && "needs Windows" }, (t) => {
+  const { home, open } = setup(t);
+  const engine = open();
+  engine.on("Daily");
+  engine.off("Daily");
+  engine.deleteProfile("Daily");
+  engine.restore();
+  const record = path.join(home, "generated", "published", "pd-daily.json");
+  assert.equal(fs.existsSync(record), false);
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", "matt", "tdd");
+  assert.deepEqual(engine.on("Daily").effects.filter((line) => line.includes("could not keep its record")), []);
+  assert.equal(fs.existsSync(record), true);
+});
+
+// Intent: the same ask, for the copies Packdeck keeps beside the settings. Its notices ask people to move a file aside from their names.
+for (const moved of ["staged copy", "private link", "backup", "removed file"]) test(`a ${moved} moved back after another file stood at its name is still removed, whatever creation time Windows gives it`, (t) => {
+  carryCreationTimes(t);
+  const { root, home, folder, file, emptyFolder } = setup(t);
+  const { renameSync, unlinkSync } = fs;
+  let putBack: (() => void) | undefined;
+  const stopWrite = () => {
+    putBack = emptyFolder();
+    throw new Error("the settings folder emptied");
+  };
+  const removes = moved === "removed file";
+  const stop = removes ? atCommittedBackup(t, home, folder, () => { putBack = emptyFolder(); }) : moved === "backup"
+    ? t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => { renameSync(from, to); if (!putBack && to === file) stopWrite(); })
+    : t.mock.method(fs, "unlinkSync", (place: fs.PathLike) => { if (!putBack && String(place).endsWith(".tmp") && path.dirname(String(place)) === folder) stopWrite(); unlinkSync(place); });
+  const change = () => withWriteLock(home, () => withPluginWrites(home, () => removes ? atomicRemoveSettings(file, { confirm() {} }) : atomicWriteSettings(file, pending)));
+  try {
+    if (removes) change();
+    else assert.throws(change, /the settings folder emptied/);
+  } finally { stop.mock.restore(); }
+  putBack!();
+  const names = fs.readdirSync(folder);
+  const place = moved === "private link" ? path.join(folder, names.find(isStageCell)!, "owned")
+    : path.join(folder, names.find((name) => moved === "backup" || removes ? isBackupName(name) : name.endsWith(".tmp"))!);
+  const own = path.join(root, "own"), other = path.join(root, "other"), text = fs.readFileSync(place, "utf8");
+  fs.renameSync(place, own);
+  fs.writeFileSync(place, text);
+  fs.renameSync(place, other);
+  fs.renameSync(own, place);
+  withWriteLock(home, () => {});
+  if (!removes) assert.equal(fs.readFileSync(file, "utf8"), original);
+  assert.deepEqual(fs.readdirSync(folder), removes ? [] : ["settings.json"]);
+  assert.equal(fs.readFileSync(other, "utf8"), text);
+});
+
+// Intent: a virus scanner reading a new settings copy must not stop a profile switch on Windows; VISION.md: a file edited by hand is
+// still left as it is, here with its size and write time put back so that only its change time tells. From the removal of the copy's
+// name on, each file call that can see the agent's folder is tried in turn; one between two others looks the same as the later one.
+// Windows tries every fourth, since each write there starts a program to read access rules.
+const FILE_CALLS = ["lstatSync", "statSync", "fstatSync", "openSync", "readSync", "readFileSync", "readdirSync", "writeFileSync", "renameSync", "unlinkSync", "rmdirSync", "rmSync"] as const;
+// The settings in use are checked last, so an edit of the private copy can be missed for this many calls. It then becomes the settings.
+const LAST_LOOKS = 12;
+const everyStep = process.platform === "win32" ? 4 : 1;
+for (const [route, settled] of Object.entries({ direct: pending, "change set": pending, rollback: original, "next write": '{"theme":"light"}\n', "next removal": undefined, "next rollback": original })) {
+  for (const edited of [false, true]) test(`bounded check: a ${route} ${edited ? "never overwrites an edit made as" : "finishes whenever"} a program reading a removed settings copy closes it`, (t) => {
+    const next = route.startsWith("next"), rollsBack = route.endsWith("rollback"), text = route === "rollback" ? original : pending;
+    const edit = text.replace("dark", "dusk");
+    for (let at = 0; ; at += everyStep) {
+      const root = scratchFolder(t, "packdeck-late-reader-"), home = path.join(root, "home"), folder = path.join(root, "agent"), file = path.join(folder, "settings.json");
+      fs.mkdirSync(home);
+      fs.mkdirSync(folder);
+      fs.writeFileSync(file, original);
+      const real = { ...fs };
+      const reads = (place: string) => path.dirname(place) === folder && (route === "rollback" ? isBackupName(path.basename(place)) : place.endsWith(".tmp"));
+      const close = lateReader(t, reads);
+      let copy = "", step = -1, replacing = -1, inode = 0n, closed = false;
+      const named = () => [copy, file].find((place) => inode && real.lstatSync(place, { bigint: true, throwIfNoEntry: false })?.ino === inode);
+      const follow = (place: string) => {
+        copy = place;
+        real.utimesSync(copy, 1000, 1000);
+        inode = real.lstatSync(copy, { bigint: true }).ino;
+      };
+      for (const name of FILE_CALLS) {
+        const call = fs[name] as (...args: unknown[]) => unknown;
+        t.mock.method(fs, name, (...args: unknown[]) => {
+          if (inode && replacing < 0 && (name === "renameSync" ? args[1] : /^(rm|unlink)Sync$/.test(name) && args[0]) === file) replacing = step + 1;
+          if (inode && args.slice(0, 2).some((arg, i) => (i === 0 && typeof arg === "number") || String(arg).startsWith(folder)) && ++step === at) {
+            const place = named();
+            if (place) {
+              if (edited) {
+                real.writeFileSync(place, edit);
+                real.utimesSync(place, 1000, 1000);
+              }
+              closed = true;
+              close(place);
+            }
+          }
+          const link = !inode && !next && name === "unlinkSync" && reads(String(args[0])) ? real.readdirSync(folder).filter(isStageCell).map((cell) => path.join(folder, cell, "owned"))
+            .find((place) => real.lstatSync(place).ino === real.lstatSync(String(args[0])).ino) : undefined;
+          const result = Reflect.apply(call, fs, args);
+          if (link) follow(link);
+          return result;
+        });
+      }
+      const confirm = () => assert.equal(fs.readFileSync(file, "utf8"), pending, "the settings changed");
+      const change = () => {
+        atomicWriteSettings(file, pending);
+        if (next) follow(file);
+        if (route === "next write") atomicWriteSettings(file, settled!, { confirm });
+        if (route === "next removal") atomicRemoveSettings(file, { confirm });
+        if (rollsBack) throw new Error("stop after publication");
+      };
+      let stopped = "";
+      try { withWriteLock(home, () => route === "change set" || rollsBack ? withPluginWrites(home, change) : change()); }
+      catch (error) { stopped = (error as Error).message; }
+      const kept = named();
+      inode = 0n;
+      t.mock.restoreAll();
+      if (!closed) {
+        close();
+        assert.ok(replacing >= 0 && at > replacing, "every step up to the replacement was tried");
+        break;
+      }
+      const live = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : undefined;
+      if (edited) {
+        assert.ok(kept && fs.readFileSync(kept, "utf8") === edit || (next && at >= replacing && replacing >= 0), `the edit at step ${at} was lost`);
+        assert.ok(replacing < 0 || at >= replacing - LAST_LOOKS, `the edit at step ${at} did not stop the replacement at step ${replacing}`);
+      } else assert.deepEqual({ stopped, live, left: fs.readdirSync(folder) }, { stopped: rollsBack ? "stop after publication" : "", live: settled, left: settled ? ["settings.json"] : [] }, `closed at step ${at}`);
+    }
+  });
+}
+
+test("a refused write leaves no private copy when a program reading it closes it during the cleanup", (t) => {
+  const { home, folder, file } = setup(t);
+  const { renameSync } = fs;
+  let closed = false;
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    const retiring = path.basename(String(to)).startsWith(".settings-write-") && JSON.parse(fs.readFileSync(from, "utf8")).stage?.retiring;
+    renameSync(from, to);
+    if (!retiring || closed) return;
+    closed = true;
+    close(path.join(folder, fs.readdirSync(folder).find(isStageCell)!, "owned"));
+  });
+  const close = lateReader(t, (place) => path.dirname(place) === folder && place.endsWith(".tmp"));
+  const confirm = () => { if (!fs.readdirSync(folder).some((name) => name.endsWith(".tmp"))) throw new Error("the switch was refused"); };
+  assert.throws(() => withWriteLock(home, () => atomicWriteSettings(file, pending, { confirm })), { message: "the switch was refused" });
+  assert.ok(closed);
+  assert.equal(fs.readFileSync(file, "utf8"), original);
+  assert.deepEqual(fs.readdirSync(folder), ["settings.json"]);
 });
 
 test("a direct publication can finish retirement when the save fails before rename", (t) => {

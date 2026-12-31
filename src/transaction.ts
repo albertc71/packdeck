@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { removeTree } from "./remove-tree.ts";
 import { checkWriteRoute, heldFile, noteKept, preparePluginCopy, preparePluginSettingsCopy, recoverPluginWrites, replacePluginPath, pluginWriteActive } from "./plugin-writes.ts";
-import { assertStagedSettings, createSettingsStage, recoverSettingsCopy, settingsConflictPath, settingsStagePath, settingsStageRecord, settingsStagingPath } from "./settings-staging.ts";
+import { assertStagedSettings, createSettingsStage, recoverSettingsCopy, settingsConflictPath, settingsStagePath, settingsStageRecord, settingsStagingPath, whileLinksSettle } from "./settings-staging.ts";
 import {
   applySettingsAccess,
   assertOwnedTemp,
@@ -429,14 +429,14 @@ export function atomicWriteSettings(file: string, contents: string | Buffer, opt
     const changed = `Packdeck's pending write for ${file} changed before publication`;
     const stagedStat = stage ? assertStagedSettings(stage, changed) : assertOwnedTemp(temporary, prepared.identity, changed);
     const expectedBytes = typeof contents === "string" ? Buffer.from(contents) : contents;
-    const confirmLive = () => {
+    const confirmLive = (seen: fs.BigIntStats | undefined) => {
       options.checkFolder?.();
       if (!POSIX && !sameParentDirectory(path.dirname(file), parentStat, parentReal)) throw new Error(`${file} parent folder changed`);
       const now = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
       assertPlainWritableSettingsTarget(file, now);
       if (!priorStat && now) throw new Error(`${file} appeared while Packdeck was preparing to write it`);
       if (priorStat && !now) throw new Error(`${file} disappeared while Packdeck was preparing to write it`);
-      if (priorStat && now && priorAccess) verifySettingsFastStat(file, priorAccess, priorStat, now);
+      if (priorStat && now && priorAccess) verifySettingsFastStat(file, priorAccess, seen, now);
     };
     const checkAcl = () => {
       const currentStaging = stage ? settingsStagingPath(stage.stage) : temporary;
@@ -466,17 +466,18 @@ export function atomicWriteSettings(file: string, contents: string | Buffer, opt
         throw new Error(changed);
       }
     };
-    // Check staged metadata before detaching the exposed link, then verify access, live target and detached copy before publication.
+    // Check staged metadata before detaching the exposed link, then verify access, detached copy and live target before publication.
+    // The live target comes last: publishing destroys an edit made there after its check, but only carries one made in the copy.
     const ownedStage = stage;
     const confirmStaging = ownedStage && (() => {
       confirmCopy(stagedStat);
     });
-    const finalConfirm = (detached?: { stat?: fs.BigIntStats }) => {
+    const finalConfirm = (detached?: { stat?: fs.BigIntStats }) => whileLinksSettle([file, stage ? settingsStagingPath(stage.stage) : temporary], [priorStat, detached?.stat ?? stagedStat], ([live, copy]) => {
       checkAcl();
       options.confirm?.();
-      confirmLive();
-      confirmCopy(detached?.stat ?? stagedStat, Boolean(detached) || !POSIX);
-    };
+      confirmCopy(copy!, Boolean(detached) || !POSIX);
+      confirmLive(live);
+    });
     if (inPluginWrite) {
       options.confirm?.();
       options.checkFolder?.();
@@ -505,13 +506,13 @@ export function atomicRemoveSettings(file: string, options: { confirm: () => voi
   if (!initial) throw new Error(`${file} disappeared while Packdeck was preparing to remove it`);
   const access = captureSettingsAccess(file, initial);
   // Run slow external ACL probe first, then cheap content and stat checks immediately before removal.
-  const finalRemoveGuard = () => {
+  const finalRemoveGuard = () => whileLinksSettle([file], [initial], ([live]) => {
     assertPlainWritableSettingsTarget(file, fs.lstatSync(file, { bigint: true, throwIfNoEntry: false }));
     verifySettingsAclExternal(file, access);
     options.confirm();
     const now = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
-    verifySettingsFastStat(file, access, initial, now);
-  };
+    verifySettingsFastStat(file, access, live, now);
+  });
   if (inPluginWrite) {
     replacePluginPath(file, undefined, {
       ...(options.expected !== undefined ? { expected: options.expected } : {}),

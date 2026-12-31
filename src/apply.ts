@@ -3195,7 +3195,9 @@ function readPackFile(from: string, compare?: CompareHelper): PackFile | null {
 // A file as the handle its create returned showed it: its volume, file number and creation time.
 type Made = { dev: bigint; ino: bigint; birth: bigint };
 const madeOf = (stat: fs.BigIntStats): Made => ({ dev: stat.dev, ino: stat.ino, birth: stat.birthtimeNs });
-const isMade = (made: Made, stat: fs.BigIntStats | undefined) => stat !== undefined && stat.dev === made.dev && stat.ino === made.ino && stat.birthtimeNs === made.birth;
+// A rename can change a file's creation time on Windows, but not a folder's; see sameSavedFile.
+const isMade = (made: Made, stat: fs.BigIntStats | undefined) => stat !== undefined && stat.dev === made.dev && stat.ino === made.ino &&
+  (stat.birthtimeNs === made.birth || (process.platform === "win32" && stat.isFile()));
 
 function writeAll(fd: number, bytes: Buffer): void {
   for (let done = 0; done < bytes.length; ) done += fs.writeSync(fd, bytes, done, bytes.length - done, done);

@@ -14,8 +14,8 @@ import {
   verifySettingsFastStat,
   type SettingsAccess,
 } from "./settings-access.ts";
-import { assertSettingsStagePaths, assertStagedSettings, cleanSettingsStage, createSettingsStage, settingsStageRecord, prepareSettingsPublication, recoverSettingsCopy, settingsBackupSource, settingsConflictPath, settingsStageAway, settingsStagePath, settingsStagingPath, transferSettingsStage, type SettingsStage } from "./settings-staging.ts";
-import { readPlain } from "./paths.ts";
+import { assertSettingsStagePaths, assertStagedSettings, cleanSettingsStage, createSettingsStage, settingsStageRecord, prepareSettingsPublication, recoverSettingsCopy, settingsBackupSource, settingsConflictPath, settingsStageAway, settingsStagePath, settingsStagingPath, transferSettingsStage, whileLinksSettle, type SettingsStage } from "./settings-staging.ts";
+import { readPlain, sameSavedFile } from "./paths.ts";
 import { isGone } from "./skills.ts";
 import type { FileJournal } from "./types.ts";
 
@@ -619,7 +619,7 @@ function stepAway(home: string, step: Step, phase: Pending["phase"]): boolean {
   try {
     // A replacement keeps a live file throughout. Rollback still needs both paths if only one has returned.
     if (!stat(step.file)) return true;
-    if (!step.publishedNode || fileNode(step.file) !== step.publishedNode || stat(step.backup)) return false;
+    if (!sameSavedFile(step.publishedNode, fileNode(step.file)) || stat(step.backup)) return false;
     if (!step.backupStage) return true;
     assertSettingsStagePaths(step.backupStage, step.backup, step.file);
     return settingsBackupSource(step.backupStage) === undefined;
@@ -943,7 +943,7 @@ function restore(step: Step, record: () => void): void {
       throw error;
     }
   }
-  const sameBackup = old !== ABSENT && (!step.backupNode || fileNode(recoverySource) === step.backupNode) && writeDigest(recoverySource) === old && (!parked || savedNode === step.oldNode);
+  const sameBackup = old !== ABSENT && (!step.backupNode || sameSavedFile(step.backupNode, fileNode(recoverySource))) && writeDigest(recoverySource) === old && (!parked || savedNode === step.oldNode);
   const inTransit = now === ABSENT && parked && sameBackup && step.phase !== "applied";
   if ((now !== next || identity !== step.nextNode) && !inTransit) throw new ChangedOutside(`${file} changed outside Packdeck; its recovery copy was kept`);
   if (old !== ABSENT && !sameBackup) throw backupChanged(recoverySource);
@@ -952,7 +952,7 @@ function restore(step: Step, record: () => void): void {
     if (!step.settingsAccess || now === ABSENT) return;
     const curLive = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
     assertPlainWritableSettingsTarget(file, curLive);
-    if (step.publishedNode && fileNode(file) !== step.publishedNode) throw new ChangedOutside(`${file} was replaced after Packdeck wrote it; its recovery copy was kept`);
+    if (step.publishedNode && !sameSavedFile(step.publishedNode, fileNode(file))) throw new ChangedOutside(`${file} was replaced after Packdeck wrote it; its recovery copy was kept`);
     try { verifySettingsFastStat(file, step.settingsAccess, liveStat, curLive); } catch { throw new ChangedOutside(accessChanged); }
     if (writeDigest(file) !== next) throw new ChangedOutside(`${file} changed outside Packdeck; its recovery copy was kept`);
     return curLive;
@@ -967,7 +967,7 @@ function restore(step: Step, record: () => void): void {
     if (now !== ABSENT) aclChecks.push({ file, expected: access, errorMessage: accessChanged });
     verifySettingsAclExternalMany(aclChecks);
     const curBackup = fs.lstatSync(source, { bigint: true, throwIfNoEntry: false });
-    if (!curBackup?.isFile() || (step.backupNode && fileNode(source) !== step.backupNode)) {
+    if (!curBackup?.isFile() || (step.backupNode && !sameSavedFile(step.backupNode, fileNode(source)))) {
       throw backupChanged(source);
     }
     const links = step.backupStage && source === backup ? 2 : 1;
@@ -1012,7 +1012,7 @@ function restore(step: Step, record: () => void): void {
         checkWriteRoute(file);
         checkWriteRoute(preparedPub.source);
         if (step.folderNode && node(path.dirname(file)) !== step.folderNode) throw new ChangedOutside(`the folder containing ${file} changed during recovery`);
-        if (step.settingsAccess) verifySettingsRecovery(checked?.curLive, preparedPub.stat, preparedPub.source);
+        if (step.settingsAccess) whileLinksSettle([file, preparedPub.source], [checked?.curLive, preparedPub.stat], ([liveStat, backupStat]) => verifySettingsRecovery(liveStat, backupStat, preparedPub.source));
         else verifyLiveSettings(checked?.curLive);
       };
       confirmRecovery();
@@ -1079,7 +1079,7 @@ function dispose(home: string, pending: Pending, step: Step, kind: "backup" | "d
     return;
   }
   checkWriteRoute(place);
-  if (privateBackup && (!found.isFile() || found.nlink !== 1 || fileNode(place) !== privateBackup)) throw new ChangedOutside(`Packdeck cannot verify the retired ${kind} for ${step.file}`);
+  if (privateBackup && (!found.isFile() || found.nlink !== 1 || !sameSavedFile(privateBackup, fileNode(place)))) throw new ChangedOutside(`Packdeck cannot verify the retired ${kind} for ${step.file}`);
   const identity = node(place);
   const checked = step.disposing?.[kind];
   const expected = kind === "backup" ? step.old : step.next;
@@ -1496,7 +1496,7 @@ function finishStep(home: string, pending: Pending, step: Step, hold: boolean, r
   retireStrip(step, pending, record);
   // A settings file goes back by moving its recovery copy there, so that copy is then what an earlier write of the file left.
   const earlier = pending.phase === "writing" && step.backupNode ? pending.steps.slice(0, -1).findLast((item) => samePath(item.file, step.file)) : undefined;
-  if (earlier?.publishedNode && fileNode(step.file) === step.backupNode) earlier.publishedNode = step.backupNode;
+  if (earlier?.publishedNode && sameSavedFile(step.backupNode, fileNode(step.file))) earlier.publishedNode = step.backupNode;
   return withdrew;
 }
 
