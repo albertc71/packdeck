@@ -26,9 +26,25 @@ test("Hooks explains both unchecked rows, keeps them out of confirmed duplicates
       await waitForDom(doc, "hook details", overview);
       assert.match(overview()!.textContent!, /could not check.*Claude Code.*skill/);
       assert.doesNotMatch(overview()!.textContent!, /Deduplicate|Duplicate, not loaded|Symlink alias/);
+      doc.querySelector<HTMLElement>('[data-focus-key="inspector-tab:source"]')!.click();
+      await waitForDom(doc, "source tab", () => doc.querySelector(".inspector-drawer code"));
+      assert.match(doc.querySelector(".inspector-drawer")!.textContent!, /Skill hooks unchecked/);
       button("Close inspector").click();
       await waitForDom(doc, "inspector closed", () => !overview());
     }
+    button("Coverage Matrix").click();
+    const claude = () => [...doc.querySelectorAll('[data-matrix-row-kind="hook"] [data-matrix-cell$="::claude"]')]
+      .filter((cell) => cell.closest("tr")!.textContent!.includes("ship"));
+    await waitForDom(doc, "both Claude Code cells", () => claude().length === 2);
+    for (const cell of claude()) {
+      assert.equal(cell.textContent, "Unchecked");
+      assert.match(cell.closest("tr")!.textContent!, /Attention/);
+    }
+    assert.deepEqual(claude().flatMap((cell) => [...cell.querySelectorAll("button")].map((toggle) => toggle.getAttribute("aria-pressed"))), ["true"]);
+    await chooseFilter(doc, "Filter matrix status", "shadowed");
+    await waitForDom(doc, "only confirmed duplicates", () => claude().length === 0);
+    button("Card Grid").click();
+    await waitForDom(doc, "back to both cards", () => rows().length === 2);
     await chooseFilter(doc, "Filter hooks by status", "duplicate");
     await waitForDom(doc, "filtered count", () => doc.querySelector('[data-focus-key="clear-filters"]'));
     assert.equal(rows().length, 0);

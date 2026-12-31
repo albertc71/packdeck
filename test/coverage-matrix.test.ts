@@ -35,7 +35,7 @@ function shuffle<T>(items: readonly T[], next: () => number): T[] {
 }
 
 // Rule: a Coverage Matrix cell never reports plain "on" when the item is off, quarantined, stashed, refused,
-// enforced, read-only, needs approval, still active without approval, shadowed, duplicate, or drifted for that agent,
+// enforced, read-only, needs approval, still active without approval, shadowed, duplicate, unchecked, or drifted for that agent,
 // and never exposes a direct toggle on refused, enforced, read-only, or approval-gated states.
 test("bounded check: every combination of raw state, safety flags, duplicate status, and drift preserves cell precedence", () => {
   const rawStatuses = [
@@ -55,7 +55,7 @@ test("bounded check: every combination of raw state, safety flags, duplicate sta
     "read-only",
     "custom-external",
   ] as const;
-  const dupStatuses: DuplicateStatus["status"][] = ["unique", "active-duplicate", "standby-duplicate", "shadowed", "symlink-alias"];
+  const dupStatuses: DuplicateStatus["status"][] = ["unique", "active-duplicate", "standby-duplicate", "shadowed", "symlink-alias", "check-incomplete"];
   let cases = 0;
 
   for (const rawStatus of rawStatuses) {
@@ -87,6 +87,7 @@ test("bounded check: every combination of raw state, safety flags, duplicate sta
                   rawStatus !== "on" && rawStatus !== "allowed" && rawStatus !== "custom-external" ||
                   dupStatus === "active-duplicate" ||
                   dupStatus === "standby-duplicate" ||
+                  dupStatus === "check-incomplete" ||
                   dupStatus === "shadowed";
                 if (mustNotBePlainOn) {
                   assert.notEqual(

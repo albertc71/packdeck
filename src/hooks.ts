@@ -4294,7 +4294,13 @@ function loadedPackHooks(
     };
     // Claude Code alone reads skill hooks, in skills/ when every agent gets the skill and claude-skills/ otherwise.
     const skillFiles = (name?: string) => harness === "claude" && name ? ["skills", "claude-skills"].map((root) => `${root}/${name}/SKILL.md`) : [];
-    const mayBeHidden = (name?: string) => hidden.length > 0 && skillFiles(name).some((file) => insideRoot(path.join(folder, file), hidden));
+    const mayBeHidden = (name?: string) => {
+      if (!hidden.length || !name) return false;
+      // A skill is published in only one of the two roots. A readable copy rules out the closed sibling.
+      const files = skillFiles(name).map((file) => path.join(folder, file));
+      return files.some((file) => insideRoot(file, hidden)) &&
+        !files.some((file) => !insideRoot(file, hidden) && safeReadText(file) !== null);
+    };
     const remaining = pluginItems.filter((item) => !item.asksFirst);
     const stillActive: string[] = [];
     for (const row of written) {

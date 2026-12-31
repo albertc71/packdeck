@@ -5,6 +5,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
+import { loadApprovals, saveApprovals } from "../src/approvals.ts";
 import { fileOnlyEnv } from "./agent-env.ts";
 import { agentFolders, closed, passesThrough } from "./agent-folders.ts";
 import { denyEntry, denyList, denyRead, readsEverything } from "./deny-read.ts";
@@ -49,6 +50,29 @@ test("bounded check: a closed skill folder leaves only the hidden Claude Code ho
     engine.hooks(undefined, undefined, undefined, (name) => warnings.push(name));
     assert.deepEqual(warnings, [], "a file denial is not a folder denial");
   });
+});
+
+// A withdrawn approval can leave a hook in the generated copy. The open route still settles what runs there.
+test("a closed sibling route does not make a readable skill or unrelated settings uncertain", { skip }, (t) => {
+  const { home, homes, engine } = agentFolders(t);
+  const plugin = skillHookProfile(t, engine, home, homes.claude, homes.packdeck, homes.codex);
+  const approvals = loadApprovals(homes.packdeck);
+  const settings = path.join(homes.claude, "settings.json");
+  const config = JSON.parse(fs.readFileSync(settings, "utf8"));
+  config.hooks.PostToolUse = [{ matcher: "Bash", hooks: [{ type: "command", command: "echo build complete" }] }];
+  fs.writeFileSync(settings, JSON.stringify(config));
+  for (const [open, shut, name] of [["skills", "claude-skills", "ship"], ["claude-skills", "skills", "review"]]) {
+    assert.ok(fs.readFileSync(path.join(plugin, open, name, "SKILL.md"), "utf8").includes(`echo ${name} complete`));
+    const part = approvals.find(({ config }) => config === `skills/${name}/SKILL.md`)!;
+    saveApprovals(homes.packdeck, approvals.filter(({ id }) => id !== part.id));
+    closed([path.join(plugin, shut)], () => {
+      const rows = engine.hooks({ harness: "claude" });
+      const skill = rows.find(({ id }) => id === part.id)!;
+      assert.equal(skill.approvalStatus, "still-active", name);
+      assert.equal(skill.duplicateStatus.status, "unique", name);
+      assert.equal(rows.find(({ command }) => command === "echo build complete")?.duplicateStatus.status, "unique", name);
+    });
+  }
 });
 
 // After a library edit the generated copy can still run the old command. Only that copy can settle the match.

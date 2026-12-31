@@ -175,6 +175,7 @@ export function HookInspector({ hookId }: { hookId: string }) {
             {hook.duplicateStatus.status === "standby-duplicate" ? <Badge variant="secondary">Duplicate, on standby</Badge> : null}
             {hook.duplicateStatus.status === "inactive-duplicate" ? <Badge variant="warning">Duplicate, not loaded</Badge> : null}
             {hook.duplicateStatus.status === "shadowed" ? <Badge variant="warning">Shadowed</Badge> : null}
+            {hook.duplicateStatus.status === "check-incomplete" ? <Badge variant="warning">Skill hooks unchecked</Badge> : null}
           </div>
           <div className="sub mt-0.5 truncate font-mono text-[11px] text-muted-foreground" title={hook.sourceFile}>
             {hook.sourceKind} · {hook.relativePath || hook.sourceFile}
