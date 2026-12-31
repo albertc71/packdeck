@@ -4224,14 +4224,14 @@ export function openEngine(options: EngineOptions) {
     }),
     toggleAgent: (...args: Parameters<typeof engine.toggleAgent>) => locked(() => {
       const result = switching(() => engine.toggleAgent(...args), nextSwitch);
-      if (result.shared) return result;
+      if (result.shared) return { ...result, effects: [] };
       const [id, on, harness, , told = harness ? [harness] : []] = args;
       recordDirectReceipt(options.home, "subagent", `Switch subagent ${id}${told.length ? ` for ${told.join(", ")}` : ""} ${on ? "on" : "off"}`, result.effects, "Toggle the subagent back, or use Restore agent settings.");
       return result;
     }),
     toggleAgentsMany: (...args: Parameters<typeof engine.toggleAgentsMany>) => locked(() => {
       const result = switching(() => engine.toggleAgentsMany(...args));
-      if (result.shared) return result;
+      if (result.shared) return { ...result, effects: [] };
       recordDirectReceipt(options.home, "subagent", `Switch ${args[0].length} subagent${args[0].length === 1 ? "" : "s"}`, result.effects, "Toggle those subagents back, or use Restore agent settings.");
       return result;
     }),

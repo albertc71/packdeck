@@ -460,8 +460,9 @@ for (const [title, layout] of Object.entries(LAYOUTS)) {
             const shared = mode === "quarantine" && readers !== undefined && readers.join() !== harness;
             if (shared) {
               for (const told of [undefined, ...readers.map((left) => readers.filter((reader) => reader !== left))]) {
-                const { changed, shared: asked } = pressed(told);
-                assert.deepEqual([changed, asked], [false, [{ id: item.id, name: item.name, target: targetOf(item), readers }]], `${context}, told of ${told}`);
+                const { changed, effects, shared: asked } = pressed(told);
+                // The app shows effects as what a switch did, and a question did nothing.
+                assert.deepEqual([changed, effects, asked], [false, [], [{ id: item.id, name: item.name, target: targetOf(item), readers }]], `${context}, told of ${told}`);
                 assert.deepEqual(seen(), start, `${context}, told of ${told}`);
               }
               counts.asked += 1;
