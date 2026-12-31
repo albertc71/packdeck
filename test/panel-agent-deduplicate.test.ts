@@ -1,15 +1,15 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
-import { defaultHomes } from "../src/paths.ts";
+import { defaultHomes, packDir } from "../src/paths.ts";
 import { PARTS_RECORD } from "../src/plugin-parts.ts";
 import { loadSettings, saveSettings } from "../src/store.ts";
-import { agents } from "./agent-commands.ts";
+import { agents, readJson, writeJson } from "./agent-commands.ts";
 import { closed, passesThrough } from "./agent-folders.ts";
-import { readsEverything } from "./deny-read.ts";
+import { denyRead, readsEverything } from "./deny-read.ts";
 import { canLinkFiles } from "./link-swap.ts";
 import { setup, waitForDom } from "./panel-setup.ts";
 import { scratchFolder } from "./scratch-folder.ts";
@@ -96,45 +96,96 @@ test("bounded check: the Agent Inspector offers Deduplicate only for a warning t
   }
 });
 
-// The README says one closed plugin folder stops the whole fix, and docs/agent-commands.md that one Codex copy Packdeck
-// cannot verify does while agent commands are on. The setting then still waits to be written to Grok's config.
-test("the Agent Inspector offers no Deduplicate while something refuses the whole fix", { skip: readsEverything || passesThrough }, (t) => {
-  const root = scratchFolder(t, "pd-agent-refused-");
+// One refusal stops the whole fix, so what each Inspector offers is checked against the real fix in the same state.
+function refusalBox(t: TestContext) {
+  const root = scratchFolder(t, "pd-fix-refused-");
   const homes = defaultHomes(root);
-  for (const folder of [homes.grok, homes.cursor!, homes.codex, homes.gemini]) fs.mkdirSync(path.join(folder, "agents"), { recursive: true });
-  const open = (registerWithCli: boolean) => openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli, runner: agents(homes, {}, []) });
-  const engine = open(false);
+  for (const folder of [homes.claude, homes.grok, homes.cursor!, homes.codex, homes.gemini]) fs.mkdirSync(path.join(folder, "agents"), { recursive: true });
+  const open = (registerWithCli = false) => openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli, runner: agents(homes, {}, []) });
+  const engine = open();
+  const hooks = { Stop: [{ hooks: [{ type: "command", command: "echo audit" }] }] };
   const pack = path.join(root, "guard");
-  fs.mkdirSync(path.join(pack, "skills/review"), { recursive: true });
-  fs.writeFileSync(path.join(pack, "skills/review/SKILL.md"), "---\nname: review\ndescription: Reviews a change\n---\n");
-  engine.createProfile("Work");
-  engine.addToProfile("Work", engine.add(pack).id);
+  writeJson(path.join(pack, ".claude-plugin/plugin.json"), { name: "guard", version: "1.0.0" });
+  writeJson(path.join(pack, "hooks/hooks.json"), { hooks });
+  const { id } = engine.add(pack);
+  for (const hook of engine.hooks({ sourceKind: "library" })) engine.allowPart(hook.id, hook.approvalHash!);
+  for (const profile of ["Other", "Work"]) engine.createProfile(profile);
+  engine.addToProfile("Work", id);
   engine.on("Work");
-  const generated = path.join(homes.packdeck, "generated/marketplace/plugins/pd-work");
-  const antigravity = path.join(homes.gemini, "plugins/pd-work");
-  const cache = path.join(homes.codex, "plugins/cache/packdeck/pd-work");
-  for (const copy of [antigravity, path.join(cache, "0.0.0")]) fs.cpSync(generated, copy, { recursive: true });
+  const settings = path.join(homes.claude, "settings.json");
+  writeJson(settings, { ...readJson(settings), hooks });
   fs.writeFileSync(path.join(homes.grok, "agents/left.md"), "Compare notes");
   fs.writeFileSync(path.join(homes.cursor!, "agents/right.md"), "Compare notes");
   saveSettings(homes.packdeck, { ...loadSettings(homes.packdeck), grokDedupeMode: "disable-compat" });
-  const config = path.join(homes.grok, "config.toml");
-  const waiting = fs.readFileSync(config, "utf8");
-  const offers = (commands = false) => {
-    const pair = createPanelRequests(open(commands))["packdeck.snapshot"]().subagents;
-    assert.deepEqual(pair.map(({ duplicateStatus }) => duplicateStatus.status), ["active-duplicate", "active-duplicate"]);
-    assert.equal(pair[0].canDeduplicate, pair[1].canDeduplicate);
-    return Boolean(pair[0].canDeduplicate);
+  return { root, homes, open, settings, pack: packDir(homes.packdeck, id), generated: path.join(homes.packdeck, "generated/marketplace") };
+}
+type RefusalBox = ReturnType<typeof refusalBox>;
+
+test("bounded check: both Inspectors offer Deduplicate exactly where the whole fix goes on", (t) => {
+  const moveBehindLink = (place: string, root: string, kind: "junction" | "file") => {
+    const moved = path.join(root, "moved");
+    if (fs.existsSync(place)) fs.renameSync(place, moved);
+    else fs.mkdirSync(moved);
+    fs.symlinkSync(moved, place, kind);
   };
-  for (const folder of [path.join(homes.grok, "plugins"), antigravity]) closed([folder], () => {
-    assert.equal(offers(), false, folder);
-    assert.throws(() => engine.dedupe({ fix: true }), /and changed nothing/, folder);
-  });
-  assert.equal(offers(true), false, "agent commands on beside an unverified Codex copy");
-  assert.throws(() => open(true).dedupe({ fix: true }), /cannot verify it installed/);
-  assert.equal(fs.readFileSync(config, "utf8"), waiting);
-  closed([path.dirname(cache)], () => assert.equal(offers(), true, "a closed folder the fix leaves out"));
-  assert.equal(offers(), true, "agent commands off");
-  engine.dedupe({ fix: true });
-  assert.notEqual(fs.readFileSync(config, "utf8"), waiting);
-  assert.deepEqual(engine.agents().map(({ duplicateStatus }) => duplicateStatus.status), ["unique", "unique"]);
+  const damaged = (file: string) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, "{ nope");
+  };
+  type State = { name: string; refusal?: RegExp; commands?: true; arrange?: (box: RefusalBox) => void; shut?: (box: RefusalBox) => string; deny?: typeof denyRead };
+  const states: State[] = [
+    { name: "nothing in the way" },
+    { name: "a Codex copy Packdeck cannot verify, with agent commands off", arrange: unverifiedCopy },
+    { name: "a Codex copy Packdeck cannot verify, with agent commands on", commands: true, arrange: unverifiedCopy, refusal: /cannot verify it installed/ },
+    ...[".", ".claude-plugin", ".agents", "plugins", "plugins/pd-other", "plugins/pd-work.next"].map((place): State => ({
+      name: `a link at ${place} in the generated marketplace`, arrange: ({ root, generated }) => moveBehindLink(path.join(generated, place), root, "junction"), refusal: /reached through a link/,
+    })),
+    { name: "damaged Claude Code settings", arrange: ({ settings }) => damaged(settings), refusal: /settings\.json was not written/ },
+    { name: "damaged Antigravity settings", arrange: ({ homes }) => damaged(path.join(homes.gemini, "config.json")), refusal: /config\.json was not written/ },
+    { name: "a damaged Claude Code plugin list", arrange: ({ homes }) => damaged(path.join(homes.claude, "plugins/installed_plugins.json")), refusal: /installed_plugins\.json could not be read/ },
+    { name: "a damaged settings file the fix never reads", arrange: ({ homes }) => damaged(path.join(homes.claude, "settings.local.json")) },
+    { name: "a missing pack in a profile that is on", arrange: ({ pack }) => fs.rmSync(pack, { recursive: true }), refusal: /unknown pack/ },
+    ...(canLinkFiles(t, scratchFolder(t, "pd-fix-links-")) ? [
+      { name: "Grok Build's config behind a link", arrange: ({ root, homes }: RefusalBox) => moveBehindLink(path.join(homes.grok, "config.toml"), root, "file"), refusal: /writes no agent settings through a link/ },
+      { name: "a linked settings file the fix never writes", arrange: ({ root, homes }: RefusalBox) => {
+        writeJson(path.join(homes.gemini, "skills.json"), {});
+        moveBehindLink(path.join(homes.gemini, "skills.json"), root, "file");
+      } },
+    ] : []),
+    ...(readsEverything || passesThrough ? [] : [
+      { name: "Grok Build's plugins folder closed", shut: ({ homes }: RefusalBox) => path.join(homes.grok, "plugins"), refusal: /and changed nothing/ },
+      { name: "a profile's plugin closed in Antigravity", arrange: ({ homes, generated }: RefusalBox) => fs.cpSync(path.join(generated, "plugins/pd-work"), path.join(homes.gemini, "plugins/pd-work"), { recursive: true }),
+        shut: ({ homes }: RefusalBox) => path.join(homes.gemini, "plugins/pd-work"), refusal: /and changed nothing/ },
+      { name: "Codex's config closed", shut: ({ homes }: RefusalBox) => path.join(homes.codex, "config.toml"), refusal: /config\.toml could not be read/ },
+      { name: "agent command records closed", arrange: ({ homes }: RefusalBox) => fs.mkdirSync(path.join(homes.packdeck, "commands"), { recursive: true }), shut: ({ homes }: RefusalBox) => path.join(homes.packdeck, "commands"), refusal: /one may still be running/ },
+      { name: "Grok Build's folder read-only", shut: ({ homes }: RefusalBox) => homes.grok, deny: readOnly, refusal: /EACCES|EPERM/ },
+      { name: "Codex's folder read-only, with nothing to write there", shut: ({ homes }: RefusalBox) => homes.codex, deny: readOnly },
+      { name: "Antigravity's folder closed, which the fix leaves out", shut: ({ homes }: RefusalBox) => homes.gemini },
+    ]),
+  ];
+  for (const { name, refusal, commands, arrange, shut, deny } of states) {
+    const box = refusalBox(t);
+    arrange?.(box);
+    closed(shut ? [shut(box)] : [], () => {
+      const { subagents, hooks } = createPanelRequests(box.open(commands))["packdeck.snapshot"]();
+      const pair = subagents.filter(({ duplicateStatus }) => duplicateStatus.status === "active-duplicate").map(({ canDeduplicate }) => Boolean(canDeduplicate));
+      assert.deepEqual(pair, [!refusal, !refusal], `subagents: ${name}`);
+      assert.equal(hooks.some(({ canDeduplicate }) => canDeduplicate), !refusal, `hooks: ${name}`);
+      const config = path.join(box.homes.grok, "config.toml");
+      const waiting = fs.readFileSync(config, "utf8");
+      const fix = () => box.open(commands).dedupe({ fix: true });
+      if (refusal) assert.throws(fix, refusal, name);
+      else fix();
+      assert.equal(fs.readFileSync(config, "utf8") !== waiting, !refusal, `Grok's config: ${name}`);
+    }, deny);
+  }
 });
+
+function unverifiedCopy({ homes, generated }: RefusalBox): void {
+  fs.cpSync(path.join(generated, "plugins/pd-work"), path.join(homes.codex, "plugins/cache/packdeck/pd-work/0.0.0"), { recursive: true });
+}
+
+function readOnly(folder: string): () => void {
+  fs.chmodSync(folder, 0o555);
+  return () => fs.chmodSync(folder, 0o755);
+}

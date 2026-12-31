@@ -10,7 +10,7 @@ import path from "node:path";
 import { setImmediate as yieldTurn } from "node:timers/promises";
 import { needsPreview, switchClashes } from "./profile-preview-rule.ts";
 import { forgetPreviewed, markPreviewed, previewedUnchanged, profileScope } from "./profile-previews.ts";
-import { GROK_EFFECT, profileOmissions, savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, allProfileClashes, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, clashes, codexPluginUpdates, codexSkillAvailability, switchOffCodexSkill, grokCopies, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, finishRestore, grokSkillsOff, keepStoppedWrite, settingsReloads, profileOutcome, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, refreshWithdrawnGrokCopies, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, watchAgentFolders, writeProfilePlugins, writtenSkillOffs, type ApplyOptions, type GrokPluginOverrides, type PluginWrites } from "./apply.ts";
+import { GROK_EFFECT, profileOmissions, savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, allProfileClashes, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, checkDedupeFix, clashes, codexPluginUpdates, codexSkillAvailability, switchOffCodexSkill, grokCopies, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, finishRestore, grokSkillsOff, keepStoppedWrite, settingsReloads, profileOutcome, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, refreshWithdrawnGrokCopies, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, watchAgentFolders, writeProfilePlugins, writtenSkillOffs, type ApplyOptions, type GrokPluginOverrides, type PluginWrites } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { jobLauncher, launcherEnv, POWERSHELL_LIMITED, powershellLimitedNote } from "./windows-job.ts";
 import { isSavedCopy } from "./copy-switches.ts";
@@ -314,9 +314,6 @@ export function openEngine(options: EngineOptions) {
       geminiCliFiles: unreadableGeminiCliFiles(homes).filter((file) => !insideClosed(agents, file.path)),
     };
   };
-  // A switch leaves Codex out while its folder is missing or it is off in Plugins, so its copies then refuse nothing.
-  const codexUpdates = (harnesses: DedupeReport["harnesses"]) =>
-    harnesses.some(({ harness }) => harness === "codex") ? codexPluginUpdates(options.home, options) : "off";
   // What Restore knows before its first step: the yes for code views it takes back, and the folders it leaves out.
   const noteBefore = (run: RestoreRun, views: boolean, closed: ClosedFolder[]) => {
     if (views) run.note("permission", "your yes for local code views");
@@ -3192,6 +3189,15 @@ export function openEngine(options: EngineOptions) {
       // can omit recorded duplicates for a closed agent, but the report cannot check what that agent currently loads.
       return { ...leavingOut(left, () => check(registry().homes)), applied };
     },
+    dedupeFixRefused(): boolean {
+      try {
+        // The Library reads a file it cannot parse as an empty one, but the fix stops there.
+        collectingSettingsErrors(undefined, () => leavingClosed(() => checkDedupeFix(options.home, options), (checked) => checked));
+        return false;
+      } catch {
+        return true;
+      }
+    },
     loadout(opts?: { workspaceDir?: string; pendingReloads?: string[] }): LoadoutReport {
       const expanded = auditWorkspace(opts?.workspaceDir, os.homedir());
       return computeLoadout(registry().homes, options.home, {
@@ -3355,7 +3361,7 @@ export function openEngine(options: EngineOptions) {
         let codex: ReturnType<typeof codexPluginUpdates> | undefined;
         return finish(harnesses && {
           harnesses,
-          codex: () => codex ??= codexUpdates(harnesses),
+          codex: () => codex ??= harnesses.some(({ harness }) => harness === "codex") ? codexPluginUpdates(options.home, options) : "off",
         }).map(publicHookRecord);
       };
     },
@@ -3427,8 +3433,8 @@ export function openEngine(options: EngineOptions) {
     },
     readPanelAgents(unopened: DiscoverOptions["unopened"]) {
       const records = scanAgents(options.homes, options.home, { unopened });
-      return (report?: Pick<DedupeReport, "harnesses" | "warnings">): AgentRecord[] => {
-        if (report) markRemovableAgentLoads(records, report.warnings, () => codexUpdates(report.harnesses) === "blocked");
+      return (warnings: DedupeReport["warnings"] = []): AgentRecord[] => {
+        markRemovableAgentLoads(records, warnings);
         return records;
       };
     },

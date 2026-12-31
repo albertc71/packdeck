@@ -86,6 +86,7 @@ export function rebuildReads(
   ];
   const unfollowed = [
     { path: path.join(homes.packdeck, "generated"), why: "Packdeck writes these copies of its profiles together with files that are followed" },
+    { path: path.join(homes.packdeck, "commands"), why: "a refresh checks for an unfinished agent command, but a command's own start and stop change nothing shown" },
     ...[at.claude, at.codex].map((home) => ({ path: path.join(home, "plugins"), why: "Refresh checks whether the folder opens; the settings, Claude Code catalog and Codex's copies of the profiles are followed separately" })),
     { path: path.join(homes.packdeck, "threads"), why: "only Packdeck writes a conversation, and its screen reads it when it opens" },
     { path: path.join(homes.packdeck, "agents"), why: "plugins.json names each agent logo by its digest" },
