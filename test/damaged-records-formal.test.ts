@@ -268,6 +268,40 @@ for (const { name, field, damaged, readable } of both) {
     }
   });
 
+  test(`bounded check: while ${name} is damaged the window opens and offers Deduplicate on no hook, as it would refuse`, (t) => {
+    const { root, homes, at, settingsRunStop, part } = library(t);
+    settingsRunStop();
+    const command = path.join(homes.claude, "hooks", "check.sh");
+    const own = (file: string) => {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command }] }] } }));
+    };
+    own(path.join(homes.grok, "hooks", "own.json"));
+    const file = at(name), refused: { agent?: string } = {};
+    const open = (commands: boolean) => openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: commands, runner: agentCommands(homes, refused, []) });
+    const check = (opened: ReturnType<typeof open>, where: string, rows: string[]) => {
+      const snapshot = createPanelRequests(opened)["packdeck.snapshot"];
+      const offers = () => snapshot().hooks.filter((hook) => hook.canDeduplicate).map((hook) => hook.rootId);
+      const saved = fs.readFileSync(file);
+      assert.deepEqual(offers(), rows, where);
+      for (const [what, text, error] of damaged.filter(whole)) {
+        fs.writeFileSync(file, text);
+        assert.deepEqual(offers(), [], `${where}: ${what}`);
+        assert.throws(() => opened.dedupe({ fix: true }), (thrown: Error) => thrown.message.includes(error), `${where}: ${what}`);
+      }
+      fs.writeFileSync(file, saved);
+    };
+    for (const commands of [false, true]) check(open(commands), `agent commands ${commands ? "on" : "off"}`, ["claude", "grok", "library:team"]);
+
+    // Codex keeps the copy it installed when it refuses the new one, so that copy still runs a hook whose yes is gone.
+    const opened = open(true);
+    opened.on("Daily");
+    for (const settings of ["hooks.json", path.join("hooks", "extra.json")]) own(path.join(homes.codex, settings));
+    refused.agent = "codex";
+    opened.denyPart(part("Stop").id);
+    check(opened, "a copy Codex kept", ["codex", "codex", "library:team"]);
+  });
+
   test(`bounded check: no change replaces a damaged ${name}, each that needs it names it, and a yes taken back is off the record`, (t) => {
     const { root, engine, requests, homes, pack, part, at, runs, files } = library(t);
     const allowed = part("Stop"), asked = part("PreToolUse");
