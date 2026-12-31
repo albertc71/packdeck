@@ -13,7 +13,7 @@ import { loadEntityQuarantine } from "../src/store.ts";
 import { diskKind, giveName, makeFolders, removeEntries, WindowsEntryError } from "../src/windows-entries.ts";
 import { denyRead } from "./deny-read.ts";
 import { scratchFolder } from "./scratch-folder.ts";
-import { afterPowerShell, type Asked, asOn, asOnWindows, beside, clearBeside, CLOSED, dropHidden, exactly, failsAsItGoes, forPowerShell, HIDDEN, ignoresCase, isAtRest, isCopy, isHidden, LAST_LOOKS, lookAlikes, makeHidden, makesFile, moveTest, onAnotherDisk, openAll, protectWindowsAccess, putAlike, reason, STAMP, stand, under, whenHidden, windowsAccess, withoutChangeTime } from "./two-disks.ts";
+import { afterPowerShell, type Asked, asOn, asOnWindows, beside, clearBeside, CLOSED, dropHidden, exactly, failsAsItGoes, filesInCopy, forPowerShell, HIDDEN, ignoresCase, isAtRest, isCopy, isHidden, isInCopy, LAST_LOOKS, lookAlikes, makeHidden, makesFile, moveTest, onAnotherDisk, openAll, protectWindowsAccess, putAlike, reason, STAMP, stand, under, whenHidden, windowsAccess, withoutChangeTime } from "./two-disks.ts";
 
 const windows = process.platform === "win32";
 const agentMd = "---\nname: planner\ndescription: Plans the next release from the merged pull requests\n---\n\nStart from templates/minor.md.\n";
@@ -1083,7 +1083,7 @@ for (const on of [false, true]) for (const system of systems) moveTest(`a subage
   const [from, to] = on ? [parked, live] : [live, parked], before = recorded(), { openSync } = fs, folder = path.join(from, "templates");
   let added = false;
   t.mock.method(fs, "openSync", (file: string, flags?: fs.OpenMode, mode?: fs.Mode) => {
-    if (!added && makesFile(flags) && path.basename(file) !== STAMP) { added = true; addByHand(path.join(folder, "drafts")); }
+    if (!added && makesFile(flags) && isInCopy(file)) { added = true; addByHand(path.join(folder, "drafts")); }
     return openSync(file, flags ?? "r", mode);
   });
   assert.throws(() => turn(on), (error: Error) => { assert.equal(reason(error.message), `Cannot switch planner: ${folder} changed while Packdeck moved it`); return true; });
@@ -1422,10 +1422,10 @@ for (const on of [false, true]) for (const system of systems) for (const name of
   const [{ quarantinePath: parked }] = entries();
   if (!on) switchTo(true);
   const [from, to] = on ? [parked, at] : [at, parked];
-  const original = stand(from), before = entries(), { writeSync } = fs;
+  const original = stand(from), before = entries(), copied = filesInCopy(t), { writeSync } = fs;
   let parts = 0, full = true;
   t.mock.method(fs, "writeSync", (handle: number, part: Buffer, done: number) => {
-    if (!full) return writeSync(handle, part, done);
+    if (!full || !copied.has(handle)) return writeSync(handle, part, done);
     if (parts++) failWith("ENOSPC");
     return writeSync(handle, part, done, 5);
   });
@@ -1482,18 +1482,13 @@ for (const on of [false, true]) for (const { then, edit } of afterClosing) for (
   switchTo(false);
   const [{ quarantinePath: parked }] = entries();
   if (!on) switchTo(true);
-  const [from, to] = on ? [parked, at] : [at, parked], before = entries(), { closeSync, openSync, writeSync } = fs;
-  const opened = new Map<number, string>();
+  const [from, to] = on ? [parked, at] : [at, parked], before = entries(), copied = filesInCopy(t), { closeSync, writeSync } = fs;
   full = true;
-  t.mock.method(fs, "openSync", (copy: string, flags?: fs.OpenMode, mode?: fs.Mode) => {
-    const handle = openSync(copy, flags ?? "r", mode);
-    opened.set(handle, path.resolve(copy));
-    return handle;
-  });
   t.mock.method(fs, "writeSync", (handle: number, part: Buffer, done: number) => {
-    if (!full) return writeSync(handle, part, done);
+    const copy = copied.get(handle);
+    if (!full || !copy) return writeSync(handle, part, done);
     if (done) failWith("ENOSPC");
-    unfinished = { handle, copy: opened.get(handle)! };
+    unfinished = { handle, copy };
     return writeSync(handle, part, done, 5);
   });
   t.mock.method(fs, "closeSync", (handle: number) => {
@@ -1624,7 +1619,7 @@ for (const on of [false, true]) for (const full of [false, true]) moveTest(`a su
   });
   let hidden = "";
   const { openSync } = fs;
-  t.mock.method(fs, "openSync", (at: string, flags?: fs.OpenMode, mode?: fs.Mode) => { if (makesFile(flags)) hidden = path.dirname(path.resolve(at)); return openSync(at, flags ?? "r", mode); });
+  t.mock.method(fs, "openSync", (at: string, flags?: fs.OpenMode, mode?: fs.Mode) => { if (makesFile(flags) && isInCopy(at)) hidden = path.dirname(path.resolve(at)); return openSync(at, flags ?? "r", mode); });
   assert.throws(() => turn(on), (error: Error) => { assert.equal(reason(error.message), `Cannot switch reviewer: ${full ? "ENOSPC: refused by the disk" : `Packdeck cannot copy ${from} to another disk with all that Windows keeps with it (the mark that it came from the web), so it moved nothing`}`); return true; });
   assert.ok(hidden);
   assert.deepEqual([stand(from), entries(), fs.readdirSync(hidden)], [original, before, []]);
@@ -2055,9 +2050,13 @@ for (const on of [false, true]) for (const name of ["planner", "reviewer"]) move
 // Intent: "names the subagent and what was in the way", when the disk refuses to remove the copy again. On Windows PowerShell removes
 // it, out of reach of a stand-in for these calls, and a test above has Windows refuse that.
 if (!windows) moveTest("a hidden copy of a subagent that cannot be removed again is named", (t) => {
-  const { live, parked, turn } = setup(t);
+  const { live, parked, turn } = setup(t), copied = filesInCopy(t), { writeSync } = fs;
   let full = false;
-  t.mock.method(fs, "writeSync", () => { full = true; failWith("ENOSPC"); });
+  t.mock.method(fs, "writeSync", (handle: number, part: Buffer, done: number) => {
+    if (!copied.has(handle)) return writeSync(handle, part, done);
+    full = true;
+    failWith("ENOSPC");
+  });
   for (const call of ["unlinkSync", "rmdirSync"] as const) {
     const run = fs[call];
     t.mock.method(fs, call, (file: string) => full ? failWith("EIO") : run(file));
@@ -2176,10 +2175,10 @@ if (process.platform === "linux") for (const { way, on, off, refused } of [
   turn(false);
   const [{ quarantinePath: parked }] = entries();
   if (!on) turn(true);
-  const [from, to] = on ? [parked, file] : [file, parked], before = entries(), there = path.dirname(off ? from : to), { linkSync, writeSync } = fs;
+  const [from, to] = on ? [parked, file] : [file, parked], before = entries(), there = path.dirname(off ? from : to), copied = filesInCopy(t), { linkSync, writeSync } = fs;
   let refuses = (place: string) => path.resolve(place).startsWith(there + path.sep), written = 0;
   t.mock.method(fs, "linkSync", (at: string, place: string) => refuses(place) ? failWith("EPERM") : linkSync(at, place));
-  t.mock.method(fs, "writeSync", (handle: number, part: Buffer, done: number) => { written += 1; return writeSync(handle, part, done); });
+  t.mock.method(fs, "writeSync", (handle: number, part: Buffer, done: number) => { if (copied.has(handle)) written += 1; return writeSync(handle, part, done); });
   assert.throws(() => turn(on), (error: Error) => { assert.equal(reason(error.message), `Cannot switch reviewer: Packdeck could not ${refused} ${there}${off ? " later" : ""} (a file cannot get a second name there, EPERM), so it moved nothing`); return true; });
   assert.deepEqual([written, stand(from), beside(from), beside(to), entries()], [0, original, [path.basename(from)], [], before]);
   refuses = () => true;

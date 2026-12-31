@@ -12,7 +12,7 @@ import { defaultHomes } from "../src/paths.ts";
 import { loadQuarantine } from "../src/store.ts";
 import { denyList, denyRead, readsEverything } from "./deny-read.ts";
 import { scratchFolder } from "./scratch-folder.ts";
-import { asOnWindows, beside, clearBeside, exactly, HIDDEN, ignoresCase, isAtRest, isCopy, isHidden, lookAlikes, moveTest, onAnotherDisk, openAll, putAlike, reason, stand, under, whenHidden, withoutChangeTime } from "./two-disks.ts";
+import { asOnWindows, beside, clearBeside, exactly, filesInCopy, HIDDEN, ignoresCase, isAtRest, isCopy, isHidden, lookAlikes, moveTest, onAnotherDisk, openAll, putAlike, reason, stand, under, whenHidden, withoutChangeTime } from "./two-disks.ts";
 
 // Packdeck protects its copy on Windows in another way than on Linux, so what goes by that is tried in both.
 const windows = process.platform === "win32", systems = windows ? [""] : ["", " on Windows"];
@@ -370,10 +370,10 @@ for (const { system, back } of [...systems.map((system) => ({ system, back: "" }
   engine.scan();
   if (back) withoutChangeTime(t, disabled);
   if (system) asOnWindows(t);
-  const { readdirSync, writeSync } = fs;
+  const copied = filesInCopy(t), { readdirSync, writeSync } = fs;
   let parts = 0, full = true, rewrite = "", theirs = "", failed = false;
   t.mock.method(fs, "writeSync", (handle: number, part: Buffer, done: number) => {
-    if (!full || parts++ === 0) return writeSync(handle, part, done);
+    if (!full || !copied.has(handle) || parts++ === 0) return writeSync(handle, part, done);
     if (parts === 2) {
       const written = writeSync(handle, part, done, 5);
       if (back) fs.futimesSync(handle, time, time);

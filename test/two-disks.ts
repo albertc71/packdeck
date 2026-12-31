@@ -371,6 +371,25 @@ export const isCopy = (file: string) => {
   return process.platform === "linux" ? isHidden(path.dirname(at)) && path.basename(at) !== STAMP : isHidden(at);
 };
 
+// Whether a file is a copy that Packdeck has not put at its place yet, or is in one.
+export const isInCopy = (file: string) => {
+  for (let at = path.resolve(file); at !== path.dirname(at); at = path.dirname(at)) if (isCopy(at)) return true;
+  return false;
+};
+
+// The whole path of each file Packdeck has made in such a copy, by its handle, for a stand-in that fails or counts what Packdeck
+// writes there. A switch also makes files of its own with the same calls, such as that of its lock, and has them before the copy.
+export function filesInCopy(t: TestContext): Map<number, string> {
+  const { openSync } = fs, made = new Map<number, string>();
+  t.mock.method(fs, "openSync", (file: string, flags?: fs.OpenMode, mode?: fs.Mode) => {
+    const handle = openSync(file, flags ?? "r", mode);
+    if (makesFile(flags) && isInCopy(file)) made.set(handle, path.resolve(file));
+    else made.delete(handle);
+    return handle;
+  });
+  return made;
+}
+
 // Runs something as soon as Packdeck has made what is hidden beside a place, or has made its copy there in a folder that was hidden
 // there already, and tells which entry is hidden.
 export function whenHidden(t: TestContext, to: string, run: (shown: string) => void): void {
