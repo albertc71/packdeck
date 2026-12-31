@@ -792,7 +792,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       }
       for (const line of unseen) console.error(visible(`warning: ${line}`));
       printClosedFolders(leftOut);
-      for (const [folder, warning] of closedPlugins) if (!insideClosed(leftOut, folder)) console.error(visible(warning));
+      for (const warning of closedPlugins.values()) console.error(visible(warning));
       return;
     }
     if (action === "on" || action === "off") {
