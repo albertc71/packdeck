@@ -104,7 +104,9 @@ While such a plugin, or any other Packdeck profile plugin this library cannot ve
 - Packdeck refuses to switch profiles, skills or settings while agent commands are on, saying it cannot verify it installed that copy.
 - `packdeck restore` still works: it puts back Packdeck's other changes and leaves that copy installed.
 
-To let Packdeck switch and install it again instead, you can remove the plugin with `codex plugin remove`, run with `CODEX_HOME` set to the Codex home the message names. A `codex` command run by hand uses your terminal's own `CODEX_HOME` or Codex's default, which may not be the home `PACKDECK_CODEX_HOME` points Packdeck at.
+When Packdeck cannot check Codex's cache only because a folder cannot be opened, it still refuses switches with agent commands on and names that closed folder without advising `codex plugin remove`. Once you can open it, try again so Packdeck can check it; if the copy was never recorded or is not the one Packdeck installed, the ownership refusal then applies.
+
+For a copy Packdeck can inspect and cannot verify it installed (rather than a closed folder), to let Packdeck switch and install it again instead, you can remove the plugin with `codex plugin remove`, run with `CODEX_HOME` set to the Codex home the message names. A `codex` command run by hand uses your terminal's own `CODEX_HOME` or Codex's default, which may not be the home `PACKDECK_CODEX_HOME` points Packdeck at.
 
 Packdeck likewise gives up a plugin before `packdeck restore` asks Codex to remove it. So a removal that fails or is interrupted may leave an intact copy that Packdeck no longer manages; you can remove it the same way.
 
