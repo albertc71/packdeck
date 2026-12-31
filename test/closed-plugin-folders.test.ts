@@ -1125,6 +1125,7 @@ test("Undo, Restore with recorded Codex installs and closed Claude plugins folde
   {
     // Restore window summary names a closed Antigravity plugins folder once with removable: false and no child plugin paths.
     const world = daily(t, true, release);
+    fs.rmSync(world.at(ABOVE_CODEX[0]), { recursive: true, force: true });
     world.engine.on("Release");
     const target = world.at(ABOVE_ANTIGRAVITY);
     let agyLeftovers: Parameters<NonNullable<Parameters<typeof world.engine.restore>[1]>["leftovers"]>[0] | undefined;
