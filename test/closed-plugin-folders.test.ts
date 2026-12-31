@@ -419,7 +419,30 @@ for (const explicit of [true, false]) test(`Deduplicate checks the agent folder 
   assert.notDeepEqual(files(), before, "the same fix writes once the folder opens");
 });
 
-for (const kind of ["blank", "oversized"] as const) test(`Deduplicate checks a copy revealed by rewriting ${kind} Antigravity settings before changing any file`, { skip }, (t) => {
+for (const kind of ["blank", "malformed"] as const) test(`Deduplicate follows a copy's own manifest while Antigravity's settings are ${kind}, before changing any file`, { skip }, (t) => {
+  const { at, engine, files } = daily(t, true, release);
+  const folder = at(`${ANTIGRAVITY}/review`);
+  fs.mkdirSync(folder);
+  fs.writeFileSync(path.join(folder, "agent.md"), "Review the changes.\n");
+  const text = kind === "blank" ? " \t\n" : '{"plugins":{"pd-daily":{"enabled":false}},}';
+  fs.writeFileSync(at(".gemini/config/config.json"), text);
+  const manifest = (disabled: boolean) => fs.writeFileSync(at(`${ANTIGRAVITY}/plugin.json`), JSON.stringify({ name: "pd-daily", disabled, agents: ["review/agent.md"] }));
+  for (const disabled of [false, true]) {
+    manifest(disabled);
+    const before = files();
+    closed([folder], () => {
+      if (disabled) assert.doesNotThrow(() => engine.dedupe(), "the copy stays disabled by its own manifest");
+      else assert.throws(() => engine.dedupe(), { message: cannotCheck(folder, "Antigravity") });
+      const fix = () => engine.dedupe({ fix: true });
+      if (kind === "malformed") assert.throws(fix, /config\.json was not written/, "Packdeck cannot edit these settings");
+      else if (disabled) assert.doesNotThrow(fix);
+      else assert.throws(fix, { message: cannotCheck(folder, "Antigravity", " and changed nothing") });
+    });
+    if (kind === "malformed" || !disabled) assert.deepEqual(files(), before);
+  }
+});
+
+test("Deduplicate checks a copy revealed by rewriting oversized Antigravity settings before changing any file", { skip }, (t) => {
   const { at, engine, files } = daily(t, true, release);
   const config = at(".gemini/config/config.json");
   const folder = at(`${ANTIGRAVITY}/review`);
@@ -428,16 +451,15 @@ for (const kind of ["blank", "oversized"] as const) test(`Deduplicate checks a c
   fs.writeFileSync(path.join(folder, "agent.md"), "Review the changes.\n");
   const large = "x".repeat(300 * 1024);
   for (const revealed of [false, true]) {
-    fs.writeFileSync(manifest, JSON.stringify({ name: "pd-daily", disabled: kind === "oversized" || !revealed, agents: ["review/agent.md"] }));
-    const text = kind === "blank" ? " \t\n" : JSON.stringify({ plugins: {
+    fs.writeFileSync(manifest, JSON.stringify({ name: "pd-daily", disabled: true, agents: ["review/agent.md"] }));
+    fs.writeFileSync(config, JSON.stringify({ plugins: {
       "pd-daily": { enabled: true }, [revealed ? "pd-release" : "untouched"]: { padding: large },
-    } });
-    fs.writeFileSync(config, text);
+    } }));
     const before = files();
     closed([folder], () => {
       const { warnings } = engine.dedupe();
       assert.ok(warnings.some((w) => w.path === at(ANTIGRAVITY) && w.message.includes("Could not read config.json")), "current load remains unknown");
-      if (!revealed) assert.doesNotThrow(() => engine.dedupe({ fix: true }), "the copy stays disabled or settings stay oversized");
+      if (!revealed) assert.doesNotThrow(() => engine.dedupe({ fix: true }), "the settings stay oversized");
       else assert.throws(() => engine.dedupe({ fix: true }), { message: cannotCheck(folder, "Antigravity", " and changed nothing") });
     });
     if (!revealed) continue;

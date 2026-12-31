@@ -4136,7 +4136,7 @@ export function assertPluginsOpen(home: string, registered: Homes): void {
   const afterApply = (agy: AntigravityPluginInspection) => {
     const mayReveal = profiles.some((profile) => {
       const entry = agy.states.get(pluginSlug(profile.name));
-      return agy.configUnread ? entry?.state === "unknown" && entry.manifestStatus === "checked" : entry?.state === "off";
+      return agy.configUnread ? entry?.manifestStatus === "checked" : entry?.state === "off";
     });
     return mayReveal ? preview(home, homes.gemini, loadPacks(home), agy)(profiles) : agy.states;
   };
