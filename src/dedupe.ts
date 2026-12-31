@@ -1726,8 +1726,14 @@ function publishedSkillDirs(
       })
     : planned;
   for (const relRoot of skillRoots) {
-    const absRoot = boundary ? publishedManifestPath(boundary, relRoot) : path.resolve(pluginDir, relRoot);
-    if (absRoot === undefined || (!boundary && !insideRoot(absRoot, [pluginDir]))) continue;
+    let absRoot = path.resolve(pluginDir, boundary ? relRoot.replaceAll("\\", "/") : relRoot);
+    if (boundary) {
+      const checked = resolveManifestSubpath(pluginDir, relRoot, boundary.realRoot);
+      if (!pathInsidePlugin(absRoot, checked, boundary.warnings, boundary.harness)) continue;
+      absRoot = checked.full;
+    } else if (!insideRoot(absRoot, [pluginDir])) {
+      continue;
+    }
     try {
       const met: ClosedFolder[] = [];
       const skills = discoverSkills(absRoot, `published:${slug}`, `published:${slug}`, true, undefined, {
@@ -1765,12 +1771,7 @@ function publishedSkillDirs(
             continue;
           }
           const checkedSkill = resolveWithinPlugin(skill.directory, boundary.root, boundary.realRoot);
-          if (checkedSkill.status !== "inside") {
-            if (checkedSkill.status === "outside" || checkedSkill.status === "closed") {
-              pushWarningOnce(boundary.warnings, { code: "unreadable-path", harness: boundary.harness, path: skill.directory, message: checkedSkill.status === "outside" ? `${skill.directory} links outside ${pluginDir}` : `${skill.directory} could not be opened (${checkedSkill.error.code ?? "error"})` });
-            }
-            continue;
-          }
+          if (!pathInsidePlugin(skill.directory, checkedSkill, boundary.warnings, boundary.harness)) continue;
         }
         const resolved = normalizePath(skill.directory);
         if (seen.has(resolved)) continue;
@@ -2045,18 +2046,18 @@ export function closedSubagentFolders(homes: Homes): ClosedFolder[] {
   });
 }
 
-function agentInsidePlugin(
+function pathInsidePlugin(
   file: string,
   checked: ReturnType<typeof resolveWithinPlugin> | { status: "invalid" },
-  current: boolean,
   warnings: DedupeWarning[],
   harness?: HarnessId,
+  stopOnClosed = false,
 ): checked is { status: "inside"; realPath: string } {
   if (checked.status === "inside") return true;
   if (checked.status === "closed") {
     const { error } = checked;
-    // A current copy can stop the check after Apply. Former copies only warn and keep their readable siblings.
-    if (current && error.code !== "ENAMETOOLONG" && error.code !== "EINVAL" && closedAround(error)) throw error;
+    // Only a current profile's subagent lookup can stop the check after Apply. Other links warn and leave siblings visible.
+    if (stopOnClosed && error.code !== "ENAMETOOLONG" && error.code !== "EINVAL" && closedAround(error)) throw error;
     pushLinkWarning(warnings, file, error, harness, false);
   } else if (checked.status === "gone") {
     // Native discovery treats a missing file and a dangling link alike. Deduplicate must name the latter.
@@ -2080,8 +2081,8 @@ function scanAgentDirectory(
   within?: string,
   boundary?: { root: string; realRoot: string; current: boolean },
 ): void {
-  const checkBound = (target: string) => !boundary || agentInsidePlugin(
-    target, resolveWithinPlugin(target, boundary.root, boundary.realRoot), boundary.current, warnings, harness,
+  const checkBound = (target: string) => !boundary || pathInsidePlugin(
+    target, resolveWithinPlugin(target, boundary.root, boundary.realRoot), warnings, harness, boundary.current,
   );
   if (!checkBound(dir)) return;
   const dirLstat = within !== undefined ? lstatIf(dir) : fs.lstatSync(dir, { throwIfNoEntry: false });
@@ -3988,7 +3989,7 @@ function scanPublishedPluginForHarness(
         const portable = boundary && resolveManifestSubpath(pluginDir, relAgent, root);
         const full = portable?.status === "inside" ? portable.full : path.resolve(pluginDir, boundary ? relAgent.replaceAll("\\", "/") : relAgent);
         const resolved = portable ?? resolveWithinPlugin(full, pluginDir, root);
-        if (!agentInsidePlugin(full, resolved, Boolean(profile), warnings, harness)) continue;
+        if (!pathInsidePlugin(full, resolved, warnings, harness, Boolean(profile))) continue;
         const identity = canonicalFileIdentity(full, warnings, harness);
         if (!identity) continue;
         const fallbackName = path.basename(full).replace(/\.md$/i, "");

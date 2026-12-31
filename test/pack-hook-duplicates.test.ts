@@ -2869,6 +2869,51 @@ test("dedupe warns about invalid agent paths without aborting after Apply", (t) 
   }
 });
 
+for (const part of ["hooks.json", "skill root"]) test(`dedupe names broken Antigravity ${part} links without opening outside targets`, (t) => {
+  const { root, homes, panel, add, profileOn } = open(t);
+  if (!canLinkFiles(t, root)) return t.skip("This account cannot make file links");
+  add("team", [{ command: "echo guard" }]);
+  profileOn();
+  const copy = path.join(homes.gemini, "plugins", "pd-work");
+  const hooks = part === "hooks.json";
+  const link = path.join(copy, hooks ? part : "skills/declared");
+  const outside = path.join(root, "outside");
+  const inside = path.join(copy, "held", "target");
+  write(path.join(copy, "plugin.json"), JSON.stringify({ name: "pd-work", skills: hooks ? [] : ["skills\\declared"] }));
+  fs.mkdirSync(path.dirname(link), { recursive: true });
+  for (const target of [inside, outside]) write(hooks ? target : path.join(target, "SKILL.md"), "{}\n");
+  const scan = () => panel["packdeck.dedupe"]({});
+  assert.equal(scan().clean, true, "an absent optional path is not an error");
+  const read = t.mock.method(fs, "readFileSync");
+  const list = t.mock.method(fs, "readdirSync");
+  const pointTo = (target: string) => fs.symlinkSync(target, link, hooks ? "file" : "dir");
+  const check = (code: string, reason: RegExp) => {
+    const report = scan();
+    assert.equal(report.zeroActiveDuplicates, true);
+    assert.equal(report.clean, false);
+    const warning = report.warnings.find((item) => item.path === link && item.harness === "antigravity");
+    assert.ok(warning, link);
+    assert.equal(warning.code, code);
+    assert.match(warning.message, reason);
+  };
+  for (const [target, code, reason] of [
+    [outside, "unreadable-path", /outside the plugin/],
+    [path.join(copy, "absent"), "broken-symlink", /broken symbolic link/],
+    [link, "unreadable-path", /could not be read/],
+  ] as const) {
+    pointTo(target);
+    check(code, reason);
+    if (target === outside) {
+      const calls = hooks ? read.mock.calls : list.mock.calls;
+      assert.ok(!calls.some(({ arguments: [file] }) => file === outside || file === link), "outside target not opened");
+    }
+    fs.unlinkSync(link);
+  }
+  pointTo(inside);
+  if (!readsEverything && !passesThrough) closed([path.dirname(inside)], () => check("unreadable-path", /EACCES/));
+  assert.equal(scan().clean, true, "the in-plugin target is readable again");
+});
+
 test("dedupe distinguishes absent agents from dangling links and loops in both plugin manifests", (t) => {
   const { root, homes, plugin, panel, add, profileOn } = open(t);
   if (!canLinkFiles(t, root)) return t.skip("This account cannot make file links");
