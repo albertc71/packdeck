@@ -466,7 +466,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       });
       // A plugin refusal stops the whole rebuild, including a fix for a different agent.
       const hooks = finishHooks(fixBlocked ? undefined : harnesses);
-      const markedSubagents = markAgentPluginDuplicates(finishSubagents(dedupe.warnings), dedupe.activeDuplicates);
+      const markedSubagents = markAgentPluginDuplicates(finishSubagents(fixBlocked ? undefined : { harnesses, warnings: dedupe.warnings }), dedupe.activeDuplicates);
       // Grok Build's own settings go by a skill's name and Antigravity's by its folder's name, so they hold off a
       // profile's copy too, although the plugin written for the agent has it. That copy's folder has the skill's name.
       const grokSkillsOff = engine.grokSkillsOff();

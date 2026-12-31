@@ -314,6 +314,9 @@ export function openEngine(options: EngineOptions) {
       geminiCliFiles: unreadableGeminiCliFiles(homes).filter((file) => !insideClosed(agents, file.path)),
     };
   };
+  // A switch leaves Codex out while its folder is missing or it is off in Plugins, so its copies then refuse nothing.
+  const codexUpdates = (harnesses: DedupeReport["harnesses"]) =>
+    harnesses.some(({ harness }) => harness === "codex") ? codexPluginUpdates(options.home, options) : "off";
   // What Restore knows before its first step: the yes for code views it takes back, and the folders it leaves out.
   const noteBefore = (run: RestoreRun, views: boolean, closed: ClosedFolder[]) => {
     if (views) run.note("permission", "your yes for local code views");
@@ -3352,7 +3355,7 @@ export function openEngine(options: EngineOptions) {
         let codex: ReturnType<typeof codexPluginUpdates> | undefined;
         return finish(harnesses && {
           harnesses,
-          codex: () => codex ??= harnesses.some(({ harness }) => harness === "codex") ? codexPluginUpdates(options.home, options) : "off",
+          codex: () => codex ??= codexUpdates(harnesses),
         }).map(publicHookRecord);
       };
     },
@@ -3424,8 +3427,8 @@ export function openEngine(options: EngineOptions) {
     },
     readPanelAgents(unopened: DiscoverOptions["unopened"]) {
       const records = scanAgents(options.homes, options.home, { unopened });
-      return (warnings: DedupeReport["warnings"]): AgentRecord[] => {
-        markRemovableAgentLoads(records, warnings);
+      return (report?: Pick<DedupeReport, "harnesses" | "warnings">): AgentRecord[] => {
+        if (report) markRemovableAgentLoads(records, report.warnings, () => codexUpdates(report.harnesses) === "blocked");
         return records;
       };
     },
