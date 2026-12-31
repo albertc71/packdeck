@@ -307,6 +307,7 @@ export function classifyMatrixCell(input: MatrixCellInput): MatrixCell {
       detail: sortedDetail || MATRIX_STATE_META[dupKind].label,
       canToggle: input.canToggle,
       nextEnabled: false,
+      ...(sharedNotice ? { sharedNotice } : {}),
       duplicateKind: dupKind,
     }
   }

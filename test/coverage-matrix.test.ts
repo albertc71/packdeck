@@ -36,7 +36,8 @@ function shuffle<T>(items: readonly T[], next: () => number): T[] {
 
 // Rule: a Coverage Matrix cell never reports plain "on" when the item is off, quarantined, stashed, refused,
 // enforced, read-only, needs approval, still active without approval, shadowed, duplicate, unchecked, or drifted for that agent,
-// and never exposes a direct toggle on refused, enforced, read-only, or approval-gated states.
+// and never exposes a direct toggle on refused, enforced, read-only, or approval-gated states. A cell with a toggle
+// always keeps the notice that other agents read the same hook file, since switching it asks about them.
 test("bounded check: every combination of raw state, safety flags, duplicate status, and drift preserves cell precedence", () => {
   const rawStatuses = [
     "on",
@@ -56,6 +57,7 @@ test("bounded check: every combination of raw state, safety flags, duplicate sta
     "custom-external",
   ] as const;
   const dupStatuses: DuplicateStatus["status"][] = ["unique", "active-duplicate", "standby-duplicate", "shadowed", "symlink-alias", "check-incomplete"];
+  const sharedNotice = "Listed for Claude Code and Grok Build terminal from one file";
   let cases = 0;
 
   for (const rawStatus of rawStatuses) {
@@ -77,7 +79,15 @@ test("bounded check: every combination of raw state, safety flags, duplicate sta
                   drifted,
                   driftDetail: drifted ? "Differs across claude, codex" : undefined,
                   duplicateStatus: dupStatus === "unique" ? { status: "unique" } : { status: dupStatus, harnesses: ["claude"], detail: dupStatus },
+                  sharedNotice,
                 });
+                if (cell.canToggle) {
+                  assert.equal(
+                    cell.sharedNotice,
+                    sharedNotice,
+                    `Expected the shared file notice for ${JSON.stringify({ rawStatus, drifted, dupStatus })}`,
+                  );
+                }
                 const mustNotBePlainOn =
                   Boolean(refused) ||
                   enforced ||
