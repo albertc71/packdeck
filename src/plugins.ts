@@ -1809,10 +1809,10 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
           }
         }
         const restoresAbsentGrokIn = (settingsPath: string) => {
-          const grokHome = path.dirname(settingsPath);
+          const pluginsDir = path.join(path.dirname(settingsPath), "plugins");
           return originalTargets.some((target) => {
             if (!target.grokCopy || target.undo === false || target.before === "-") return false;
-            if (!insideSource(target.path, grokHome)) return false;
+            if (host.grokRecord(target.path).key !== host.grokRecord(path.join(pluginsDir, path.basename(target.path))).key) return false;
             if (target.after === "-") return true;
             const one = active.get(target.path);
             return Boolean(one && one.before === target.after && one.restored === "-");

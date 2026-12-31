@@ -5298,12 +5298,13 @@ export function safeUndoGrokSettings(
 
   const state = loadState(home);
   const grokHome = path.dirname(file);
-  const grokRoot = placeKey(grokHome);
-  const heldSlugs = new Set(
-    [...heldGrokPaths]
-      .filter((dest) => insideRoot(dest, [grokHome]) || insideRoot(placeKey(dest), [grokRoot]))
-      .map((dest) => path.basename(dest)),
-  );
+  const pluginsDir = path.join(grokHome, "plugins");
+  const pluginsRoot = placeKey(pluginsDir);
+  const inThisPlugins = (dest: string) => {
+    const parent = path.dirname(dest);
+    return sameFile(parent, pluginsDir) || placeKey(parent) === pluginsRoot;
+  };
+  const heldSlugs = new Set([...heldGrokPaths].filter(inThisPlugins).map((dest) => path.basename(dest)));
   const held = new Set<string>();
   const extraClosed: Array<{ dest: string; closed: ClosedFolder }> = [];
   for (const slug of changedSlugs) {
@@ -5311,7 +5312,7 @@ export function safeUndoGrokSettings(
       held.add(slug);
       continue;
     }
-    const recordedDest = Object.keys(state.grokPlugins ?? {}).find((dest) => path.basename(dest) === slug && insideRoot(dest, [placeKey(grokHome)]));
+    const recordedDest = Object.keys(state.grokPlugins ?? {}).find((dest) => path.basename(dest) === slug && inThisPlugins(dest));
     if (!recordedDest) continue;
     const found = grokUndoUnopened(home, recordedDest, false);
     if (found) {
@@ -6407,6 +6408,11 @@ export function grokRecordOf(home: string, dest: string): { key: string; recorde
 export function grokUndoUnopened(home: string, dest: string, afterAbsent = false): { key: string; closed: ClosedFolder } | undefined {
   const key = copyKey(dest);
   if (afterAbsent) {
+    try {
+      if (fs.lstatSync(dest, { throwIfNoEntry: false }) !== undefined) return undefined;
+    } catch {
+      // Parent denies traversal (0000/0400); unopenedParent names it below.
+    }
     const closed = unopenedParent(dest);
     return closed ? { key, closed } : undefined;
   }

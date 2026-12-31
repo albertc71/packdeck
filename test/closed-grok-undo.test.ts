@@ -283,7 +283,12 @@ test("bounded check: Undo beside a closed Grok Build plugin folder, inner folder
       assert.equal(configBook.entries.slice(firstRawIdx).every((e) => e.pointer.startsWith("tarr-raw:")), true, `${label}: tarr-raw stays last`);
       const enabledRaw = configBook.entries.find((e) => e.pointer === "tarr-raw:plugins/enabled");
       assert.ok(enabledRaw, `${label}: tarr-raw:plugins/enabled exists`);
+      const expectedRawBefore = scenario.grokConfig === null
+        ? "absent"
+        : assignmentValue(scenario.grokConfig ?? "[plugins]\nenabled = [\n  'notes' # used every day\n]\n", "[plugins]", "enabled");
+      assert.equal(enabledRaw.before, expectedRawBefore, `${label}: tarr-raw before matches original config.toml`);
       assert.equal(enabledRaw.wrote, assignmentValue(afterUndoGrokConfig, "[plugins]", "enabled"), `${label}: tarr-raw wrote matches current config.toml`);
+      if (!scenario.dailyActiveBeforeSet) assert.equal(enabledRaw.undoHeld, true, `${label}: tarr-raw marked undoHeld`);
 
       if (scenario.dailyActiveBeforeSet) {
         world.engine.on("Daily");
@@ -329,6 +334,18 @@ test("Undo handles closed ~/.grok/plugins after removing plugins (after === '-')
     assert.deepEqual(closedLines, [leftPluginsDir(world.at(GROK_PLUGINS))], `names ~/.grok/plugins once (${deny.name})`);
     assert.equal(effects.some((line) => RAW_ERROR.test(line) || UNTRUE_FOREIGN.test(line) || REMOVAL_ADVICE.test(line)), false);
     assert.deepEqual(enabledInGrok(world.home), ["notes"], "config.toml does not re-enable absent plugins");
+    assert.deepEqual(disabledInGrok(world.home), ["pd-daily", "pd-release"], "config.toml keeps absent plugins disabled");
+    const afterConfig = fs.readFileSync(world.at(GROK_CONFIG), "utf8");
+    const configBook = Object.values(loadState(path.join(world.home, ".packdeck")).files).find((b) => path.basename(b.path) === "config.toml" && b.path.includes(".grok"));
+    assert.ok(configBook, "config.toml journal kept when removal is held");
+    for (const slug of ["pd-daily", "pd-release"]) {
+      assert.equal(configBook.entries.find((e) => e.pointer === `tarr:plugins.disabled/${slug}`)?.undoHeld, true, `${slug} disabled entry held (${deny.name})`);
+    }
+    assert.equal(configBook.entries.find((e) => e.pointer === "tarr-key:plugins/disabled")?.undoHeld, true, `disabled key entry held (${deny.name})`);
+    const disabledRaw = configBook.entries.find((e) => e.pointer === "tarr-raw:plugins/disabled");
+    assert.ok(disabledRaw && disabledRaw.undoHeld === true, `tarr-raw:plugins/disabled held (${deny.name})`);
+    assert.equal(disabledRaw.before, "absent");
+    assert.equal(disabledRaw.wrote, assignmentValue(afterConfig, "[plugins]", "disabled"));
     assert.equal(grokCustody(world.home, PD_DAILY), undefined, "stale pd-daily custody is not restored while absent on disk");
     assert.equal(grokCustody(world.home, PD_RELEASE), undefined, "stale pd-release custody is not restored while absent on disk");
     assert.deepEqual(loadProfiles(path.join(world.home, ".packdeck")).map((p) => [p.name, p.on]), [["Daily", true], ["Release", true]]);
@@ -453,18 +470,23 @@ test("older Undo carries closed-parent plugin absence through History whether ~/
       assert.equal(grokCustody(three.home, PD_DAILY), undefined);
       assert.deepEqual(grokCustody(three.home, PD_RELEASE), releaseCustody);
       assert.deepEqual(enabledInGrok(three.home), ["notes", "pd-release"]);
+      assert.deepEqual(disabledInGrok(three.home), ["pd-daily"]);
     } else {
       closed([three.at(GROK_PLUGINS)], () => {
         assert.ok(three.engine.plugins.undo().effects.includes(leftPluginsDir(three.at(GROK_PLUGINS))));
       });
+      assert.deepEqual(enabledInGrok(three.home), ["notes", "pd-release"]);
+      assert.deepEqual(disabledInGrok(three.home), ["pd-daily"]);
       three.engine.plugins.undo();
       assert.equal(fs.existsSync(three.at(PD_RELEASE)), false);
       assert.equal(fs.existsSync(three.at(PD_DAILY)), false);
       assert.deepEqual(enabledInGrok(three.home), ["notes"]);
+      assert.deepEqual(disabledInGrok(three.home), ["pd-daily"]);
       three.engine.plugins.undo();
       assert.deepEqual(tree(three.at(PD_DAILY)), beforeEdit, "third Undo restores pd-daily on disk");
       assert.ok(grokCustody(three.home, PD_DAILY), "third Undo restores pd-daily ownership");
       assert.deepEqual(enabledInGrok(three.home), ["notes", "pd-daily"], "third Undo re-enables restored pd-daily in config.toml");
+      assert.deepEqual(disabledInGrok(three.home), [], "third Undo clears pd-daily from disabled in config.toml");
     }
     three.engine.restore();
     assert.deepEqual(agentFiles(three.home), three.original);
@@ -714,7 +736,7 @@ test("closed foreign folders, symlinks, edited open folders, and over-limit modi
     name: string;
     setup: (w: ReturnType<typeof prepared>) => void;
     operations: (w: ReturnType<typeof prepared>) => Operation[];
-    tamper: (w: ReturnType<typeof prepared>) => { close?: string[]; expect: RegExp };
+    tamper: (w: ReturnType<typeof prepared>) => { close?: string[]; deny?: typeof denyRead; expect: RegExp };
   };
   const cases: RefusalCase[] = [
     {
@@ -747,6 +769,16 @@ test("closed foreign folders, symlinks, edited open folders, and over-limit modi
         fs.mkdirSync(w.at(PD_DAILY), { recursive: true });
         fs.writeFileSync(w.at(`${PD_DAILY}/mine.txt`), "mine");
         return { close: [w.at(PD_DAILY)], expect: /pd-daily changed after this set/ };
+      },
+    },
+    {
+      name: "foreign folder placed where set removed pd-daily while ~/.grok/plugins denies listing (0300)",
+      setup: (w) => w.engine.on("Daily"),
+      operations: () => [{ op: "switch", id: "profile:Daily", enabled: false }],
+      tamper: (w) => {
+        fs.mkdirSync(w.at(PD_DAILY), { recursive: true });
+        fs.writeFileSync(w.at(`${PD_DAILY}/mine.txt`), "mine");
+        return { close: [w.at(GROK_PLUGINS)], deny: denyList, expect: /pd-daily changed after this set/ };
       },
     },
     {
@@ -795,20 +827,32 @@ test("closed foreign folders, symlinks, edited open folders, and over-limit modi
     const world = prepared(t);
     item.setup(world);
     applySet(world.engine, item.operations(world));
-    const { close = [], expect } = item.tamper(world);
+    const { close = [], deny = denyRead, expect } = item.tamper(world);
     const packdeckFile = (name: string) => fs.readFileSync(path.join(world.home, ".packdeck", name), "utf8");
-    const pathIdentity = (rel: string) => {
-      const full = world.at(rel);
-      const stat = fs.lstatSync(full, { bigint: true, throwIfNoEntry: false });
-      if (!stat) return undefined;
-      if (stat.isSymbolicLink()) return `link:${fs.readlinkSync(full)}:${stat.dev}:${stat.ino}`;
-      return `${stat.isDirectory() ? "dir" : "file"}:${stat.dev}:${stat.ino}`;
+    const treeIdentities = (roots: string[]) => {
+      const seen = new Map<string, string>();
+      const walk = (rel: string) => {
+        const full = world.at(rel);
+        const stat = fs.lstatSync(full, { bigint: true, throwIfNoEntry: false });
+        if (!stat) return;
+        if (stat.isSymbolicLink()) {
+          seen.set(rel, `link:${fs.readlinkSync(full)}:${stat.dev}:${stat.ino}`);
+          return;
+        }
+        seen.set(rel, `${stat.isDirectory() ? "dir" : "file"}:${stat.dev}:${stat.ino}`);
+        if (!stat.isDirectory()) return;
+        for (const entry of fs.readdirSync(full, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+          if (entry.isDirectory() || entry.isSymbolicLink()) walk(`${rel}/${entry.name}`);
+        }
+      };
+      for (const root of roots) walk(root);
+      return seen;
     };
     const trackedPaths = [PD_DAILY, GROK_PLUGINS, "moved-daily", "moved-plugins"];
     const historyBefore = packdeckFile("plugin-history.json");
     const stateBefore = packdeckFile("state.json");
     const profilesBefore = packdeckFile("profiles.json");
-    const identitiesBefore = trackedPaths.map(pathIdentity);
+    const identitiesBefore = treeIdentities(trackedPaths);
     const filesBefore = filesOf(world.home);
     closed(close, () => {
       assert.throws(() => world.engine.plugins.undo(), (error: Error) => {
@@ -816,11 +860,11 @@ test("closed foreign folders, symlinks, edited open folders, and over-limit modi
         assert.doesNotMatch(error.message, RAW_ERROR, item.name);
         return true;
       }, item.name);
-    });
+    }, deny);
     assert.equal(packdeckFile("plugin-history.json"), historyBefore, `${item.name}: History unchanged`);
     assert.equal(packdeckFile("state.json"), stateBefore, `${item.name}: state.json unchanged`);
     assert.equal(packdeckFile("profiles.json"), profilesBefore, `${item.name}: profiles.json unchanged`);
-    assert.deepEqual(trackedPaths.map(pathIdentity), identitiesBefore, `${item.name}: folder identities and link targets unchanged`);
+    assert.deepEqual(treeIdentities(trackedPaths), identitiesBefore, `${item.name}: directory identities and link targets unchanged`);
     assert.deepEqual(filesOf(world.home), filesBefore, `${item.name}: every protected file and tree unchanged`);
   }
 });
