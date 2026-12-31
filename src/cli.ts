@@ -1089,19 +1089,39 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     if (asJson) {
       emit(report);
     } else {
+      const closedEffects = (report.applied?.effects ?? []).filter((line) =>
+        line.startsWith("Packdeck could not open ") || line.startsWith("Packdeck could not list ")
+      );
+      const coveredByApplied = (filePath: string) => {
+        const places = [filePath];
+        try {
+          const real = fs.realpathSync.native(filePath);
+          if (real !== filePath) places.push(real);
+        } catch {}
+        return places.some((place) => closedEffects.some((line) =>
+          line.startsWith(`Packdeck could not open ${place} (`) ||
+          line.startsWith(`Packdeck could not open ${place}, `) ||
+          line.startsWith(`Packdeck could not list ${place} (`) ||
+          line.startsWith(`Packdeck could not list ${place}, `)
+        ));
+      };
+      // The applied notices already name a closed plugins folder in plain words; omit its duplicate scan warning on stdout.
+      const shownWarnings = closedEffects.length
+        ? report.warnings.filter((warn) => warn.code !== "unreadable-path" || !warn.path || !coveredByApplied(warn.path))
+        : report.warnings;
       console.log(`${agentName("grok")} deduplication mode: ${report.grokMode}`);
       console.log(`Active duplicates: ${report.activeDuplicates.length}`);
       console.log(`Shadowed overrides: ${report.shadowed.length}`);
       console.log(`Symlink aliases: ${report.symlinkAliases.length}`);
       console.log(`Profile omissions: ${report.omissions.length}`);
       console.log(`Hooks standing by: ${report.standbys.length}`);
-      console.log(`Warnings: ${report.warnings.length}`);
+      console.log(`Warnings: ${shownWarnings.length}`);
       for (const dup of report.activeDuplicates) console.log(`  duplicate [${dup.harness}/${dup.kind}]: ${dup.detail}`);
       for (const ov of report.shadowed) console.log(`  shadowed  [${ov.harness}/${ov.kind}]: ${ov.detail}`);
       for (const om of report.omissions) console.log(`  omitted   [${om.harness}/${om.kind}]: ${om.profileName} -> ${om.name} (${om.reason})`);
       for (const hook of report.standbys) console.log(`  stands by [${hook.harness}/hook]: ${hook.profileName} -> ${hook.name} (${hook.reason})`);
       for (const fb of report.grokFallbacks.filter((item) => item.leaked)) console.log(`  fallback  [grok]: ${fb.slug} can leak from Claude enabledPlugins`);
-      for (const warn of report.warnings) console.log(`  warning   [${warn.code}]: ${warn.message}`);
+      for (const warn of shownWarnings) console.log(`  warning   [${warn.code}]: ${warn.message}`);
       if (report.grokInspect) {
         if (!report.grokInspect.available) console.log(`  grok inspect: unavailable (${report.grokInspect.error})`);
         else console.log(`  grok inspect (${report.grokInspect.grokVersion ?? "unknown"}): ${report.grokInspect.clean ? "clean" : "duplicates detected"}`);

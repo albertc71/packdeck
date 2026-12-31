@@ -377,6 +377,7 @@ export function apply(
   let notices: string[];
   // A foreign copy protects its settings; once found foreign, it stays protected throughout this switch.
   const foreignNotices: string[] = [];
+  const seenForeignNotices = new Set<string>();
   const closedAntigravity = new Set<string>();
   // Grok Build plugin folders this switch changed, put back when it fails, and what it left alone.
   const grok: GrokChanges = { notices: [], changed: false, undo: [], settle: [], stages: [], only, held: held.get("grok") };
@@ -389,7 +390,10 @@ export function apply(
     if (refusal) {
       foreign.add(slug);
       if (refusal.closedFolder) closedAntigravity.add(refusal.closedFolder);
-      if (!foreignNotices.includes(refusal.notice)) foreignNotices.push(refusal.notice);
+      if (!seenForeignNotices.has(refusal.notice)) {
+        seenForeignNotices.add(refusal.notice);
+        foreignNotices.push(refusal.notice);
+      }
     }
     return refusal === null;
   };
@@ -529,11 +533,17 @@ export function apply(
   const kept = [...keptSkills.values()].map(({ agent, pluginId, names }) =>
     `${agent} still has ${new Intl.ListFormat("en").format([...names].sort())} from its own plugin ${pluginId}: Packdeck switches an installed plugin only as a whole`);
   const report: ApplyReport = { clashes: clashes(home, profiles, switches, packs), effects: [...steps, ...notices, ...foreignNotices, ...grok.notices, ...still, ...kept], commands: [] };
+  const seenEffects = new Set(report.effects);
+  const addEffect = (line: string) => {
+    if (seenEffects.has(line)) return;
+    seenEffects.add(line);
+    report.effects.push(line);
+  };
   const audit = (final = false) => {
     const lines = final
       ? stillActive(home, withPresentAgents(rawOptions.homes), loadApprovals(home), undefined, loadProfiles(home), false, [], [], closedAntigravity)
       : reads.check(() => stillActive(home, options.homes, approvals, inventory, profiles, false, [], [], closedAntigravity));
-    for (const line of lines) if (!report.effects.includes(line)) report.effects.push(line);
+    for (const line of lines) addEffect(line);
   };
   const { runner } = options;
   if (options.registerWithCli && runner) {
@@ -586,9 +596,8 @@ export function apply(
       const firstForeign = foreignNotices.length;
       try { register(); }
       finally {
-        for (const line of [...notices.slice(firstNotice), ...foreignNotices.slice(firstForeign)]) {
-          if (!report.effects.includes(line)) report.effects.push(line);
-        }
+        for (const line of notices.slice(firstNotice)) addEffect(line);
+        for (const line of foreignNotices.slice(firstForeign)) addEffect(line);
       }
     };
     if (!afterPluginCommit("register agents", () => { runRegistration(); audit(true); })) runRegistration();
@@ -605,48 +614,50 @@ export function apply(
 // not finish - a generated plugin it stopped in, or the whole generated plugins folder when it stopped before it had
 // looked at every plugin there - so nothing in it is said to be left as it was, and each is named whether or not the
 // audit finds anything in it.
-type ClosedPluginNotice = { agent?: "antigravity" | "codex" | "claude"; code?: string };
+type ClosedPluginNotice = { agent?: "antigravity" | "codex" | "claude"; code?: string; listing?: true };
 
 // The outermost plain folder from within down to folder that Packdeck cannot look inside, or undefined when the route
 // is missing, hits a link or non-folder first, or can be entered all the way.
 function closedOnRoute(folder: string, within: string): ClosedFolder | undefined {
-  const base = path.resolve(within);
-  const full = path.resolve(folder);
-  const start = full.slice(0, base.length);
-  const rest = full.slice(base.length);
-  if (rest && !rest.startsWith(path.sep) && !base.endsWith(path.sep)) return undefined;
-  if (start !== base && !sameFolderSpelledPlainly(start, base)) return undefined;
-  const steps = rest.split(path.sep).filter(Boolean);
-  let current = start;
-  for (const step of ["", ...steps]) {
-    current = step ? path.join(current, step) : current;
-    let stat: fs.BigIntStats;
-    try {
-      stat = fs.lstatSync(current, { bigint: true });
-    } catch {
-      return undefined;
-    }
-    if (stat.isSymbolicLink() || !stat.isDirectory()) return undefined;
-    const error = closedBy(current);
-    if (error) return { path: current, error };
-  }
-  return undefined;
+  let candidate: string | undefined;
+  let stopError: unknown;
+  const leaf = routeLeaf(
+    folder,
+    within,
+    (place, stat) => {
+      candidate = stat && !stat.isSymbolicLink() && stat.isDirectory() ? place : undefined;
+    },
+    (error) => { stopError = error; },
+  );
+  if (candidate === undefined) return undefined;
+  if (leaf === null && (!stopError || isGone(stopError))) return undefined;
+  const error = closedBy(candidate);
+  return error ? { path: candidate, error } : undefined;
 }
 
 function closedAntigravityPluginsNotice(folder: ClosedFolder): string {
   const code = folder.error.code ? ` (${folder.error.code})` : "";
-  return `Packdeck could not open ${folder.path}${code}, so it changed nothing there and left Antigravity's plugin settings as they are; any plugin there may still run hooks or tool servers`;
+  return `Packdeck could not open ${folder.path}${code}, so it changed nothing there and left Antigravity's settings for unchecked profile plugins as they are; any copy there may still run hooks or tool servers`;
 }
 
 function closedCodexRestoreNotice(folder: ClosedFolder): string {
   const code = folder.error.code ? ` (${folder.error.code})` : "";
-  return `Packdeck could not open ${folder.path}${code}, so it changed nothing there and left Codex's plugin settings as they are; any copy there may still hold hooks or tool servers`;
+  return `Packdeck could not open ${folder.path}${code}, so it changed nothing there and left the unchecked profile copies' Codex settings and records as they are; any copy there may still hold hooks or tool servers, and a later packdeck restore removes them only once Packdeck can open that folder and each copy is still the one Packdeck installed`;
 }
 
 function closedActiveLine(item: { where: string; closed: ClosedPluginNotice }): string {
   const code = item.closed.code ? ` (${item.closed.code})` : "";
+  if (item.closed.listing) {
+    if (item.closed.agent === "codex") {
+      return `Packdeck could not list ${item.where}${code}, so it could not check all of Codex's plugin copies; any copy there may still hold hooks or tool servers`;
+    }
+    if (item.closed.agent === "claude") {
+      return `Packdeck could not list ${item.where}${code}, so it could not check all of Claude Code's plugin copies`;
+    }
+    return `Packdeck could not list ${item.where}${code}, so Packdeck does not know what it holds`;
+  }
   if (item.closed.agent === "antigravity") {
-    return `Packdeck could not open ${item.where}${code}, so it changed nothing there and left Antigravity's plugin settings as they are; any plugin there may still run hooks or tool servers`;
+    return `Packdeck could not open ${item.where}${code}, so it changed nothing there and left Antigravity's settings for unchecked profile plugins as they are; any copy there may still run hooks or tool servers`;
   }
   if (item.closed.agent === "codex") {
     return `Packdeck could not open ${item.where}${code}, so it changed nothing there and could not check Codex's plugin copies; any copy there may still hold hooks or tool servers`;
@@ -875,6 +886,7 @@ function cleanAfterWithdrawal(home: string, homePlace: string, optionsFor: (sett
   const unrouted: string[] = [];
   // Filled by cleanAll as it goes, so a later failure still carries what it had already observed.
   const cleaned: string[] = [];
+  const closedReported = new Set<string>();
   // Nothing is written through a link or a home that moved: the generated plugins would be changed where they are not.
   const plugins = path.join(homePlace, "generated", "marketplace", "plugins");
   // False until the rewrite has looked at every generated plugin: a failure before then may leave some plugins changed
@@ -931,24 +943,39 @@ function cleanAfterWithdrawal(home: string, homePlace: string, optionsFor: (sett
     // a link that leads nowhere, is named by restore.
     // Grok's own journal is what the check protects, so it is left out; any other journal that leads to Grok's file is not.
     assertGrokSettingsProtected(options, Object.values(state.files).filter((journal) => !grokOwnJournal(journal, options)).map((journal) => journal.path).filter((file) => restoreTrouble(file, options.allowRoots) === null));
-    return { notices: [...unrouted, ...cleanAll(home, homePlace, options, state, inventory, kept, cleaned, unverified, profiles, unfinished, run)], profiles, version };
+    return { notices: [...unrouted, ...cleanAll(home, homePlace, options, state, inventory, kept, cleaned, unverified, profiles, unfinished, run, closedReported)], profiles, version };
   } catch (error) {
     if (listing) throw error;
-    const left = stillActive(home, options.homes, [], new Map(), profiles, true, unverified, rewritten ? unfinished : [...unfinished, plugins], run);
-    const said = error instanceof Error ? [...unrouted, ...cleaned].filter((line) => !error.message.includes(line)) : [];
+    const left = stillActive(home, options.homes, [], new Map(), profiles, true, unverified, rewritten ? unfinished : [...unfinished, plugins], run, closedReported);
     const prior = error instanceof Error && "detail" in error ? (error as { detail?: RestoreLeftoverDetail }).detail : undefined;
     let headline = prior?.headline ?? (error instanceof Error ? error.message : undefined);
-    if (said.length + left.length > 0 && error instanceof Error) error.message += `; ${[...said, ...left].join("; ")}`;
-    // Every yes went before anything could fail, and a failure says so apart from the cleanup it stopped.
-    if (error instanceof Error && !error.message.includes("every yes")) {
-      error.message = `every yes for hooks and tool servers was taken back, but Restore stopped before it finished: ${error.message}`;
-      if (headline !== undefined && !headline.includes("every yes")) {
-        headline = `every yes for hooks and tool servers was taken back, but Restore stopped before it finished: ${headline}`;
+    if (error instanceof Error) {
+      const seen = new Set<string>();
+      const append: string[] = [];
+      for (const line of [...unrouted, ...cleaned]) {
+        if (!error.message.includes(line) && !seen.has(line)) {
+          seen.add(line);
+          append.push(line);
+        }
       }
-    }
-    if (error instanceof Error && (said.length + left.length > 0 || prior !== undefined)) {
-      const combined = [...(prior?.details ?? []), ...said, ...left];
-      withRestoreDetail(error, run?.leftovers(combined, headline, new Set([GROK_EFFECT])));
+      for (const line of left) {
+        if (!seen.has(line)) {
+          seen.add(line);
+          append.push(line);
+        }
+      }
+      if (append.length > 0) error.message += `; ${append.join("; ")}`;
+      // Every yes went before anything could fail, and a failure says so apart from the cleanup it stopped.
+      if (!error.message.includes("every yes")) {
+        error.message = `every yes for hooks and tool servers was taken back, but Restore stopped before it finished: ${error.message}`;
+        if (headline !== undefined && !headline.includes("every yes")) {
+          headline = `every yes for hooks and tool servers was taken back, but Restore stopped before it finished: ${headline}`;
+        }
+      }
+      if (append.length > 0 || prior !== undefined) {
+        const combined = [...(prior?.details ?? []), ...append];
+        withRestoreDetail(error, run?.leftovers(combined, headline, new Set([GROK_EFFECT])));
+      }
     }
     throw error;
   }
@@ -1048,7 +1075,7 @@ function noteEntry(run: RestoreRun, file: string, entry: FileJournal["entries"][
   }
 }
 
-function cleanAll(home: string, homePlace: string, options: ApplyOptions, state: StateFile, inventory: Inventory, written: Map<string, Map<string, Buffer | string>>, notices: string[], unverified: string[] = [], profiles?: Profile[], unfinished: string[] = [], run?: RestoreRun): string[] {
+function cleanAll(home: string, homePlace: string, options: ApplyOptions, state: StateFile, inventory: Inventory, written: Map<string, Map<string, Buffer | string>>, notices: string[], unverified: string[] = [], profiles?: Profile[], unfinished: string[] = [], run?: RestoreRun, closedReported = new Set<string>()): string[] {
   let grokTouched = false;
   const changedFiles: string[] = [];
   // What the writer just kept on purpose, a named reference to a server declared elsewhere, is read from the files it
@@ -1068,7 +1095,13 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
     return kept;
   };
   const holding = (copy: string, slug: string) => unexpectedPayload(readPayload(folderSource(copy)), keptFor(slug).expected, true);
-  const closedReported = new Set<string>();
+  const noteClosed = (folder: string | undefined, notice: string) => {
+    if (folder !== undefined) {
+      if (closedReported.has(folder)) return;
+      closedReported.add(folder);
+    }
+    notices.push(notice);
+  };
   // Check each retained copy under the Antigravity home's place as Restore starts.
   const gemini = placeKey(options.homes.gemini);
   for (const profile of blockedByPlainFile(options.homes.gemini, options.homes.userHome ?? "") || isLeftOut(options.homes.gemini) ? [] : (profiles ?? loadProfiles(home))) {
@@ -1144,8 +1177,7 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
     const refusal = foreignAntigravityCopy(options.homes.gemini, gemini, state, slug);
     if (refusal) {
       if (refusal.closedFolder) {
-        closedReported.add(refusal.closedFolder);
-        notices.push(refusal.notice);
+        noteClosed(refusal.closedFolder, refusal.notice);
         run?.note("kept", "Antigravity's plugins folder", refusal.closedFolder, refusal.notice);
       } else leftCopy(refusal.notice);
     }
@@ -1336,9 +1368,8 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
             const refusal = foreignAntigravityCopy(antigravityHome, antigravityHome, state, plugin);
             if (refusal) {
               run?.note("kept", `Antigravity plugin ${plugin}`, journal.path, refusal.notice);
-              if (refusal.closedFolder) closedReported.add(refusal.closedFolder);
-              notices.push(refusal.notice);
-              run?.leftover({ kind: "antigravity-copy", folder: refusal.copy }, refusal.notice);
+              noteClosed(refusal.closedFolder, refusal.notice);
+              run?.leftover(refusal.closedFolder ? { kind: "unverified", folder: refusal.closedFolder } : { kind: "antigravity-copy", folder: refusal.copy }, refusal.notice);
               if (refusal.status === "unchecked") {
                 // Only reinstating a previous value replaces the whole object. Guard that retry against intervening edits.
                 left.unshift(entry.before === "absent" ? entry : { ...entry, restoreIfUnchanged: true });
@@ -4887,7 +4918,7 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code === "ENOENT") return [];
-      const closed = code === "EACCES" || code === "EPERM" ? { closed: { ...(agent ? { agent } : {}), code } } : {};
+      const closed = code === "EACCES" || code === "EPERM" ? { closed: { ...(agent ? { agent } : {}), code, listing: true as const } } : {};
       found.push({ id: "copies Packdeck cannot list", where: folder, unverified: true, ...closed });
       return undefined;
     }
@@ -5153,6 +5184,7 @@ export function safeUndoAgentSettings(home: string, homes: Homes, agent: "codex"
   const place = path.dirname(file);
   const cache = path.join(place, ...(agent === "codex" ? ["plugins", "cache", "packdeck"] : ["plugins"]));
   const held: string[] = [];
+  const seenHeld = new Set<string>();
   const active = undoSettingsText(file);
   let journal: FileJournal | undefined;
   if (agent === "antigravity") {
@@ -5163,7 +5195,10 @@ export function safeUndoAgentSettings(home: string, homes: Homes, agent: "codex"
       if (!refusal) continue;
       if (value !== undefined && jsonValue(text, [], "plugins") === undefined) text = setJsonKey(text, [], "plugins", {});
       if (value !== undefined || jsonValue(text, [], "plugins") !== undefined) text = setJsonKey(text, ["plugins"], slug, value);
-      if (!held.includes(refusal.notice)) held.push(refusal.notice);
+      if (!seenHeld.has(refusal.notice)) {
+        seenHeld.add(refusal.notice);
+        held.push(refusal.notice);
+      }
       kept.add(`json:plugins/${slug}`);
     }
     // Restore must still recognise the settings Packdeck wrote but could not safely put back now.
@@ -8179,7 +8214,8 @@ function codexChoices(codex: string, id: string): string {
 }
 
 // Each install's copy is looked at once, and that one reading decides it. Returns the installs left on record because
-// their copy could not be checked, each named in notices, so their settings are kept for a later restore.
+// their copy could not be checked, so their settings are kept for a later restore; a closed plugins or cache folder is
+// named once in notices, while other unchecked installs are named individually.
 function restoreCodex(home: string, options: ApplyOptions, state: StateFile, book: StateFile["files"][string], notices: string[], run?: RestoreRun, closedReported?: Set<string>): string[] {
   if (placeIf(book.path, options.allowRoots) !== book.path || book.path !== copyKey(path.join(options.homes.codex, "config.toml"))) {
     throw new PackdeckError("restore needs the Codex home Packdeck installed into");
@@ -8189,8 +8225,10 @@ function restoreCodex(home: string, options: ApplyOptions, state: StateFile, boo
   const closed = installs.length ? closedOnRoute(path.join(codex, "plugins", "cache", "packdeck"), codex) : undefined;
   if (closed) {
     const notice = closedCodexRestoreNotice(closed);
-    closedReported?.add(closed.path);
-    notices.push(notice);
+    if (!closedReported?.has(closed.path)) {
+      closedReported?.add(closed.path);
+      notices.push(notice);
+    }
     for (const id of installs) run?.note("kept", `Codex plugin ${id}`, book.path, notice);
     return [...installs];
   }

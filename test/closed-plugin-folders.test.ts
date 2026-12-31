@@ -9,7 +9,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import { grokCustodyOf } from "../src/apply.ts";
+import { grokCustodyOf, stillActive } from "../src/apply.ts";
 import { computeBlindSpots } from "../src/blind-spots.ts";
 import { agentName } from "../src/harness-registry.ts";
 import { computeLoadout } from "../src/loadout.ts";
@@ -229,14 +229,16 @@ test("beside a closed folder of one profile's plugin, or Antigravity's or Codex'
 // permission modes (plus enterable-only on cache/packdeck), populated and empty folders, on and off profile states, and
 // all five actions (profile on, profile off, Deduplicate, All off, Restore).
 test("with Antigravity's or Codex's plugins folder closed, switches, Deduplicate, All off and Restore name each closed folder once in plain words and change nothing in it", { skip }, (t) => {
-  const assertSinglePlain = (lines: string[], targets: string[], label: string, enterableRestore = false) => {
+  const assertSinglePlain = (lines: string[], targets: string[], label: string, listingOnly = false, enterableRestore = false) => {
     const joined = lines.join("\n");
     assert.doesNotMatch(joined, /permission denied|lstat|readdir/i, `${label}: raw error: ${joined}`);
     assert.doesNotMatch(joined, /remove that copy|reinstall the plugin there/i, `${label}: removal advice: ${joined}`);
     assert.doesNotMatch(joined, /copies Packdeck cannot check/i, `${label}: old copy-check notice: ${joined}`);
     for (const target of targets) {
-      const closedHits = lines.filter((line) => line.startsWith(`Packdeck could not open ${target} (EACCES), so `));
-      assert.equal(closedHits.length, 1, `${label}: expected 1 closed-folder line naming ${target}, got ${closedHits.length}: ${JSON.stringify(lines)}`);
+      const prefix = listingOnly ? `Packdeck could not list ${target} (EACCES), so ` : `Packdeck could not open ${target} (EACCES), so `;
+      const closedHits = lines.filter((line) => line.startsWith(prefix));
+      assert.equal(closedHits.length, 1, `${label}: expected 1 closed-folder line (${prefix}), got ${closedHits.length}: ${JSON.stringify(lines)}`);
+      if (listingOnly) assert.doesNotMatch(closedHits[0], /changed nothing there/i, `${label}: listing failure must not claim no write: ${closedHits[0]}`);
       if (enterableRestore) {
         // An enterable-only cache/packdeck cannot be listed, yet Restore still audits reachable copies inside it.
         assert.ok(lines.some((line) => line.includes(path.join(target, "pd-daily", "0.0.0"))), `${label}: reachable withdrawn hook still audited: ${joined}`);
@@ -280,7 +282,7 @@ test("with Antigravity's or Codex's plugins folder closed, switches, Deduplicate
       const beforePlugins = JSON.parse(fs.readFileSync(geminiConfigPath, "utf8")).plugins ?? {};
       let lines: string[] = [];
       closed(shut, () => { lines = runAction(world); }, spec.deny);
-      assertSinglePlain(lines, shut, `${spec.label} / ${actionName}`, spec.deny === denyList && actionName === "Restore");
+      assertSinglePlain(lines, shut, `${spec.label} / ${actionName}`, spec.deny === denyList, spec.deny === denyList && actionName === "Restore");
       assert.deepEqual(shut.map((folder) => tree(folder)), beforeClosed, `${spec.label} / ${actionName}: closed folder unchanged`);
       if (spec.folders.includes(ABOVE_ANTIGRAVITY)) {
         const afterPlugins = fs.existsSync(geminiConfigPath) ? (JSON.parse(fs.readFileSync(geminiConfigPath, "utf8")).plugins ?? {}) : {};
@@ -888,37 +890,79 @@ test("a closed subagents folder in a copy whose manifest lists its subagents is 
   }
 });
 
-// Intent: packdeck on, off, dedupe --fix and restore beside a closed Antigravity or Codex plugins folder must name the
-// closed folder once in plain words on stderr and leave the closed folder untouched.
-test("packdeck on, off, dedupe --fix and restore name a closed Antigravity or Codex plugins folder once in plain words on stderr", { skip }, (t) => {
+// Intent: packdeck on, off, dedupe --fix and restore beside a closed Antigravity or Codex plugins folder must name each
+// closed folder once in plain words across stdout and stderr combined without dropping unrelated warnings or JSON fields,
+// and leave the closed folder untouched.
+test("packdeck on, off, dedupe --fix and restore name a closed Antigravity or Codex plugins folder once in plain words across stdout and stderr", { skip }, (t) => {
   const runCli = (home: string, ...args: string[]) => spawnSync(
     process.execPath,
     [fileURLToPath(new URL("../src/bin.js", import.meta.url)), ...args],
     { env: { PATH: process.env.PATH ?? "", HOME: home, PACKDECK_REGISTER_CLI: "0" }, encoding: "utf8", timeout: 30_000 },
   );
-  for (const [folder, empty] of [[ABOVE_ANTIGRAVITY, false], [ABOVE_ANTIGRAVITY, true], [ABOVE_CODEX[0], false], [ABOVE_CODEX[1], false], [ABOVE_CODEX[2], false]] as const) {
+  for (const [folder, empty, deny] of [
+    [ABOVE_ANTIGRAVITY, false, denyRead],
+    [ABOVE_ANTIGRAVITY, true, denyRead],
+    [ABOVE_CODEX[0], false, denyRead],
+    [ABOVE_CODEX[1], false, denyRead],
+    [ABOVE_CODEX[2], false, denyRead],
+    [ABOVE_CODEX[2], false, denyList],
+  ] as const) {
     for (const args of [["on", "Release"], ["off", "Daily"], ["dedupe", "--fix"], ["restore"]]) {
       const world = daily(t, true, release);
       if (empty) fs.rmSync(world.at(ANTIGRAVITY), { recursive: true, force: true });
       const target = world.at(folder);
       const before = tree(target);
       let result!: ReturnType<typeof runCli>;
-      closed([target], () => { result = runCli(world.home, ...args); });
+      closed([target], () => { result = runCli(world.home, ...args); }, deny);
       assert.equal(result.status, 0, `${args.join(" ")} beside ${folder}: stderr=${result.stderr}`);
-      const lines = result.stderr.split("\n").map((line) => line.trim()).filter(Boolean);
-      assert.doesNotMatch(result.stderr, /permission denied|lstat|readdir/i, `${args.join(" ")} beside ${folder}: ${result.stderr}`);
-      assert.doesNotMatch(result.stderr, /remove that copy|reinstall the plugin there/i, `${args.join(" ")} beside ${folder}: ${result.stderr}`);
-      const hits = lines.filter((line) => line.includes(target));
-      assert.equal(hits.length, 1, `${args.join(" ")} beside ${folder}: ${JSON.stringify(hits)}`);
-      assert.ok(hits[0].startsWith(`Packdeck could not open ${target} (EACCES), so `), hits[0]);
-      assert.ok(!lines.some((line) => line.includes(`${target}${path.sep}`)), result.stderr);
+      const combined = [result.stdout, result.stderr].filter(Boolean).join("\n");
+      const lines = combined.split("\n").map((line) => line.trim()).filter(Boolean);
+      assert.doesNotMatch(combined, /permission denied|lstat|readdir/i, `${args.join(" ")} beside ${folder}: ${combined}`);
+      assert.doesNotMatch(combined, /remove that copy|reinstall the plugin there/i, `${args.join(" ")} beside ${folder}: ${combined}`);
+      const prefix = deny === denyList ? `Packdeck could not list ${target} (EACCES), so ` : `Packdeck could not open ${target} (EACCES), so `;
+      const closedHits = lines.filter((line) => line.startsWith(prefix));
+      assert.equal(closedHits.length, 1, `${args.join(" ")} beside ${folder}: ${JSON.stringify(lines)}`);
+      if (deny === denyList) assert.doesNotMatch(closedHits[0], /changed nothing there/i, closedHits[0]);
+      if (deny === denyList && args[0] === "restore") {
+        assert.ok(lines.some((line) => line.includes(path.join(target, "pd-daily", "0.0.0"))), combined);
+      } else {
+        const hits = lines.filter((line) => line.includes(target));
+        assert.equal(hits.length, 1, `${args.join(" ")} beside ${folder}: ${JSON.stringify(hits)}`);
+        assert.ok(!lines.some((line) => line.includes(`${target}${path.sep}`)), combined);
+      }
       assert.deepEqual(tree(target), before, `${args.join(" ")} left ${folder} unchanged`);
     }
+  }
+  // Unrelated warnings stay printed on stdout during dedupe --fix, and --json keeps the structured warnings intact.
+  const world = daily(t, true, release);
+  const brokenLink = path.join(world.homes.claude, "skills", "broken-link");
+  fs.symlinkSync(path.join(world.home, "missing-skill-target"), brokenLink);
+  const shut = [world.at(ABOVE_ANTIGRAVITY), world.at(ABOVE_CODEX[0])];
+  let plain!: ReturnType<typeof runCli>;
+  let json!: ReturnType<typeof runCli>;
+  closed(shut, () => {
+    plain = runCli(world.home, "dedupe", "--fix");
+    json = runCli(world.home, "dedupe", "--fix", "--json");
+  });
+  assert.equal(plain.status, 0, plain.stderr);
+  assert.match(plain.stdout, /^Warnings: 1$/m, plain.stdout);
+  assert.ok(plain.stdout.includes(`warning   [broken-symlink]: ${brokenLink}`), plain.stdout);
+  const combined = `${plain.stdout}\n${plain.stderr}`;
+  for (const folder of shut) {
+    assert.equal(combined.split("\n").filter((line) => line.includes(folder)).length, 1, `${folder}: ${combined}`);
+  }
+  assert.equal(json.status, 0, json.stderr);
+  const parsed = JSON.parse(json.stdout) as { warnings: Array<{ code: string; path?: string }>; applied?: { effects: string[] } };
+  assert.ok(parsed.warnings.some((warn) => warn.code === "broken-symlink" && warn.path === brokenLink), json.stdout);
+  for (const folder of shut) {
+    assert.ok(parsed.warnings.some((warn) => warn.code === "unreadable-path" && warn.path === folder), `${folder} kept in JSON warnings`);
+    assert.ok(parsed.applied?.effects.some((line) => line.startsWith(`Packdeck could not open ${folder} (EACCES), so `)), `${folder} in JSON applied.effects`);
   }
 });
 
 // Intent: Undo and Restore must still protect unchecked Antigravity and Codex plugin settings while naming each closed
-// plugins folder (including Claude Code's) once in plain words without removal advice.
+// plugins folder (including Claude Code's) once in plain words without removal advice, including when a later Restore write
+// fails or when an enterable-only Codex cache allows removing a recorded install.
 test("Undo, Restore with recorded Codex installs and closed Claude plugins folder keep safety guards and name each closed folder once in plain words", { skip }, (t) => {
   {
     const world = daily(t, true, release);
@@ -979,6 +1023,8 @@ test("Undo, Restore with recorded Codex installs and closed Claude plugins folde
     const hits = first.filter((line) => line.includes(target));
     assert.equal(hits.length, 1, first.join("\n"));
     assert.ok(hits[0].startsWith(`Packdeck could not open ${target} (EACCES), so `), hits[0]);
+    assert.match(hits[0], /left the unchecked profile copies' Codex settings and records as they are/, hits[0]);
+    assert.match(hits[0], /a later packdeck restore removes them only once Packdeck can open that folder and each copy is still the one Packdeck installed/, hits[0]);
     assert.ok(!first.some((line) => line.includes("Codex's copy of ")), first.join("\n"));
     const configPath = path.join(world.homes.codex, "config.toml");
     assert.match(fs.readFileSync(configPath, "utf8"), /pd-daily@packdeck/);
@@ -986,6 +1032,97 @@ test("Undo, Restore with recorded Codex installs and closed Claude plugins folde
     const second = cliEngine.restore();
     assert.deepEqual(sent.map((args) => args.join(" ")).sort(), ["plugin remove pd-daily@packdeck", "plugin remove pd-release@packdeck"]);
     assert.ok(!second.some((line) => line.includes("could not open")), second.join("\n"));
+  }
+  {
+    // Enterable-only cache/packdeck lets Restore remove a recorded Codex copy by name, so the audit reports only listing failure.
+    const world = daily(t, false, release);
+    const sent: string[][] = [];
+    const runner: CommandRunner = {
+      run: (agent, args) => {
+        if (agent === "codex") {
+          sent.push(args);
+          const slug = (args[2] ?? "").split("@")[0];
+          const dest = path.join(world.homes.codex, "plugins", "cache", "packdeck", slug);
+          if (args[1] === "add") {
+            fs.cpSync(path.join(world.homes.packdeck, "generated", "marketplace", "plugins", slug), path.join(dest, "0.0.0"), { recursive: true });
+          } else if (args[1] === "remove") {
+            fs.rmSync(dest, { recursive: true, force: true });
+          }
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    };
+    fs.rmSync(world.at(ABOVE_CODEX[0]), { recursive: true, force: true });
+    fs.rmSync(world.at(ANTIGRAVITY), { recursive: true, force: true });
+    const cliEngine = openEngine({ home: world.homes.packdeck, homes: world.homes, allowRoots: [world.home], registerWithCli: true, runner });
+    cliEngine.on("Daily");
+    sent.length = 0;
+    const cache = world.at(ABOVE_CODEX[2]);
+    let notices: string[] = [];
+    closed([cache], () => { notices = cliEngine.restore(); }, denyList);
+    assert.deepEqual(sent, [["plugin", "remove", "pd-daily@packdeck"]]);
+    const hits = notices.filter((line) => line.includes(cache));
+    assert.equal(hits.length, 1, notices.join("\n"));
+    assert.ok(hits[0].startsWith(`Packdeck could not list ${cache} (EACCES), so `), hits[0]);
+    assert.doesNotMatch(hits[0], /changed nothing there/i, hits[0]);
+  }
+  {
+    // A later settings write failure during Restore must still name each closed folder once across collected notices and stillActive.
+    let failOn: string | undefined;
+    const world = daily(t, false, release);
+    const sent: string[][] = [];
+    const runner: CommandRunner = {
+      run: (agent, args) => {
+        if (agent === "codex") {
+          sent.push(args);
+          const slug = (args[2] ?? "").split("@")[0];
+          const dest = path.join(world.homes.codex, "plugins", "cache", "packdeck", slug);
+          if (args[1] === "add") {
+            fs.cpSync(path.join(world.homes.packdeck, "generated", "marketplace", "plugins", slug), path.join(dest, "0.0.0"), { recursive: true });
+          } else if (args[1] === "remove") {
+            fs.rmSync(dest, { recursive: true, force: true });
+          }
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    };
+    fs.rmSync(world.at(ABOVE_CODEX[0]), { recursive: true, force: true });
+    fs.rmSync(world.at(ANTIGRAVITY), { recursive: true, force: true });
+    const cliEngine = openEngine({
+      home: world.homes.packdeck,
+      homes: world.homes,
+      allowRoots: [world.home],
+      registerWithCli: true,
+      runner,
+      beforeWrite: (file) => { if (failOn && file === failOn) throw new Error("simulated write failure"); },
+    });
+    cliEngine.on("Daily");
+    cliEngine.on("Release");
+    failOn = Object.values(loadState(world.homes.packdeck).files).at(-1)!.path;
+    const shut = [world.at(ABOVE_ANTIGRAVITY), world.at(ABOVE_CODEX[0])];
+    let message = "";
+    closed(shut, () => {
+      assert.throws(() => cliEngine.restore(), (error: unknown) => {
+        assert.ok(error instanceof Error);
+        message = error.message;
+        return /simulated write failure/.test(message);
+      });
+    });
+    for (const folder of shut) {
+      assert.equal(message.split(folder).length - 1, 1, `${folder} repeated in Restore error: ${message}`);
+    }
+    assert.doesNotMatch(message, /permission denied|lstat/i, message);
+    assert.match(message, /a later packdeck restore removes them only once Packdeck can open that folder/, message);
+  }
+  {
+    // Direct stillActive callers (outside apply/cleanAll deduplication) also get one line per closed Codex plugins folder.
+    const world = daily(t, true, release);
+    const target = world.at(ABOVE_CODEX[0]);
+    let lines: string[] = [];
+    closed([target], () => { lines = stillActive(world.homes.packdeck, world.homes, []); });
+    const hits = lines.filter((line) => line.includes(target));
+    assert.equal(hits.length, 1, lines.join("\n"));
+    assert.ok(hits[0].startsWith(`Packdeck could not open ${target} (EACCES), so `), hits[0]);
   }
   {
     const world = daily(t, true, release);
