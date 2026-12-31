@@ -1089,25 +1089,27 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     if (asJson) {
       emit(report);
     } else {
-      const closedEffects = (report.applied?.effects ?? []).filter((line) =>
-        line.startsWith("Packdeck could not open ") || line.startsWith("Packdeck could not list ")
+      const effects = report.applied?.effects ?? [];
+      const closedPluginNoticeFor = (place: string) => effects.some((line) =>
+        ((line.startsWith(`Packdeck could not open ${place} (`) || line.startsWith(`Packdeck could not open ${place}, `))
+          && (line.includes(", so it changed nothing there and left Antigravity's settings for unchecked profile plugins")
+            || line.includes(", so it changed nothing there and could not check ")))
+        || ((line.startsWith(`Packdeck could not list ${place} (`) || line.startsWith(`Packdeck could not list ${place}, `))
+          && line.includes(", so it could not check all of "))
       );
-      const coveredByApplied = (filePath: string) => {
-        const places = [filePath];
+      const coveredByApplied = (warn: { code: string; path?: string; message: string }) => {
+        if (warn.code !== "unreadable-path" || !warn.path) return false;
+        if (!warn.message.startsWith(`${warn.path} could not be read (`) && !warn.message.startsWith(`${warn.path} could not be listed (`)) return false;
+        const places = [warn.path];
         try {
-          const real = fs.realpathSync.native(filePath);
-          if (real !== filePath) places.push(real);
+          const real = fs.realpathSync.native(warn.path);
+          if (real !== warn.path) places.push(real);
         } catch {}
-        return places.some((place) => closedEffects.some((line) =>
-          line.startsWith(`Packdeck could not open ${place} (`) ||
-          line.startsWith(`Packdeck could not open ${place}, `) ||
-          line.startsWith(`Packdeck could not list ${place} (`) ||
-          line.startsWith(`Packdeck could not list ${place}, `)
-        ));
+        return places.some(closedPluginNoticeFor);
       };
       // The applied notices already name a closed plugins folder in plain words; omit its duplicate scan warning on stdout.
-      const shownWarnings = closedEffects.length
-        ? report.warnings.filter((warn) => warn.code !== "unreadable-path" || !warn.path || !coveredByApplied(warn.path))
+      const shownWarnings = effects.length
+        ? report.warnings.filter((warn) => !coveredByApplied(warn))
         : report.warnings;
       console.log(`${agentName("grok")} deduplication mode: ${report.grokMode}`);
       console.log(`Active duplicates: ${report.activeDuplicates.length}`);
