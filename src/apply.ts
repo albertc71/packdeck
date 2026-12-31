@@ -433,13 +433,13 @@ export function apply(
       const closed = foldersToLeaveOut(home, options.homes).filter((folder) => !isLeftOut(folder.path));
       leavingOut(closed, () => {
         const savedDedupe = buildApplyDedupePlan(home, options.homes, saved, packs, savedApprovals, new Map(), savedSwitches, loadSettings(home).grokDedupeMode ?? "smart-omission");
-        const base = plainHomeBase(home, path.join(home, "generated", "marketplace"));
-        const plugins = path.join(home, "generated", "marketplace", "plugins");
+        const { base, check } = plainHome(home, path.join(home, "generated", "marketplace"));
         const rebuild = saved.filter((profile) => {
           const slug = pluginSlug(profile.name);
           // Written while a folder is away, a plugin loses the skills kept there, so one the switch never changed stays as
           // it is. A write that failed between taking the old plugin away and placing the new one leaves none.
-          const place = assertPlainBelowBase(base, ["generated", "marketplace", "plugins", slug], path.join(plugins, slug), "dir");
+          const place = path.join(base, "generated", "marketplace", "plugins", slug);
+          check(place);
           return changedPlugins.has(slug) || !pathExists(place);
         });
         assertPlainGeneratedMarketplace(home, rebuild);
@@ -1906,114 +1906,52 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-// Resolves Packdeck's own home so a link at or above it still switches while every segment below it is held to plain
-// folders and files.
-function plainHomeBase(home: string, display: string): string {
+// Resolves Packdeck's own home so a link at or above it still switches while every segment below it uses plainUnder.
+function plainHome(home: string, display: string): { base: string; check: (place: string) => void } {
   const base = resolvedPlace(home);
   if (base === null) throw new PackdeckError(`${display} is reached through a link or could not be checked`);
-  let info: fs.Stats | undefined;
-  try {
-    info = fs.lstatSync(base, { throwIfNoEntry: false });
-  } catch {
-    throw new PackdeckError(`${display} is reached through a link or could not be checked`);
-  }
-  if (info !== undefined && (info.isSymbolicLink() || !info.isDirectory())) {
-    throw new PackdeckError(`${display} is reached through a link or could not be checked`);
-  }
-  return base;
+  return { base, check: plainUnder(base) };
 }
 
-function assertPlainBelowBase(base: string, segments: readonly string[], display: string, expect?: "dir" | "file"): string {
-  let baseInfo: fs.Stats | undefined;
-  try {
-    baseInfo = fs.lstatSync(base, { throwIfNoEntry: false });
-  } catch {
-    throw new PackdeckError(`${display} is reached through a link or could not be checked`);
-  }
-  const target = segments.length === 0 ? base : path.join(base, ...segments);
-  if (baseInfo === undefined) return target;
-  if (baseInfo.isSymbolicLink() || !baseInfo.isDirectory()) {
-    throw new PackdeckError(`${display} is reached through a link or could not be checked`);
-  }
+function ensurePlainDirectory(base: string, check: (place: string) => void, segments: readonly string[]): string {
+  if (!fs.lstatSync(base, { throwIfNoEntry: false })) fs.mkdirSync(base, { recursive: true });
   let current = base;
-  for (let index = 0; index < segments.length; index++) {
-    current = path.join(current, segments[index]!);
-    let info: fs.Stats;
-    try {
-      info = fs.lstatSync(current);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return target;
-      throw new PackdeckError(`${display} is reached through a link or could not be checked`);
-    }
-    if (info.isSymbolicLink()) {
-      throw new PackdeckError(`${display} is reached through a link or could not be checked`);
-    }
-    const last = index === segments.length - 1;
-    if (!last) {
-      if (!info.isDirectory()) throw new PackdeckError(`${display} is reached through a link or could not be checked`);
-    } else if (expect === "dir" && !info.isDirectory()) {
-      throw new PackdeckError(`${display} is not a plain folder`);
-    } else if (expect === "file" && !info.isFile()) {
-      throw new PackdeckError(`${display} is not a plain file`);
-    }
-  }
-  return target;
-}
-
-function ensurePlainDirectoryBelowBase(base: string, segments: readonly string[], display: string): string {
-  const target = assertPlainBelowBase(base, segments, display, "dir");
-  if (!fs.lstatSync(base, { throwIfNoEntry: false })) {
-    fs.mkdirSync(base, { recursive: true });
-    assertPlainBelowBase(base, [], display, "dir");
-  }
-  let current = base;
-  for (let index = 0; index < segments.length; index++) {
-    const prefix = segments.slice(0, index + 1);
-    current = path.join(current, segments[index]!);
-    assertPlainBelowBase(base, prefix, display, "dir");
-    const existing = fs.lstatSync(current, { throwIfNoEntry: false });
-    if (existing !== undefined) {
-      if (existing.isSymbolicLink() || !existing.isDirectory()) {
-        throw new PackdeckError(`${display} is reached through a link or could not be checked`);
-      }
-      continue;
-    }
+  for (const segment of segments) {
+    current = path.join(current, segment);
+    check(current);
+    if (fs.lstatSync(current, { throwIfNoEntry: false }) !== undefined) continue;
     try {
       fs.mkdirSync(current);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
     }
-    const created = fs.lstatSync(current, { throwIfNoEntry: false });
-    if (!created || created.isSymbolicLink() || !created.isDirectory()) {
-      throw new PackdeckError(`${display} is reached through a link or could not be checked`);
-    }
+    check(current);
   }
-  assertPlainBelowBase(base, segments, display, "dir");
-  return target;
+  return current;
 }
 
-function writePlainMarketplaceFile(base: string, segments: readonly string[], display: string, text: string): void {
-  const parentSegments = segments.slice(0, -1);
-  const file = assertPlainBelowBase(base, segments, display, "file");
+function writePlainMarketplaceFile(base: string, check: (place: string) => void, segments: readonly string[], text: string): void {
+  const parent = path.join(base, ...segments.slice(0, -1));
+  const file = path.join(base, ...segments);
   const checkFolder = () => {
-    assertPlainBelowBase(base, parentSegments, display, "dir");
+    check(parent);
   };
   const confirm = () => {
-    assertPlainBelowBase(base, segments, display, "file");
+    check(file);
   };
+  confirm();
   atomicWrite(file, text, confirm, checkFolder);
 }
 
 function assertPlainGeneratedMarketplace(home: string, profiles: readonly Profile[]): void {
-  const marketplace = path.join(home, "generated", "marketplace");
-  const base = plainHomeBase(home, marketplace);
-  assertPlainBelowBase(base, ["generated", "marketplace", ".claude-plugin", "marketplace.json"], path.join(marketplace, ".claude-plugin", "marketplace.json"), "file");
-  assertPlainBelowBase(base, ["generated", "marketplace", ".agents", "plugins", "marketplace.json"], path.join(marketplace, ".agents", "plugins", "marketplace.json"), "file");
-  assertPlainBelowBase(base, ["generated", "marketplace", "plugins"], path.join(marketplace, "plugins"), "dir");
+  const { base, check } = plainHome(home, path.join(home, "generated", "marketplace"));
+  check(path.join(base, "generated", "marketplace", ".claude-plugin", "marketplace.json"));
+  check(path.join(base, "generated", "marketplace", ".agents", "plugins", "marketplace.json"));
+  check(path.join(base, "generated", "marketplace", "plugins"));
   for (const profile of profiles) {
     const slug = pluginSlug(profile.name);
-    assertPlainBelowBase(base, ["generated", "marketplace", "plugins", slug], path.join(marketplace, "plugins", slug), "dir");
-    assertPlainBelowBase(base, ["generated", "marketplace", "plugins", `${slug}.next`], path.join(marketplace, "plugins", `${slug}.next`), "dir");
+    check(path.join(base, "generated", "marketplace", "plugins", slug));
+    check(path.join(base, "generated", "marketplace", "plugins", `${slug}.next`));
   }
 }
 
@@ -2057,17 +1995,15 @@ function writeMarketplace(home: string, profiles: Profile[], packs: PackRecord[]
     atomicWrite(codexManifest, codexText);
     return directory;
   }
-  const base = plainHomeBase(home, directory);
+  const { base, check } = plainHome(home, directory);
   const claudeDirSegments = ["generated", "marketplace", ".claude-plugin"] as const;
   const codexDirSegments = ["generated", "marketplace", ".agents", "plugins"] as const;
   const claudeManifestSegments = [...claudeDirSegments, "marketplace.json"] as const;
   const codexManifestSegments = [...codexDirSegments, "marketplace.json"] as const;
-  assertPlainBelowBase(base, claudeManifestSegments, claudeManifest, "file");
-  assertPlainBelowBase(base, codexManifestSegments, codexManifest, "file");
-  ensurePlainDirectoryBelowBase(base, claudeDirSegments, claudeDir);
-  ensurePlainDirectoryBelowBase(base, codexDirSegments, codexDir);
-  writePlainMarketplaceFile(base, claudeManifestSegments, claudeManifest, claudeText);
-  writePlainMarketplaceFile(base, codexManifestSegments, codexManifest, codexText);
+  ensurePlainDirectory(base, check, claudeDirSegments);
+  ensurePlainDirectory(base, check, codexDirSegments);
+  writePlainMarketplaceFile(base, check, claudeManifestSegments, claudeText);
+  writePlainMarketplaceFile(base, check, codexManifestSegments, codexText);
   return directory;
 }
 
@@ -2213,24 +2149,14 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
   const pluginsSegments = ["generated", "marketplace", "plugins"] as const;
   const dirSegments = [...pluginsSegments, name] as const;
   const stagingSegments = [...pluginsSegments, `${name}.next`] as const;
-  let plainBase: string | null = null;
+  let plainCheck: ((place: string) => void) | null = null;
   let realDirectory = directory;
   let realStaging = staging;
-  let stagingMadeId: Made | null = null;
   const checkPlainDirectory = () => {
-    if (plainBase !== null) assertPlainBelowBase(plainBase, dirSegments, directory, "dir");
+    plainCheck?.(realDirectory);
   };
   const checkPlainStaging = () => {
-    if (plainBase !== null) assertPlainBelowBase(plainBase, stagingSegments, staging, "dir");
-  };
-  const checkOwnStaging = () => {
-    if (plainBase === null) return;
-    checkPlainStaging();
-    if (stagingMadeId === null || stagingMadeId.ino === 0n) return;
-    const now = fs.lstatSync(realStaging, { bigint: true, throwIfNoEntry: false });
-    if (now === undefined || !now.isDirectory() || !isMade(stagingMadeId, now)) {
-      throw new PackdeckError(`${staging} is no longer the staging folder Packdeck made`);
-    }
+    plainCheck?.(realStaging);
   };
   // What the writer wrote, for Packdeck's record of what it published: each file's digest and length, every folder those
   // files and the skills folder sit in, and each file as the handle its create returned shows it, so a later Restore
@@ -2248,12 +2174,12 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
   try {
     if (!dry) {
       if (!pluginWriteActive()) {
-        plainBase = plainHomeBase(output, directory);
-        realDirectory = path.join(plainBase, ...dirSegments);
-        realStaging = path.join(plainBase, ...stagingSegments);
+        const { base, check } = plainHome(output, directory);
+        plainCheck = check;
+        realDirectory = path.join(base, ...dirSegments);
+        realStaging = path.join(base, ...stagingSegments);
         checkPlainDirectory();
-        checkPlainStaging();
-        ensurePlainDirectoryBelowBase(plainBase, pluginsSegments, path.dirname(directory));
+        ensurePlainDirectory(base, check, pluginsSegments);
         checkPlainStaging();
         removeTree(realStaging, true);
       } else {
@@ -2273,7 +2199,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     const captured = { bytes: 0 };
     const put = (entry: PluginEntry) => {
       if ("from" in entry && entry.unread.has(entry.from)) return;
-      checkOwnStaging();
+      checkPlainStaging();
       const target = path.join(realStaging, ...entry.name.split("/"));
       fs.mkdirSync(path.dirname(target), { recursive: true });
       if ("from" in entry) {
@@ -2286,7 +2212,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
           if (!(error instanceof SourceUnread)) throw error;
           entry.unread.set(entry.from, error);
           // A read can fail part way, and Restore refuses a plugin that holds a file or folder its record does not list.
-          checkOwnStaging();
+          checkPlainStaging();
           fs.rmSync(target, { force: true });
           for (let dir = path.posix.dirname(entry.name); dir !== "." && !staged.dirs.has(dir); dir = path.posix.dirname(dir)) fs.rmdirSync(path.join(realStaging, dir));
           return;
@@ -2944,28 +2870,18 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
       return notices;
     }
     const leftOut = [...omissions.values()];
-    checkPlainDirectory();
-    checkPlainStaging();
     if (keepUnchanged && alreadyPublished(output, name, directory, entries, leftOut, (hash) => Buffer.from(codexManifest(hash)))) {
       leaveOutUnreadFiles();
       return notices;
     }
     if (pluginWriteActive()) realStaging = staging = fs.mkdtempSync(path.join(output, ".publish-"));
     else {
-      checkPlainDirectory();
       checkPlainStaging();
       fs.mkdirSync(realStaging);
     }
     stagingMade = true;
-    const createdStaging = fs.lstatSync(realStaging, { bigint: true });
-    if (plainBase !== null) {
-      if (createdStaging.isSymbolicLink() || !createdStaging.isDirectory()) {
-        throw new PackdeckError(`${staging} is reached through a link or could not be checked`);
-      }
-      stagingMadeId = madeOf(createdStaging);
-    }
-    held = holdFolder(realStaging, createdStaging)?.handle ?? null;
-    checkOwnStaging();
+    checkPlainStaging();
+    held = holdFolder(realStaging, fs.lstatSync(realStaging, { bigint: true }))?.handle ?? null;
     fs.mkdirSync(path.join(realStaging, "skills"));
     for (const entry of entries) put(entry);
     leaveOutUnreadFiles();
@@ -2980,7 +2896,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     const differs = !files || files.size !== staged.files.size || [...staged.files].some(([file, entry]) => files.get(file)?.find(isWrote)?.sum !== entry.sum) || !sameModes(realStaging, realDirectory, staged.files.keys());
     const confirmPublish = () => {
       checkPlainDirectory();
-      checkOwnStaging();
+      checkPlainStaging();
     };
     confirmPublish();
     if (differs) changedPlugins?.add(name);
@@ -2989,7 +2905,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     if (!pluginWriteActive()) removeTree(realDirectory, true);
     replacePluginPath(realDirectory, realStaging, {
       ...(replacing === undefined ? {} : { expected: replacing.digest, expectedNode: replacing.node }),
-      ...(plainBase === null ? {} : { confirm: confirmPublish }),
+      ...(plainCheck === null ? {} : { confirm: confirmPublish }),
     });
     stagingMade = false;
     // A record is kept only for what is shown to be published: the name now leads to the very folder held since just after
@@ -3021,7 +2937,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     let cleanup: string | undefined;
     if (stagingMade) {
       try {
-        checkOwnStaging();
+        checkPlainStaging();
         removeTree(realStaging, true);
       } catch (failed) {
         cleanup = `its staging folder could not be cleaned: ${errorMessage(failed)}`;
@@ -4070,8 +3986,20 @@ export function writeProfilePlugins(home: string, approvals: Approval[], invento
   const grokMode: GrokDedupeMode = loadSettings(home).grokDedupeMode ?? "smart-omission";
   const dedupePlan = homes ? buildApplyDedupePlan(home, homes, profileList, packs, approvals, inventory, switches, grokMode) : null;
   const plugins = path.join(home, "generated", "marketplace", "plugins");
-  const plainBase = !route && !pluginWriteActive() ? plainHomeBase(home, plugins) : null;
-  if (plainBase !== null) assertPlainBelowBase(plainBase, ["generated", "marketplace", "plugins"], plugins, "dir");
+  // Withdrawals and hook switches (no writes argument) still rewrite every plain plugin and leave each linked one named;
+  // grants and rollbacks (writes given) refuse immediately before writing any plugin.
+  const keepGoing = !route && !pluginWriteActive() && writes === undefined;
+  let plain: { base: string; check: (place: string) => void } | null = null;
+  if (!route && !pluginWriteActive()) {
+    try {
+      plain = plainHome(home, plugins);
+      plain.check(path.join(plain.base, "generated", "marketplace", "plugins"));
+    } catch (routeError) {
+      if (!keepGoing) throw routeError;
+      return [`Packdeck left ${plugins} as it is: ${errorMessage(routeError)}`];
+    }
+  }
+  const skippedLinks = new Map<string, string>();
   // Under a route, only a plugin confirmed absent on a plain route is left out: a dangling link, an unreadable path or
   // a missing leaf below a link is checked, and skipped by name when it is not plain, never taken for a plugin that was
   // never written.
@@ -4079,11 +4007,18 @@ export function writeProfilePlugins(home: string, approvals: Approval[], invento
     const slug = pluginSlug(profile.name);
     if (!route) {
       if (writes?.only?.has(slug) === false) return false;
-      if (plainBase !== null) {
-        const place = assertPlainBelowBase(plainBase, ["generated", "marketplace", "plugins", slug], path.join(plugins, slug), "dir");
-        if (!pathExists(place)) return false;
-        assertPlainBelowBase(plainBase, ["generated", "marketplace", "plugins", `${slug}.next`], path.join(plugins, `${slug}.next`), "dir");
-        return true;
+      if (plain !== null) {
+        const place = path.join(plain.base, "generated", "marketplace", "plugins", slug);
+        try {
+          plain.check(place);
+          if (!pathExists(place)) return false;
+          plain.check(path.join(plain.base, "generated", "marketplace", "plugins", `${slug}.next`));
+          return true;
+        } catch (routeError) {
+          if (!keepGoing) throw routeError;
+          skippedLinks.set(slug, errorMessage(routeError));
+          return true;
+        }
       }
       return fs.existsSync(path.join(plugins, slug));
     }
@@ -4091,6 +4026,8 @@ export function writeProfilePlugins(home: string, approvals: Approval[], invento
   });
   return targets.flatMap((profile) => {
       const slug = pluginSlug(profile.name);
+      const linkProblem = skippedLinks.get(slug);
+      if (linkProblem !== undefined) return [`Packdeck left ${path.join(plugins, slug)} as it is: ${linkProblem}`];
       const refused = route?.allows(slug) ?? null;
       if (route && refused !== null) {
         route.unverified?.push(path.join(home, "generated", "marketplace", "plugins", slug));
@@ -4112,6 +4049,10 @@ export function writeProfilePlugins(home: string, approvals: Approval[], invento
         writtenSlugs?.add(slug);
         return said;
       } catch (error) {
+        if (keepGoing && error instanceof PackdeckError && /reached through a link/.test(error.message)) {
+          kept?.delete(slug);
+          return [`Packdeck left ${path.join(plugins, slug)} as it is: ${errorMessage(error)}`];
+        }
         // Any other failure stops the rewrite part way through this plugin; Restore then names the whole generated
         // plugins folder as not finished, so this plugin is not said to be left as it was.
         if (!(route && error instanceof RouteChanged)) throw error;

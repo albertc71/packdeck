@@ -2,11 +2,18 @@
 // creating, overwriting or clearing generated marketplace files and plugin trees, leaving the linked targets
 // untouched. VISION.md: Packdeck changes only what it can match to its own record.
 //
-// Rule (bounded check): for every home layout (plain home, home under a linked parent, linked home), every
-// generated marketplace directory, manifest file, plugin folder and staging folder below the Packdeck home,
-// and every link target kind (existing target with sentinel files, missing target), placed before an ordinary
-// switch, mid-switch, or before/during rollback, Packdeck refuses the link before creating, overwriting or
-// clearing anything through it, leaving the link and the linked target untouched.
+// Rule (bounded check):
+// - Pre-existing links: across all 3 home layouts (plain home, linked parent, linked home), both starting states
+//   (fresh switch, existing published), all 10 generated marketplace/plugin/staging positions below Packdeck home,
+//   and both target kinds (existing target with sentinels, missing target), an ordinary switch refuses the link
+//   before creating, overwriting or clearing anything through it, leaving the link and target untouched.
+// - Pre-rollback links: across all 3 home layouts, all 10 positions and both target kinds, plus plain-home mid-rollback,
+//   multi-profile failure and unchanged-plugin rollback cases, rollback refuses links below Packdeck home without
+//   touching linked targets, while clean rollback still restores the prior plugin.
+// - Mid-switch swaps: in a plain home across 9 named synchronous swaps during writeMarketplace and writeProfilePlugin,
+//   the switch refuses the newly linked path without modifying the linked target (including staging cleanup).
+// - writeProfilePlugins callers: grants and quarantine rollback refuse links below Packdeck home, while taking back a
+//   yes leaves and names each linked plugin and still strips the withdrawn part from every plain plugin.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -185,7 +192,18 @@ test("bounded check: ordinary profile switches refuse every pre-existing link be
     assert.ok(fs.existsSync(path.join(clean.realPackdeck, "generated", "marketplace", "plugins", "pd-work", "skills", "alpha", "SKILL.md")), `${layout}: plugin created`);
     clean.engine.addToProfile("Work", clean.idB);
     assert.ok(fs.existsSync(path.join(clean.realPackdeck, "generated", "marketplace", "plugins", "pd-work", "skills", "beta", "SKILL.md")), `${layout}: plugin updated`);
-    clean.engine.off("Work");
+    if (layout === "plain home") {
+      // A stray plain file (not a link) at a plugin or .next slot is still replaced, matching main.
+      const pluginDir = path.join(clean.realPackdeck, "generated", "marketplace", "plugins", "pd-work");
+      fs.rmSync(pluginDir, { recursive: true, force: true });
+      fs.writeFileSync(pluginDir, "stray file\n");
+      fs.writeFileSync(`${pluginDir}.next`, "stray staging file\n");
+      clean.engine.off("Work");
+      assert.ok(fs.lstatSync(pluginDir).isDirectory(), "stray plain file at plugin slot is replaced");
+      assert.equal(fs.existsSync(`${pluginDir}.next`), false, "stray plain file at staging slot is cleared");
+    } else {
+      clean.engine.off("Work");
+    }
 
     for (const start of STARTS) {
       for (const pos of POSITIONS) {
@@ -432,67 +450,42 @@ test("bounded check: rollback refuses every link below Packdeck home across all 
     assert.deepEqual(fs.readdirSync(skills).sort(), before, `${layout}: clean rollback restored pd-work`);
   }
 
-  // Every link position injected right before settingsTransaction fails and triggers rollback.
+  // Every home layout x every link position x both target kinds injected right before settingsTransaction fails.
   let rbCases = 0;
-  for (const pos of POSITIONS) {
-    if (pos.kind === "file" && !fileLinks) continue;
-    for (const targetKind of TARGETS) {
-      const label = `rollback | ${pos.rel} | ${targetKind}`;
-      let sentinelRoot = "";
-      let target = "";
-      let linkPath = "";
-      let beforeTarget: string[] | null = null;
-      let injected = false;
-      const f = makeFixture(t, "plain home", {
-        beforeWrite: (file, homes) => {
-          if (file !== path.join(homes.codex, "config.toml")) return;
-          ({ target, sentinelRoot } = seedSentinelTarget(f.root, pos, targetKind, `rb-${rbCases}`));
-          beforeTarget = snapshotTarget(sentinelRoot, target, targetKind);
-          linkPath = placeLink(f.realPackdeck, pos, target);
-          injected = true;
-          fs.appendFileSync(file, "\n# external edit\n");
-        },
-      });
-      f.engine.on("Work");
-      f.arm();
-      assert.throws(
-        () => f.engine.addToProfile("Work", f.idB),
-        (error) => error instanceof AggregateError && /Could not restore generated profiles/.test(error.message) && /reached through a link/.test(error.message),
-        `${label}: rollback refuses link`,
-      );
-      assert.ok(injected, `${label}: link was injected before rollback`);
-      assert.ok(fs.lstatSync(linkPath).isSymbolicLink(), `${label}: link stays`);
-      assert.deepEqual(snapshotTarget(sentinelRoot, target, targetKind), beforeTarget, `${label}: linked target untouched by rollback`);
-      assert.equal(f.engine.status().profiles[0].members.length, 1, `${label}: profile change did not commit`);
-      rbCases += 1;
+  for (const layout of LAYOUTS) {
+    for (const pos of POSITIONS) {
+      if (pos.kind === "file" && !fileLinks) continue;
+      for (const targetKind of TARGETS) {
+        const label = `rollback | ${layout} | ${pos.rel} | ${targetKind}`;
+        let sentinelRoot = "";
+        let target = "";
+        let linkPath = "";
+        let beforeTarget: string[] | null = null;
+        let injected = false;
+        const f = makeFixture(t, layout, {
+          beforeWrite: (file, homes) => {
+            if (file !== path.join(homes.codex, "config.toml")) return;
+            ({ target, sentinelRoot } = seedSentinelTarget(f.root, pos, targetKind, `rb-${rbCases}`));
+            beforeTarget = snapshotTarget(sentinelRoot, target, targetKind);
+            linkPath = placeLink(f.realPackdeck, pos, target);
+            injected = true;
+            fs.appendFileSync(file, "\n# external edit\n");
+          },
+        });
+        f.engine.on("Work");
+        f.arm();
+        assert.throws(
+          () => f.engine.addToProfile("Work", f.idB),
+          (error) => error instanceof AggregateError && /Could not restore generated profiles/.test(error.message) && /reached through a link/.test(error.message),
+          `${label}: rollback refuses link`,
+        );
+        assert.ok(injected, `${label}: link was injected before rollback`);
+        assert.ok(fs.lstatSync(linkPath).isSymbolicLink(), `${label}: link stays`);
+        assert.deepEqual(snapshotTarget(sentinelRoot, target, targetKind), beforeTarget, `${label}: linked target untouched by rollback`);
+        assert.equal(f.engine.status().profiles[0].members.length, 1, `${label}: profile change did not commit`);
+        rbCases += 1;
+      }
     }
-  }
-
-  // Rollback across linked parent and linked home layouts with generated/marketplace/plugins linked.
-  for (const layout of ["linked parent", "linked home"] as const) {
-    let sentinelRoot = "";
-    let target = "";
-    let linkPath = "";
-    let beforeTarget: string[] | null = null;
-    const f = makeFixture(t, layout, {
-      beforeWrite: (file, homes) => {
-        if (file !== path.join(homes.codex, "config.toml")) return;
-        ({ target, sentinelRoot } = seedSentinelTarget(f.root, POSITIONS[7], "existing target", layout.replace(/\s+/g, "-")));
-        beforeTarget = snapshotTarget(sentinelRoot, target, "existing target");
-        linkPath = placeLink(f.realPackdeck, POSITIONS[7], target);
-        fs.appendFileSync(file, "\n# external edit\n");
-      },
-    });
-    f.engine.on("Work");
-    f.arm();
-    assert.throws(
-      () => f.engine.addToProfile("Work", f.idB),
-      (error) => error instanceof AggregateError && /reached through a link/.test(error.message),
-      `${layout}: rollback refuses linked plugins folder`,
-    );
-    assert.ok(fs.lstatSync(linkPath).isSymbolicLink());
-    assert.deepEqual(snapshotTarget(sentinelRoot, target, "existing target"), beforeTarget);
-    rbCases += 1;
   }
 
   // Mid-rollback link swap: rollback's writeMarketplace succeeds, then plugins becomes a link before rollback rebuilds pd-work.
@@ -594,36 +587,36 @@ test("bounded check: rollback refuses every link below Packdeck home across all 
   }
 
   const expectedPositions = POSITIONS.filter((pos) => pos.kind === "dir" || fileLinks).length;
-  assert.equal(rbCases, expectedPositions * TARGETS.length + 5);
-  t.diagnostic(`checked ${rbCases} rollback link cases`);
+  assert.equal(rbCases, LAYOUTS.length * expectedPositions * TARGETS.length + 3);
+  t.diagnostic(`checked ${rbCases} rollback link cases across ${LAYOUTS.length} home layouts`);
 });
 
-test("writeProfilePlugins callers (off-profile approval grant and quarantine rollback) refuse links below Packdeck home", (t) => {
-  // 1. Off-profile approval grant calls writeProfilePlugins directly without apply().
-  for (const [pos, targetKind] of [
-    [POSITIONS[7], "existing target"],
-    [POSITIONS[8], "existing target"],
-    [POSITIONS[8], "dangling target"],
-    [POSITIONS[9], "existing target"],
-  ] as const) {
-    const f = makeFixture(t, "plain home", { withHook: true });
-    f.engine.on("Work");
-    f.engine.off("Work");
-    const hook = f.engine.parts().find((item) => item.kind === "hook")!;
-    const { target, sentinelRoot } = seedSentinelTarget(f.root, pos, targetKind, `grant-${pos.rel.replace(/[^a-z0-9]+/g, "-")}-${targetKind.replace(/\s+/g, "-")}`);
-    const beforeTarget = snapshotTarget(sentinelRoot, target, targetKind);
-    const linkPath = placeLink(f.realPackdeck, pos, target);
-    assert.throws(
-      () => f.engine.allowPart(hook.id!, hook.hash!),
-      (error) => error instanceof PackdeckError && /reached through a link/.test(error.message),
-      `off-profile grant refuses ${pos.rel} (${targetKind})`,
-    );
-    assert.ok(fs.lstatSync(linkPath).isSymbolicLink());
-    assert.deepEqual(snapshotTarget(sentinelRoot, target, targetKind), beforeTarget);
-  }
+test("writeProfilePlugins callers (off-profile approval grant, withdrawal and quarantine rollback) handle links below Packdeck home", async (t) => {
+  await t.test("off-profile approval grant refuses links below Packdeck home", (t) => {
+    for (const [pos, targetKind] of [
+      [POSITIONS[7], "existing target"],
+      [POSITIONS[8], "existing target"],
+      [POSITIONS[8], "dangling target"],
+      [POSITIONS[9], "existing target"],
+    ] as const) {
+      const f = makeFixture(t, "plain home", { withHook: true });
+      f.engine.on("Work");
+      f.engine.off("Work");
+      const hook = f.engine.parts().find((item) => item.kind === "hook")!;
+      const { target, sentinelRoot } = seedSentinelTarget(f.root, pos, targetKind, `grant-${pos.rel.replace(/[^a-z0-9]+/g, "-")}-${targetKind.replace(/\s+/g, "-")}`);
+      const beforeTarget = snapshotTarget(sentinelRoot, target, targetKind);
+      const linkPath = placeLink(f.realPackdeck, pos, target);
+      assert.throws(
+        () => f.engine.allowPart(hook.id!, hook.hash!),
+        (error) => error instanceof PackdeckError && /reached through a link/.test(error.message),
+        `off-profile grant refuses ${pos.rel} (${targetKind})`,
+      );
+      assert.ok(fs.lstatSync(linkPath).isSymbolicLink());
+      assert.deepEqual(snapshotTarget(sentinelRoot, target, targetKind), beforeTarget);
+    }
+  });
 
-  // 2. Quarantine toggle + config toggle rollback calls writeProfilePlugins after restoring the quarantined skill.
-  {
+  await t.test("quarantine toggle and its writeProfilePlugins rollback refuse linked plugins folder", (t) => {
     const f = makeFixture(t, "plain home");
     const cursorSkill = path.join(f.homes.cursor!, "skills", "custom-helper", "SKILL.md");
     const claudeSkill = path.join(f.homes.claude, "skills", "claude-helper", "SKILL.md");
@@ -665,5 +658,43 @@ test("writeProfilePlugins callers (off-profile approval grant and quarantine rol
     assert.ok(fs.lstatSync(pluginsDir).isSymbolicLink());
     assert.deepEqual(contents(sentinelRoot), beforeTarget);
     assert.ok(fs.existsSync(cursorSkill), "quarantined skill was restored on rollback");
-  }
+  });
+
+  // Taking back a yes held by two profiles with one plugin linked still strips the withdrawn hook from the plain
+  // plugin while leaving and naming the linked plugin untouched.
+  await t.test("taking back a yes rewrites plain plugins while leaving and naming a linked sibling", (t) => {
+    for (const profilesOn of [false, true]) {
+      for (const [pos, targetKind] of [
+        [POSITIONS[8], "existing target"],
+        [POSITIONS[8], "dangling target"],
+        [POSITIONS[9], "existing target"],
+      ] as const) {
+        const label = `denyPart (${profilesOn ? "profiles on" : "profiles off"}, ${pos.rel}, ${targetKind})`;
+        const f = makeFixture(t, "plain home", { extraProfile: "Extra", withHook: true });
+        const hook = f.engine.parts().find((item) => item.kind === "hook")!;
+        f.engine.allowPart(hook.id!, hook.hash!);
+        f.engine.on("Work");
+        f.engine.on("Extra");
+        if (!profilesOn) {
+          f.engine.off("Work");
+          f.engine.off("Extra");
+        }
+        const extraHooks = path.join(f.realPackdeck, "generated", "marketplace", "plugins", "pd-extra", "hooks", "hooks.json");
+        assert.ok(fs.existsSync(extraHooks), `${label}: plain sibling holds approved hook before denial`);
+        const { target, sentinelRoot } = seedSentinelTarget(f.root, pos, targetKind, `deny-${profilesOn}-${pos.rel.replace(/[^a-z0-9]+/g, "-")}-${targetKind.replace(/\s+/g, "-")}`);
+        const beforeTarget = snapshotTarget(sentinelRoot, target, targetKind);
+        const linkPath = placeLink(f.realPackdeck, pos, target);
+
+        const result = f.engine.denyPart(hook.id!);
+
+        assert.equal(fs.existsSync(extraHooks), false, `${label}: plain sibling lost the withdrawn hook`);
+        assert.ok(fs.lstatSync(linkPath).isSymbolicLink(), `${label}: link stays`);
+        assert.deepEqual(snapshotTarget(sentinelRoot, target, targetKind), beforeTarget, `${label}: linked target untouched`);
+        assert.ok(
+          result.effects.some((line) => line.includes("Packdeck left ") && line.includes("pd-work") && line.includes("reached through a link")),
+          `${label}: linked plugin is named in effects: ${result.effects.join("\n")}`,
+        );
+      }
+    }
+  });
 });
