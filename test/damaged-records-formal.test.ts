@@ -577,20 +577,44 @@ test("no saved pack is dropped while the profiles that may hold it cannot be rea
 });
 
 // Intent: after a switch of a person's own hook, applyAfterHookSwitch reads profiles.json (and state.json via apply when
-// a profile is on). On a damaged file the hook switch stands, the file keeps its bytes, and effects names the file.
+// a profile is on). On a damaged file the hook switch stands, the file keeps its bytes, and effects names the file,
+// whichever way it is switched: by the command line, by the app's main switch or a selection, which name an agent but
+// switch the hook for every agent that reads it, or by the app's switch for one agent, which asks about the others first.
 test("switching an own hook off on a damaged profiles.json or state.json keeps the switch and names the file", (t) => {
-  for (const { name, damaged } of both) {
+  type Engine = ReturnType<typeof hookedLibrary>["engine"];
+  type PublicHook = ReturnType<Engine["toggleHook"]>["hook"];
+  const one = ({ hook, ...result }: ReturnType<Engine["toggleHook"]>) => ({ ...result, hooks: [hook] });
+  const isOff = (hooks: PublicHook[], id: string) => hooks.find((hook) => hook.id === id)?.states.some((state) => state.harness === "claude" && state.status === "stashed");
+  const ways: Record<string, (engine: Engine, id: string) => { changed: boolean; effects: Array<string | undefined>; hooks: PublicHook[] }> = {
+    "command line": (engine, id) => one(engine.toggleHook(id, false, undefined, undefined, "named")),
+    "command line, several": (engine, id) => engine.switchNamedHooks([id], false),
+    "app, main switch": (engine, id) => one(engine.toggleHook(id, false, "claude")),
+    "app, selection": (engine, id) => engine.toggleHooksMany([{ id, enabled: false, harness: "claude" }]),
+    "app, one agent": (engine, id) => {
+      const asked = engine.toggleHook(id, false, "claude", undefined, { askShared: true });
+      assert.deepEqual([asked.changed, asked.needsConfirmation?.readers], [false, ["claude", "grok"]]);
+      return one(engine.toggleHook(id, false, "claude", undefined, { askShared: true, confirmedReaders: ["claude", "grok"] }));
+    },
+    "app, selection for one agent": (engine, id) => {
+      const item = { id, enabled: false, harness: "claude" as const };
+      const asked = engine.toggleHooksMany([item], { askShared: true });
+      assert.deepEqual([asked.changed, asked.needsConfirmation?.map((hook) => hook.readers)], [false, [["claude", "grok"]]]);
+      return engine.toggleHooksMany([{ ...item, confirmedReaders: ["claude", "grok"] }], { askShared: true });
+    },
+  };
+  for (const { name, damaged } of both) for (const [way, switchOff] of Object.entries(ways)) {
+    const label = `${name}, ${way}`;
     const { engine, at, claudeSettings, settingsRunStop } = hookedLibrary(t);
     settingsRunStop();
     const own = engine.hooks({ sourceKind: "installed", harness: "claude" }).find((item) => item.sourceFile === claudeSettings && item.event === "Stop")!;
     const [, text, error] = damaged.at(-1)!;
     const file = at(name);
     fs.writeFileSync(file, text);
-    const result = engine.toggleHook(own.id, false, "claude");
-    assert.deepEqual([result.changed, result.hook.states.find((s) => s.harness === "claude")?.status], [true, "stashed"], name);
-    assert.equal(engine.hooks({ sourceKind: "installed", harness: "claude" }).find((item) => item.id === own.id)?.states.find((s) => s.harness === "claude")?.status, "stashed", name);
-    assert.ok(result.effects.includes(`The switch went through, but Packdeck could not write the saved profiles again: ${error}`), `${name}: ${JSON.stringify(result.effects)}`);
-    assert.equal(fs.readFileSync(file, "utf8"), text, name);
+    const { changed, effects, hooks } = switchOff(engine, own.id);
+    assert.deepEqual([changed, isOff(hooks, own.id)], [true, true], label);
+    assert.equal(isOff(engine.hooks({ sourceKind: "installed", harness: "claude" }), own.id), true, label);
+    assert.ok(effects.includes(`The switch went through, but Packdeck could not write the saved profiles again: ${error}`), `${label}: ${JSON.stringify(effects)}`);
+    assert.equal(fs.readFileSync(file, "utf8"), text, label);
   }
 });
 
