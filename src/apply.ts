@@ -821,6 +821,7 @@ function cleanAfterWithdrawal(home: string, homePlace: string, optionsFor: (sett
   const unrouted: string[] = [];
   // Filled by cleanAll as it goes, so a later failure still carries what it had already observed.
   const cleaned: string[] = [];
+  const deniedPaths = new Set<string>();
   // Nothing is written through a link or a home that moved: the generated plugins would be changed where they are not.
   const plugins = path.join(homePlace, "generated", "marketplace", "plugins");
   // False until the rewrite has looked at every generated plugin: a failure before then may leave some plugins changed
@@ -877,10 +878,10 @@ function cleanAfterWithdrawal(home: string, homePlace: string, optionsFor: (sett
     // a link that leads nowhere, is named by restore.
     // Grok's own journal is what the check protects, so it is left out; any other journal that leads to Grok's file is not.
     assertGrokSettingsProtected(options, Object.values(state.files).filter((journal) => !grokOwnJournal(journal, options)).map((journal) => journal.path).filter((file) => restoreTrouble(file, options.allowRoots) === null));
-    return { notices: [...unrouted, ...cleanAll(home, homePlace, options, state, inventory, kept, cleaned, unverified, profiles, unfinished, run)], profiles, version };
+    return { notices: [...unrouted, ...cleanAll(home, homePlace, options, state, inventory, kept, cleaned, unverified, profiles, unfinished, run, deniedPaths)], profiles, version };
   } catch (error) {
     if (listing) throw error;
-    const left = stillActive(home, options.homes, [], new Map(), profiles, true, unverified, rewritten ? unfinished : [...unfinished, plugins], run);
+    const left = stillActive(home, options.homes, [], new Map(), profiles, true, unverified, rewritten ? unfinished : [...unfinished, plugins], run, deniedPaths);
     const said = error instanceof Error ? [...unrouted, ...cleaned].filter((line) => !error.message.includes(line)) : [];
     const prior = error instanceof Error && "detail" in error ? (error as { detail?: RestoreLeftoverDetail }).detail : undefined;
     let headline = prior?.headline ?? (error instanceof Error ? error.message : undefined);
@@ -994,7 +995,7 @@ function noteEntry(run: RestoreRun, file: string, entry: FileJournal["entries"][
   }
 }
 
-function cleanAll(home: string, homePlace: string, options: ApplyOptions, state: StateFile, inventory: Inventory, written: Map<string, Map<string, Buffer | string>>, notices: string[], unverified: string[] = [], profiles?: Profile[], unfinished: string[] = [], run?: RestoreRun): string[] {
+function cleanAll(home: string, homePlace: string, options: ApplyOptions, state: StateFile, inventory: Inventory, written: Map<string, Map<string, Buffer | string>>, notices: string[], unverified: string[] = [], profiles?: Profile[], unfinished: string[] = [], run?: RestoreRun, deniedPaths: Set<string> = new Set()): string[] {
   let grokTouched = false;
   const changedFiles: string[] = [];
   // What the writer just kept on purpose, a named reference to a server declared elsewhere, is read from the files it
@@ -1015,7 +1016,6 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
   };
   const holding = (copy: string, slug: string) => unexpectedPayload(readPayload(folderSource(copy)), keptFor(slug).expected, true);
   // Permission-only Antigravity refusals are emitted once per closed path across profiles, settings and the final audit.
-  const deniedPaths = new Set<string>();
   const noteDenied = (refusal: AntigravityRefusal): boolean => {
     if (!refusal.denied) return true;
     const key = path.resolve(refusal.denied.path);
@@ -1023,13 +1023,21 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
     deniedPaths.add(key);
     return true;
   };
+  const noteDeniedInPlan = (homeDir: string, slug: string, closed: ClosedFolder) => {
+    const label = insideRoot(closed.path, [path.join(homeDir, "plugins", slug)])
+      ? `Antigravity's copy of ${slug}`
+      : insideRoot(closed.path, [path.join(homeDir, "plugins")])
+        ? "Antigravity's plugins folder"
+        : "Antigravity's home folder";
+    run?.note("kept", label, closed.path, "Packdeck cannot open it, so the affected Antigravity plugin settings are left as they are and it may still hold hooks or tool servers");
+  };
   // Check each retained copy under the Antigravity home's place as Restore starts.
   const gemini = placeKey(options.homes.gemini);
   for (const profile of blockedByPlainFile(options.homes.gemini, options.homes.userHome ?? "") || isLeftOut(options.homes.gemini) ? [] : (profiles ?? loadProfiles(home))) {
     const slug = pluginSlug(profile.name);
     const leftCopy = (line: string) => {
       notices.push(line);
-      run?.note("kept", `Antigravity's copy of ${slug}`, path.join(options.homes.gemini, "config", "plugins", slug), "it may still run hooks or tool servers");
+      run?.note("kept", `Antigravity's copy of ${slug}`, path.join(options.homes.gemini, "plugins", slug), "it may still run hooks or tool servers");
       run?.leftover({ kind: "antigravity-copy", folder: path.join(gemini, "plugins", slug) }, line);
     };
     // Read only a copy whose route has no link; name one that cannot be checked without following it.
@@ -1100,10 +1108,8 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
       if (refusal.denied) {
         if (noteDenied(refusal)) {
           notices.push(refusal.notice);
-          run?.note("kept", `Antigravity's copy of ${slug}`, path.join(options.homes.gemini, "config", "plugins", slug), "it may still run hooks or tool servers");
+          noteDeniedInPlan(gemini, slug, refusal.denied);
           run?.leftover({ kind: "unverified", folder: closedPlace(refusal.denied, refusal.copy) }, refusal.notice);
-        } else {
-          run?.note("kept", `Antigravity's copy of ${slug}`, path.join(options.homes.gemini, "config", "plugins", slug), "it may still run hooks or tool servers");
         }
       } else {
         leftCopy(refusal.notice);
@@ -1295,13 +1301,15 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
           if (plugin) {
             const refusal = foreignAntigravityCopy(antigravityHome, antigravityHome, state, plugin);
             if (refusal) {
-              run?.note("kept", `Antigravity plugin ${plugin}`, journal.path, refusal.notice);
               if (refusal.denied) {
                 if (noteDenied(refusal)) {
                   notices.push(refusal.notice);
+                  noteDeniedInPlan(antigravityHome, plugin, refusal.denied);
                   run?.leftover({ kind: "unverified", folder: closedPlace(refusal.denied, refusal.copy) }, refusal.notice);
                 }
+                run?.note("kept", `Antigravity plugin ${plugin}`, journal.path, "left as it is while its copy cannot be opened");
               } else {
+                run?.note("kept", `Antigravity plugin ${plugin}`, journal.path, refusal.notice);
                 notices.push(refusal.notice);
                 run?.leftover({ kind: "antigravity-copy", folder: refusal.copy }, refusal.notice);
               }
@@ -7649,7 +7657,7 @@ function foreignAntigravityCopy(configured: string, home: string, state: StateFi
     status: "unchecked",
     copy,
     denied: closed,
-    notice: `Packdeck could not check ${closed.path}, since it cannot open it; Antigravity's settings were left as they are, and it may still hold hooks or tool servers`,
+    notice: `Packdeck could not check ${closed.path}, since it cannot open it; the affected Antigravity plugin settings were left as they are, and it may still hold hooks or tool servers`,
   });
   const homeFault = antigravityHomeFault(configured, home);
   if (homeFault !== null) return refuse("unchecked", `could not be checked, since ${homeFault}`);
@@ -7793,7 +7801,7 @@ function assertCodexCopiesOwned(options: ApplyOptions, state: StateFile, place: 
     const problem = codexCopyProblem(state.files[place], codex, id);
     if (problem) {
       throw new PackdeckError(problem.denied
-        ? `Packdeck could not check ${problem.denied.path}, since it cannot open it, so Packdeck switches nothing with agent commands on while it stays closed; packdeck restore puts back Packdeck's other changes, or switch again once you can open it`
+        ? `Packdeck could not check ${problem.denied.path}, since it cannot open it, so Packdeck switches nothing with agent commands on while it stays closed; packdeck restore puts back Packdeck's other changes, or try again once you can open it so Packdeck can check it`
         : `Codex plugin ${id} is installed, but this Packdeck library cannot verify it installed that copy, so Packdeck switches nothing with agent commands on while it stays; ${codexChoices(codex, id)}`);
     }
   }
@@ -8045,7 +8053,7 @@ function registerCodex(
         }
         if (denied) {
           deniedPaths?.add(path.resolve(denied.path));
-          notices.push(`Codex: installed ${id}, but Packdeck could not check ${denied.path}, since it cannot open it, so Packdeck does not manage it and switches nothing with agent commands on while it stays closed; it may still hold hooks or tool servers, and you can switch again once you can open it`);
+          notices.push(`Codex: installed ${id}, but Packdeck could not check ${denied.path}, since it cannot open it, so Packdeck could not record that copy and switches nothing with agent commands on while it stays closed; it may still hold hooks or tool servers, and once you can open it, try again so Packdeck can check it`);
         } else {
           // An empty listing means Codex left no cached copy at all, which a later switch does not refuse; null means a
           // copy is there but this file system gives it no lasting identity, and UNCHECKED that Packdeck could not read it,
