@@ -1,7 +1,8 @@
 // Intent: the approved speed plan's part on switches - a switch writes a profile's plugin again only when it differs from
 // the published one, and the check after the write reads a skill again only when it may have changed.
 // Rule 1 (bounded check): after a switch, a published plugin holds exactly the files, bytes and permissions Packdeck
-//   writes for it, whichever one of its files or folders was changed by hand, and however.
+//   writes for it, whichever one of its files or folders was changed by hand, except that a link replacing the plugin
+//   folder itself is refused and left untouched.
 // Rule 2 (bounded check): for every pair of edits to a skill folder, one after the other, the hash the check uses is the
 //   hash a fresh read of the files gives.
 import assert from "node:assert/strict";
@@ -11,6 +12,7 @@ import test, { type TestContext } from "node:test";
 import { canonicalSkillIdentity, createSwitchReads } from "../src/dedupe.ts";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes, packFilesRoot } from "../src/paths.ts";
+import { removeLink } from "../src/remove-tree.ts";
 import { installStandIns } from "./agent-env.ts";
 import { denyList, denyRead, readsEverything } from "./deny-read.ts";
 import { canLinkFiles } from "./link-swap.ts";
@@ -184,7 +186,20 @@ test("bounded check: a switch puts right every change by hand to one file or fol
     tried += 1;
   };
   for (const [name, kind] of Object.entries(right)) {
-    for (const [how, change] of Object.entries(kind.startsWith("folder") ? toFolder : toFile)) check(`${name || "the plugin"} ${how}`, () => change(path.join(writing, name)));
+    for (const [how, change] of Object.entries(kind.startsWith("folder") ? toFolder : toFile)) {
+      const what = `${name || "the plugin"} ${how}`;
+      if (name === "" && how === "swapped for a link to it") {
+        change(writing);
+        assert.throws(() => flip(), /reached through a link/, what);
+        assert.ok(fs.lstatSync(writing).isSymbolicLink(), `${what}: the link stays`);
+        assert.deepEqual(holds(aside), right, `${what}: the linked target is untouched`);
+        removeLink(writing);
+        fs.renameSync(aside, writing);
+        tried += 1;
+        continue;
+      }
+      check(what, () => change(path.join(writing, name)));
+    }
   }
   check("Packdeck's record removed", () => fs.rmSync(record));
   check("Packdeck's record damaged", () => fs.writeFileSync(record, "{"));
