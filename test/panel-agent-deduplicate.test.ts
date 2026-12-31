@@ -132,7 +132,7 @@ test("bounded check: both Inspectors offer Deduplicate exactly where the whole f
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, "{ nope");
   };
-  type State = { name: string; refusal?: RegExp; commands?: true; arrange?: (box: RefusalBox) => void; shut?: (box: RefusalBox) => string; deny?: typeof denyRead };
+  type State = { name: string; refusal?: RegExp; commands?: true; arrange?: (box: RefusalBox) => void; shut?: (box: RefusalBox) => string; deny?: typeof denyRead; withoutGrok?: true };
   const states: State[] = [
     { name: "nothing in the way" },
     { name: "a Codex copy Packdeck cannot verify, with agent commands off", arrange: unverifiedCopy },
@@ -144,6 +144,11 @@ test("bounded check: both Inspectors offer Deduplicate exactly where the whole f
     { name: "damaged Antigravity settings", arrange: ({ homes }) => damaged(path.join(homes.gemini, "config.json")), refusal: /config\.json was not written/ },
     { name: "a damaged Claude Code plugin list", arrange: ({ homes }) => damaged(path.join(homes.claude, "plugins/installed_plugins.json")), refusal: /installed_plugins\.json could not be read/ },
     { name: "a damaged settings file the fix never reads", arrange: ({ homes }) => damaged(path.join(homes.claude, "settings.local.json")) },
+    { name: "Grok Build's config under a second name", arrange: ({ root, homes }) => fs.linkSync(path.join(homes.grok, "config.toml"), path.join(root, "second.toml")), refusal: /another hard link/ },
+    { name: "Grok Build's folder a link that leads nowhere, which the fix leaves out", withoutGrok: true, arrange: ({ root, homes }) => {
+      moveBehindLink(homes.grok, root, "junction");
+      fs.rmSync(path.join(root, "moved"), { recursive: true });
+    } },
     { name: "a missing pack in a profile that is on", arrange: ({ pack }) => fs.rmSync(pack, { recursive: true }), refusal: /unknown pack/ },
     ...(canLinkFiles(t, scratchFolder(t, "pd-fix-links-")) ? [
       { name: "Grok Build's config behind a link", arrange: ({ root, homes }: RefusalBox) => moveBehindLink(path.join(homes.grok, "config.toml"), root, "file"), refusal: /writes no agent settings through a link/ },
@@ -151,6 +156,7 @@ test("bounded check: both Inspectors offer Deduplicate exactly where the whole f
         writeJson(path.join(homes.gemini, "skills.json"), {});
         moveBehindLink(path.join(homes.gemini, "skills.json"), root, "file");
       } },
+      { name: "a settings link that leads nowhere", arrange: ({ root, homes }: RefusalBox) => fs.symlinkSync(path.join(root, "nowhere"), path.join(homes.gemini, "skills.json"), "file"), refusal: /settings link cannot be resolved/ },
     ] : []),
     ...(readsEverything || passesThrough ? [] : [
       { name: "Grok Build's plugins folder closed", shut: ({ homes }: RefusalBox) => path.join(homes.grok, "plugins"), refusal: /and changed nothing/ },
@@ -159,24 +165,26 @@ test("bounded check: both Inspectors offer Deduplicate exactly where the whole f
       { name: "Codex's config closed", shut: ({ homes }: RefusalBox) => path.join(homes.codex, "config.toml"), refusal: /config\.toml could not be read/ },
       { name: "agent command records closed", arrange: ({ homes }: RefusalBox) => fs.mkdirSync(path.join(homes.packdeck, "commands"), { recursive: true }), shut: ({ homes }: RefusalBox) => path.join(homes.packdeck, "commands"), refusal: /one may still be running/ },
       { name: "Grok Build's folder read-only", shut: ({ homes }: RefusalBox) => homes.grok, deny: readOnly, refusal: /EACCES|EPERM/ },
+      { name: "Grok Build's config read-only", shut: ({ homes }: RefusalBox) => path.join(homes.grok, "config.toml"), deny: readOnly, refusal: /EACCES|EPERM/ },
       { name: "Codex's folder read-only, with nothing to write there", shut: ({ homes }: RefusalBox) => homes.codex, deny: readOnly },
       { name: "Antigravity's folder closed, which the fix leaves out", shut: ({ homes }: RefusalBox) => homes.gemini },
     ]),
   ];
-  for (const { name, refusal, commands, arrange, shut, deny } of states) {
+  for (const { name, refusal, commands, arrange, shut, deny, withoutGrok } of states) {
     const box = refusalBox(t);
     arrange?.(box);
     closed(shut ? [shut(box)] : [], () => {
       const { subagents, hooks } = createPanelRequests(box.open(commands))["packdeck.snapshot"]();
       const pair = subagents.filter(({ duplicateStatus }) => duplicateStatus.status === "active-duplicate").map(({ canDeduplicate }) => Boolean(canDeduplicate));
-      assert.deepEqual(pair, [!refusal, !refusal], `subagents: ${name}`);
+      assert.deepEqual(pair, withoutGrok ? [] : [!refusal, !refusal], `subagents: ${name}`);
       assert.equal(hooks.some(({ canDeduplicate }) => canDeduplicate), !refusal, `hooks: ${name}`);
       const config = path.join(box.homes.grok, "config.toml");
-      const waiting = fs.readFileSync(config, "utf8");
+      const text = () => fs.existsSync(config) ? fs.readFileSync(config, "utf8") : "";
+      const waiting = text();
       const fix = () => box.open(commands).dedupe({ fix: true });
       if (refusal) assert.throws(fix, refusal, name);
       else fix();
-      assert.equal(fs.readFileSync(config, "utf8") !== waiting, !refusal, `Grok's config: ${name}`);
+      assert.equal(text() !== waiting, !refusal && !withoutGrok, `Grok's config: ${name}`);
     }, deny);
   }
 });

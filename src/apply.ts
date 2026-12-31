@@ -1703,8 +1703,10 @@ export function checkDedupeFix(home: string, base: ApplyOptions): void {
   const draft: EditAgentSettings = (file, mutate, confirm) => {
     const place = edit(file, (text, at) => {
       const next = mutate(text, at);
+      if (next === text) return next;
+      assertPlainWritableSettingsTarget(at, fs.lstatSync(at, { throwIfNoEntry: false }));
       // The write stages a changed file in the folder it is in.
-      if (next !== text && isFolder(path.dirname(at))) fs.accessSync(path.dirname(at), fs.constants.W_OK);
+      if (isFolder(path.dirname(at))) fs.accessSync(path.dirname(at), fs.constants.W_OK);
       return next;
     });
     confirm?.(place);
