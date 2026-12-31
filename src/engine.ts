@@ -281,7 +281,8 @@ export type CurrentStateOmissionReason =
   | "gone-skill"
   | "lost-pack"
   | "unopened-folder"
-  | "emptied-folder";
+  | "emptied-folder"
+  | "missing-folder";
 
 export interface CurrentStateIncludedItem {
   kind: ProfileMemberKind;
@@ -2446,7 +2447,7 @@ export function openEngine(options: EngineOptions) {
         // An active profile's missing skill already names its own closed skill folder once via presentSkills.
         if (!leftOutPaths.has(path.resolve(folder.path)) && goneFolders.has(path.resolve(folder.path))) continue;
         omitted.push({
-          reason: folder.emptied ? "emptied-folder" : "unopened-folder",
+          reason: folder.emptied ? "emptied-folder" : folder.missing ? "missing-folder" : "unopened-folder",
           kind: "folder",
           name: folder.path,
           detail,

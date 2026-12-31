@@ -163,6 +163,17 @@ test("save-current-profile refuses empty capture and invalid or colliding names"
 });
 
 const skipClosed = readsEverything || passesThrough;
+
+// Takes the folders away while check runs, as when the drive they are on is out.
+function missing(folders: string[], check: () => void): void {
+  for (const folder of folders) fs.renameSync(folder, `${folder}-away`);
+  try {
+    check();
+  } finally {
+    for (const folder of folders) fs.renameSync(`${folder}-away`, folder);
+  }
+}
+
 const ALL_AGENT_FOLDERS = [
   ".claude", ".agents", ".codex", ".grok", ".gemini", ".gemini/config",
   ".cursor", ".pi", ".pi/agent", ".copilot", ".kimi", ".kimi-code",
@@ -170,10 +181,11 @@ const ALL_AGENT_FOLDERS = [
 ];
 
 // Intent: whichever agent folder or subfolder cannot be opened, or is found empty after Packdeck wrote in it,
-// previewing and saving what is on now stays read-only on preview, includes every supported active item outside the
-// unavailable folder, names the unavailable folder in preview and save effects, preserves saved inventories for whole
-// unavailable agent roots during the direct save itself, and invalidates digests when availability changes.
-test("bounded check: save-current-profile works beside closed agent folders, linked folders, closed subfolders and emptied folders", { skip: skipClosed }, (t) => {
+// or is Grok's and links onto a drive that is out, previewing and saving what is on now stays read-only on preview,
+// includes every supported active item outside the unavailable folder, names the unavailable folder in preview and save
+// effects, preserves saved inventories for whole unavailable agent roots during the direct save itself, and invalidates
+// digests when availability changes.
+test("bounded check: save-current-profile works beside closed agent folders, linked folders, closed subfolders, emptied folders and a missing linked Grok folder", { skip: skipClosed }, (t) => {
   const buildWorld = (linked?: string) => {
     const world = agentFolders(t);
     const { home, homes, engine, write, skill } = world;
@@ -231,7 +243,7 @@ test("bounded check: save-current-profile works beside closed agent folders, lin
     "open capture matches every active fixture item",
   );
 
-  const cases: Array<{ label: string; shut: string; hidden?: string; linked?: string; emptied?: true; excludedSubpath?: string }> = [
+  const cases: Array<{ label: string; shut: string; hidden?: string; linked?: string; emptied?: true; missing?: true; excludedSubpath?: string }> = [
     ...ALL_AGENT_FOLDERS.map((folder) => ({ label: `closed agent ${folder}`, shut: folder })),
     { label: "linked agent .codex into closed dotfiles", shut: ".codex", hidden: "dotfiles", linked: ".codex" },
     { label: "closed skill subfolder .claude/skills/secret", shut: ".claude/skills/secret", excludedSubpath: "secret/inner" },
@@ -239,8 +251,9 @@ test("bounded check: save-current-profile works beside closed agent folders, lin
     { label: "closed hook subfolder .cursor/hooks", shut: ".cursor/hooks" },
     { label: "closed command subfolder .cursor/commands", shut: ".cursor/commands", excludedSubpath: "ship.md" },
     ...[".claude", ".codex", ".grok", ".gemini/config"].map((folder) => ({ label: `emptied agent ${folder}`, shut: folder, emptied: true as const })),
+    { label: "linked agent .grok onto a drive that is out", shut: ".grok", hidden: "dotfiles", linked: ".grok", missing: true },
   ];
-  assert.equal(cases.length, 24);
+  assert.equal(cases.length, 25);
 
   for (const c of cases) {
     const { home, homes, engine } = buildWorld(c.linked);
@@ -253,7 +266,7 @@ test("bounded check: save-current-profile works beside closed agent folders, lin
       [codexPackFile, claudePackFile].filter((f) => fs.existsSync(f)).map((f) => [f, fs.readFileSync(f, "utf8")]),
     );
 
-    const wrap = c.emptied ? emptied : closed;
+    const wrap = c.emptied ? emptied : c.missing ? missing : closed;
     let closedPreview!: ReturnType<typeof engine.previewCurrentStateProfile>;
     wrap([hidePath], () => {
       const beforePackdeck = snapshotTree(homes.packdeck);
@@ -263,15 +276,16 @@ test("bounded check: save-current-profile works beside closed agent folders, lin
       assert.deepEqual(snapshotTree(homes.packdeck), beforePackdeck, `${c.label}: preview mutated packdeck`);
       assert.deepEqual(filesOf(home, [c.hidden ?? c.shut]), beforeFiles, `${c.label}: preview mutated agent files`);
 
-      const expectedReason = c.emptied ? "emptied-folder" : "unopened-folder";
-      const folderOmissions = closedPreview.omitted.filter((item) => item.reason === "unopened-folder" || item.reason === "emptied-folder");
+      const expectedReason = c.emptied ? "emptied-folder" : c.missing ? "missing-folder" : "unopened-folder";
+      const folderOmissions = closedPreview.omitted.filter((item) => item.kind === "folder");
       assert.deepEqual(
         folderOmissions.map((item) => [item.reason, item.kind, item.name]),
         [[expectedReason, "folder", namedPath]],
         `${c.label}: omitted folders`,
       );
+      const found = c.emptied ? `Packdeck found ${namedPath} empty` : c.missing ? `Packdeck found ${namedPath} missing` : `Packdeck could not open ${namedPath} (EACCES)`;
       assert.ok(
-        c.emptied ? folderOmissions[0].detail.includes(`Packdeck found ${namedPath} empty`) : folderOmissions[0].detail.includes(`Packdeck could not open ${namedPath} (EACCES)`),
+        folderOmissions[0].detail.includes(found),
         `${c.label}: detail ${folderOmissions[0].detail}`,
       );
 
@@ -283,7 +297,7 @@ test("bounded check: save-current-profile works beside closed agent folders, lin
 
       assert.throws(
         () => engine.saveCurrentStateProfile("Stale Open", openPreviewBefore.digest),
-        (err: Error) => err.message.includes("changed since this preview") && err.message.includes(namedPath) && (c.emptied ? err.message.includes("empty") : err.message.includes("EACCES")),
+        (err: Error) => err.message.includes("changed since this preview") && err.message.includes(found),
         `${c.label}: stale open digest refused naming unavailable folder`,
       );
 

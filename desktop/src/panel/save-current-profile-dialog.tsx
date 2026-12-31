@@ -33,6 +33,7 @@ const OMISSION_LABELS: Record<CurrentStateOmittedItem["reason"], string> = {
   "lost-pack": "Missing",
   "unopened-folder": "Could not open",
   "emptied-folder": "Empty folder",
+  "missing-folder": "Missing",
 }
 
 export function defaultCaptureName(existing: string[]): string {
