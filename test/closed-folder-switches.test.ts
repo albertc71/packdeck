@@ -1142,6 +1142,53 @@ test("packdeck hooks with --harness refuses a change Grok Build may also read wh
   }
 });
 
+// Intent: two of the maintainer's rulings that meet here. A switch for one agent in the app names every agent that reads
+// the hook's file and changes nothing until confirmed, and a hook switch goes on beside a folder Packdeck cannot use. Grok
+// Build reads the file again once its folder is back, so the app must still name it.
+test("in the app, a hook switch for one agent still asks about Grok Build while its folder is closed or emptied, and a selection leaves out a hook in a closed folder", { skip }, (t) => {
+  for (const deny of [denyRead, dropOut]) {
+    const { home, engine } = profilesOff(t);
+    engine.on("Daily");
+    const app = createPanelRequests(engine);
+    const lint = hookId(engine, "npm run lint");
+    const settings = path.join(home, ".claude/settings.json");
+    closed([path.join(home, ".grok")], () => {
+      const before = filesOf(home, [".grok"]);
+      const ask = { id: lint, harness: "claude" as const, enabled: false, singleAgent: true };
+      const asked = app["packdeck.hooks.toggle"](ask);
+      assert.deepEqual([...asked.needsConfirmation!.readers].sort(), ["claude", "grok"]);
+      assert.equal(asked.needsConfirmation!.sourceFile, settings);
+      assert.deepEqual(filesOf(home, [".grok"]), before);
+      const confirm = () => app["packdeck.hooks.toggle"]({ ...ask, confirmedReaders: ["claude", "grok"] });
+      if (deny === denyRead) {
+        assert.throws(confirm, { message: disabledHooksRefusal(home, settings) });
+        assert.deepEqual(filesOf(home, [".grok"]), before);
+      } else {
+        const said = confirm();
+        assert.ok(said.changed);
+        assert.ok(said.effects.some((line) => line.startsWith(`Packdeck found ${path.join(home, ".grok")} empty, so it changed nothing there`)), said.effects.join("\n"));
+        assert.doesNotMatch(fs.readFileSync(settings, "utf8"), /npm run lint/);
+      }
+    }, deny);
+  }
+
+  const { home, engine } = profilesOff(t);
+  const app = createPanelRequests(engine);
+  const [format, lint] = ["npm run format", "npm run lint"].map((command) => ({ id: hookId(engine, command), harness: "grok" as const, enabled: false }));
+  const at = path.join(home, ".cursor");
+  closed([at], () => {
+    const before = filesOf(home, [".cursor"]);
+    const asked = app["packdeck.hooks.toggleMany"]({ items: [format, lint], singleAgent: true });
+    assert.deepEqual(asked.needsConfirmation!.map(({ id, readers }) => [id, [...readers].sort()]), [[lint.id, ["claude", "grok"]]]);
+    assert.deepEqual(filesOf(home, [".cursor"]), before);
+    const said = app["packdeck.hooks.toggleMany"]({ items: [format, { ...lint, confirmedReaders: ["claude", "grok"] }], singleAgent: true });
+    assert.ok(said.changed);
+    assert.ok(said.effects.some((line) => line.startsWith(`Packdeck could not open ${at} (EACCES), so it changed nothing there`)), said.effects.join("\n"));
+    assert.doesNotMatch(fs.readFileSync(path.join(home, ".claude/settings.json"), "utf8"), /npm run lint/);
+  });
+  assert.match(fs.readFileSync(path.join(at, "hooks.json"), "utf8"), /npm run format/);
+});
+
 // Intent: the maintainer's ruling for a command that names several skills, one of them kept off by a closed folder. It
 // switches nothing and is run again without that one, so a script never reads success for a switch that was not made.
 // Hooks and subagents follow the same ruling.
