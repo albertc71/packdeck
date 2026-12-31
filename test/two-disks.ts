@@ -28,6 +28,16 @@ export function onAnotherDisk(t: TestContext, folder: string): void {
   });
 }
 
+// Has everything in a folder show the number of another disk, as it does on one, where Packdeck looks before it moves anything.
+export function showsAnotherDisk(t: TestContext, folder: string): void {
+  const { lstatSync } = fs, inside = isIn(folder);
+  t.mock.method(fs, "lstatSync", (file: string, options?: fs.StatSyncOptions) => {
+    const info = lstatSync(file, options);
+    if (info && inside(file)) if (typeof info.dev === "bigint") info.dev += 1n; else info.dev += 1;
+    return info;
+  });
+}
+
 // Has a folder on a disk that ignores case, as disks on Windows and macOS do, as far as looking for a name goes: what is
 // there under the same name in another case is found, until the returned step. That goes for folders whose names can be listed.
 export function ignoresCase(t: TestContext, folder: string): () => void {

@@ -204,6 +204,7 @@ const LINUX_DISKS = new Set(Object.values({
 }));
 
 type Refuse = (why: string) => Error;
+const refuseCopy = (beside: string): Refuse => (why) => new MoveRefusedError(`Packdeck could not make sure that nobody else changes its copy in ${beside} (${why}), so it moved nothing`);
 const OPEN_TO_OTHERS = "others could look into a closed folder there", BUSY = "more changes there than it can follow";
 
 // macOS joins its reports about one name, so there Packdeck can tell on no disk. checkWriteRoute, which comes first, lets no
@@ -348,16 +349,18 @@ function closedFolder(folder: string, known: string | null, refuse: Refuse) {
     if (state === "closed") try { keepTime(); } catch {}
     return state;
   };
+  // A folder can take on the bit that hands its group down.
+  const isOurs = (info: fs.BigIntStats, around: string) => info.isDirectory() && (Number(info.mode) & 0o5777) === CLOSED && info.dev === fs.lstatSync(around, { bigint: true }).dev;
   // Opens the file with the time of a folder that stood like this. Something can have kept Packdeck from making the file, such as a
   // full disk, and then the folder has not changed since it was made. A time that Node sets is less than 2 microseconds off.
-  const openStamp = ({ birthtimeNs, mtimeNs, ctimeNs }: fs.BigIntStats): number => {
+  const openStamp = ({ birthtimeNs, mtimeNs, ctimeNs }: fs.BigIntStats): number | undefined => {
     const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
     let handle: number;
     try {
       handle = fs.openSync(STAMP, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT" || !(isNew || (birthtimeNs === ctimeNs && mtimeNs === ctimeNs))) throw spoiled(file);
-      return fs.openSync(STAMP, "wx", 0o600);
+      return undefined;
     }
     const info = fs.fstatSync(handle, { bigint: true }), off = info.mtimeNs - ctimeNs;
     if (info.isFile() && off > -2000n && off < 2000n) return handle;
@@ -372,6 +375,14 @@ function closedFolder(folder: string, known: string | null, refuse: Refuse) {
     // Marks the folder untrusted after tampering inside it so end() spoils stamp and later moves refuse it.
     spoil: () => { if (state === "closed") state = "unsure"; },
     isNew: () => isNew,
+    // Refuses a folder that make would not take as Packdeck's own, and changes nothing.
+    check: () => {
+      const info = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+      if (!info) return;
+      if (!isOurs(info, folder)) throw spoiled(file);
+      const handle = within(file, identityOf(info), () => openStamp(info));
+      if (handle !== undefined) fs.closeSync(handle);
+    },
     // links tells whether this disk has to give a file a second name, as Packdeck does to put a single file at its place.
     make: (links: boolean) => {
       const info = within(folder, known, () => {
@@ -388,11 +399,10 @@ function closedFolder(folder: string, known: string | null, refuse: Refuse) {
         if (!info || reports() !== (isNew ? 1 : 0)) throw lost(file);
         made = identityOf(info);
         if (isNew) state = "closed";
-        // A folder can take on the bit that hands its group down.
-        if (info.isDirectory() && (Number(info.mode) & 0o5777) === CLOSED && info.dev === fs.lstatSync(".", { bigint: true }).dev) return info;
+        if (isOurs(info, ".")) return info;
         throw isNew ? refuse(OPEN_TO_OTHERS) : spoiled(file);
       });
-      stamp = within(file, made, () => openStamp(info));
+      stamp = within(file, made, () => openStamp(info) ?? fs.openSync(STAMP, "wx", 0o600));
       state = "closed";
       keepTime();
       let listed = true;
@@ -691,7 +701,7 @@ interface DiskCopy {
 // removes nothing of it, since no check could tell for sure that nobody changed it: a later failure names it instead.
 function copyToOtherDisk(home: string, from: string, to: string, { name, returns, confirm, verify, record, explain = (error) => error }: DiskCopy): void {
   const beside = path.dirname(to), windows = process.platform === "win32";
-  const refuse: Refuse = (why) => new MoveRefusedError(`Packdeck could not make sure that nobody else changes its copy in ${beside} (${why}), so it moved nothing`);
+  const refuse = refuseCopy(beside);
   const back = path.dirname(from), refuseBack: Refuse = (why) => new MoveRefusedError(`Packdeck could not put it back in ${back} later (${why}), so it moved nothing`);
   // Nothing goes to another folder that somebody puts at one of these two places from here on.
   const own: Own = new Map(), known = entityIdentity(beside), knownBack = entityIdentity(back);
@@ -1604,6 +1614,12 @@ function entitySwitchError(name: string, error: unknown): PackdeckError {
   return new PackdeckError(`Cannot switch ${name}: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
 }
 
+// Names what cannot be read of one that goes to another disk, since nothing of it goes there then.
+function unreadableError(name: string, from: string, to: string, cause?: unknown): PackdeckError | undefined {
+  const unreadable = unreadableDetailIn(from);
+  return unreadable === undefined ? undefined : entitySwitchError(name, new Error(`${unreadable}, so it could not copy ${path.basename(from)} to ${path.dirname(to)}, which is on another disk`, { cause }));
+}
+
 function makeParent(name: string, file: string): void {
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -1623,12 +1639,7 @@ function moveEntityToOtherDisk(home: string, entry: EntityQuarantineEntry, from:
         throw new PackdeckError(`Cannot switch ${entry.name}: its copy does not match ${from}, which is left as it was`);
       }
     },
-    explain: (error) => {
-      const unreadable = error instanceof PackdeckError ? undefined : unreadableDetailIn(from);
-      return entitySwitchError(entry.name, unreadable
-        ? new Error(`${unreadable}, so it could not copy ${path.basename(from)} to ${path.dirname(to)}, which is on another disk`, { cause: error })
-        : error);
-    },
+    explain: (error) => (error instanceof PackdeckError ? undefined : unreadableError(entry.name, from, to, error)) ?? entitySwitchError(entry.name, error),
   });
   try {
     removeTree(from, true, confirm);
@@ -1863,6 +1874,32 @@ export function checkEntityRestore(entry: EntityQuarantineEntry, allowRoots: str
   }
 }
 
+// What can be seen of an entry, and of the place on another disk that it goes back to, that would keep it from going there, for the
+// list of what Restore will do. The list does not tell a full disk, or anything else that shows only as Packdeck writes there or
+// watches the folder. Nor does it tell, on any disk, that nobody may write at that place.
+function checkWayBack({ name, isSymlink, isDirectory, quarantinePath, originalPath }: EntityQuarantineEntry): void {
+  if (isSymlink) return;
+  const beside = path.dirname(originalPath);
+  // Restore makes the folders that are missing, which puts them on the disk of the nearest one that is there.
+  let there = beside;
+  while (!fs.existsSync(there) && there !== path.dirname(there)) there = path.dirname(there);
+  try {
+    there = fs.realpathSync(there);
+    if (fs.lstatSync(there, { bigint: true }).dev === fs.lstatSync(quarantinePath, { bigint: true }).dev) return;
+    // Restore names this ahead of any other reason.
+    const unreadable = unreadableError(name, quarantinePath, originalPath);
+    if (unreadable) throw unreadable;
+    const refuse = refuseCopy(beside);
+    confirmDisk(there, entityIdentity(there), refuse);
+    if (process.platform === "win32") {
+      confirmCarried(quarantinePath);
+      if (isDirectory) foldersOf(quarantinePath);
+    } else closedFolder(beside, null, refuse).check();
+  } catch (error) {
+    throw entitySwitchError(name, error);
+  }
+}
+
 export function restoreQuarantinedEntity(home: string, entry: EntityQuarantineEntry, allowRoots: string[]): void {
   checkEntityRestore(entry, allowRoots);
   const manifest = loadEntityQuarantine(home);
@@ -1972,8 +2009,10 @@ export function restoreAllQuarantinedEntities(
       if (run?.dry && restored.some((earlier) => path.resolve(earlier.originalPath) === path.resolve(entry.originalPath))) {
         throw new PackdeckError(`Cannot restore ${entry.name}: ${entry.originalPath} already exists`, "CONFLICT");
       }
-      if (run?.dry) checkEntityRestore(entry, allowRoots);
-      else restoreQuarantinedEntity(home, entry, allowRoots);
+      if (run?.dry) {
+        checkEntityRestore(entry, allowRoots);
+        checkWayBack(entry);
+      } else restoreQuarantinedEntity(home, entry, allowRoots);
       restored.push(entry);
       run?.note("folder", name, entry.originalPath);
     } catch (error) {

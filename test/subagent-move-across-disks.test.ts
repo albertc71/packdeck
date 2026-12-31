@@ -13,7 +13,7 @@ import { loadEntityQuarantine } from "../src/store.ts";
 import { diskKind, giveName, makeFolders, removeEntries, WindowsEntryError } from "../src/windows-entries.ts";
 import { denyRead } from "./deny-read.ts";
 import { scratchFolder } from "./scratch-folder.ts";
-import { afterPowerShell, type Asked, asOn, asOnWindows, beside, clearBeside, CLOSED, dropHidden, exactly, failsAsItGoes, filesInCopy, forPowerShell, HIDDEN, ignoresCase, isAtRest, isCopy, isHidden, isInCopy, LAST_LOOKS, lookAlikes, makeHidden, makesFile, moveTest, onAnotherDisk, openAll, protectWindowsAccess, putAlike, reason, STAMP, stand, under, whenHidden, windowsAccess, withoutChangeTime } from "./two-disks.ts";
+import { afterPowerShell, type Asked, asOn, asOnWindows, beside, clearBeside, CLOSED, dropHidden, exactly, failsAsItGoes, filesInCopy, forPowerShell, HIDDEN, ignoresCase, isAtRest, isCopy, isHidden, isInCopy, LAST_LOOKS, lookAlikes, makeHidden, makesFile, moveTest, onAnotherDisk, openAll, protectWindowsAccess, putAlike, reason, showsAnotherDisk, STAMP, stand, under, whenHidden, windowsAccess, withoutChangeTime } from "./two-disks.ts";
 
 const windows = process.platform === "win32";
 const agentMd = "---\nname: planner\ndescription: Plans the next release from the merged pull requests\n---\n\nStart from templates/minor.md.\n";
@@ -1199,6 +1199,64 @@ for (const name of ["planner", "reviewer"]) for (const { way, on, refused, why, 
   onAnotherDisk(t, homes.packdeck);
   switchTo(on);
   assert.deepEqual([stand(to), fs.existsSync(from)], [original, false]);
+});
+
+// Intent: README.md, "The list is made by running Restore's own steps without their writes", for a subagent that an earlier version
+// moved to another disk: Restore lists it as going back only where Packdeck will take it back, and says why where it will not.
+const spoiledWhy = (_: string, there: string) => `${path.join(there, HIDDEN)} is not as Packdeck left it. Check it and move it away before you try again`;
+const unreadWhy = (file: string) => (parked: string, there: string) => `Packdeck could not read ${path.join(path.dirname(parked), file)} (${windows ? "EPERM" : "EACCES"}), so it could not copy ${path.basename(path.dirname(parked))} to ${there}, which is on another disk`;
+const listings: { where: string; why?: string | ((parked: string, there: string) => string); system?: string; folder?: true; one?: true; gone?: true; put?: (t: TestContext, folder: string, parked: string) => unknown }[] = [
+  { where: "to a disk of a kind that Packdeck knows" },
+  { where: "to a disk of an unknown kind", why: unknownWhy, put: unknownDisk },
+  { where: "to a disk of an unknown kind where its folder is gone", why: unknownWhy, gone: true, put: (t, folder) => { unknownDisk(t, folder); unknownDisk(t, path.dirname(folder)); } },
+  { where: "to another place on the same disk of an unknown kind", one: true, put: unknownDisk },
+  ...(windows ? [] : [
+    { where: "to a disk that keeps times in whole seconds", why: unknownWhy, put: inSeconds },
+    { where: "to a disk of any kind on macOS", why: unknownWhy, put: (t: TestContext) => asOn(t, "darwin") },
+  ]),
+  {
+    where: "to a disk of a known kind on Windows with more in it than a copy keeps", system: " on Windows",
+    why: (parked) => `Packdeck cannot copy ${parked} to another disk with all that Windows keeps with it (the stream notes), so it moved nothing`,
+    put: (_t, _folder, parked) => fs.writeFileSync(`${parked}:notes`, "Kept by hand"),
+  },
+  ...(process.platform === "linux" ? [
+    { where: "to where somebody looked into Packdeck's closed folder", why: spoiledWhy, put: (_: TestContext, folder: string) => between["looked into it"](path.join(folder, HIDDEN)) },
+    { where: "to where somebody has a folder with the name of Packdeck's closed one", why: spoiledWhy, put: (_: TestContext, folder: string) => { dropHidden(path.join(folder, "any")); fs.mkdirSync(path.join(folder, HIDDEN)); } },
+    { where: "to where Packdeck's closed folder has no file yet", put: (_: TestContext, folder: string) => { dropHidden(path.join(folder, "any")); fs.mkdirSync(path.join(folder, HIDDEN), { mode: CLOSED }); } },
+  ] : []),
+  // The digest passes over .git, which a copy takes.
+  { where: "to another disk with a folder in it that cannot be opened", folder: true, why: unreadWhy(".git/hooks"), put: (_t, _folder, parked) => denyRead(path.join(path.dirname(parked), ".git", "hooks")) },
+  { where: "to another disk with a file in it that cannot be read", folder: true, why: unreadWhy(".git/config"), put: (_t, _folder, parked) => denyRead(path.join(path.dirname(parked), ".git", "config")) },
+  {
+    where: "to another disk on Windows with a link in it", folder: true, system: " on Windows",
+    why: (parked) => `${path.join(path.dirname(parked), ".git", "shared")} is a link, and on Windows Packdeck copies no folder with a link in it to another disk`,
+    put: (_t, _folder, parked) => fs.symlinkSync(path.join(path.dirname(parked), "templates"), path.join(path.dirname(parked), ".git", "shared"), "junction"),
+  },
+];
+for (const name of ["planner", "reviewer"]) for (const { where, why, system = "", folder: only, one, gone, put } of listings) if (!only || name === "planner") moveTest(`Restore lists ${name === "planner" ? "a subagent" : "a subagent in a single file"} that would go back ${where} as ${why ? "left, with the reason" : "put back"}, and does so`, (t) => {
+  const { homes, live, file, planner, turn, entries } = single(t), folder = name === "planner", at = folder ? live : file, there = path.dirname(at);
+  if (system) onSystem(t, system, live);
+  (folder ? planner : turn)(false);
+  const [{ quarantinePath: parked }] = entries();
+  if (gone) {
+    dropHidden(at);
+    fs.rmdirSync(there);
+    // Restore leaves an agent's folder alone when nothing is in it.
+    fs.writeFileSync(path.join(path.dirname(there), "settings.json"), "{}\n");
+  }
+  if (one) restore(t);
+  else showsAnotherDisk(t, homes.packdeck);
+  const main = folder ? path.join(parked, "agent.md") : parked, clear = put?.(t, there, main), hidden = path.join(there, HIDDEN);
+  const original = stand(parked), before = entries(), closed = () => fs.existsSync(hidden) && exactly(hidden), left = closed();
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [path.dirname(homes.packdeck)], registerWithCli: false });
+  const plan = engine.restorePlan(), said = typeof why === "function" ? why(main, there) : why && `Packdeck could not ${copyIn} ${there} (${why}), so it moved nothing`;
+  assert.deepEqual(plan.changes.filter((change) => change.file === at), [{ group: why ? "kept" : "folder", name: `agent ${name}`, file: at, ...(why ? { reason: `Cannot switch ${name}: ${said}` } : {}) }]);
+  assert.deepEqual([stand(parked), fs.existsSync(at), fs.existsSync(there), closed(), entries()], [original, false, !gone, left, before]);
+  let done: typeof plan | undefined;
+  engine.restore(false, { expect: plan.sha256, done: (told) => { done = told; } });
+  assert.deepEqual(done?.changes, plan.changes);
+  assert.deepEqual([stand(why ? parked : at), fs.existsSync(why ? at : parked), entries()], [original, false, why ? before : []]);
+  if (typeof clear === "function") clear();
 });
 
 // Intent: the ruling that Packdeck does nothing to what somebody else put beside its copy, for something of theirs that has the name
