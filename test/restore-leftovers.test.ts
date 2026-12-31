@@ -456,7 +456,7 @@ test("Restore retains readable Claude and Codex copy findings beside the two fai
   assert.ok(leftovers);
   for (const [cache, copy] of [[cacheDir, dailyCopy], [codex, replacement]]) {
     assert.ok(leftovers.folders.some((row) => row.folder === cache && !row.removable), cache);
-    assert.ok(leftovers.details.some((line) => line.includes(`copies Packdeck cannot list at ${cache}`)), cache);
+    assert.ok(leftovers.details.some((line) => line.includes(`Packdeck could not check ${cache}, since it cannot open it`)), cache);
     assert.ok(leftovers.folders.some((row) => row.folder === copy), copy);
     assert.ok(leftovers.details.some((line) => line.includes(path.join(copy, "hooks", "hooks.json"))), copy);
   }
@@ -489,7 +489,7 @@ test("Restore gives confirmed aliases one conservative row and keeps the hook no
   const { leftovers } = createPanelRequests(engine)["packdeck.restore"]({});
   t.mock.restoreAll();
   assert.ok(leftovers);
-  assert.ok(leftovers.details.some((line) => line.includes(`copies Packdeck cannot list at ${cacheDir}`)));
+  assert.ok(leftovers.details.some((line) => line.includes(`Packdeck could not check ${cacheDir}, since it cannot open it`)));
   for (const copy of [dailyCopy, generated, ...others]) {
     const names = [copy, mixed(copy)];
     const rows = leftovers.folders.filter((row) => names.includes(row.folder));

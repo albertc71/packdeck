@@ -865,8 +865,10 @@ test("a switch, All off and Restore name any closed folder or file of Codex's, C
       ...places.map((item) => ({ ...item, asked: item.place === rel ? rootSteps : innerSteps })),
       ...places.map((item) => ({ ...item, asked: restoreStep })),
     ];
+    const templates = `${rel}/skills/meeting-notes/templates`;
     for (const { place, deny, asked } of tries) {
-      const readAll = deny === denyList && readByName.includes(place);
+      // The copy audit lists skill folders but only reads SKILL.md, so an unreadable template or listable-only templates folder stays clean.
+      const readAll = (deny === denyList && readByName.includes(place)) || place === `${templates}/weekly.md` || (place === templates && deny === denyEntry);
       closed([at(place)], () => {
         if (place === rel && deny === denyRead && asked === rootSteps) {
           for (const [profile, expects] of [[undefined, true], ["Daily", true], ["Release", false]] as const) {
@@ -915,8 +917,9 @@ test("a switch, All off and Restore name any closed folder or file of Codex's, C
     ...ownFiles.map((file) => ({ place: file, deny: denyRead })),
   ];
   assert.ok(ownPlaces.length > 20, "every folder and file of Packdeck's own copy is tried");
+  const ownTemplates = `${OWN}/skills/meeting-notes/templates`;
   for (const { place, deny } of ownPlaces) {
-    const readAll = deny === denyList && readByName.includes(place);
+    const readAll = (deny === denyList && readByName.includes(place)) || place === `${ownTemplates}/weekly.md` || (place === ownTemplates && deny === denyEntry);
     closed([at(place)], () => {
       if (place === OWN && deny === denyRead) {
         for (const [profile, expects] of [[undefined, true], ["Daily", true], ["Release", false]] as const) {
@@ -1534,5 +1537,72 @@ test("closedPart probes a readable manifest with many bad route entries at most 
     assert.ok(manifestOpens <= 2, `expected <= 2 openSync calls on ${manifest}, got ${manifestOpens}`);
   } finally {
     spy.mock.restore();
+  }
+});
+
+// Intent: Restore's structured leftover summary must classify closed recorded Antigravity copies/parents and closed
+// Claude Code cache folders/copies as unverified (non-removable), cover the combined Antigravity denial notice without
+// leaking it into other notices, and supersede any earlier Claude cache deletion advice.
+test("Restore leftover summary marks closed recorded Antigravity and Claude cache places unverified without removal advice", { skip }, (t) => {
+  for (const [label, pickTarget, expectFolder] of [
+    ["recorded copy root", (at: (p: string) => string) => at(ANTIGRAVITY), (at: (p: string) => string) => at(ANTIGRAVITY)],
+    ["recorded copy inner folder", (at: (p: string) => string) => at(`${ANTIGRAVITY}/skills`), (at: (p: string) => string) => at(ANTIGRAVITY)],
+    ["shared Antigravity plugins parent", (at: (p: string) => string) => at(ABOVE_ANTIGRAVITY), (at: (p: string) => string) => at(ABOVE_ANTIGRAVITY)],
+  ] as const) {
+    const world = daily(t, true, release);
+    const { engine, homes, at } = world;
+    for (const other of [CODEX, CLAUDE]) fs.rmSync(at(other), { recursive: true, force: true });
+    engine.on("Release");
+    const state = loadState(homes.packdeck);
+    for (const slug of ["pd-daily", "pd-release"]) {
+      const dst = at(`${ABOVE_ANTIGRAVITY}/${slug}`);
+      if (!fs.existsSync(dst)) fs.cpSync(at(`.packdeck/generated/marketplace/plugins/${slug}`), dst, { recursive: true });
+      const { key, custody: rec } = grokCustodyOf(homes.packdeck, dst);
+      state.antigravityCopies = { ...state.antigravityCopies, [key]: rec };
+    }
+    saveState(homes.packdeck, state);
+    const target = pickTarget(at);
+    const wantFolder = expectFolder(at);
+    closed([target], () => {
+      const { leftovers } = createPanelRequests(engine)["packdeck.restore"]({});
+      assert.ok(leftovers, `${label}: leftovers returned`);
+      const row = leftovers.folders.find((item) => item.folder === wantFolder);
+      assert.ok(row, `${label}: folder row for ${wantFolder} in ${JSON.stringify(leftovers.folders)}`);
+      assert.equal(row.removable, false, `${label}: not removable`);
+      assert.match(row.summary, /Packdeck could not check or verify this folder and left it as it is/, `${label}: ${row.summary}`);
+      assert.doesNotMatch(row.summary, /\b(?:remove|delete|uninstall|reinstall)\b/i, `${label}: ${row.summary}`);
+      assert.deepEqual(leftovers.other, [], `${label}: combined denial covered by folder row`);
+      assert.equal(leftovers.details.filter((line) => line === antigravityUnchecked(target)).length, 1, `${label}: exact combined notice once`);
+    }, denyRead);
+  }
+
+  // Claude Code cache with zero other plugins installed: closed copy supersedes cache delete advice; closed cache emits none.
+  for (const [label, rel, expectSuperseded] of [
+    ["closed Claude cache copy", `${CLAUDE}/0.0.0`, true],
+    ["closed Claude cache parent", ".claude/plugins/cache/packdeck", false],
+  ] as const) {
+    const world = daily(t, true, release);
+    const { engine, at } = world;
+    for (const other of [ANTIGRAVITY, CODEX]) fs.rmSync(at(other), { recursive: true, force: true });
+    fs.cpSync(at(OWN), at(`${CLAUDE}/0.0.0`), { recursive: true });
+    fs.mkdirSync(at(".claude/plugins"), { recursive: true });
+    fs.writeFileSync(at(".claude/plugins/installed_plugins.json"), JSON.stringify({ version: 2, plugins: {} }));
+    const target = at(rel);
+    const cacheDir = at(".claude/plugins/cache/packdeck");
+    closed([target], () => {
+      const { leftovers } = createPanelRequests(engine)["packdeck.restore"]({});
+      assert.ok(leftovers, `${label}: leftovers returned`);
+      for (const row of leftovers.folders) {
+        assert.equal(row.removable, false, `${label}: ${row.folder} must not be removable`);
+        assert.doesNotMatch(row.summary, /\b(?:remove|delete|uninstall|reinstall)\b/i, `${label}: ${row.summary}`);
+      }
+      assert.ok(leftovers.folders.some((row) => row.folder === target), `${label}: names ${target}`);
+      assert.equal(leftovers.details.filter((line) => line === unchecked(target)).length, 1, `${label}: names closed target once`);
+      if (expectSuperseded) {
+        assert.ok(leftovers.superseded?.some((line) => line.includes(cacheDir) && line.includes("you can delete that folder")), `${label}: supersedes cache delete advice`);
+      } else {
+        assert.ok(!leftovers.details.some((line) => line.includes("you can delete that folder")), `${label}: closed cache omits delete advice`);
+      }
+    }, denyRead);
   }
 });
