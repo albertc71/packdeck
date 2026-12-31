@@ -839,7 +839,7 @@ test("a former copy needs the 1.1.0 schema in the selected manifest, not in an i
   write(path.join(copyDir, PARTS_RECORD), '{"parts":[]}\n');
   write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: { "pd-work": { enabled: true } } }));
   write(path.join(homes.gemini, "hooks.json"), JSON.stringify({
-    mine: { enabled: true, Stop: [{ hooks: [{ type: "command", command: script }] }] },
+    mine: { enabled: true, Stop: [{ type: "command", command: script }] },
   }));
   write(path.join(homes.gemini, "skills", SKILL, "SKILL.md"), markdown("skill", SKILL));
 
