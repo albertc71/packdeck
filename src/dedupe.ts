@@ -2045,6 +2045,32 @@ export function closedSubagentFolders(homes: Homes): ClosedFolder[] {
   });
 }
 
+function agentInsidePlugin(
+  file: string,
+  checked: ReturnType<typeof resolveWithinPlugin> | { status: "invalid" },
+  current: boolean,
+  warnings: DedupeWarning[],
+  harness?: HarnessId,
+): checked is { status: "inside"; realPath: string } {
+  if (checked.status === "inside") return true;
+  if (checked.status === "closed") {
+    const { error } = checked;
+    // A current copy can stop the check after Apply. Former copies only warn and keep their readable siblings.
+    if (current && error.code !== "ENAMETOOLONG" && error.code !== "EINVAL" && closedAround(error)) throw error;
+    pushLinkWarning(warnings, file, error, harness, false);
+  } else if (checked.status === "gone") {
+    // Native discovery treats a missing file and a dangling link alike. Deduplicate must name the latter.
+    try {
+      if (fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) fs.statSync(file);
+    } catch (error) {
+      pushLinkWarning(warnings, file, error, harness);
+    }
+  } else {
+    pushWarningOnce(warnings, { code: "unreadable-path", harness, path: file, message: `${file} points outside the plugin copy` });
+  }
+  return false;
+}
+
 function scanAgentDirectory(
   dir: string,
   rootId: string,
@@ -2052,19 +2078,12 @@ function scanAgentDirectory(
   warnings: DedupeWarning[],
   harness?: HarnessId,
   within?: string,
-  boundary?: { root: string; realRoot: string },
-  // A write must not take a closed folder for empty. A published copy is only checked for duplicates.
-  passOver = isShowing(),
+  boundary?: { root: string; realRoot: string; current: boolean },
 ): void {
-  if (boundary) {
-    const checked = resolveWithinPlugin(dir, boundary.root, boundary.realRoot);
-    if (checked.status !== "inside") {
-      if (checked.status === "outside" || checked.status === "closed") {
-        pushWarningOnce(warnings, { code: "unreadable-path", harness, path: dir, message: checked.status === "outside" ? `${dir} links outside the plugin copy` : `${dir} could not be opened (${checked.error.code ?? "error"})` });
-      }
-      return;
-    }
-  }
+  const checkBound = (target: string) => !boundary || agentInsidePlugin(
+    target, resolveWithinPlugin(target, boundary.root, boundary.realRoot), boundary.current, warnings, harness,
+  );
+  if (!checkBound(dir)) return;
   const dirLstat = within !== undefined ? lstatIf(dir) : fs.lstatSync(dir, { throwIfNoEntry: false });
   if (!dirLstat) return;
   if (dirLstat.isSymbolicLink()) {
@@ -2092,15 +2111,6 @@ function scanAgentDirectory(
     noteSkippedWhileShowing(dir, dirClosed);
     return;
   }
-  const checkBound = (target: string): boolean => {
-    if (!boundary) return true;
-    const checked = resolveWithinPlugin(target, boundary.root, boundary.realRoot);
-    if (checked.status === "inside") return true;
-    if (checked.status === "outside" || checked.status === "closed") {
-      pushWarningOnce(warnings, { code: "unreadable-path", harness, path: target, message: checked.status === "outside" ? `${target} links outside the plugin copy` : `${target} could not be opened (${checked.error.code ?? "error"})` });
-    }
-    return false;
-  };
   const scanNestedAgent = (parent: string, fallbackName: string): void => {
     const nested = path.join(parent, "agent.md");
     if (!checkBound(nested)) return;
@@ -3736,7 +3746,7 @@ export function loadedPlugins(
   })();
   const projected = agy && afterApply?.(agy);
   const noteAntigravityUnknown = (entry: AntigravityPluginState | undefined, folder: string, slug: string) => {
-    if (entry?.state === "unknown") {
+    if (entry?.state === "unknown" && entry.folder) {
       pushWarningOnce(warnings, { code: "unreadable-path", harness: "antigravity", path: folder, message: `${folder}: ${entry.stateDetail}` });
       return;
     }
@@ -3975,26 +3985,10 @@ function scanPublishedPluginForHarness(
           pushWarningOnce(warnings, { code: "unreadable-path", harness, path: pluginDir, message: `Skipped an invalid path in the manifest of ${slug}` });
           continue;
         }
-        const resolved = resolveManifestSubpath(pluginDir, relAgent, root);
-        const full = resolved.status === "inside" ? resolved.full : path.resolve(pluginDir, relAgent);
-        if (resolved.status === "closed") {
-          if (profile && closedAround(resolved.error)) throw resolved.error;
-          pushLinkWarning(warnings, full, resolved.error, harness, false);
-          continue;
-        }
-        if (resolved.status === "gone") {
-          // A missing agent is harmless, but a dangling link or loop must still be named.
-          try {
-            if (fs.lstatSync(full, { throwIfNoEntry: false })?.isSymbolicLink()) fs.statSync(full);
-          } catch (error) {
-            pushLinkWarning(warnings, full, error, harness);
-          }
-          continue;
-        }
-        if (resolved.status !== "inside") {
-          pushWarningOnce(warnings, { code: "unreadable-path", harness, path: full, message: `Skipped path outside the plugin ${slug}: ${full}` });
-          continue;
-        }
+        const portable = boundary && resolveManifestSubpath(pluginDir, relAgent, root);
+        const full = portable?.status === "inside" ? portable.full : path.resolve(pluginDir, boundary ? relAgent.replaceAll("\\", "/") : relAgent);
+        const resolved = portable ?? resolveWithinPlugin(full, pluginDir, root);
+        if (!agentInsidePlugin(full, resolved, Boolean(profile), warnings, harness)) continue;
         const identity = canonicalFileIdentity(full, warnings, harness);
         if (!identity) continue;
         const fallbackName = path.basename(full).replace(/\.md$/i, "");
@@ -4021,8 +4015,7 @@ function scanPublishedPluginForHarness(
         warnings,
         harness,
         undefined,
-        boundary ? { root: boundary.root, realRoot: boundary.realRoot } : undefined,
-        true,
+        boundary ? { root: boundary.root, realRoot: boundary.realRoot, current: Boolean(profile) } : undefined,
       );
       for (let i = before; i < items.length; i++) {
         items[i].sourceKind = "profile";

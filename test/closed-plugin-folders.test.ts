@@ -401,14 +401,14 @@ test("a hook switch beside the closed manifest folder of a profile's plugin is r
   assert.notDeepEqual(files(), before, "it goes through once the folder opens");
 });
 
-test("Deduplicate checks the agent folder named only by Antigravity's preferred manifest before changing any file", { skip }, (t) => {
+for (const explicit of [true, false]) test(`Deduplicate checks the agent folder ${explicit ? "named by" : "implicit in"} Antigravity's preferred manifest before changing any file`, { skip }, (t) => {
   const { at, engine, files } = daily(t, true, release);
   const manifest = at(`${ANTIGRAVITY}/.antigravity-plugin/plugin.json`);
-  const folder = at(`${ANTIGRAVITY}/review`);
+  const folder = at(`${ANTIGRAVITY}/${explicit ? "review" : "agents/review"}`);
   fs.mkdirSync(path.dirname(manifest), { recursive: true });
-  fs.mkdirSync(folder);
+  fs.mkdirSync(folder, { recursive: true });
   fs.writeFileSync(path.join(folder, "agent.md"), "Review the changes.\n");
-  fs.writeFileSync(manifest, JSON.stringify({ name: "pd-daily", agents: ["review/agent.md"] }));
+  fs.writeFileSync(manifest, JSON.stringify({ name: "pd-daily", ...(explicit ? { agents: ["review/agent.md"] } : {}) }));
   const before = files();
   closed([folder], () => {
     assert.throws(() => engine.dedupe(), { message: cannotCheck(folder, "Antigravity") });

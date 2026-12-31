@@ -819,7 +819,7 @@ test("incomplete former copy scan warns and marks dedupe not clean while keeping
   assert.equal(repaired.clean, true);
 });
 
-test("root plugin.json keeps driving hooks.json 1.1.0 when .gemini-plugin/plugin.json lacks $schema", (t) => {
+test("a former copy needs the 1.1.0 schema in the selected manifest, not in an ignored root manifest", (t) => {
   const { homes, engine, copyDir } = fixture(t);
   engine.createProfile("Work");
   engine.deleteProfile("Work");
@@ -829,10 +829,7 @@ test("root plugin.json keeps driving hooks.json 1.1.0 when .gemini-plugin/plugin
     name: "pd-work",
     $schema: "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
   }));
-  write(path.join(copyDir, ".gemini-plugin", "plugin.json"), JSON.stringify({
-    name: "pd-work",
-    skills: ["./skills/"],
-  }));
+  const preferred = path.join(copyDir, ".gemini-plugin", "plugin.json");
   write(path.join(copyDir, "hooks.json"), JSON.stringify({
     $schema: "https://agent-plugins.org/schemas/1.1.0/hooks.schema.json",
     hooks: {
@@ -846,6 +843,18 @@ test("root plugin.json keeps driving hooks.json 1.1.0 when .gemini-plugin/plugin
   }));
   write(path.join(homes.gemini, "skills", SKILL, "SKILL.md"), markdown("skill", SKILL));
 
-  const dedupe = engine.dedupe({});
-  assert.deepEqual(dedupe.activeDuplicates.map((item) => item.kind).sort(), ["hook", "skill"]);
+  const check = (runs: boolean) => {
+    const duplicates = engine.dedupe({}).activeDuplicates.map((item) => item.kind).sort();
+    assert.deepEqual(duplicates, runs ? ["hook", "skill"] : ["skill"]);
+    const settings = engine.hooks({ harness: "antigravity", sourceKind: "installed" });
+    assert.deepEqual(settings.map((hook) => hook.duplicateStatus.status), [runs ? "active-duplicate" : "unique"]);
+    const rows = engine.loadout().agents.find((agent) => agent.harness === "antigravity")!.entries;
+    assert.equal(rows.filter((row) => row.activeOnSession && row.sourceLabel === "gemini/plugins/pd-work/hooks.json").length, runs ? 1 : 0);
+  };
+  check(true);
+  const manifest = { name: "pd-work", skills: ["./skills/"] };
+  write(preferred, JSON.stringify(manifest));
+  check(false);
+  write(preferred, JSON.stringify({ ...manifest, $schema: "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json" }));
+  check(true);
 });
