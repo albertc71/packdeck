@@ -27,7 +27,7 @@ const skillText = "---\nname: summarize\ndescription: Summarize a release\n---\n
 const skillFile = path.join("skills", "summarize", "SKILL.md");
 const homesToTry = ["plain", "linked home", "linked parent"] as const;
 
-function setup(t: TestContext, shape: typeof homesToTry[number]) {
+function setup(t: TestContext, shape: typeof homesToTry[number], { withSkill = true } = {}) {
   const root = scratchFolder(t, "packdeck-publication-");
   const homes = defaultHomes(root);
   const target = shape === "plain" ? homes.packdeck : path.join(root, "packdeck-data");
@@ -47,8 +47,10 @@ function setup(t: TestContext, shape: typeof homesToTry[number]) {
   fs.mkdirSync(path.join(pack, ".claude-plugin"));
   fs.writeFileSync(path.join(pack, ".claude-plugin", "plugin.json"), '{"name":"notes"}');
   fs.writeFileSync(path.join(pack, "commands", "draft-notes.md"), commandText);
-  fs.mkdirSync(path.dirname(path.join(pack, skillFile)), { recursive: true });
-  fs.writeFileSync(path.join(pack, skillFile), skillText);
+  if (withSkill) {
+    fs.mkdirSync(path.dirname(path.join(pack, skillFile)), { recursive: true });
+    fs.writeFileSync(path.join(pack, skillFile), skillText);
+  }
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: entityAllowRoots(homes), registerWithCli: false });
   const { id } = engine.add(pack);
   engine.createProfile("Notes");
@@ -63,7 +65,7 @@ function setup(t: TestContext, shape: typeof homesToTry[number]) {
   const record = path.join(target, "generated", "published", "pd-notes.json");
   const command = path.join(folder, "commands", "draft-notes.md");
   assert.equal(fs.readFileSync(command, "utf8"), commandText, shape);
-  assert.equal(fs.readFileSync(path.join(folder, skillFile), "utf8"), skillText, shape);
+  if (withSkill) assert.equal(fs.readFileSync(path.join(folder, skillFile), "utf8"), skillText, shape);
   assert.ok(fs.lstatSync(record).isFile(), shape);
   return { root, homes, target, engine, folder, record, command, settings, original, packId: id };
 }
@@ -299,7 +301,9 @@ for (const action of ["deny at plugin rename", "deny at record rename", "package
 
 for (const action of ["one server", "server set", "one hook", "hook set", "mixed hooks"] as const) test(`${action} stops at the original library after a home redirect`, (t) => {
   const first = setup(t, "linked home");
-  const other = setup(t, "plain");
+  // Discover the second pack by its manifest. A copied skill names its original folder, which can hide the
+  // matching hook when the same pack is scanned through a different link.
+  const other = setup(t, "plain", { withSkill: false });
   const hook = action.includes("hook");
   if (hook) {
     const bin = path.join(first.root, "bin");
@@ -338,7 +342,8 @@ for (const action of ["one server", "server set", "one hook", "hook set", "mixed
   const checkRedirect = redirectOnRename(t, record, homes.packdeck, other.target);
   const moved = /moved while Packdeck was writing it/;
   if (action === "hook set") {
-    assert.throws(() => engine.toggleHooksMany(items), moved);
+    assert.throws(() => engine.toggleHooksMany(items), (error: Error) =>
+      error.message.startsWith(`${homes.packdeck} is reached through a link or moved while Packdeck was writing it`));
   } else {
     const report = action === "one server" ? engine.toggleMcpServer(ids[0], false)
       : action === "server set" ? engine.toggleMcpServersMany(items)
