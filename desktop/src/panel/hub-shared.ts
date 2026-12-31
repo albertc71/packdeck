@@ -171,6 +171,15 @@ export function firstToggleableHookHarness(hook: HookRecord, harness?: HarnessId
   return match?.harness
 }
 
+// Listed agents from the snapshot (or saved off record); the engine checks live readers before writing.
+export function sharedHookAgents(hook: HookRecord, harness: HarnessId): HarnessId[] {
+  if (hook.enforced || hook.sourceKind === "library") return []
+  const state = hook.states.find((s) => s.harness === harness)
+  if (!state || !state.canToggle || (state.mode !== "stash" && state.mode !== "quarantine")) return []
+  const agents = [...new Set(hook.states.map((s) => s.harness))]
+  return agents.every((id) => id === harness) ? [] : agents
+}
+
 export function firstToggleableAgentHarness(agent: AgentRecord, harness?: HarnessId): HarnessId | undefined {
   if (agent.sourceKind === "library") return undefined
   const match = harness
