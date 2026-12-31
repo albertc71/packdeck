@@ -310,7 +310,8 @@ function isFileJournal(value: unknown): boolean {
     && isListOf((entry) => isObject(entry) && isText(entry.pointer) && isText(entry.before) && missingOr(isText)(entry.wrote)
       && [entry.undoHeld, entry.restoreIfUnchanged].every(missingOr((flag) => typeof flag === "boolean")))(value.entries)
     && missingOr((original) => isObject(original) && isText(original.lastTable) && isText(original.ending))(value.original)
-    && missingOr(isText)(value.emptyOriginal) && missingOr(isListOf(isText))(value.codexInstalls) && missingOr(isRecordOf(isText))(value.codexCopies);
+    && missingOr(isText)(value.emptyOriginal) && missingOr(isListOf(isText))(value.codexInstalls) && missingOr(isRecordOf(isText))(value.codexCopies)
+    && missingOr(isText)(value.agent);
 }
 
 // The first version saved only the files and the takeovers; the other fields came later, some of their agents later still.

@@ -60,7 +60,7 @@ const state: StateFile = {
       path: "/home/dev/.codex/config.toml", backup: "backups/codex-config.toml", created: false, emptyOriginal: "\n",
       original: { lastTable: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", ending: "\n" },
       entries: [{ pointer: "plugins.pd-daily@packdeck.enabled", before: "", wrote: "true", undoHeld: true, restoreIfUnchanged: true }],
-      codexInstalls: ["pd-daily@packdeck"], codexCopies: { "pd-daily@packdeck": "66306:1441" },
+      codexInstalls: ["pd-daily@packdeck"], codexCopies: { "pd-daily@packdeck": "66306:1441" }, agent: "codex",
     },
   },
   takeovers: [{ agent: "claude", pluginId: "team@team", packId: "team" }],
@@ -73,10 +73,11 @@ const state: StateFile = {
   }],
 };
 
-// The fields a file may leave out: those added after the first version. Every other field is needed.
+// The fields a file may leave out: those added after the first version. Every other field is needed, and so are a
+// takeover's own three.
 const later: Record<Name, string[]> = {
   "profiles.json": ["skillName", "relativePath", "kind", "memberId", "memberName"],
-  "state.json": ["wrote", "undoHeld", "restoreIfUnchanged", "emptyOriginal", "original", "codexInstalls", "codexCopies", "antigravityCopies", "agentHomes", "codex", "gemini", "grok", "claude", "grokPlugins", "installedCopies"],
+  "state.json": ["wrote", "undoHeld", "restoreIfUnchanged", "emptyOriginal", "original", "codexInstalls", "codexCopies", "agent", "antigravityCopies", "agentHomes", "codex", "gemini", "grok", "claude", "grokPlugins", "installedCopies"],
 };
 // Kinds a value may also be: the version is not read, a backup is null for a file Packdeck made, a flag may be off, and an
 // Antigravity copy was once a bare hash.
@@ -99,7 +100,7 @@ function cases(name: Name, file: unknown, what: string): { damaged: Damage[]; re
   const readable: Array<[string, string]> = [["as saved", JSON.stringify(file)]];
   const add = (reads: boolean, label: string, text: string) => reads ? readable.push([label, text]) : damaged.push([label, text, `${name} is not ${what}; ${ADVICE}`]);
   for (const [at, value] of nodes(file)) {
-    const field = at.at(-1), optional = field !== undefined && later[name].includes(field);
+    const field = at.at(-1), optional = field !== undefined && at[0] !== "takeovers" && later[name].includes(field);
     for (const [kind, other] of except(kindOf(value))) {
       if (field === undefined) add(kind === "null", `the file is ${kind}`, JSON.stringify(other));
       else add(alsoRead(at, kind), `${at.join(".")} is ${kind}`, changed(file, at, (parent, key) => { parent[key] = other; }));
