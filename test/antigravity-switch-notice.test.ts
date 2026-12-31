@@ -1,5 +1,6 @@
-// Intent: When Antigravity's config.json holds a plugin entry value agy refuses, switching a profile on or off warns
-// that Antigravity ignores the settings Packdeck wrote and names the entry to correct, without altering it or the copy.
+// Intent: When Antigravity's config.json holds a plugin entry value agy refuses or a repeated key, switching a profile on
+// or off warns that Antigravity ignores the settings Packdeck wrote and names the entry or key to correct, without
+// altering it or the copy.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -104,11 +105,57 @@ test("multiple refused entries escape zero-width, direction, C1 control, quote, 
   assert.ok(four.effects.includes(expected), four.effects.join("\n"));
 });
 
+test("a repeated key that makes Antigravity ignore plugin settings is named on every switch until one copy is left", (t) => {
+  const { engine, config } = setup(t, {});
+  const lint = '"team-lint":{"enabled":true}';
+  const work = '"pd-work":{"enabled":true}';
+  const one = (key: string) => `Keep only one copy of the repeated key ${key}.`;
+  const cases: Array<[text: string, fixes: string]> = [
+    [`{"plugins":{${work},${lint},${lint}}}`, one('"team-lint"')],
+    [`{"plugins":{${work},${lint},"\\u0074eam-lint":{"enabled":false}}}`, one('"team-lint"')],
+    [`{"plugins":{${work},${work}}}`, one('"pd-work"')],
+    [`{"plugins":{${work},"team-lint":{"enabled":true,"enabled":false}}}`, one('"enabled" in "team-lint"')],
+    [`{"plugins":{${work}},"plugins":{${lint}}}`, one('"plugins"')],
+    [`{"userSettings":{},"userSettings":{},"plugins":{${work}}}`, one('"userSettings"')],
+    [`{"userSettings":{"permissionPreset":"ask","permissionPreset":"ask"},"plugins":{${work}}}`, one('"userSettings.permissionPreset"')],
+    [`{"plugins":{${work},"team-lint":false},"plugins":{${lint}}}`, `Under plugins, correct the invalid value for "team-lint". ${one('"plugins"')}`],
+    [`{"plugins":{${work},"team-a":false,${lint},${lint}}}`, `Under plugins, correct the invalid value for "team-a". ${one('"team-lint"')}`],
+    [`{"plugins":{${work},${lint},${lint},"team\u200b-lint":{},"team\u200b-lint":{},"c":{"enabled":true,"enabled":true},"d":{},"d":{}},"plugins":{}}`,
+      'Keep only one copy of each repeated key: "plugins", "team-lint", "team\\u{200b}-lint", and 2 more.'],
+  ];
+  for (const [text, fixes] of cases) {
+    fs.writeFileSync(config, text);
+    const off = engine.off("Work");
+    assert.ok(off.effects.includes(`${WROTE} ${fixes}`), `${text}\n${off.effects.join("\n")}`);
+    assert.equal(fs.readFileSync(config, "utf8"), text.replace(work, '"pd-work":{"enabled":false}'));
+    const repeatedOff = engine.off("Work");
+    assert.ok(repeatedOff.effects.includes(`${NEUTRAL} ${fixes}`), `${text}\n${repeatedOff.effects.join("\n")}`);
+    const on = engine.on("Work");
+    assert.ok(on.effects.includes(`${WROTE} ${fixes}`), `${text}\n${on.effects.join("\n")}`);
+    assert.equal(fs.readFileSync(config, "utf8"), text);
+  }
+
+  for (const text of [
+    `{"plugins":{${work},${lint}}}`,
+    `{"note":1,"note":2,"plugins":{${work},"team-lint":{"enabled":true,"note":1,"note":2}}}`,
+    `{"userSettings":{"note":1,"note":2},"plugins":{${work}}}`,
+  ]) {
+    fs.writeFileSync(config, text);
+    for (const report of [engine.off("Work"), engine.on("Work")]) {
+      assert.ok(!report.effects.some((line) => line.startsWith("Antigravity ignores")), `${text}\n${report.effects.join("\n")}`);
+    }
+  }
+});
+
 test("fixing the only refused entry during the switch, foreign copies, and unchanged reconciliations emit no warning", (t) => {
   const own = setup(t, { "pd-work": false });
   const cleared = own.engine.off("Work");
   assert.ok(!cleared.effects.some((line) => line.startsWith("Antigravity ignores")), cleared.effects.join("\n"));
   assert.deepEqual(own.readPlugins(), { "pd-work": { enabled: false } });
+
+  fs.writeFileSync(own.config, '{"plugins":{"pd-work":{"enabled":false},"team-lint":{},"team-lint":{}}}');
+  const beside = own.engine.skillSwitch("tdd", true);
+  assert.ok(!beside.effects.some((line) => line.startsWith("Antigravity ignores")), beside.effects.join("\n"));
 
   own.setPlugins({ "pd-work": { enabled: false }, "team-lint": false });
   const skill = own.engine.skillSwitch("tdd", false);

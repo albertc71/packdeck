@@ -12,7 +12,7 @@ import { AGENT_PLUGIN_MCP_FILE, AGENT_PLUGIN_SCHEMA_1_0, AGENT_PLUGIN_SCHEMA_PRE
 import { closedBy } from "./closed-folders.ts";
 import { givenHarnesses } from "./copy-switches.ts";
 import { agentName } from "./harness-registry.ts";
-import { antigravityRefusedEntries, parseAntigravityConfig } from "./harness-state.ts";
+import { antigravityRefusedEntries, antigravityRepeatedKeyLabels, parseAntigravityConfig } from "./harness-state.ts";
 import { exceedsCodexJsonDepth } from "./hook-blocking.ts";
 import { jsonObjectEntries, wellFormedJsonStrings } from "./json-edit.ts";
 import { pluginMods, type Mod, type PluginFolder } from "./mods.ts";
@@ -2368,11 +2368,7 @@ function evaluateAntigravityPlugins(
     ignoredParts.push(`an invalid value for "${safeString(refused[0], 100) ?? ""}"${more}`);
   }
   if (repeated) {
-    const labels = Array.from(repeated.fields, (key) => `"${key}"`);
-    for (const id of repeated.pluginIds) labels.push(`"${safeString(id, 100) ?? ""}"`);
-    for (const id of repeated.enabledIn) {
-      if (!repeated.pluginIds.has(id)) labels.push(`"enabled" in "${safeString(id, 100) ?? ""}"`);
-    }
+    const labels = antigravityRepeatedKeyLabels(repeated, (id) => `"${safeString(id, 100) ?? ""}"`);
     const more = labels.length > 1 ? ` and ${labels.length - 1} more` : "";
     ignoredParts.push(`a repeated key (${labels[0]}${more})`);
   }

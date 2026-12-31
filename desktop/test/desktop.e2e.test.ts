@@ -7441,7 +7441,7 @@ journey("staying in the tray tells of a waiting Antigravity permission question,
   await waitForQuit(t, app, quitAt);
 });
 
-journey("profile switches name the invalid plugin entry that makes Antigravity ignore the write", { timeout: 120_000 + QUIT_ROOM_MS + 4 * SHOT_ROOM_MS }, async (t) => {
+journey("profile switches name the invalid entry or repeated key that makes Antigravity ignore the write", { timeout: 120_000 + QUIT_ROOM_MS + 6 * SHOT_ROOM_MS }, async (t) => {
   const setup = (label: string) => {
     const root = scratchRoot(t, `packdeck-antigravity-switch-${label}-`);
     const env = scratch(root);
@@ -7461,6 +7461,13 @@ journey("profile switches name the invalid plugin entry that makes Antigravity i
       settings.plugins["team-lint"] = entry;
       fs.writeFileSync(config, JSON.stringify(settings));
     };
+    // A written object cannot hold the same key twice, so repeat it in the text.
+    const repeatTeamLint = () => {
+      const text = fs.readFileSync(config, "utf8");
+      assert.equal(text.split('"team-lint":').length, 2);
+      fs.writeFileSync(config, text.replace('"team-lint":', '"team-lint":{"enabled":true},"team-lint":'));
+    };
+    const expectRepeated = () => assert.equal(fs.readFileSync(config, "utf8").split('"team-lint":').length, 3);
     setTeamLint(false);
     const expectSettings = (enabled: boolean, entry: unknown) => {
       const { plugins } = JSON.parse(fs.readFileSync(config, "utf8"));
@@ -7468,15 +7475,24 @@ journey("profile switches name the invalid plugin entry that makes Antigravity i
       assert.deepEqual(plugins["team-lint"], entry);
       assert.deepEqual(grokCustodyOf(env.PACKDECK_HOME!, copy).custody, custody);
     };
-    return { root, env, setTeamLint, expectSettings };
+    return { root, env, setTeamLint, repeatTeamLint, expectRepeated, expectSettings };
   };
 
   const ignored = /Antigravity ignores the plugin settings Packdeck wrote to config\.json\./;
   const entryToCorrect = /Under plugins, correct the invalid value for "team-lint"\./;
+  const keyToCorrect = /config\.json\. Keep only one copy of the repeated key "team-lint"\./;
   const desktopFixture = setup("desktop");
   const { page } = await launch(desktopFixture.root, desktopFixture.env);
   await tab(page, "Home");
   const messages = page.locator("#messages");
+  const shotsAtBothWidths = async (name: string) => {
+    if (!shots) return;
+    for (const width of [1440, 760]) {
+      await page.setViewportSize({ width, height: 900 });
+      await settled(page);
+      await shot(page, `${name}-${width}`);
+    }
+  };
   for (const [enabled, location] of [[false, "home"], [true, "profile"]] as const) {
     if (location === "profile") await openProfile(page, "Work");
     const toggle = profileSwitch(page, "Work");
@@ -7489,13 +7505,7 @@ journey("profile switches name the invalid plugin entry that makes Antigravity i
     const notice = await messages.innerText();
     assert.match(notice, ignored);
     assert.match(notice, entryToCorrect);
-    if (shots) {
-      for (const width of [1440, 760]) {
-        await page.setViewportSize({ width, height: 900 });
-        await settled(page);
-        await shot(page, `antigravity-${location}-${enabled ? "on" : "off"}-${width}`);
-      }
-    }
+    await shotsAtBothWidths(`antigravity-${location}-${enabled ? "on" : "off"}`);
   }
   const valid = { enabled: false };
   desktopFixture.setTeamLint(valid);
@@ -7505,6 +7515,18 @@ journey("profile switches name the invalid plugin entry that makes Antigravity i
   assert.equal(await profileSwitch(page, "Work").getAttribute("aria-checked"), "false");
   desktopFixture.expectSettings(false, valid);
   assert.doesNotMatch(await messages.innerText(), ignored);
+
+  desktopFixture.repeatTeamLint();
+  await profileSwitch(page, "Work").click();
+  await confirmImpactIfOpen(page);
+  await settled(page);
+  assert.equal(await profileSwitch(page, "Work").getAttribute("aria-checked"), "true");
+  desktopFixture.expectSettings(true, valid);
+  desktopFixture.expectRepeated();
+  const repeatNotice = await messages.innerText();
+  assert.match(repeatNotice, ignored);
+  assert.match(repeatNotice, keyToCorrect);
+  await shotsAtBothWidths("antigravity-profile-repeated-key");
 
   const cliFixture = setup("cli");
   const cli = (direction: "on" | "off") => {
@@ -7522,6 +7544,12 @@ journey("profile switches name the invalid plugin entry that makes Antigravity i
   cliFixture.setTeamLint(valid);
   assert.doesNotMatch(cli("off"), ignored);
   cliFixture.expectSettings(false, valid);
+  cliFixture.repeatTeamLint();
+  const repeatStderr = cli("on");
+  assert.match(repeatStderr, ignored);
+  assert.match(repeatStderr, keyToCorrect);
+  cliFixture.expectSettings(true, valid);
+  cliFixture.expectRepeated();
 });
 
 // Stays last: journey() refuses any journey declared after this reads its list.
