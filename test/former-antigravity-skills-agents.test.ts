@@ -13,7 +13,7 @@ import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes, entityAllowRoots } from "../src/paths.ts";
 import { COMMANDS_RECORD, PARTS_RECORD } from "../src/plugin-parts.ts";
 import { loadState, saveState } from "../src/store.ts";
-import type { AgentRecord, Homes } from "../src/types.ts";
+import type { AgentRecord, Homes, UnopenedFolder } from "../src/types.ts";
 import { fileOnlyEnv } from "./agent-env.ts";
 import { plainFolder } from "./scratch-folder.ts";
 
@@ -61,6 +61,7 @@ function fixture(t: test.TestContext) {
     dedupe: { activeDuplicates: DedupeOverlap[]; warnings: Array<{ code: string; path?: string; message: string }> };
     skillsLoaded: Partial<Record<string, string[]>>;
     subagents: AgentRecord[];
+    unopenedFolders: UnopenedFolder[];
   };
   const personalSkillDir = path.join(homes.gemini, "skills", SKILL);
   const personalAgentFile = path.join(homes.gemini, "agents", AGENT, "agent.md");
@@ -706,7 +707,7 @@ test("command record paths stay local to each former copy and reject escaping or
 });
 
 test("incomplete former copy scan warns and marks dedupe not clean while keeping readable siblings", (t) => {
-  const { root, homes, engine, personalSkillDir, personalAgentFile, copyDir } = fixture(t);
+  const { root, homes, engine, snapshot, personalSkillDir, personalAgentFile, copyDir } = fixture(t);
   engine.createProfile("Work");
   engine.deleteProfile("Work");
   write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: { "pd-work": { enabled: true } } }));
@@ -726,6 +727,7 @@ test("incomplete former copy scan warns and marks dedupe not clean while keeping
       assert.deepEqual(report.activeDuplicates.map((item) => item.kind).sort(), ["agent", "skill"]);
       assert.ok(report.warnings.some((warning) => warning.path === badSkill));
       assert.ok(report.warnings.some((warning) => warning.path === closedSub));
+      assert.deepEqual(snapshot().unopenedFolders, [{ path: closedSub, code: "EACCES", profilePlugin: true }], "the Library names the closed folder, not the unreadable file");
 
       // Remove personal copies so activeDuplicates is empty and only the incomplete-scan warnings can keep clean false.
       fs.rmSync(personalSkillDir, { recursive: true, force: true });
