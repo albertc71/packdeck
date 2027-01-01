@@ -4,6 +4,9 @@ import path from 'node:path';
 import test from 'node:test';
 import { openEngine } from '../src/engine.ts';
 import { createPanelRequests } from '../src/panel-requests.ts';
+import { packDir } from '../src/paths.ts';
+import { passesThrough } from './agent-folders.ts';
+import { denyRead, readsEverything } from './deny-read.ts';
 import { chooseFilter, confirmProfileImpact, fixtures, setup, tick, waitForDom, waitForResults, profileSwitch, confirmButton, openProfile, profileTitle, chooseMenu } from './panel-setup.ts';
 import { scratchFolder } from './scratch-folder.ts';
 
@@ -350,4 +353,160 @@ test('first screen leads with Save my current setup only while an installed skil
   requests['packdeck.installed.toggle']({ pack: skill.packId, path: skill.relativePath, enabled: false });
   await rescan('creating leads once every installed skill is off', () => shown()[0] !== 'Save my current setup');
   assert.deepEqual(shown(), ['Add a link or folder', 'Create a profile', 'Other ways to start']);
+});
+
+// Intent: First-run Save my current setup turns on open agents' items through completion beside a closed agent folder,
+// while Home Save what is on now saves an off profile with one wrapping folder path, names newly closed folders on a
+// stale Save refusal, and leaves closed files untouched.
+test('First-run Save my current setup turns on open items beside a closed agent folder and leaves the closed folder untouched', { skip: readsEverything || passesThrough }, async t => {
+  let closedCodex = '';
+  let codexConfig = '';
+  let codexSkill = '';
+  const { doc, button, until, requests, refresh } = await setup(t, undefined, dir => {
+    const claude = path.join(dir, 'claude');
+    const codex = path.join(dir, 'codex');
+    closedCodex = codex;
+    codexConfig = path.join(codex, 'config.toml');
+    codexSkill = path.join(codex, 'skills', 'deploy-checks', 'SKILL.md');
+    fs.mkdirSync(path.join(claude, 'skills', 'local-lint'), { recursive: true });
+    fs.writeFileSync(path.join(claude, 'skills', 'local-lint', 'SKILL.md'), '---\nname: local-lint\ndescription: Local lint skill\n---\n\nLint.\n');
+    fs.mkdirSync(path.dirname(codexSkill), { recursive: true });
+    fs.writeFileSync(codexSkill, '---\nname: deploy-checks\ndescription: Deploy checks\n---\n\nCheck.\n');
+    fs.writeFileSync(path.join(claude, 'settings.json'), '{}\n');
+    fs.writeFileSync(codexConfig, '');
+    return {
+      homes: {
+        packdeck: path.join(dir, 'packdeck'),
+        claude,
+        codex,
+        gemini: path.join(dir, 'gemini'),
+        grok: path.join(dir, 'grok'),
+        skillRoots: [
+          { id: 'claude', path: path.join(claude, 'skills'), harnesses: ['claude'], configHarnesses: ['claude'] },
+          { id: 'codex', path: path.join(codex, 'skills'), harnesses: ['codex'], configHarnesses: ['codex'] },
+        ],
+      },
+    };
+  });
+  requests['packdeck.pack.remove']({ pack: 'matt' });
+  requests['packdeck.pack.remove']({ pack: 'pstack' });
+  const codexBefore = [fs.readFileSync(codexConfig, 'utf8'), fs.readFileSync(codexSkill, 'utf8')];
+
+  const reopen = denyRead(closedCodex);
+  try {
+    refresh();
+    await until('First-run screen shows Save my current setup beside closed codex', () =>
+      doc.querySelector('#app[aria-busy=false]') && [...doc.querySelectorAll('button')].some(b => b.textContent?.trim() === 'Save my current setup'),
+    );
+    button('Save my current setup').click();
+    await until('First-run CheckStep renders open skill, closed-folder warning and ready Turn on button', () =>
+      doc.querySelector('[data-testid="first-check"]')?.textContent?.includes('local-lint') &&
+      doc.querySelector('[data-testid="first-check-unopened"]')?.textContent?.includes(closedCodex) &&
+      !button('Turn on').disabled,
+    );
+    const firstCheckWarning = doc.querySelector('[data-testid="first-check-unopened"]')!.textContent!;
+    assert.match(firstCheckWarning, /EACCES/);
+    assert.equal(doc.querySelector('[data-testid="first-check"]')?.textContent?.includes('deploy-checks'), false);
+
+    button('Turn on').click();
+    await until('First-run Turn on finishes with an active profile and closed-folder notice', () =>
+      doc.querySelector('#app[aria-busy=false]') &&
+      !doc.querySelector('[data-testid="first-check"]') &&
+      requests['packdeck.snapshot']().profiles.some((p: { name: string; on: boolean }) => p.name === 'Current setup' && p.on),
+    );
+    assert.equal(doc.querySelectorAll('#messages .error').length, 0);
+    assert.ok(doc.querySelector('#messages')?.textContent?.includes(closedCodex), doc.querySelector('#messages')?.textContent ?? '');
+    const turnedOn = requests['packdeck.snapshot']().profiles.find((p: { name: string }) => p.name === 'Current setup');
+    assert.equal(turnedOn?.on, true);
+    assert.deepEqual(turnedOn?.members.map((m: { skillName?: string }) => m.skillName), ['local-lint']);
+  } finally {
+    reopen();
+  }
+  assert.deepEqual([fs.readFileSync(codexConfig, 'utf8'), fs.readFileSync(codexSkill, 'utf8')], codexBefore);
+});
+
+test('Home Save what is on now saves off beside a closed folder, deduplicates its path, and names a newly closed folder on stale Save', { skip: readsEverything || passesThrough }, async t => {
+  let closedCodex = '';
+  let claudeSettings = '';
+  let codexPackFile = '';
+  const { doc, button, until, requests, refresh } = await setup(t, undefined, dir => {
+    const claude = path.join(dir, 'claude');
+    const codex = path.join(dir, 'codex');
+    const packdeck = path.join(dir, 'packdeck');
+    closedCodex = codex;
+    claudeSettings = path.join(claude, 'settings.json');
+    codexPackFile = path.join(packDir(packdeck, 'installed:codex'), 'pack.json');
+    fs.mkdirSync(path.join(claude, 'skills', 'local-lint'), { recursive: true });
+    fs.writeFileSync(path.join(claude, 'skills', 'local-lint', 'SKILL.md'), '---\nname: local-lint\ndescription: Local lint skill\n---\n\nLint.\n');
+    fs.mkdirSync(path.join(codex, 'skills', 'deploy-checks'), { recursive: true });
+    fs.writeFileSync(path.join(codex, 'skills', 'deploy-checks', 'SKILL.md'), '---\nname: deploy-checks\ndescription: Deploy checks\n---\n\nCheck.\n');
+    fs.writeFileSync(claudeSettings, '{}\n');
+    fs.writeFileSync(path.join(codex, 'config.toml'), '');
+    return {
+      homes: {
+        packdeck,
+        claude,
+        codex,
+        gemini: path.join(dir, 'gemini'),
+        grok: path.join(dir, 'grok'),
+        skillRoots: [
+          { id: 'claude', path: path.join(claude, 'skills'), harnesses: ['claude'], configHarnesses: ['claude'] },
+          { id: 'codex', path: path.join(codex, 'skills'), harnesses: ['codex'], configHarnesses: ['codex'] },
+        ],
+      },
+    };
+  });
+  requests['packdeck.pack.remove']({ pack: 'matt' });
+  requests['packdeck.pack.remove']({ pack: 'pstack' });
+  requests['packdeck.profile.create']({ name: 'Empty' });
+  refresh();
+  await until('Home is drawn with seeded codex inventory', () =>
+    doc.querySelector('[data-focus-key="home-new"]') && doc.querySelector('#app[aria-busy=false]') && fs.existsSync(codexPackFile),
+  );
+  const claudeBefore = fs.readFileSync(claudeSettings, 'utf8');
+
+  await chooseMenu(doc, 'New', 'Save what is on now');
+  await until('open preview lists both skills before codex closes', () =>
+    doc.querySelector('[data-testid="capture-included"]')?.textContent?.includes('deploy-checks'),
+  );
+  const reopen = denyRead(closedCodex);
+  try {
+    button('Save profile').click();
+    await until('stale Save refusal names the newly closed folder', () => {
+      const dialogText = doc.querySelector('[data-testid="save-current-profile-dialog"]')?.textContent ?? '';
+      return dialogText.includes('changed since this preview') && dialogText.includes(closedCodex);
+    });
+    assert.match(doc.querySelector('[data-testid="save-current-profile-dialog"]')!.textContent!, /EACCES/);
+    assert.equal(requests['packdeck.snapshot']().profiles.some((p: { name: string }) => p.name === 'Current setup'), false);
+    button('Cancel').click();
+    await until('dialog closes', () => !doc.querySelector('[data-testid="save-current-profile-dialog"]'));
+
+    await chooseMenu(doc, 'New', 'Save what is on now');
+    await until('capture dialog shows open skill and closed folder', () =>
+      doc.querySelector('[data-testid="capture-included"]')?.textContent?.includes('local-lint') &&
+      doc.querySelector('[data-testid="capture-omitted"]')?.textContent?.includes(closedCodex),
+    );
+    const omittedText = doc.querySelector('[data-testid="capture-omitted"]')!.textContent!;
+    assert.match(omittedText, /Could not open/);
+    assert.match(omittedText, /EACCES/);
+    assert.equal(omittedText.split(closedCodex).length - 1, 1, 'folder path appears once in capture-omitted');
+    assert.equal(doc.querySelector('[data-testid="capture-included"]')?.textContent?.includes('deploy-checks'), false);
+
+    button('Save profile').click();
+    await until('captured profile opens off and shows closed-folder notice', () =>
+      doc.querySelector('#app[aria-busy=false]') &&
+      !doc.querySelector('[data-testid="save-current-profile-dialog"]') &&
+      profileTitle(doc) === 'Current setup',
+    );
+    assert.equal(doc.querySelectorAll('#messages .error').length, 0);
+    assert.ok(doc.querySelector('#messages')?.textContent?.includes(closedCodex), doc.querySelector('#messages')?.textContent ?? '');
+    assert.equal(fs.readFileSync(claudeSettings, 'utf8'), claudeBefore, 'Home Save writes no agent settings');
+    const saved = requests['packdeck.snapshot']().profiles.find((p: { name: string }) => p.name === 'Current setup');
+    assert.equal(saved?.on, false);
+    assert.deepEqual(saved?.members.map((m: { skillName?: string }) => m.skillName), ['local-lint']);
+    // Post-save desktop refresh calls scanInstalled, which retires an unreferenced closed root's inventory.
+    assert.equal(fs.existsSync(codexPackFile), false);
+  } finally {
+    reopen();
+  }
 });
