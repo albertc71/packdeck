@@ -425,7 +425,7 @@ async function openSettingsSubPage(page: Page, pageKey: "agents" | "packs" | "co
 
 async function selectCreateAi(page: Page, label: string): Promise<void> {
   await tab(page, "Settings");
-  const trigger = page.locator('[data-focus-key="settings-create-ai"]');
+  const trigger = page.getByRole("button", { name: "AI for Create" });
   await trigger.waitFor({ timeout: ROUTES_CHECK_MS });
   if ((await trigger.innerText()).includes(label)) return;
   await trigger.click();
@@ -1514,6 +1514,7 @@ journey("an agent's own folder the app cannot open is named while every other ag
     assert.equal(await page.locator("#messages .error").count(), 0);
     await click(page, "Dismiss notice");
 
+    await tab(page, "Settings");
     await click(page, "Restore settings");
     await click(page, "Restore");
     await goesOn("restored", "Restore");
@@ -5039,7 +5040,7 @@ test("Organizer refreshes an audit-only library and restores a checked reply and
   openAccounts(env.PACKDECK_ACCOUNTS_HOME!, env.PACKDECK_HOME!).save({ route: "codex", access: "unused-access", refresh: "unused-refresh", expires: Date.now() + 3_600_000, accountId: "4f0c2d1e-9a8b-4c7d-8e6f-5a4b3c2d1e0f", connectedAt: Date.now() });
   const openTidyViaPalette = async (page: Page) => {
     await page.getByRole("button", { name: "Search or ask" }).click();
-    await page.getByRole("textbox", { name: "Command palette search" }).fill("Tidy my skills");
+    await page.getByLabel("Command palette search").fill("Tidy my skills");
     await page.getByRole("option").filter({ hasText: "Tidy my skills" }).first().click();
   };
   const app = await launch(root, env);
@@ -5305,6 +5306,7 @@ journey("the window sends and cancels with Claude Code, never offers a review to
   // A build offers Antigravity; its security review opens a readable request, excludes Antigravity and never starts agy.
   await selectCreateAi(page, "Antigravity");
   await tab(page, "Create");
+  await page.locator('[data-focus-key="thread-back"]').click();
   await page.getByTestId("create-input").fill("A skill that writes release notes from the git log");
   await page.getByTestId("create-line-toggle").getByText("Antigravity").waitFor({ timeout: ROUTES_CHECK_MS });
   await page.getByTestId("create-line-toggle").click();
