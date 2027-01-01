@@ -277,8 +277,8 @@ export const PROFILES_FILE = "profiles.json";
 export const STATE_FILE = "state.json";
 export const SWITCHES_FILE = "switches.json";
 
-// Removing the switches only switches skills back on. The profiles and the record Restore puts settings back from exist
-// nowhere else, so for those two the advice is never to remove the file.
+// Removing the switches only switches skills back on. The profiles, the record Restore puts settings back from, and
+// the names gone from folders profiles hold whole are kept nowhere else, so the advice is to fix or replace those files.
 const FIX_OR_REMOVE = "fix or remove it in the Packdeck folder";
 const FIX_OR_PUT_BACK = "fix it or put back a working copy in the Packdeck folder";
 

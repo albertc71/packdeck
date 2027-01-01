@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
-import { loadHeldNames } from "../src/store.ts";
+import { loadHeldNames, settleHeldNames } from "../src/store.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 const advice = "fix it or put back a working copy in the Packdeck folder";
@@ -25,7 +25,9 @@ test("bounded check: a damaged held-names.json is named with recovery advice and
   ];
   const rejects = (text: string, message: string) => {
     fs.writeFileSync(file, text);
-    assert.throws(() => loadHeldNames(home, profiles), { name: "PackdeckError", message }, text);
+    const error = { name: "PackdeckError", message };
+    assert.throws(() => settleHeldNames(home, []), error, text);
+    assert.throws(() => loadHeldNames(home, profiles), error, text);
     assert.equal(fs.readFileSync(file, "utf8"), text);
   };
   await t.test("truncated or empty JSON", () => {
