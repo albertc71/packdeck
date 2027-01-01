@@ -8,9 +8,11 @@ import {
   canApproveHook,
   canDenyHook,
   canRunHookTest,
+  entityStateLabel,
   firstToggleableHookHarness,
   followsSwitch,
   harnessCapabilities,
+  hookStatusLabel,
   hookTestInputKey,
   hubTabShown,
   inProfile,
@@ -290,12 +292,16 @@ test("bounded check: library hook Approve/Deny (336 cases) and batch target sele
 
             assert.equal(canApproveHook(hook, busy), expectedApprove, `approve mismatch at case #${approvalCases}`);
             assert.equal(canDenyHook(hook, busy), expectedDeny, `deny mismatch at case #${approvalCases}`);
+            // VISION.md: "Failures are named, never guessed": only a hook known to have no yes is said to need one.
+            const needsYes = sourceKind === "library" && refused === null && (approvalStatus === undefined || approvalStatus === "needs-yes");
+            assert.equal(hookStatusLabel(hook) === "Needs approval", needsYes, `label mismatch at case #${approvalCases}`);
           }
         }
       }
     }
   }
   assert.equal(approvalCases, 336);
+  assert.deepEqual(["needs-yes", "unread"].map(entityStateLabel), ["Needs approval", "Approval not read"]);
 
   // Batch hook target selection across sourceKind x enforced x stateShape x nextEnabled (48 cases),
   // including multi-harness hooks where states[0] is read-only and states[1] (Grok) is toggleable.

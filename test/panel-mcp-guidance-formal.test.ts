@@ -4,6 +4,7 @@
 // restricts /mcp and CLI list notes to Claude Code and Codex, emits all four help topics, and leaks no secret fields.
 import assert from "node:assert/strict";
 import test from "node:test";
+import { mcpStateBadgeText, mcpStatusLabel } from "../desktop/src/panel/hub-shared.ts";
 import {
   buildMcpConnectionGuidance,
   resolveTransportGuidance,
@@ -75,8 +76,9 @@ function makeRecord(overrides: Partial<McpServerRecord>): McpServerRecord {
 // and every library approvalStatus (6) x refused (2) x effectiveActive (2) x declaredIn (2) x agent (10) x transport (4),
 // guidance restricts /mcp and CLI list notes strictly to Claude Code and Codex, derives scope without claiming
 // unestablished sources are documented user/project scopes, never marks off/stashed/unapproved/unread/changed/
-// refused/still-active/inactive entries as configured or ready, never claims read-only off entries will not be loaded by
-// the agent, always emits all 4 help topics, and never exposes secret values from record fields.
+// refused/still-active/inactive entries as configured or ready, says only of a server known to have no yes that it needs
+// one, never claims read-only off entries will not be loaded by the agent, always emits all 4 help topics, and never
+// exposes secret values from record fields.
 test("bounded check: MCP connection guidance invariants hold across all installed and library state combinations", () => {
   const bools = [false, true] as const;
   const approvalStatuses = ["needs-yes", "allowed", "unread", "changed", "refused", "still-active"] as const;
@@ -156,6 +158,9 @@ test("bounded check: MCP connection guidance invariants hold across all installe
               assert.equal(guidance.scope.established, true);
               const expectedConfigured = !hasRefused && approvalStatus === "allowed" && effectiveActive;
               assert.equal(guidance.configState.configured, expectedConfigured);
+              for (const label of [guidance.configState.label, mcpStatusLabel(rec), mcpStateBadgeText(rec)]) {
+                assert.equal(label === "Needs approval", !hasRefused && approvalStatus === "needs-yes", `${approvalStatus} is called ${label}`);
+              }
               assert.doesNotMatch(guidance.configState.label, /\b(ready|connected)\b/i);
               assert.doesNotMatch(guidance.configState.detail, /\b(?:is|are) ready\b/i);
               assert.deepEqual(guidance.helpTopics.map((t) => t.id), ["absent", "auth-required", "other-failure", "connected"]);
