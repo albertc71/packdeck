@@ -10,7 +10,7 @@ import { HARNESSES, reloadLine } from "./harness-registry.ts";
 import type { SettingsReader } from "./harness-state.ts";
 import { isSensitiveEnvVar } from "./hook-runner.ts";
 import { parseJsonOrJsonc } from "./hooks.ts";
-import { insideRoot, packFilesRoot, pluginSlug, resolveHarnessHomes } from "./paths.ts";
+import { insideRoot, linkPlaces, sameSpelling, packFilesRoot, pluginSlug, resolveHarnessHomes } from "./paths.ts";
 import { packParts, PARTS_RECORD, shownEntries, targetEntry, type ExecPart, type Inventory } from "./plugin-parts.ts";
 import { resolveLinks } from "./resolve-links.ts";
 import { isWholePackMember, loadPacks, packageRunnersAllowed, PackdeckError, readProfiles, settingsRead } from "./store.ts";
@@ -28,7 +28,7 @@ import type {
   StashedMcpEntry,
   UnreadPackFile,
 } from "./types.ts";
-import type { RestoreRun } from "./restore-plan.ts";
+import { exclusiveOwner, rootOwnerAgent, type RestoreRun } from "./restore-plan.ts";
 
 export const HIDDEN_VALUE = "(value hidden)";
 const STASH_FILE = "disabled-mcp.json";
@@ -386,11 +386,7 @@ function resolvedSourceFileForId(id: string, homes: Homes): string | null {
   const at = id.indexOf(marker);
   if (at <= 0) return null;
   const prefix = id.slice(0, at);
-  const resolved = resolveHarnessHomes(homes);
-  if (prefix === "codex") return path.join(resolved.codex, "config.toml");
-  if (prefix === "grok") return path.join(resolved.grok, "config.toml");
-  const jsonSource = jsonMcpSources(homes).find((s) => s.idPrefix === prefix);
-  return jsonSource ? jsonSource.filePath : null;
+  return [...tomlMcpSources(homes), ...jsonMcpSources(homes)].find((s) => s.idPrefix === prefix)?.filePath ?? null;
 }
 
 function assertStashMatchesResolvedSource(entry: StashedMcpEntry, homes: Homes, allowRoots: string[]): void {
@@ -688,6 +684,26 @@ interface JsonMcpSource {
   containerKey: "mcpServers" | "mcp";
   storage: McpStorageKind;
   opencodeStyle?: boolean;
+}
+
+function tomlMcpSources(homes: Homes) {
+  const resolved = resolveHarnessHomes(homes);
+  return (["codex", "grok"] as const).map((harness) => ({
+    idPrefix: harness, rootId: harness, packId: `installed:${harness}`, harness, filePath: path.join(resolved[harness], "config.toml"),
+  }));
+}
+
+export function mcpReaders(homes: Homes) {
+  const sources = [...jsonMcpSources(homes), ...tomlMcpSources(homes)];
+  const byPlace = new Map<string, Set<HarnessId>>();
+  const place = (file: string) => sameSpelling(linkPlaces(file).at(-1)!);
+  for (const source of sources) {
+    const file = place(source.filePath);
+    const agents = byPlace.get(file) ?? new Set<HarnessId>();
+    for (const id of "harnesses" in source ? source.harnesses : [source.harness]) agents.add(id);
+    byPlace.set(file, agents);
+  }
+  return (file: string) => byPlace.get(place(file)) ?? new Set<HarnessId>();
 }
 
 function jsonMcpSources(homes: Homes): JsonMcpSource[] {
@@ -1028,7 +1044,6 @@ export function scanMcpAndPartSummaries(
   const records: McpServerRecord[] = [];
   const partSummaries: RedactedPartSummary[] = [];
   const unreadPackFiles: UnreadPackFile[] = [];
-  const resolved = resolveHarnessHomes(homes);
   const stashRead = safeLoadStashedMcpForScan(home);
   const stashLockReason = stashRead.error
     ? "MCP ownership record is unreadable or invalid; switches are disabled until repaired"
@@ -1106,11 +1121,7 @@ export function scanMcpAndPartSummaries(
     }
   }
 
-  const tomlSources: Array<{ idPrefix: string; rootId: string; packId: string; harness: HarnessId; filePath: string }> = [
-    { idPrefix: "codex", rootId: "codex", packId: "installed:codex", harness: "codex", filePath: path.join(resolved.codex, "config.toml") },
-    { idPrefix: "grok", rootId: "grok", packId: "installed:grok", harness: "grok", filePath: path.join(resolved.grok, "config.toml") },
-  ];
-  for (const source of tomlSources) {
+  for (const source of tomlMcpSources(homes)) {
     const raw = safeReadText(source.filePath);
     if (!raw) continue;
     let parsed: ReturnType<typeof parseTomlMcpServers>;
@@ -1992,6 +2003,14 @@ function switchMcpServer(home: string, options: ApplyOptions, servers: McpServer
   }
   const activeTarget = fresh?.record ?? target;
   const activeDefHash = fresh?.nonFlagHash;
+  let changed = !enabled;
+  const restoreSettings = (outcome: RestoreOutcome) => {
+    if (outcome.kind !== "write") effects.push(outcome.notice);
+    else if (outcome.nextText !== beforeText) {
+      guardedWriteMcpFile(target.sourceFile, place, options.homes, options.allowRoots, beforeText, beforeStat, outcome.nextText, options.beforeWrite);
+      changed = true;
+    }
+  };
 
   if (target.storage === "toml-mcp-servers") {
     const header = `[mcp_servers.${formatTomlKey(target.name)}]`;
@@ -2040,14 +2059,10 @@ function switchMcpServer(home: string, options: ApplyOptions, servers: McpServer
         throw new PackdeckError(`MCP server ${target.name} is disabled externally; Packdeck did not disable it and will not overwrite it`);
       }
       const outcome = restoreMcpInText(beforeText, existingStash, place, target.name, "toml");
-      if (outcome.kind === "write") {
-        guardedWriteMcpFile(target.sourceFile, place, options.homes, options.allowRoots, beforeText, beforeStat, outcome.nextText, options.beforeWrite);
-      } else {
-        effects.push(outcome.notice);
-      }
+      restoreSettings(outcome);
       saveStashedMcp(home, stashedList.filter((item) => item.id !== existingStash.id));
       const reload = harnessReloadLine(target.harnesses[0] ?? "codex");
-      if (reload && outcome.kind === "write") effects.push(reload);
+      if (reload && changed) effects.push(reload);
     }
   } else if (target.storage === "json-opencode") {
     if (!enabled) {
@@ -2083,14 +2098,10 @@ function switchMcpServer(home: string, options: ApplyOptions, servers: McpServer
         throw new PackdeckError(`MCP server ${target.name} is disabled externally; Packdeck did not disable it and will not overwrite it`);
       }
       const outcome = restoreMcpInText(beforeText, existingStash, place, target.name, "json-opencode");
-      if (outcome.kind === "write") {
-        guardedWriteMcpFile(target.sourceFile, place, options.homes, options.allowRoots, beforeText, beforeStat, outcome.nextText, options.beforeWrite);
-      } else {
-        effects.push(outcome.notice);
-      }
+      restoreSettings(outcome);
       saveStashedMcp(home, stashedList.filter((item) => item.id !== existingStash.id));
       const reload = harnessReloadLine("opencode");
-      if (reload && outcome.kind === "write") effects.push(reload);
+      if (reload && changed) effects.push(reload);
     }
   } else {
     if (!enabled) {
@@ -2127,18 +2138,14 @@ function switchMcpServer(home: string, options: ApplyOptions, servers: McpServer
         throw new PackdeckError(`MCP server ${target.name} is disabled externally; Packdeck did not disable it and will not overwrite it`);
       }
       const outcome = restoreMcpEntryInJson(beforeText, existingStash, place);
-      if (outcome.kind === "write") {
-        guardedWriteMcpFile(target.sourceFile, place, options.homes, options.allowRoots, beforeText, beforeStat, outcome.nextText, options.beforeWrite);
-      } else {
-        effects.push(outcome.notice);
-      }
+      restoreSettings(outcome);
       saveStashedMcp(home, stashedList.filter((item) => item.id !== existingStash.id));
       const reload = harnessReloadLine(existingStash.harness);
-      if (reload && outcome.kind === "write") effects.push(reload);
+      if (reload && changed) effects.push(reload);
     }
   }
 
-  return { mcp: activeTarget, changed: true, effects: [...new Set(effects)] };
+  return { mcp: activeTarget, changed, effects: [...new Set(effects)] };
 }
 
 function makeServerSnapshot(target: McpServerRecord, definitionHash?: string): StashedMcpEntry["serverSnapshot"] {
@@ -2420,7 +2427,9 @@ export function restoreAllStashedMcpServers(
   beforeWrite?: (file: string) => void,
   run?: RestoreRun,
 ): { restored: StashedMcpEntry[]; notices: string[]; effects: string[] } {
-  const entries = [...loadStashedMcp(home)].reverse();
+  const scopedAgent = run?.scope.kind === "agent" ? run.scope.agent : null;
+  const entries = [...loadStashedMcp(home)].reverse().filter((entry) => scopedAgent === null || (rootOwnerAgent(entry.rootId) ?? entry.harness) === scopedAgent);
+  const readers = scopedAgent !== null && entries.length ? mcpReaders(homes) : null;
   const restored: StashedMcpEntry[] = [];
   const notices: string[] = [];
   const effects: string[] = [];
@@ -2432,6 +2441,10 @@ export function restoreAllStashedMcpServers(
       run?.note("kept", name, entry.sourceFile, notice);
     };
     try {
+      if (readers && exclusiveOwner(entry, readers(entry.sourceFile)) !== scopedAgent) {
+        leave(`Packdeck left MCP server ${entry.serverKey} in ${entry.sourceFile} alone: the file does not belong to just this agent`);
+        continue;
+      }
       assertStashMatchesResolvedSource(entry, homes, allowRoots);
       const place = resolveSafeMcpFile(entry.sourceFile, homes, allowRoots);
       if (!(run?.exists(place) ?? fs.existsSync(place))) {

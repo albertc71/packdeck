@@ -2309,7 +2309,8 @@ const SKILL_FOLDERS: Record<LayoutSet, Record<string, string[][]>> = (() => {
 // no hook left out because an agent already loads it from its own settings. idle marks a copy no agent runs, one of a
 // profile that is off or in Claude Code's cache, which can stay behind what Packdeck writes. closed reports a path in
 // the copy whose probe failed only for file permissions, so a closed empty hooks folder is not mistaken for a hook file.
-export type OwnLayouts = { layouts: LayoutSet; whole: Payload; idle: boolean; closed?: (file: string) => boolean };
+// yesKept is set where the parts still have their yes and only this copy should be gone.
+export type OwnLayouts = { layouts: LayoutSet; whole: Payload; idle: boolean; yesKept?: boolean; closed?: (file: string) => boolean };
 
 const CODEX_MANIFEST = ".codex-plugin/plugin.json";
 
@@ -2381,13 +2382,13 @@ export function unexpectedPayload(copy: Payload, expected: Payload, textAnywhere
     else {
       const knownText = known.has(item.text);
       found.push({
-        what: `${item.name} ${knownText ? "beyond what Packdeck writes there" : item.reference ? "that Packdeck does not write there" : "without a current yes"}`,
+        what: `${item.name}${knownText ? " beyond what Packdeck writes there" : item.reference ? " that Packdeck does not write there" : own?.yesKept ? "" : " without a current yes"}`,
         file: item.file,
         ...(!knownText && !item.reference ? { observed: "parts" } : {}),
       });
     }
   }
-  for (const [file, digest] of copy.files) if (expected.files.get(file) !== digest) found.push({ what: "a file no part with a current yes brings", file, observed: "files" });
+  for (const [file, digest] of copy.files) if (expected.files.get(file) !== digest) found.push({ what: own?.yesKept ? "a plugin file" : "a file no part with a current yes brings", file, observed: "files" });
   return found;
 }
 

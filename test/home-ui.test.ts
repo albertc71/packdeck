@@ -1045,6 +1045,271 @@ test("the Restore window keeps additional instructions in Full details, not in t
   assert.match(details.textContent!, /claude plugin uninstall pd-daily@packdeck/);
 });
 
+test("Restore dialog scope selector is calm and runs single-agent and switched-off scopes without wiping profiles or approvals", async (t) => {
+  const { doc, dir, button, requests } = await setup(t, undefined, (root) => {
+    const claudeSettings = path.join(root, "claude", "settings.json");
+    const codexConfig = path.join(root, "codex", "config.toml");
+    fs.mkdirSync(path.dirname(claudeSettings), { recursive: true });
+    fs.mkdirSync(path.dirname(codexConfig), { recursive: true });
+    fs.writeFileSync(claudeSettings, JSON.stringify({
+      hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "echo own-hook" }] }] },
+    }, null, 2) + "\n");
+    fs.writeFileSync(codexConfig, '[mcp_servers.notes]\ncommand = "node"\nargs = ["notes.js"]\n');
+    return {};
+  });
+  requests["packdeck.add"]({ source: path.join(fixtures, "toolkit"), folders: [] });
+  const library = requests["packdeck.hooks.list"]({ sourceKind: "library" }).find((row) => row.packId === "toolkit" && row.approvalStatus === "needs-yes")!;
+  requests["packdeck.part.allow"]({ id: library.id, hash: library.approvalHash! });
+  const ledger = () => fs.readFileSync(path.join(dir, "packdeck", "approvals.json"), "utf8");
+  const approved = ledger();
+  assert.ok(JSON.parse(approved).approvals.length > 0);
+  requests["packdeck.profile.create"]({ name: "Daily" });
+  requests["packdeck.profile.add"]({ name: "Daily", pack: "matt" });
+  requests["packdeck.profile.switch"]({ name: "Daily", enabled: true });
+  const hook = requests["packdeck.hooks.list"]({ harness: "claude" }).find((item: any) => /own-hook/.test(item.command ?? ""));
+  const mcp = requests["packdeck.mcp.list"]({ harness: "codex" }).find((item: any) => item.name === "notes");
+  requests["packdeck.hooks.toggle"]({ id: hook.id, enabled: false, harness: "claude" });
+  requests["packdeck.mcp.toggle"]({ id: mcp.id, enabled: false, harness: "codex" });
+
+  const select = () => doc.querySelector<HTMLSelectElement>('#restore-scope');
+  const changeScope = (value: string) => {
+    const node = select()!;
+    const setter = Object.getOwnPropertyDescriptor(node.ownerDocument.defaultView!.HTMLSelectElement.prototype, "value")!.set!;
+    setter.call(node, value);
+    node.dispatchEvent(new node.ownerDocument.defaultView!.Event("change", { bubbles: true }));
+  };
+
+  button("Restore agent settings").click();
+  await waitForDom(doc, "scope dropdown and list", () => select() && doc.querySelector('[data-testid="restore-list"]'));
+  const dialog = doc.querySelector('[role="dialog"]')!;
+  assert.deepEqual([...select()!.options].map((opt) => opt.value), ["all", "switched-off", "agent:claude", "agent:codex", "agent:antigravity", "agent:grok"]);
+  assert.ok(!dialog.querySelector('[role="tablist"]'), "no stacked mode tabs");
+  const rows = dialog.querySelectorAll('[data-testid="restore-list"] li');
+  assert.ok(rows.length > 0);
+  for (const row of rows) assert.doesNotMatch(row.className, /border|ring-|outline-/, "list rows are borderless");
+  assert.doesNotMatch(dialog.textContent!, /--agent|--switched-off|--dry-run/, "no CLI flag badges in dialog");
+  assert.match(doc.querySelector('[data-testid="restore-list"]')!.textContent!, /Reverts|Returns/);
+
+  // Scope to Codex only and edit Codex config before clicking Restore Codex to verify stale refusal.
+  changeScope("agent:codex");
+  await waitForDom(doc, "Codex plan loaded", () => restoreButton(doc)?.textContent === "Restore Codex" && restoreButton(doc)?.disabled === false);
+  assert.match(doc.querySelector('[data-testid="restore-untouched"]')!.textContent!, /Other agents.*Daily profile.*stay untouched\./);
+  const codexFile = path.join(dir, "codex", "config.toml");
+  const codexBefore = fs.readFileSync(codexFile, "utf8");
+  const edited = codexBefore.replace('command = "node"', 'command = "deno"');
+  assert.notEqual(edited, codexBefore);
+  fs.writeFileSync(codexFile, edited);
+  const claudeBefore = fs.readFileSync(path.join(dir, "claude", "settings.json"), "utf8");
+  restoreButton(doc)!.click();
+  await waitForDom(doc, "scoped refusal", () => /has changed since that list, so it changed nothing/.test(dialog.textContent!) && /Left alone/.test(doc.querySelector('[data-testid="restore-list"]')?.textContent ?? ""));
+  assert.equal(fs.readFileSync(codexFile, "utf8"), edited);
+  assert.equal(requests["packdeck.snapshot"]().profiles[0].on, true);
+
+  await confirmRestore(doc);
+  assert.equal(ledger(), approved);
+  assert.equal(fs.readFileSync(codexFile, "utf8"), '[mcp_servers.notes]\nenabled = false\ncommand = "deno"\nargs = ["notes.js"]\n', "hand-edited MCP server stays untouched while Codex plugin entries revert");
+  assert.equal(fs.readFileSync(path.join(dir, "claude", "settings.json"), "utf8"), claudeBefore);
+  assert.equal(requests["packdeck.snapshot"]().profiles[0].on, true);
+
+  // Return switched-off items puts back the stashed Claude hook without turning Daily off, and withholds the all-back
+  // toast while Codex's hand-edited MCP server remains stashed.
+  button("Restore agent settings").click();
+  await waitForDom(doc, "scope dropdown reopened", () => select());
+  changeScope("switched-off");
+  await waitForDom(doc, "switched-off plan loaded", () => restoreButton(doc)?.textContent === "Return items" && restoreButton(doc)?.disabled === false);
+  await confirmRestore(doc);
+  assert.equal(ledger(), approved);
+  assert.equal(requests["packdeck.snapshot"]().profiles[0].on, true);
+  assert.ok(JSON.parse(fs.readFileSync(path.join(dir, "claude", "settings.json"), "utf8")).hooks.PreToolUse.length === 1);
+  assert.ok(!doc.querySelector('[data-testid="undo-message"]'), "no all-back message while a hand-edited stash stays left alone");
+  assert.match(doc.querySelector("#messages .notice")!.textContent!, /notes/);
+
+  // Once nothing is left alone, Return switched-off items shows its quiet completion toast.
+  fs.writeFileSync(codexFile, fs.readFileSync(codexFile, "utf8").replace('command = "deno"', 'command = "node"'));
+  button("Restore agent settings").click();
+  await waitForDom(doc, "scope dropdown reopened cleanly", () => select());
+  changeScope("switched-off");
+  await waitForDom(doc, "clean switched-off plan loaded", () => restoreButton(doc)?.textContent === "Return items" && restoreButton(doc)?.disabled === false);
+  await confirmRestore(doc);
+  assert.equal(ledger(), approved);
+  assert.equal(doc.querySelector('[data-testid="undo-message"]')?.textContent, "Switched-off items are back");
+});
+
+// Intent: a stale one-agent preview must never make the next click a full Restore.
+test("Restore dialog scope selector stays on the empty agent after a stale refusal", async (t) => {
+  const { doc, button, requests } = await setup(t);
+  requests["packdeck.profile.create"]({ name: "Daily" });
+  requests["packdeck.profile.add"]({ name: "Daily", pack: "matt" });
+  requests["packdeck.profile.switch"]({ name: "Daily", enabled: true });
+  button("Restore agent settings").click();
+  await waitForDom(doc, "scopes", () => doc.querySelector('#restore-scope option[value="agent:codex"]'));
+  const select = doc.querySelector<HTMLSelectElement>("#restore-scope")!;
+  select.value = "agent:codex";
+  select.dispatchEvent(new doc.defaultView!.Event("change", { bubbles: true }));
+  await waitForDom(doc, "Codex only", () => restoreButton(doc)?.textContent === "Restore Codex" && !restoreButton(doc)?.disabled);
+  requests["packdeck.restore"]({ scope: { kind: "agent", agent: "codex" } });
+  restoreButton(doc)!.click();
+  const text = () => doc.querySelector('[role="dialog"]')?.textContent ?? "";
+  await waitForDom(doc, "refreshed after refusal", () => text().includes("has changed since that list") && doc.querySelector('#app[aria-busy=false]') && !text().includes("Reading what Restore"));
+  assert.equal(select.value, "agent:codex");
+  assert.equal(restoreButton(doc)?.disabled, true);
+  assert.match(text(), /nothing to put back for Codex/);
+  assert.match(text(), /Profiles and approvals stay in place\./);
+  assert.doesNotMatch(text(), /clears their approvals|turns off profiles/);
+  assert.equal(requests["packdeck.snapshot"]().profiles[0].on, true);
+});
+
+// Intent: the window calls an agent the person added by the name they gave it, never by its id.
+test("Restore dialog names an added agent in its choice, description, button, progress, empty and done text", async (t) => {
+  let doc: Document;
+  let working = "";
+  const panel = await setup(t, (name, result) => {
+    if (name === "packdeck.restore") working = doc.body.textContent!;
+    return result;
+  }, (dir) => ({ homes: { ...defaultHomes(path.join(dir, "home")), packdeck: path.join(dir, "packdeck") } }));
+  ({ doc } = panel);
+  const { dir, button, requests, refresh } = panel;
+  const skills = path.join(dir, "home", ".orbit", "skills");
+  writeSkill(skills, "draft");
+  requests["packdeck.plugins.apply"]({ set: { operations: [{ op: "add", id: "agent:orbit", manifest: {
+    id: "orbit", name: "Orbit Studio", skills: [{ path: skills, switch: "quarantine" }], reload: "restart Orbit Studio",
+  } }] } });
+  const draft = requests["packdeck.snapshot"]().installed.find((item) => item.directory === path.join(skills, "draft"))!;
+  const text = () => doc.querySelector('[role="dialog"]')!.textContent!;
+  const choose = async () => {
+    requests["packdeck.installed.toggle"]({ pack: draft.packId, path: draft.relativePath, harness: "orbit", enabled: false });
+    refresh();
+    button("Restore agent settings").click();
+    await waitForDom(doc, "the added agent's choice", () => doc.querySelector('#restore-scope option[value="agent:orbit"]')?.textContent === "Orbit Studio only");
+    const select = doc.querySelector<HTMLSelectElement>("#restore-scope")!;
+    select.value = "agent:orbit";
+    select.dispatchEvent(new doc.defaultView!.Event("change", { bubbles: true }));
+    await waitForDom(doc, "its list", () => restoreButton(doc)?.textContent === "Restore Orbit Studio" && !restoreButton(doc)!.disabled);
+    assert.match(text(), /Puts back what Packdeck changed in Orbit Studio\./);
+  };
+  await choose();
+  requests["packdeck.restore"]({ scope: { kind: "agent", agent: "orbit" } });
+  restoreButton(doc)!.click();
+  await waitForDom(doc, "the emptied list", () => /Restore has nothing to put back for Orbit Studio\./.test(text()) && doc.querySelector("#app[aria-busy=false]"));
+  button("Cancel").click();
+  await choose();
+  await confirmRestore(doc);
+  assert.match(working, /Restoring Orbit Studio/);
+  assert.equal(doc.querySelector('[data-testid="undo-message"]')?.textContent, "Orbit Studio settings are back to before Packdeck");
+});
+
+test("quiet Undo toast covers hooks, MCP servers, subagents, commands, and batches without re-approving library parts", async (t) => {
+  const { doc, dir, nav, requests, refresh } = await setup(t, undefined, (root) => {
+    const claudeDir = path.join(root, "claude");
+    const codexDir = path.join(root, "codex");
+    fs.mkdirSync(path.join(claudeDir, "agents"), { recursive: true });
+    fs.mkdirSync(path.join(claudeDir, "commands"), { recursive: true });
+    fs.mkdirSync(codexDir, { recursive: true });
+    fs.writeFileSync(path.join(claudeDir, "settings.json"), JSON.stringify({
+      hooks: {
+        PreToolUse: [
+          { matcher: "Bash", hooks: [{ type: "command", command: "echo deploy-one" }, { type: "command", command: "echo deploy-three" }] },
+          { matcher: "Edit", hooks: [{ type: "command", command: "echo deploy-two" }] },
+        ],
+      },
+    }, null, 2) + "\n");
+    fs.writeFileSync(path.join(claudeDir, "agents", "planner.md"), "---\nname: planner\ndescription: Plans work.\n---\nBody.\n");
+    fs.writeFileSync(path.join(claudeDir, "commands", "ship.md"), "---\ndescription: Ships work.\n---\nBody.\n");
+    fs.writeFileSync(path.join(codexDir, "config.toml"), '[mcp_servers.notes]\ncommand = "node"\nargs = ["notes.js"]\n');
+    return {};
+  });
+  const undoBtn = () => [...doc.querySelectorAll<HTMLButtonElement>('[data-testid="undo-message"] button')].find((node) => node.textContent === "Undo");
+  const clickUndo = async () => {
+    await waitForDom(doc, "Undo button", undoBtn);
+    const message = () => doc.querySelector('[data-testid="undo-message"]')?.textContent;
+    const before = message();
+    undoBtn()!.click();
+    await waitForDom(doc, "undo finishes", () => message() !== before && doc.querySelector('#app[aria-busy=false]'));
+  };
+
+  nav("skills");
+  const openTab = async (id: string) => {
+    await waitForDom(doc, `${id} tab`, () => doc.querySelector<HTMLElement>(`[data-focus-key="hub-tab:${id}"]`));
+    doc.querySelector<HTMLElement>(`[data-focus-key="hub-tab:${id}"]`)!.click();
+  };
+  await openTab("hooks");
+  const one = requests["packdeck.hooks.list"]({ harness: "claude" }).find((h: any) => /deploy-one/.test(h.command ?? ""));
+  await waitForDom(doc, "hook row", () => doc.querySelector(`[data-hook-id="${one.id}"] [role="switch"]`));
+  doc.querySelector<HTMLElement>(`[data-hook-id="${one.id}"] [role="switch"]`)!.click();
+  await waitForDom(doc, "hook undo toast", () => /Switched off/.test(doc.querySelector('[data-testid="undo-message"]')?.textContent ?? ""));
+  // Claude Code and Grok Build both read this file, so the message names neither.
+  assert.equal(doc.querySelector('[data-testid="undo-message"]')!.textContent, "Switched off echo deploy-oneUndo");
+  assert.equal(requests["packdeck.hooks.list"]({ harness: "claude" }).find((h: any) => h.id === one.id).stashed, true);
+  await clickUndo();
+  const hooks = () => requests["packdeck.hooks.list"]({ harness: "claude" });
+  const isOn = (id: string) => hooks().some((hook) => hook.id === id && hook.states.some((s) => s.harness === "claude" && s.status === "on"));
+  assert.ok(isOn(one.id));
+
+  requests["packdeck.add"]({ source: path.join(fixtures, "toolkit"), folders: [] });
+  const library = hooks().find((h) => h.sourceKind === "library" && h.packId === "toolkit" && h.approvalStatus === "needs-yes")!;
+  const two = hooks().find((h) => /deploy-two/.test(h.command ?? ""))!;
+  const three = hooks().find((h) => /deploy-three/.test(h.command ?? ""))!;
+  const approvals = () => JSON.parse(fs.readFileSync(path.join(dir, "packdeck", "approvals.json"), "utf8")).approvals;
+  requests["packdeck.part.allow"]({ id: library.id, hash: library.approvalHash! });
+  requests["packdeck.part.deny"]({ id: library.id });
+  assert.deepEqual(approvals(), []);
+  await refresh();
+  await waitForDom(doc, "library hook to review", () => doc.querySelector('#app[aria-busy=false]') && doc.querySelector(`[data-focus-key="hook-review:${library.id}"]`));
+  for (const id of [one.id, two.id, three.id, library.id]) {
+    doc.querySelector<HTMLElement>(`[data-focus-key="hook-select:${id}"]`)!.click();
+  }
+  await waitForDom(doc, "the selection bar", () => doc.querySelector('[aria-label="Batch actions"]')?.textContent?.includes("4 selected"));
+  // A switch from another client after selection is deliberately not refreshed into the panel.
+  requests["packdeck.hooks.toggle"]({ id: two.id, enabled: false, harness: "claude" });
+  const settings = () => fs.readFileSync(path.join(dir, "claude", "settings.json"), "utf8");
+  const beforeBatch = settings();
+  [...doc.querySelectorAll<HTMLButtonElement>('[aria-label="Batch actions"] button')].find((b) => b.textContent === "Turn off")!.click();
+  await waitForDom(doc, "batch hook undo toast", () => doc.querySelector('[data-testid="undo-message"] button'));
+  assert.match(doc.querySelector('[data-testid="undo-message"]')!.textContent!, /Switched off 2 hooks/);
+  await clickUndo();
+  assert.ok(isOn(one.id) && isOn(three.id));
+  assert.ok(hooks().some((h) => h.id === two.id && h.stashed));
+  assert.equal(settings(), beforeBatch, "Undo restores both entries in the same matcher in their original order");
+  assert.deepEqual(approvals(), [], "Undo cannot grant a library hook a new yes");
+
+  await openTab("mcp");
+  const mcp = requests["packdeck.mcp.list"]({ harness: "codex" }).find((m) => m.sourceKind === "installed" && m.name === "notes")!;
+  await waitForDom(doc, "MCP switch", () => doc.querySelector(`[data-mcp-id="${mcp.id}"] [role="switch"]`));
+  doc.querySelector<HTMLElement>(`[data-mcp-id="${mcp.id}"] [role="switch"]`)!.click();
+  await waitForDom(doc, "MCP undo toast", () => /Switched off notes/.test(doc.querySelector('[data-testid="undo-message"]')?.textContent ?? ""));
+  await clickUndo();
+  await waitForDom(doc, "MCP back on", () => requests["packdeck.mcp.list"]({ harness: "codex" }).find((m: any) => m.id === mcp.id)?.enabled === true);
+
+  await openTab("agents");
+  const sub = requests["packdeck.agents.list"]({ harness: "claude" }).find((a: any) => a.name === "planner");
+  await waitForDom(doc, "subagent switch", () => doc.querySelector(`[data-agent-id="${sub.id}"] [role="switch"]`));
+  doc.querySelector<HTMLElement>(`[data-agent-id="${sub.id}"] [role="switch"]`)!.click();
+  await waitForDom(doc, "subagent undo toast", () => /Switched off planner/.test(doc.querySelector('[data-testid="undo-message"]')?.textContent ?? ""));
+  assert.equal(doc.querySelector('[data-testid="undo-message"]')!.textContent, "Switched off plannerUndo", "moving the file switches it for every agent that reads it");
+  await clickUndo();
+  await waitForDom(doc, "subagent back on", () => requests["packdeck.agents.list"]({ harness: "claude" }).find((a: any) => a.id === sub.id)?.quarantined === false);
+  // Grok Build's own setting leaves the file, and Claude Code, alone.
+  await openItem(doc, doc.querySelector(`[data-agent-id="${sub.id}"]`));
+  (await openPart(doc, "agents")).querySelector<HTMLElement>('[data-focus-key="agent-switch:grok"]')!.click();
+  await waitForDom(doc, "Grok Build's undo toast", () => doc.querySelector('[data-testid="undo-message"]')?.textContent === "Switched off planner for Grok Build terminalUndo");
+  await clickUndo();
+
+  await openTab("commands");
+  const cmd = requests["packdeck.commands.list"]({ harness: "claude" }).find((c: any) => c.name === "ship");
+  await waitForDom(doc, "command switch", () => doc.querySelector(`[data-command-id="${cmd.id}"] [role="switch"]`));
+  doc.querySelector<HTMLElement>(`[data-command-id="${cmd.id}"] [role="switch"]`)!.click();
+  await waitForDom(doc, "command undo toast", () => /Switched off \/ship/.test(doc.querySelector('[data-testid="undo-message"]')?.textContent ?? ""));
+  await clickUndo();
+  await waitForDom(doc, "command back on", () => requests["packdeck.commands.list"]({ harness: "claude" }).find((c: any) => c.id === cmd.id)?.quarantined === false);
+  // Enabling the command leaves an Undo for that file, not for its replacement at the same path.
+  const replacement = "---\ndescription: Ships a different release.\n---\nCheck the new build.\n";
+  await waitForDom(doc, "Undo for returned command", undoBtn);
+  fs.writeFileSync(cmd.sourceFile, replacement);
+  await clickUndo();
+  assert.equal(fs.readFileSync(cmd.sourceFile, "utf8"), replacement);
+  assert.ok(doc.body.textContent?.includes(`Cannot undo ${cmd.id}`));
+});
+
 // A pack with one item of each kind. Two such packs share every name, and their files differ.
 function addKit({ dir, requests }: Pick<Awaited<ReturnType<typeof setup>>, "dir" | "requests">, name: string) {
   const pack = path.join(dir, name);

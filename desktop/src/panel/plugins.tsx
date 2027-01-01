@@ -327,7 +327,7 @@ export function Plugins() {
         </section>
         <section aria-label="Direct switch receipts" data-testid="switch-receipts" className="flex flex-col gap-2">
           <Cap>Direct switch receipts · keeps the last {receipts?.keep ?? 20}</Cap>
-          <Note>One-click switches on skills, packs, profiles, hooks, MCP servers and commands are recorded here. Switch an item back to reverse it, or use Restore agent settings (which also clears approvals).</Note>
+          <Note>One-click switches on skills, packs, profiles, hooks, MCP servers and commands are recorded here. Switch an item back to reverse it, or use Restore agent settings (All agents also clears approvals).</Note>
           {receiptsError ? <Note>{receiptsError}</Note> : null}
           {receipts && receipts.receipts.length === 0 ? <Note>No direct switches recorded yet.</Note> : null}
           {(receipts?.receipts ?? []).map((item) => (

@@ -18,6 +18,7 @@ import { createSharedReads } from "./dedupe.ts";
 import { isExactExcludeMatch } from "./harness-state.ts";
 import { skillLinkName } from "./paths.ts";
 import { createSnapshotSource, type SnapshotStamp } from "./snapshot-parts.ts";
+import type { RestoreScope } from "./restore-groups.ts";
 import type { RestoreLeftoverDetail } from "./restore-leftovers.ts";
 import type { AntigravityHookFileRejection, HarnessId, PermissionAsk, ProfileMemberKind, UnopenedFolder } from "./types.ts";
 
@@ -574,8 +575,8 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     },
     "packdeck.installed.toggle": ({ pack, path, harness, enabled, anyway }: { pack: string; path: string; harness?: HarnessId | "all"; enabled: boolean; anyway?: boolean }) =>
       engine.toggleInstalledSkill({ packId: pack, relativePath: path, harness, enabled, anyway }),
-    "packdeck.installed.toggleMany": ({ items, enabled }: { items: Array<{ packId: string; relativePath: string; harness?: HarnessId | "all" }>; enabled: boolean }) =>
-      engine.toggleInstalledMany({ items, enabled }),
+    "packdeck.installed.toggleMany": ({ items, enabled }: { items: Array<{ expect?: string; packId: string; relativePath: string; harness?: HarnessId | "all" }>; enabled: boolean }) =>
+      engine.toggleInstalledMany({ items, enabled }, true),
     "packdeck.customRoot.add": ({ path }: { path: string }) => engine.addCustomSkillRoot(path),
     "packdeck.customRoot.remove": ({ id }: { id: string }) => engine.removeCustomSkillRoot(id),
     "packdeck.profile.create": ({ name }: { name: string }) => engine.createProfile(name),
@@ -618,7 +619,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
         approvalHash,
         singleAgent === true ? { askShared: true, ...(confirmedReaders !== undefined ? { confirmedReaders } : {}) } : undefined,
       ),
-    "packdeck.hooks.toggleMany": ({ items, singleAgent }: { items: Array<{ id: string; enabled: boolean; harness?: HarnessId; approvalHash?: string; confirmedReaders?: HarnessId[]; confirmedInitialReaders?: HarnessId[] }>; singleAgent?: boolean }) =>
+    "packdeck.hooks.toggleMany": ({ items, singleAgent }: { items: Array<{ expect?: string; id: string; enabled: boolean; harness?: HarnessId; approvalHash?: string; confirmedReaders?: HarnessId[]; confirmedInitialReaders?: HarnessId[] }>; singleAgent?: boolean }) =>
       engine.toggleHooksMany(items, singleAgent === true ? { askShared: true } : undefined),
     // Opening an item only shows it, so like the snapshot that listed it, this goes on without a folder Packdeck cannot
     // open; the snapshot names that folder. The previews before a run or a save refuse.
@@ -747,11 +748,12 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     },
     "packdeck.agents.list": ({ harness, sourceKind, agentKind }: { harness?: HarnessId; sourceKind?: "installed" | "library"; agentKind?: "agent" | "persona" } = {}) =>
       engine.agents({ ...(harness ? { harness } : {}), ...(sourceKind ? { sourceKind } : {}), ...(agentKind ? { agentKind } : {}) }),
-    // A press that names an agent is for that agent alone until the person was told which others the switch reaches.
+    // A press that names an agent is for that agent alone until the person was told which others the switch reaches. Undo
+    // asks nothing again: its expect already refuses once those readers have changed.
     "packdeck.agents.toggle": ({ id, enabled, harness, told = harness ? [harness] : undefined }: AgentSwitch) =>
       engine.toggleAgent(id, enabled, harness, undefined, told),
-    "packdeck.agents.toggleMany": ({ items }: { items: AgentSwitch[] }) =>
-      engine.toggleAgentsMany(items.map(({ told, ...item }) => ({ ...item, told: told ?? (item.harness ? [item.harness] : undefined) }))),
+    "packdeck.agents.toggleMany": ({ items }: { items: Array<AgentSwitch & { expect?: string }> }) =>
+      engine.toggleAgentsMany(items.map(({ told, ...item }) => ({ ...item, told: told ?? (item.harness && item.expect === undefined ? [item.harness] : undefined) }))),
     "packdeck.agents.read": ({ id }: { id: string }) => whileShowing(() => engine.readAgent(id), engine.emptiedAgentFolders()),
     "packdeck.nativePlugins.list": () => engine.nativePlugins(),
     "packdeck.instructions.list": () => engine.instructions(),
@@ -763,14 +765,14 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     },
     "packdeck.mcp.toggle": ({ id, enabled, harness, approvalHash }: { id: string; enabled: boolean; harness?: HarnessId; approvalHash?: string }) =>
       engine.toggleMcpServer(id, enabled, harness, approvalHash),
-    "packdeck.mcp.toggleMany": ({ items }: { items: Array<{ id: string; enabled: boolean; harness?: HarnessId; approvalHash?: string }> }) =>
+    "packdeck.mcp.toggleMany": ({ items }: { items: Array<{ expect?: string; id: string; enabled: boolean; harness?: HarnessId; approvalHash?: string }> }) =>
       engine.toggleMcpServersMany(items),
     "packdeck.commands.list": ({ harness, sourceKind }: { harness?: HarnessId; sourceKind?: "installed" | "library" } = {}) =>
       engine.commands({ ...(harness ? { harness } : {}), ...(sourceKind ? { sourceKind } : {}) }),
     "packdeck.commands.read": ({ id }: { id: string }) => engine.readCommand(id),
     "packdeck.commands.toggle": ({ id, enabled }: { id: string; enabled: boolean }) =>
       engine.toggleCommand(id, enabled),
-    "packdeck.commands.toggleMany": ({ items }: { items: Array<{ id: string; enabled: boolean }> }) =>
+    "packdeck.commands.toggleMany": ({ items }: { items: Array<{ expect?: string; id: string; enabled: boolean }> }) =>
       engine.toggleCommandsMany(items),
     "packdeck.terminal.preview": (input: TerminalLaunchPreviewInput) => engine.previewTerminalLaunch(input),
     "packdeck.terminal.launch": (input: TerminalLaunchRunInput) => {
@@ -817,8 +819,8 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     "packdeck.pack.switch": ({ pack, enabled }: { pack: string; enabled: boolean }) => engine.packSwitch(pack, enabled),
     "packdeck.pack.allOff": () => engine.allPacksOff(),
     "packdeck.skill.switch": ({ name, enabled, pack }: { name: string; enabled: boolean; pack: string }) => engine.skillSwitch(name, enabled, pack),
-    "packdeck.skill.switchMany": ({ items }: { items: Array<{ name: string; enabled: boolean; packId: string; harness?: HarnessId }> }) =>
-      engine.skillSwitchMany(items),
+    "packdeck.skill.switchMany": ({ items }: { items: Array<{ expect?: string; name: string; enabled: boolean; packId: string; harness?: HarnessId }> }) =>
+      engine.skillSwitchMany(items, true),
     "packdeck.setting": ({ enabled }: { enabled: boolean }) => engine.setSingleSkillSwitch(enabled),
     "packdeck.setting.packUpdates": ({ enabled }: { enabled: boolean }) => engine.setPackUpdates(enabled),
     "packdeck.update": ({ id }: { id: string }) => engine.update(id),
@@ -842,12 +844,13 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       reads.during(() => engine.health({ folders: folders !== false }), { partial: true }),
     "packdeck.read": ({ pack, skill, file, relativePath, studioKey }: { pack: string; skill: string; studioKey?: string; file?: string; relativePath?: string }) =>
       withSkillDetails(engine.read(pack, skill, file, relativePath, studioKey), file),
-    "packdeck.restore.plan": () => engine.restorePlan(),
+    "packdeck.restore.plan": ({ scope }: { scope?: RestoreScope } = {}) => engine.restorePlan(scope),
     // expect is the list the window showed: Restore puts nothing back once it would do anything else.
-    "packdeck.restore": ({ expect }: { expect?: string } = {}) => {
+    "packdeck.restore": ({ expect, scope }: { expect?: string; scope?: RestoreScope } = {}) => {
       let leftovers: RestoreLeftoverDetail | undefined;
       const effects = engine.restore(true, {
         ...(expect === undefined ? {} : { expect }),
+        ...(scope === undefined ? {} : { scope }),
         leftovers: (detail) => { leftovers = detail; },
       });
       return { restored: true, effects, ...(leftovers ? { leftovers } : {}) };

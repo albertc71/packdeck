@@ -90,7 +90,7 @@ import type {
   StashedHookEntry,
   StateFile,
 } from "./types.ts";
-import type { RestoreRun } from "./restore-plan.ts";
+import { exclusiveOwner, type RestoreRun } from "./restore-plan.ts";
 
 export { parseJsonOrJsonc } from "./hook-settings.ts";
 
@@ -3397,9 +3397,12 @@ export function restoreAllStashedHooks(
   beforeWrite?: (file: string) => void,
   run?: RestoreRun,
 ): { restored: number; effects: string[]; notices: string[] } {
+  const scopedAgent = run?.scope.kind === "agent" ? run.scope.agent : null;
   let entries: StashedHookEntry[];
   try {
-    entries = readStashedHooksStrict(home);
+    const stashed = readStashedHooksStrict(home);
+    const readBy = scopedAgent !== null && stashed.length ? hookReaders(homes, home) : [];
+    entries = stashed.filter((entry) => scopedAgent === null || exclusiveOwner(entry, hookReadersAt(readBy, entry.sourceFile)) === scopedAgent);
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
     run?.note("kept", "stashed hooks", path.join(home, STASH_FILE), msg);
@@ -5268,10 +5271,22 @@ function noteReaders(records: HookRecord[] | FoundCommands, at: string, agents: 
   records.readBy.push(entry);
 }
 
-function hookReaders(homes: Homes, home: string): HookReaders[] {
+export function hookReaders(homes: Homes, home: string): HookReaders[] {
   const readBy: HookReaders[] = [];
   scanInstalledHooks(homes, home, new FoundCommands(readBy));
   return readBy;
+}
+
+function hookFileEntries(readBy: HookReaders[], file: string): HookReaders[] {
+  const hookFolder = sameSpelling(linkPlaces(path.dirname(file)).at(-1)!);
+  const place = path.join(hookFolder, sameSpelling(path.basename(file)));
+  return readBy.filter(({ places, folder }) => {
+    return (folder !== undefined && sameSpelling(folder) === hookFolder) || places.some((at) => insideRoot(sameSpelling(at), [place]));
+  });
+}
+
+export function hookReadersAt(readBy: HookReaders[], file: string): Set<HarnessId> {
+  return new Set(hookFileEntries(readBy, file).flatMap(({ agents }) => agents));
 }
 
 const hookAgentList = new Intl.ListFormat("en-GB");
@@ -5315,11 +5330,7 @@ function hookFileReaders(readBy: HookReaders[], hook: HookRecord, enabled: boole
   const state = hook.states.find((item) => item.harness === harness);
   if (!state || (state.mode !== "stash" && state.mode !== "quarantine")) return null;
   if (enabled !== Boolean(hook.stashed || hook.quarantined)) return null;
-  const hookFolder = sameSpelling(linkPlaces(path.dirname(hook.sourceFile)).at(-1)!);
-  const place = path.join(hookFolder, sameSpelling(path.basename(hook.sourceFile)));
-  return readBy.filter(({ places, folder }) => {
-    return (folder !== undefined && sameSpelling(folder) === hookFolder) || places.some((at) => insideRoot(sameSpelling(at), [place]));
-  });
+  return hookFileEntries(readBy, hook.sourceFile);
 }
 
 // Which agents the app must name before it switches this hook for harness, or null when no other agent reads it.
@@ -5687,6 +5698,7 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
 
 export interface HookToggleResult {
   hook: HookRecord;
+  undoHarness?: HarnessId;
   changed: boolean;
   effects: string[];
   notices: string[];
@@ -5699,6 +5711,7 @@ export interface HookToggleResult {
 export interface HooksToggleManyResult {
   hooks: HookRecord[];
   changed: boolean;
+  changedTargets: { id: string; harness?: HarnessId; enabled: boolean }[];
   effects: string[];
   notices: string[];
   commands?: ApplyReport["commands"];
@@ -5940,7 +5953,12 @@ function switchHook(
       notices: [sharedRestoreNotice(hook)],
     };
   }
-  return { hook: refreshed ?? hook, changed, effects, notices };
+  const current = refreshed ?? hook;
+  // Only a switch that works the same way reverses this one. An agent can put a hook back into a file it no longer reads,
+  // or whose hooks it has its own off list for.
+  const reversing = current.states.filter((state) => state.mode === targetState.mode && state.canToggle);
+  const undoHarness = (reversing.find((state) => state.harness === harness) ?? reversing[0])?.harness;
+  return { hook: current, changed, effects, notices, undoHarness };
 }
 
 export function toggleHooksMany(
@@ -6013,7 +6031,7 @@ export function toggleHooksMany(
     if (mode?.askShared && open.length) {
       const { shared, needsAsk } = collectShared(hooks);
       if (needsAsk && shared.length > 0) {
-        return { hooks: hooks.map(publicHookRecord), changed: false, effects: [], notices: [], needsConfirmation: shared, leftOut };
+        return { hooks: hooks.map(publicHookRecord), changed: false, changedTargets: [], effects: [], notices: [], needsConfirmation: shared, leftOut };
       }
     }
   }
@@ -6092,7 +6110,7 @@ export function toggleHooksMany(
         const nextShared = [...new Set(items.flatMap((batchItem) => (batchItem.harness !== undefined ? [keyOf(batchItem.id, batchItem.harness)] : [])))]
           .map((key) => nextByKey.get(key))
           .filter((entry): entry is HookSharedReaders => entry !== undefined);
-        return { hooks: restored.map(publicHookRecord), changed: false, effects: [], notices: [], needsConfirmation: nextShared, leftOut };
+        return { hooks: restored.map(publicHookRecord), changed: false, changedTargets: [], effects: [], notices: [], needsConfirmation: nextShared, leftOut };
       }
       done.push(res);
       if (mode?.askShared) {
@@ -6109,7 +6127,12 @@ export function toggleHooksMany(
     throw error;
   }
   const settled = settle();
-  return { hooks: scanHooks(options.homes, destination.forRead()).map(publicHookRecord), changed: done.some((item) => item.changed), ...settled };
+  const changedTargets = done.flatMap((result, index) => {
+    if (!ownHookSwitched(result) || !result.undoHarness) return [];
+    const { id, enabled } = targets[index]!;
+    return [{ id, harness: result.undoHarness, enabled }];
+  });
+  return { hooks: scanHooks(options.homes, destination.forRead()).map(publicHookRecord), changed: done.some((item) => item.changed), changedTargets, ...settled };
 }
 
 // Takes these hooks out of one settings file or puts them back, in an order that keeps the place each of the others is

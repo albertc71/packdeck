@@ -9,9 +9,13 @@ import { codeViews } from "../src/code-views.ts";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes, entityAllowRoots, homesFromEnv } from "../src/paths.ts";
 import type { RestoreChange, RestorePlan } from "../src/restore-plan.ts";
-import { saveState } from "../src/store.ts";
+import { loadQuarantine, loadState, loadSwitches, saveState, saveSwitches } from "../src/store.ts";
+import { bindHarness, readRecords, recordText, RECORD_FILE, switchRecord } from "../src/harness-switch.ts";
+import { loadStashedHooks } from "../src/hooks.ts";
+import { loadStashedMcp } from "../src/mcp.ts";
 import { fileOnlyEnv } from "./agent-env.ts";
 import { codexStandIn } from "./codex-stand-in.ts";
+import { canLinkFiles } from "./link-swap.ts";
 import { id as viewId, localPackage } from "./local-view-fixture.ts";
 import { linearSpec, translationSettings } from "./mcp-translate-fixture.ts";
 import { scratchFolder } from "./scratch-folder.ts";
@@ -582,5 +586,502 @@ test("packdeck restore --dry-run prints what Restore would do and changes nothin
 
   const fresh = scratchFolder(t, "packdeck-restore-plan-fresh-");
   assert.match(run(fresh, "restore", "--dry-run").stdout, /^Restore has nothing to put back\.$/m);
+  assert.match(run(fresh, "restore", "--switched-off", "--dry-run").stdout, /^No switched-off items to put back\.$/m);
+  assert.match(run(fresh, "restore", "--agent", "codex", "--dry-run").stdout, /^Restore has nothing to put back for Codex\.$/m);
   assert.deepEqual(fs.readdirSync(fresh), [], "listing made a library");
+});
+
+test("scoped Restore (--agent and --switched-off) leaves unrelated agents, profiles, and SHA-256 approvals untouched", (t) => {
+  const made = library(t, new Set<Feature>(["profile", "codexPlugin", "skillOff", "hooksOff", "serverOff"]));
+  const subagent = path.join(made.homes.claude, "agents", "planner.md");
+  const command = path.join(made.homes.claude, "commands", "ship.md");
+  for (const file of [subagent, command]) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, `---\nname: ${path.basename(file, ".md")}\ndescription: Own item.\n---\nBody.\n`);
+  }
+  const eng = made.open();
+  eng.toggleAgent(eng.agents().find((item) => item.name === "planner")!.id, false, "claude");
+  eng.toggleCommand(eng.commands().find((item) => item.name === "ship")!.id, false);
+  // A shared folder stays out of a one-agent Restore even when the move has a requester.
+  const sharedSkill = path.join(made.homes.agents, "skills", "shared-one");
+  fs.mkdirSync(sharedSkill, { recursive: true });
+  fs.writeFileSync(path.join(sharedSkill, "SKILL.md"), "---\nname: shared-one\ndescription: Shared skill.\n---\nBody.\n");
+  const sharedEntry = eng.installed().find((item) => item.relativePath === "shared-one")!;
+  eng.toggleInstalledSkill({ packId: sharedEntry.packId, relativePath: sharedEntry.relativePath, enabled: false });
+  assert.equal(fs.existsSync(sharedSkill), false);
+
+  const views = process.platform === "linux" && process.arch === "x64" ? codeViews(made.homes.packdeck) : null;
+  if (views) {
+    views.add(localPackage(made.root));
+    views.review(viewId).apply();
+  }
+  const approvalsPath = path.join(made.homes.packdeck, "approvals.json");
+  const approvalsBefore = fs.readFileSync(approvalsPath, "utf8");
+  const profilesBefore = fs.readFileSync(path.join(made.homes.packdeck, "profiles.json"), "utf8");
+  const claudeBefore = fs.readFileSync(made.settings, "utf8");
+  assert.ok(JSON.parse(approvalsBefore).approvals.length > 0);
+
+  // Cross-scope hash mismatch refuses with zero writes and keeps code-view permissions.
+  const allPlan = made.open().restorePlan({ kind: "all" });
+  // Both Grok Build readers see the desktop skills folder. It cannot be offered as a desktop-only return.
+  assert.deepEqual(allPlan.agents, ["claude", "codex"]);
+  const beforeRefusal = tree(made.root);
+  assert.throws(() => made.open().restore(false, { scope: { kind: "agent", agent: "codex" }, expect: allPlan.sha256 }), /has changed since that list, so it changed nothing/);
+  assert.deepEqual(differences(beforeRefusal, tree(made.root)), [], "cross-scope hash refusal wrote files");
+
+  // Single-agent restore for Codex reverts only Codex settings/stashes/plugin copy.
+  const codexPlan = made.open().restorePlan({ kind: "agent", agent: "codex" });
+  assert.deepEqual(differences(beforeRefusal, tree(made.root)), [], "codex listing changed files");
+  assert.ok(codexPlan.changes.every((c) => !c.file || c.file.startsWith(made.homes.codex + path.sep)), JSON.stringify(codexPlan.changes));
+  assert.equal(codexPlan.untouched?.otherAgents, true);
+  assert.deepEqual(codexPlan.untouched?.activeProfiles, ["Daily"]);
+  assert.equal(codexPlan.untouched?.approvals, JSON.parse(approvalsBefore).approvals.length);
+  if (views) assert.equal(codexPlan.untouched?.codeViews, true);
+
+  let codexDone: RestorePlan | undefined;
+  made.open().restore(false, { scope: { kind: "agent", agent: "codex" }, expect: codexPlan.sha256, done: (told) => { codexDone = told; } });
+  assert.deepEqual(codexDone?.changes, codexPlan.changes);
+  assertListTrue(made, beforeRefusal, tree(made.root), codexPlan.changes, "codex-only");
+  assert.equal(fs.readFileSync(made.config, "utf8"), OWN_SERVER);
+  assert.equal(fs.readFileSync(made.settings, "utf8"), claudeBefore);
+  assert.equal(fs.readFileSync(approvalsPath, "utf8"), approvalsBefore);
+  assert.equal(fs.readFileSync(path.join(made.homes.packdeck, "profiles.json"), "utf8"), profilesBefore);
+  assert.equal(fs.existsSync(made.skill), false);
+  assert.equal(fs.existsSync(sharedSkill), false);
+  assert.equal(fs.existsSync(subagent), false);
+  assert.equal(fs.existsSync(command), false);
+
+  // Return switched-off items puts back all quarantined/stashed skills, hooks, commands, subagents, and MCP servers.
+  const beforeSwitched = tree(made.root);
+  const switchedPlan = made.open().restorePlan({ kind: "switched-off" });
+  assert.deepEqual(differences(beforeSwitched, tree(made.root)), [], "switched-off listing changed files");
+  assert.equal(switchedPlan.changes.some((c) => c.group === "profile" || c.group === "part" || c.group === "permission"), false, JSON.stringify(switchedPlan.changes));
+  assert.equal(switchedPlan.untouched?.otherSettings, true);
+  assert.deepEqual(switchedPlan.untouched?.activeProfiles, ["Daily"]);
+  assert.equal(switchedPlan.untouched?.approvals, JSON.parse(approvalsBefore).approvals.length);
+
+  let switchedDone: RestorePlan | undefined;
+  made.open().restore(false, { scope: { kind: "switched-off" }, expect: switchedPlan.sha256, done: (told) => { switchedDone = told; } });
+  assert.deepEqual(switchedDone?.changes, switchedPlan.changes);
+  assertListTrue(made, beforeSwitched, tree(made.root), switchedPlan.changes, "switched-off");
+  assert.equal(fs.existsSync(made.skill), true);
+  assert.equal(fs.existsSync(sharedSkill), true);
+  assert.equal(fs.existsSync(subagent), true);
+  assert.equal(fs.existsSync(command), true);
+  assert.deepEqual(JSON.parse(fs.readFileSync(made.settings, "utf8")).hooks, OWN_HOOKS.hooks);
+  assert.equal(fs.readFileSync(approvalsPath, "utf8"), approvalsBefore);
+  assert.equal(fs.readFileSync(path.join(made.homes.packdeck, "profiles.json"), "utf8"), profilesBefore);
+  assert.ok(JSON.parse(fs.readFileSync(made.settings, "utf8")).enabledPlugins["pd-daily@packdeck"] === true);
+});
+
+test("CLI restore flags --agent and --switched-off match the shared plan and reject invalid combinations", (t) => {
+  const made = library(t, new Set<Feature>(["profile", "skillOff", "hooksOff", "serverOff"]));
+  const run = (home: string, ...args: string[]) => spawnSync(process.execPath, [cli, ...args], { env: fileOnlyEnv(home), encoding: "utf8", timeout: 60_000 });
+  const approvalsPath = path.join(made.homes.packdeck, "approvals.json");
+  const approvalsBefore = fs.readFileSync(approvalsPath, "utf8");
+  const profilesBefore = fs.readFileSync(path.join(made.homes.packdeck, "profiles.json"), "utf8");
+  const start = tree(made.root);
+
+  const both = run(made.root, "restore", "--agent", "codex", "--switched-off");
+  assert.equal(both.status, 1);
+  assert.match(both.stderr, /restore does not take --switched-off with --agent/);
+  const unknown = run(made.root, "restore", "--agent", "nope", "--dry-run");
+  assert.equal(unknown.status, 1);
+  assert.match(unknown.stderr, /Unknown agent "nope"/);
+
+  const allPlan = JSON.parse(run(made.root, "restore", "--dry-run", "--json").stdout) as RestorePlan;
+  const codexDry = run(made.root, "restore", "--agent", "codex", "--dry-run");
+  assert.equal(codexDry.status, 0, codexDry.stderr);
+  assert.ok(codexDry.stdout.includes("packdeck restore --agent codex --hash "), codexDry.stdout);
+  assert.match(codexDry.stdout, /stay untouched\.$/m);
+  const codexPlan = JSON.parse(run(made.root, "restore", "--agent", "codex", "--dry-run", "--json").stdout) as RestorePlan;
+  assert.deepEqual(codexPlan.changes, made.open().restorePlan({ kind: "agent", agent: "codex" }).changes);
+  assert.deepEqual(differences(start, tree(made.root)), [], "scoped dry-run changed files");
+
+  const crossScope = run(made.root, "restore", "--agent", "codex", "--hash", allPlan.sha256);
+  assert.equal(crossScope.status, 1);
+  assert.match(crossScope.stderr, /Run packdeck restore --dry-run --agent codex/);
+  assert.deepEqual(differences(start, tree(made.root)), []);
+
+  const codexApplied = run(made.root, "restore", "--agent", "codex", "--hash", codexPlan.sha256);
+  assert.equal(codexApplied.status, 0, codexApplied.stderr);
+  assert.equal(fs.readFileSync(made.config, "utf8"), OWN_SERVER);
+  assert.equal(fs.readFileSync(approvalsPath, "utf8"), approvalsBefore);
+  assert.equal(fs.readFileSync(path.join(made.homes.packdeck, "profiles.json"), "utf8"), profilesBefore);
+  assert.equal(fs.existsSync(made.skill), false);
+
+  const swDry = run(made.root, "restore", "--switched-off", "--dry-run", "--json");
+  assert.equal(swDry.status, 0, swDry.stderr);
+  const swPlan = JSON.parse(swDry.stdout) as RestorePlan;
+  const swApplied = run(made.root, "restore", "--switched-off", "--hash", swPlan.sha256);
+  assert.equal(swApplied.status, 0, swApplied.stderr);
+  assert.equal(fs.existsSync(made.skill), true);
+  assert.deepEqual(JSON.parse(fs.readFileSync(made.settings, "utf8")).hooks, OWN_HOOKS.hooks);
+  assert.equal(fs.readFileSync(approvalsPath, "utf8"), approvalsBefore);
+  assert.equal(fs.readFileSync(path.join(made.homes.packdeck, "profiles.json"), "utf8"), profilesBefore);
+});
+
+// Intent: one Agent's display name or a shared settings directory cannot give it another Agent's recovery records.
+test("Restore verifies the registered Agent id and the bound settings destination, not the display name", (t) => {
+  const { root, homes, engine, open } = library(t, new Set());
+  const dir = path.join(root, ".orbit");
+  fs.mkdirSync(path.join(dir, "skills"), { recursive: true });
+  engine.plugins.apply({ operations: [{ op: "add", id: "agent:orbit", manifest: {
+    id: "orbit", name: "Codex", skills: [{ path: path.join(dir, "skills"), switch: "quarantine" }], reload: "restart Orbit",
+  } }] });
+  const binding = bindHarness(homes, "agent:orbit", "json-disabled-list");
+  const before = '{"skills":{"disabled":[]}}', after = '{"skills":{"disabled":["alpha"]}}';
+  const switched = switchRecord(binding, "alpha", false, before, after);
+  const record = path.join(homes.packdeck, RECORD_FILE);
+  fs.writeFileSync(binding.file, after);
+  fs.writeFileSync(record, recordText([switched]));
+  const own = path.join(dir, "skills", "draft");
+  fs.mkdirSync(own);
+  fs.writeFileSync(path.join(own, "SKILL.md"), "---\nname: draft\ndescription: Draft a release.\n---\nWrite release notes.\n");
+  const installed = open().installed().find((item) => item.directory === own)!;
+  open().toggleInstalledSkill({ packId: installed.packId, relativePath: installed.relativePath, harness: "orbit", enabled: false });
+  assert.equal(fs.existsSync(own), false);
+  open().restore(false, { scope: { kind: "agent", agent: "codex" } });
+  assert.equal(fs.readFileSync(binding.file, "utf8"), after);
+  assert.deepEqual(open().restorePlan().agents, ["orbit"]);
+  const scope = { kind: "agent", agent: "orbit" } as const;
+  const cliPlan = spawnSync(process.execPath, [cli, "restore", "--agent", "orbit", "--dry-run", "--json"], { env: fileOnlyEnv(root), encoding: "utf8", timeout: 60_000 });
+  assert.equal(cliPlan.status, 0, cliPlan.stderr);
+  open().restore(true, { scope, expect: JSON.parse(cliPlan.stdout).sha256 });
+  assert.equal(open().switchReceipts().receipts[0].action, "Restore Codex");
+  assert.equal(fs.readFileSync(binding.file, "utf8"), before);
+  assert.deepEqual(readRecords(homes.packdeck), []);
+  assert.ok(fs.existsSync(path.join(own, "SKILL.md")));
+  const { agentId, ...legacy } = switched;
+  assert.equal(agentId, "orbit");
+  fs.writeFileSync(binding.file, after);
+  fs.writeFileSync(record, recordText([legacy]));
+  assert.deepEqual(open().restorePlan(scope).changes, []);
+  open().restore();
+  assert.equal(fs.readFileSync(binding.file, "utf8"), before);
+
+  // Intent: an agent the person added is called by the name they gave it, never by its id.
+  const empty = spawnSync(process.execPath, [cli, "restore", "--agent", "orbit", "--dry-run"], { env: fileOnlyEnv(root), encoding: "utf8", timeout: 60_000 });
+  assert.match(empty.stdout, /^Restore has nothing to put back for Codex\.$/m, empty.stderr);
+  open().toggleInstalledSkill({ packId: installed.packId, relativePath: installed.relativePath, harness: "orbit", enabled: false });
+  fs.mkdirSync(own);
+  fs.writeFileSync(path.join(own, "SKILL.md"), "---\nname: draft\ndescription: Another draft.\n---\nWritten later.\n");
+  assert.throws(() => open().restore(false, { scope }), /^PackdeckError: Restored Codex, but 1 quarantined folder\(s\) stayed in disabled: /);
+});
+
+// Intent: preview must respect the same one-plain-file guard as Restore, including in its untouched summary.
+test("Restore does not trust linked journals to report that no other settings exist", (t) => {
+  const { homes, open } = library(t, new Set());
+  for (const [name, bytes] of [[RECORD_FILE, recordText([])], ["translated-mcp.json", '{"version":1,"entries":[]}']]) {
+    const journal = path.join(homes.packdeck, name);
+    fs.writeFileSync(journal, bytes);
+    const plan = () => open().restorePlan({ kind: "switched-off" });
+    assert.equal(plan().untouched?.otherSettings, false);
+    fs.linkSync(journal, journal + ".other");
+    assert.equal(plan().untouched?.otherSettings, true);
+    fs.unlinkSync(journal);
+  }
+});
+
+test("one-agent Restore distinguishes settings files in a shared home and leaves an ambiguous file on record", (t) => {
+  const { homes, open, config } = library(t, new Set(["profile"]));
+  const before = fs.readFileSync(config, "utf8");
+  homes.claude = homes.codex;
+  const claude = { kind: "agent", agent: "claude" } as const;
+  assert.ok(!open().restorePlan(claude).changes.some((change) => change.file === config));
+  open().restore(false, { scope: claude });
+  assert.equal(fs.readFileSync(config, "utf8"), before);
+  homes.grok = homes.codex;
+  const codex = { kind: "agent", agent: "codex" } as const;
+  const plan = open().restorePlan(codex);
+  assert.ok(plan.changes.some((change) => change.file === config && change.group === "kept"));
+  open().restore(false, { scope: codex, expect: plan.sha256 });
+  assert.equal(fs.readFileSync(config, "utf8"), before);
+  assert.ok(Object.values(loadState(homes.packdeck).files).some((book) => book.path === config));
+});
+
+// Intent: only the chosen reader's skill exclusion is released, including when one blanket record splits into one record.
+test("Restore lists and releases each selected skill switch without dropping the other readers", (t) => {
+  const { homes, open } = library(t, new Set());
+  const off = { name: "review-pr", packId: "toolkit", enabled: false };
+  const scope = { kind: "agent", agent: "codex" } as const;
+  saveSwitches(homes.packdeck, [off]);
+  const plan = open().restorePlan(scope);
+  assert.ok(plan.agents?.includes("codex"));
+  assert.ok(plan.changes.some((change) => change.group === "switch" && change.name.includes("review-pr")));
+  saveSwitches(homes.packdeck, [{ ...off, name: "other", harness: "codex" }]);
+  assert.throws(() => open().restore(false, { scope, expect: plan.sha256 }), /has changed since that list/);
+  saveSwitches(homes.packdeck, [off]);
+  open().restore(false, { scope, expect: plan.sha256 });
+  assert.deepEqual(loadSwitches(homes.packdeck), ["claude", "antigravity", "grok"].map((harness) => ({ ...off, harness })));
+  const local = { ...off, packId: "installed:claude", relativePath: "review-pr" };
+  saveSwitches(homes.packdeck, [local]);
+  open().restore(false, { scope: { kind: "agent", agent: "claude" } });
+  assert.deepEqual(loadSwitches(homes.packdeck), [{ ...local, harness: "grok" }]);
+});
+
+// Intent: preview must not offer a return into a missing home that the actual Restore protects.
+test("a missing hook home stays left out of both the scoped plan and the write", (t) => {
+  const { homes, open } = library(t, new Set(["hooksOff"]));
+  fs.renameSync(homes.claude, `${homes.claude}-aside`);
+  const scope = { kind: "switched-off" } as const;
+  const plan = open().restorePlan(scope);
+  assert.ok(plan.changes.some((change) => change.group === "kept" && change.name.includes("own-one")));
+  open().restore(false, { scope, expect: plan.sha256, done: (done) => assert.deepEqual(done.changes, plan.changes) });
+  assert.ok(!fs.existsSync(homes.claude));
+});
+
+// Intent: a scoped Restore neither withdraws approvals nor tells the person it did on a read failure.
+test("scoped failures name unchanged approvals and a retained copy is reported only for its agent", (t) => {
+  const { homes, open } = library(t, new Set(["profile"]));
+  const approvals = path.join(homes.packdeck, "approvals.json");
+  const prior = fs.readFileSync(approvals, "utf8");
+  const copies = [homes.codex, homes.claude].map((dir) => {
+    const copy = path.join(dir, "plugins", "cache", "packdeck", "pd-daily", "1.0.0");
+    fs.mkdirSync(copy, { recursive: true });
+    fs.writeFileSync(path.join(copy, ".mcp.json"), JSON.stringify({ mcpServers: { notes: { command: "node", args: ["notes.js"] } } }));
+    return copy;
+  });
+  const scope = { kind: "agent", agent: "codex" } as const;
+  const notices = open().restore(false, { scope });
+  assert.ok(notices.some((line) => line.includes(copies[0])), notices.join("\n"));
+  assert.ok(!notices.some((line) => line.includes(copies[1])));
+  fs.writeFileSync(path.join(homes.packdeck, "settings.json"), "{");
+  for (const selection of [scope, { kind: "switched-off" } as const]) {
+    assert.throws(() => open().restore(false, { scope: selection }), /could not read its settings.*approvals are unchanged/);
+    assert.equal(fs.readFileSync(approvals, "utf8"), prior);
+  }
+});
+
+// Intent: VISION.md, the error of a switch that fails part way names each copy that still holds the change.
+test("one-agent Restore that stops part way names its notices and its agent's copies, and no approval taken back", (t) => {
+  const { homes, open } = library(t, new Set(["profile", "codexPlugin"]));
+  const engine = open();
+  engine.createProfile("Weekly");
+  engine.addToProfile("Weekly", "toolkit");
+  engine.on("Weekly");
+  const cache = path.join(homes.codex, "plugins", "cache", "packdeck");
+  // Codex's first copy now leads elsewhere, so Restore names it and goes on to the second, which Codex refuses to remove.
+  const elsewhere = path.join(path.dirname(homes.codex), "moved-copy");
+  fs.renameSync(path.join(cache, "pd-daily"), elsewhere);
+  fs.symlinkSync(elsewhere, path.join(cache, "pd-daily"), "junction");
+  const claude = path.join(homes.claude, "plugins", "cache", "packdeck", "pd-daily", "1.0.0");
+  fs.mkdirSync(claude, { recursive: true });
+  fs.writeFileSync(path.join(claude, ".mcp.json"), JSON.stringify({ mcpServers: { notes: { command: "node", args: ["notes.js"] } } }));
+  const approvals = fs.readFileSync(path.join(homes.packdeck, "approvals.json"), "utf8");
+  const refusing = openEngine({ home: homes.packdeck, homes, allowRoots: entityAllowRoots(homes), registerWithCli: true,
+    runner: { run: (command) => command === "codex" ? { code: 1, stdout: "", stderr: "the plugin is in use" } : { code: 0, stdout: "", stderr: "" } } });
+  assert.throws(() => refusing.restore(false, { scope: { kind: "agent", agent: "codex" } }), (error: Error) => {
+    assert.match(error.message, /^Codex could not remove pd-weekly@packdeck: the plugin is in use; /);
+    assert.match(error.message, /Codex's copy of pd-daily@packdeck could not be checked/);
+    assert.ok(error.message.includes(`is still in ${path.join(cache, "pd-weekly")}`), error.message);
+    assert.ok(!error.message.includes(homes.claude), error.message);
+    assert.doesNotMatch(error.message, /every yes/);
+    return true;
+  });
+  assert.equal(fs.readFileSync(path.join(homes.packdeck, "approvals.json"), "utf8"), approvals);
+});
+
+// One-agent recovery must not reactivate a hook or subagent for a second reader, including one
+// installed after the switch or reaching the folder through a link.
+test("one-agent Restore checks saved and current readers of stashes and moves", (t) => {
+  for (const layout of ["before", "after", "link"] as const) {
+    const { homes, open, settings } = library(t, new Set());
+    const grok = () => {
+      fs.mkdirSync(homes.grok, { recursive: true });
+      fs.writeFileSync(path.join(homes.grok, "config.toml"), "# Also use Claude Code hooks.\n");
+    };
+    if (layout === "before") grok();
+    fs.writeFileSync(settings, JSON.stringify(OWN_HOOKS));
+    const file = path.join(homes.claude, "agents", "planner.md");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, "---\nname: planner\ndescription: Plan a release.\n---\nPlan it.\n");
+    open().toggleHook(open().hooks().find((row) => row.command === "echo own-one")!.id, false, "claude");
+    open().toggleAgent(open().agents().find((row) => row.name === "planner")!.id, false, "claude");
+    if (layout === "after") grok();
+    if (layout === "link") {
+      fs.symlinkSync(path.dirname(file), path.join(homes.codex, "agents"), "junction");
+      fs.symlinkSync(homes.claude, path.join(homes.codex, "hooks"), "junction");
+    }
+    const scope = { kind: "agent", agent: "claude" } as const;
+    const before = fs.readFileSync(settings, "utf8");
+    const plan = open().restorePlan(scope);
+    assert.ok(!plan.changes.some((row) => row.group === "returned" || row.group === "folder"), layout);
+    assert.ok(!plan.agents?.includes("claude"), layout);
+    open().restore(false, { scope, expect: plan.sha256 });
+    assert.equal(fs.readFileSync(settings, "utf8"), before, layout);
+    assert.ok(!fs.existsSync(file), layout);
+    open().restore(false, { scope: { kind: "switched-off" } });
+    assert.ok(fs.existsSync(file), layout);
+    assert.deepEqual(JSON.parse(fs.readFileSync(settings, "utf8")), OWN_HOOKS, layout);
+  }
+});
+
+test("one-agent Restore follows a linked Pi settings home but does not claim a shared destination", (t) => {
+  for (const shared of [false, true]) {
+    const { root, homes, open } = library(t, new Set());
+    const destination = shared ? homes.claude : path.join(root, "dotfiles", "pi");
+    const skill = path.join(destination, "skills", "draft");
+    fs.mkdirSync(skill, { recursive: true });
+    fs.writeFileSync(path.join(skill, "SKILL.md"), "---\nname: draft\ndescription: Draft release notes.\n---\nWrite the notes.\n");
+    fs.mkdirSync(path.dirname(homes.pi!), { recursive: true });
+    fs.symlinkSync(destination, homes.pi!, "junction");
+    const file = path.join(destination, "settings.json");
+    const original = '{\n  "theme": "dark"\n}\n';
+    fs.writeFileSync(file, original);
+    open().toggleInstalledSkill({ packId: "installed:pi", relativePath: "draft", harness: "pi", enabled: false });
+    const disabled = fs.readFileSync(file, "utf8");
+    assert.match(disabled, /draft/);
+    const scope = { kind: "agent", agent: shared ? "claude" : "pi" } as const;
+    const plan = open().restorePlan(scope);
+    assert.ok(plan.changes.some((row) => row.file === fs.realpathSync.native(file) && (row.group === "kept") === shared), JSON.stringify(plan.changes));
+    open().restore(false, { scope, expect: plan.sha256 });
+    assert.equal(fs.readFileSync(file, "utf8"), shared ? disabled : original);
+  }
+});
+
+// Intent: VISION.md, a restore acts only on entries Packdeck can match to its own record, so a record that names its
+// agent stays that agent's after its home moves, even when another agent's home now leads to the old folder.
+test("one-agent Restore counts the agent saved on a settings record together with the homes that lead to it", (t) => {
+  for (const reused of [false, true]) {
+    const { root, homes, open } = library(t, new Set());
+    const old = homes.pi!;
+    const skill = path.join(old, "skills", "draft");
+    fs.mkdirSync(skill, { recursive: true });
+    fs.writeFileSync(path.join(skill, "SKILL.md"), "---\nname: draft\ndescription: Draft release notes.\n---\nWrite the notes.\n");
+    const file = path.join(fs.realpathSync.native(old), "settings.json");
+    const original = '{\n  "theme": "dark"\n}\n';
+    fs.writeFileSync(file, original);
+    open().toggleInstalledSkill({ packId: "installed:pi", relativePath: "draft", harness: "pi", enabled: false });
+    const disabled = fs.readFileSync(file, "utf8");
+    assert.match(disabled, /draft/);
+    homes.pi = path.join(root, "moved", "pi");
+    if (reused) homes.claude = old;
+    const left = (agent?: string) => open().restorePlan(agent === undefined ? undefined : { kind: "agent", agent }).changes.filter((row) => row.file === file).map((row) => row.group);
+    if (!reused) assert.deepEqual(left(), ["kept"], "All agents names the file too");
+    for (const agent of reused ? ["pi", "claude"] : ["pi"]) {
+      const plan = open().restorePlan({ kind: "agent", agent });
+      assert.deepEqual(left(agent), ["kept"], `${agent}: ${JSON.stringify(plan.changes)}`);
+      assert.ok(plan.agents?.includes(agent));
+      const notices = open().restore(false, { scope: { kind: "agent", agent }, expect: plan.sha256 });
+      assert.ok(notices.some((line) => line.includes(file)), notices.join("\n"));
+      assert.equal(fs.readFileSync(file, "utf8"), disabled);
+    }
+    if (!reused) continue;
+    // A record from before Packdeck saved the agent has only its place to go by.
+    const state = loadState(homes.packdeck);
+    for (const book of Object.values(state.files)) delete book.agent;
+    saveState(homes.packdeck, state);
+    open().restore(false, { scope: { kind: "agent", agent: "claude" } });
+    assert.equal(fs.readFileSync(file, "utf8"), original);
+  }
+});
+
+test("one-agent Restore leaves shared MCP settings and both ownership records for broader recovery", (t) => {
+  const { homes, files, current } = translationSettings(scratchFolder(t, "packdeck-shared-servers-"));
+  const open = () => openEngine({ home: homes.packdeck, homes, allowRoots: entityAllowRoots(homes) });
+  const engine = open();
+  engine.applyMcpTranslation(linearSpec, engine.previewMcpTranslation(linearSpec).sha256);
+  engine.toggleMcpServer(engine.mcpServers({ harness: "codex" }).find((row) => row.name === "sentry")!.id, false, "codex");
+  const before = fs.readFileSync(files.codex, "utf8");
+  const scope = { kind: "agent", agent: "codex" } as const;
+  const grok = homes.grok;
+  for (const alias of [false, true]) {
+    homes.grok = alias ? `${homes.codex}-linked` : homes.codex;
+    if (alias) fs.symlinkSync(homes.codex, homes.grok, "junction");
+    const plan = open().restorePlan(scope);
+    assert.deepEqual(plan.changes.filter((row) => row.group === "kept").map((row) => row.name).sort(), ["tool server linear", "tool server sentry"]);
+    assert.ok(!plan.agents?.includes("codex"));
+    const notices = open().restore(false, { scope, expect: plan.sha256 });
+    for (const name of ["linear", "sentry"]) assert.ok(notices.some((notice) => notice.includes(name)));
+    assert.equal(fs.readFileSync(files.codex, "utf8"), before);
+  }
+  homes.grok = grok;
+  open().restore(false, { scope });
+  assert.equal(fs.readFileSync(files.codex, "utf8"), current.codex);
+});
+
+test("scoped Restore reports only relevant closed folders and retains a switch refusal on a later read failure", (t) => {
+  const { homes, open } = library(t, new Set(["hooksOff", "serverOff"]));
+  if (canLinkFiles(t, path.dirname(homes.claude))) {
+    const looped = path.join(path.dirname(homes.claude), ".gemini", "settings.json");
+    fs.mkdirSync(path.dirname(looped), { recursive: true });
+    fs.symlinkSync("settings.json", looped, "file");
+    const names = (agent: string) => open().restore(false, { scope: { kind: "agent", agent } }).some((notice) => notice.includes(looped));
+    assert.deepEqual([names("codex"), names("gemini-cli")], [false, true]);
+  }
+  fs.renameSync(homes.claude, `${homes.claude}-aside`);
+  const scope = { kind: "agent", agent: "codex" } as const;
+  assert.ok(!open().restore(false, { scope }).some((notice) => notice.includes(homes.claude)));
+  fs.writeFileSync(path.join(homes.packdeck, RECORD_FILE), "{");
+  fs.writeFileSync(path.join(homes.packdeck, "settings.json"), "{");
+  assert.throws(() => open().restore(false, { scope }), /could not read its settings.*could not read its record of harness skill switches/);
+});
+
+// Bounded check over scoped Restores: listing changes no file, execution matches the list and keeps out-of-scope
+// files/profiles/approvals untouched, and cross-scope hashes refuse with zero writes.
+test("bounded check: scoped Restore agrees with its list and protects other agents, profiles, and approvals", (t) => {
+  const SCOPED_FEATURES = ["profile", "codexPlugin", "handEdit", "skillOff", "hooksOff", "serverOff"] as const;
+  const SCOPES = [
+    { kind: "switched-off" as const },
+    { kind: "agent" as const, agent: "codex" },
+    { kind: "agent" as const, agent: "claude" },
+    { kind: "agent" as const, agent: "cursor" },
+  ];
+  let checked = 0;
+  for (let bits = 0; bits < 1 << SCOPED_FEATURES.length; bits++) {
+    const features = new Set<Feature>(SCOPED_FEATURES.filter((_, index) => bits & (1 << index)));
+    if (features.has("codexPlugin") && !features.has("profile")) continue;
+    for (const scope of SCOPES) {
+      const label = `${[...features].join("+") || "empty"} under ${scope.kind === "agent" ? scope.agent : scope.kind}`;
+      const made = library(t, features);
+      const { homes } = made;
+      const shared = path.join(homes.agents, "skills", "shared");
+      if (features.has("skillOff")) {
+        fs.mkdirSync(shared, { recursive: true });
+        fs.writeFileSync(path.join(shared, "SKILL.md"), "---\nname: shared\ndescription: Shared notes.\n---\nRead the notes.\n");
+        made.open().toggleInstalledSkill({ packId: "installed:agents", relativePath: "shared", harness: "cursor", enabled: false });
+        assert.ok(loadQuarantine(homes.packdeck).some((entry) => entry.originalPath === shared && entry.harness === "cursor"));
+      }
+      // These ownership boundaries come from the fixture, not the plan. A matching preview and write can both be wrong.
+      const protectedState = () => ({
+        files: Object.values(loadState(homes.packdeck).files).filter((book) => scope.kind !== "agent" ||
+          book.path !== (scope.agent === "codex" ? made.config : scope.agent === "claude" ? made.settings : null)),
+        hooks: scope.kind === "agent" && scope.agent !== "claude" ? loadStashedHooks(homes.packdeck) : [],
+        servers: scope.kind === "agent" && scope.agent !== "codex" ? loadStashedMcp(homes.packdeck) : [],
+        folders: scope.kind === "agent" ? loadQuarantine(homes.packdeck) : [],
+      });
+      const protectedBefore = protectedState();
+      const approvalsPath = path.join(made.homes.packdeck, "approvals.json");
+      const profilesPath = path.join(made.homes.packdeck, "profiles.json");
+      const approvalsBefore = fs.existsSync(approvalsPath) ? fs.readFileSync(approvalsPath, "utf8") : null;
+      const profilesBefore = fs.existsSync(profilesPath) ? fs.readFileSync(profilesPath, "utf8") : null;
+
+      const start = tree(made.root);
+      const plan = made.open().restorePlan(scope);
+      assert.deepEqual(differences(start, tree(made.root)), [], `${label}: listing changed files`);
+
+      const wrongScope = scope.kind === "switched-off" ? { kind: "all" as const } : { kind: "switched-off" as const };
+      const wrongPlan = made.open().restorePlan(wrongScope);
+      assert.throws(() => made.open().restore(false, { scope, expect: wrongPlan.sha256 }), /has changed since that list, so it changed nothing/, `${label}: accepted wrong scope hash`);
+      assert.deepEqual(differences(start, tree(made.root)), [], `${label}: refused cross-scope hash wrote files`);
+
+      let done: RestorePlan | undefined;
+      made.open().restore(false, { scope, expect: plan.sha256, done: (told) => { done = told; } });
+      assert.deepEqual(done?.changes, plan.changes, `${label}: Restore did other than it listed`);
+      const end = tree(made.root);
+      assertListTrue(made, start, end, plan.changes, label);
+      assert.deepEqual(protectedState(), protectedBefore, `${label}: changed unrelated records`);
+      const allowed = scope.kind === "agent" ? [homes[scope.agent]!] : [made.settings, made.config, made.skill, shared];
+      const unrelated = differences(start, end).filter((file) => ![homes.packdeck, ...allowed].some((dir) => file === dir || file.startsWith(dir + path.sep)));
+      assert.deepEqual(unrelated, [], `${label}: wrote outside the selected scope`);
+      if (features.has("skillOff")) {
+        for (const folder of [shared, made.skill]) assert.equal(fs.existsSync(folder), scope.kind === "switched-off", label);
+      }
+      assert.equal(fs.existsSync(approvalsPath) ? fs.readFileSync(approvalsPath, "utf8") : null, approvalsBefore, `${label}: approvals changed`);
+      assert.equal(fs.existsSync(profilesPath) ? fs.readFileSync(profilesPath, "utf8") : null, profilesBefore, `${label}: profiles changed`);
+      checked += 1;
+    }
+  }
+  assert.equal(checked, 192);
 });
