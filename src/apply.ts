@@ -29,6 +29,7 @@ import { assignmentValue, CodexSkillConfigError, editTomlStringArray, findTables
 import type { AgentId, ApplyReport, Clash, CommandRunner, FileJournal, GrokDedupeMode, HarnessId, Homes, InstalledCopy, PackRecord, Profile, ProfileMember, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
 import { agentName } from "./harness-registry.ts";
 import { outermostClosed } from "./closed-folders.ts";
+import { briefly } from "./restore-leftovers.ts";
 import { withRestoreDetail, type RestoreLeftoverDetail, type RestoreLeftoverEntry, type RestoreLeftoverObserved, type RestoreRun } from "./restore-plan.ts";
 import { resolveLinks } from "./resolve-links.ts";
 
@@ -734,12 +735,7 @@ export function restoreLines(items: ReturnType<typeof activeCopies>, unverified:
     if (item.closed) {
       const line = closedActiveLine({ where: item.where, closed: item.closed });
       if (item.closed.listing) {
-        const reason = item.closed.agent === "codex"
-          ? "Packdeck could not list this folder, so it could not check all of Codex's plugin copies; any copy there may still hold hooks or tool servers."
-          : item.closed.agent === "claude"
-            ? "Packdeck could not list this folder, so it could not check all of Claude Code's plugin copies."
-            : "Packdeck could not list this folder, so Packdeck does not know what it holds.";
-        run?.leftover({ kind: "kept", folder, reason }, line);
+        run?.leftover({ kind: "kept", folder, reason: `${briefly(line, item.where, path.sep === "\\" ? "\\" : "/")}.` }, line);
         return line;
       }
       return emit("unverified", line);

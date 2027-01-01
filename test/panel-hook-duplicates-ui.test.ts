@@ -375,3 +375,72 @@ test("Deduplicate names a closed skills folder in Grok Build's copy of a profile
     reopen();
   }
 });
+
+// Intent source: Deduplicate in the desktop app must name a closed Antigravity or Codex plugins folder once in plain words
+// even when the agent's home is reached through a link (where the scan warning keeps the linked path and applied.effects uses
+// the resolved path).
+test("Deduplicate names closed Antigravity and Codex plugins folders once in the banner when their homes are reached through links", { skip: readsEverything || passesThrough }, async (t) => {
+  const { dir, requests, doc, refresh } = await setup(t, undefined, (dir) => {
+    const dotfiles = path.join(dir, "dotfiles");
+    const realGemini = path.join(dotfiles, "gemini");
+    const realCodex = path.join(dotfiles, "codex");
+    fs.mkdirSync(path.join(realGemini, "plugins"), { recursive: true });
+    fs.mkdirSync(path.join(realCodex, "plugins", "cache", "packdeck"), { recursive: true });
+    fs.writeFileSync(path.join(realGemini, "config.json"), "{}\n");
+    fs.writeFileSync(path.join(realGemini, "skills.json"), "{}\n");
+    fs.writeFileSync(path.join(realCodex, "config.toml"), "");
+    fs.rmSync(path.join(dir, "gemini"), { recursive: true, force: true });
+    fs.rmSync(path.join(dir, "codex"), { recursive: true, force: true });
+    fs.symlinkSync(realGemini, path.join(dir, "gemini"), "dir");
+    fs.symlinkSync(realCodex, path.join(dir, "codex"), "dir");
+    return {
+      homes: {
+        packdeck: path.join(dir, "packdeck"),
+        claude: path.join(dir, "claude"),
+        codex: path.join(dir, "codex"),
+        gemini: path.join(dir, "gemini"),
+        grok: path.join(dir, "grok"),
+        skillRoots: [{ id: "claude", path: path.join(dir, "claude", "skills"), harnesses: ["claude"], configHarnesses: ["claude"] }],
+      },
+    };
+  });
+  const skill = (folder: string) => { fs.mkdirSync(folder, { recursive: true }); fs.writeFileSync(path.join(folder, "SKILL.md"), "---\nname: sprint-notes\ndescription: Writes the notes of a sprint\n---\n\nRead the project first.\n"); };
+  const pack = path.join(dir, "team");
+  skill(path.join(pack, "skills", "sprint-notes"));
+  requests["packdeck.add"]({ source: pack, folders: [] });
+  requests["packdeck.profile.create"]({ name: "Work" });
+  requests["packdeck.profile.add"]({ name: "Work", pack: "team" });
+  requests["packdeck.profile.switch"]({ name: "Work", enabled: true });
+  skill(path.join(dir, "claude", "skills", "sprint-notes"));
+  const resolvedGeminiPlugins = path.join(dir, "dotfiles", "gemini", "plugins");
+  const resolvedCodexPlugins = path.join(dir, "dotfiles", "codex", "plugins");
+  const linkedGeminiPlugins = path.join(dir, "gemini", "plugins");
+  const linkedCodexPlugins = path.join(dir, "codex", "plugins");
+  const said = () => doc.querySelector("#messages")?.textContent ?? "";
+  const press = async (key: string) => {
+    await waitForDom(doc, `${key}, to press`, () => doc.querySelector(`[data-focus-key="${key}"]:not(:disabled)`));
+    doc.querySelector<HTMLButtonElement>(`[data-focus-key="${key}"]`)!.click();
+  };
+  const reopenGemini = denyRead(resolvedGeminiPlugins);
+  const reopenCodex = denyRead(resolvedCodexPlugins);
+  try {
+    refresh();
+    await press("dedupe-details-toggle");
+    await press("dedupe-fix");
+    await waitForDom(doc, "what Deduplicate did", () => said().includes("Deduplication"));
+    const text = said();
+    const lines = text.split("\n").map((line) => line.trim()).filter(Boolean);
+    assert.ok(lines[0].includes("in what Packdeck could check"), text);
+    assert.doesNotMatch(text, /could not be read|could not be listed|permission denied|lstat/i, text);
+    assert.ok(!text.includes(linkedGeminiPlugins), `linked Antigravity path repeated: ${text}`);
+    assert.ok(!text.includes(linkedCodexPlugins), `linked Codex path repeated: ${text}`);
+    for (const resolved of [resolvedGeminiPlugins, resolvedCodexPlugins]) {
+      const hits = lines.filter((line) => line.includes(resolved));
+      assert.equal(hits.length, 1, `${resolved}: ${text}`);
+      assert.ok(hits[0].startsWith(`Packdeck could not open ${resolved} (EACCES), so `), hits[0]);
+    }
+  } finally {
+    reopenCodex();
+    reopenGemini();
+  }
+});

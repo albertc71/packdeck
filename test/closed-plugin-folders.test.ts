@@ -991,6 +991,41 @@ test("packdeck on, off, dedupe --fix and restore name a closed Antigravity or Co
   for (const folder of bothShut) {
     assert.equal(bothCombined.split("\n").filter((line) => line.includes(folder)).length, 1, `${folder}: ${bothCombined}`);
   }
+  // When Antigravity's and Codex's homes are reached through links, dedupe --fix still names each resolved closed folder once across stdout and stderr.
+  {
+    const linked = daily(t, true, release);
+    const dotfiles = linked.at("dotfiles");
+    fs.mkdirSync(dotfiles, { recursive: true });
+    const realGemini = path.join(dotfiles, "gemini");
+    const realCodex = path.join(dotfiles, "codex");
+    fs.renameSync(linked.at(".gemini"), realGemini);
+    fs.renameSync(linked.at(".codex"), realCodex);
+    fs.symlinkSync(realGemini, linked.at(".gemini"), "dir");
+    fs.symlinkSync(realCodex, linked.at(".codex"), "dir");
+    const resolvedGeminiPlugins = path.join(realGemini, "config", "plugins");
+    const resolvedCodexPlugins = path.join(realCodex, "plugins");
+    let linkedPlain!: ReturnType<typeof runCli>;
+    let linkedJson!: ReturnType<typeof runCli>;
+    closed([resolvedGeminiPlugins, resolvedCodexPlugins], () => {
+      linkedPlain = runCli(linked.home, "dedupe", "--fix");
+      linkedJson = runCli(linked.home, "dedupe", "--fix", "--json");
+    });
+    assert.equal(linkedPlain.status, 0, linkedPlain.stderr);
+    assert.match(linkedPlain.stdout, /^Warnings: 0$/m, linkedPlain.stdout);
+    const linkedCombined = `${linkedPlain.stdout}\n${linkedPlain.stderr}`;
+    assert.doesNotMatch(linkedCombined, /could not be read|could not be listed|permission denied|lstat/i, linkedCombined);
+    assert.ok(!linkedCombined.includes(linked.at(ABOVE_ANTIGRAVITY)), `linked Antigravity path repeated: ${linkedCombined}`);
+    assert.ok(!linkedCombined.includes(linked.at(ABOVE_CODEX[0])), `linked Codex path repeated: ${linkedCombined}`);
+    for (const resolved of [resolvedGeminiPlugins, resolvedCodexPlugins]) {
+      const hits = linkedCombined.split("\n").map((line) => line.trim()).filter((line) => line.includes(resolved));
+      assert.equal(hits.length, 1, `${resolved}: ${linkedCombined}`);
+      assert.ok(hits[0].startsWith(`Packdeck could not open ${resolved} (EACCES), so `), hits[0]);
+    }
+    assert.equal(linkedJson.status, 0, linkedJson.stderr);
+    const linkedParsed = JSON.parse(linkedJson.stdout) as { warnings: Array<{ code: string; path?: string; inEffects?: boolean }> };
+    assert.ok(linkedParsed.warnings.some((warn) => warn.code === "unreadable-path" && warn.path === linked.at(ABOVE_ANTIGRAVITY) && warn.inEffects === true), linkedJson.stdout);
+    assert.ok(linkedParsed.warnings.some((warn) => warn.code === "unreadable-path" && warn.path === linked.at(ABOVE_CODEX[0]) && warn.inEffects === true), linkedJson.stdout);
+  }
 });
 
 // Intent: Undo and Restore must still protect unchecked Antigravity and Codex plugin settings while naming each closed

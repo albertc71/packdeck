@@ -5,7 +5,6 @@ import type { ActiveSend, SendOutcome, SendScope } from "../../../src/panel-requ
 import type { PermissionAsk } from "../../../src/types.ts"
 import type { AgentSwitch, SharedAgentSwitch } from "../../../src/agents.ts"
 import { HARNESSES } from "../../../src/harness-registry"
-import { closedPluginWarningCovered } from "../../../src/closed-plugin-notice"
 import { createSnapshotHolder } from "../../../src/snapshot-parts"
 import { joinNotices } from "./notice-rule"
 import { flushSync } from "react-dom"
@@ -1358,7 +1357,7 @@ function usePanelState() {
             : `Deduplication complete: no active duplicate loads remain${checked}.`
           : `Deduplication applied. ${count(counts.activeDuplicates, "duplicate load")} and ${count(counts.shadowed, "shadowed item")} remain. Open Home to see why.`
         const unsaid = unread
-          .filter((warn) => !effects.some((line) => line.includes(warn.message)) && !closedPluginWarningCovered(warn, effects))
+          .filter((warn) => !warn.inEffects && !effects.some((line) => line.includes(warn.message)))
           .map(({ message }) => message)
         // The notice scrolls in a small window, so what stays in view must be the result and what it could not check.
         return { effects: [summary, ...unsaid, ...effects], commands: res?.applied?.commands ?? [] }

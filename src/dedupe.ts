@@ -98,6 +98,8 @@ export interface DedupeWarning {
   message: string;
   // The settings the next write turns off, such as compat.cursor.agents.
   settings?: string[];
+  // True when dedupe --fix's applied.effects already names this closed folder in plain words.
+  inEffects?: true;
 }
 
 export interface DedupeOverlap {
