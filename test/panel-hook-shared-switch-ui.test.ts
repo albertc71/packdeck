@@ -644,3 +644,32 @@ test("the shared hook confirmation counts only the hooks that will switch and na
   assert.ok(fs.readFileSync(at(".claude/settings.json"), "utf8").includes("echo guard"));
   assert.equal(fs.readFileSync(at(".cursor/hooks.json"), "utf8"), cursorFile);
 });
+
+// Intent: the Undo message covers hook and batch switches (asked for with scoped Restore), also while Packdeck cannot open
+// Grok Build's folder. Packdeck looks there for who reads a hook, even one that only another agent reads.
+test("a hook switched while Grok Build's folder is closed still gets an Undo", { skip: readsEverything || passesThrough }, async (t) => {
+  const { at, doc, idle, findRow, clickButton } = await setupHookPanel(t);
+  const files = [at(".codex/hooks.json"), at(".gemini/config/hooks.json")];
+  const read = () => files.map((file) => JSON.parse(fs.readFileSync(file, "utf8")));
+  const before = read();
+  const undone = async (said: string) => {
+    const message = () => doc.querySelector<HTMLElement>('[data-testid="undo-message"]');
+    await idle();
+    assert.notDeepEqual(read()[0], before[0]);
+    assert.equal(message()?.textContent, `${said}Undo`);
+    clickButton(message()!, "Undo");
+    await waitForDom(doc, "undone", () => !message() && doc.querySelector('#app[aria-busy="false"]'));
+    assert.deepEqual(read(), before);
+  };
+  const reopen = denyRead(at(".grok"));
+  try {
+    findRow("echo codex").querySelector<HTMLElement>('[role="switch"]')!.click();
+    await undone("Switched off echo codex for Codex");
+    for (const name of ["echo codex", "style"]) findRow(name).querySelector<HTMLElement>('[role="checkbox"]')!.click();
+    await waitForDom(doc, "batch toolbar", () => doc.querySelector(".batch-toolbar"));
+    clickButton(doc.querySelector(".batch-toolbar")!, "Turn off");
+    await undone("Switched off 2 hooks");
+  } finally {
+    reopen();
+  }
+});

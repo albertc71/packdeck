@@ -32,7 +32,7 @@ import type { AgentId, ApplyReport, Clash, CommandRunner, FileJournal, GrokDedup
 import { agentName } from "./harness-registry.ts";
 import { outermostClosed } from "./closed-folders.ts";
 import { briefly } from "./restore-leftovers.ts";
-import { journalAgents, journalOwnerAgent, settingsNames, withRestoreDetail, type RestoreLeftoverDetail, type RestoreLeftoverEntry, type RestoreLeftoverObserved, type RestoreRun } from "./restore-plan.ts";
+import { journalAgents, journalOwnerAgent, settingsNames, restoreScopeCliArgs, withRestoreDetail, type RestoreLeftoverDetail, type RestoreLeftoverEntry, type RestoreLeftoverObserved, type RestoreRun } from "./restore-plan.ts";
 import { resolveLinks } from "./resolve-links.ts";
 
 const GROK_NAME = agentName("grok");
@@ -640,14 +640,17 @@ function closedAntigravityPluginsNotice(where: string, code?: string): string {
   return `Packdeck could not open ${where}${tag}, so it changed nothing there and left Antigravity's settings for unchecked profile plugins as they are; any copy there may still run hooks or tool servers`;
 }
 
-function closedCodexRestoreNotice(folder: ClosedFolder): string {
+// The command that repeats this Restore. Without its scope it would restore every agent and take back every yes.
+const restoreCommand = (run?: RestoreRun): string => ["packdeck restore", ...restoreScopeCliArgs(run?.scope)].join(" ");
+
+function closedCodexRestoreNotice(folder: ClosedFolder, run?: RestoreRun): string {
   const code = folder.error.code ? ` (${folder.error.code})` : "";
-  return `Packdeck could not open ${folder.path}${code}, so it changed nothing there and left the unchecked profile copies' Codex settings and records as they are; any copy there may still hold hooks or tool servers, and a later packdeck restore removes them only once Packdeck can open that folder and each copy is still the one Packdeck installed`;
+  return `Packdeck could not open ${folder.path}${code}, so it changed nothing there and left the unchecked profile copies' Codex settings and records as they are; any copy there may still hold hooks or tool servers, and a later ${restoreCommand(run)} removes them only once Packdeck can open that folder and each copy is still the one Packdeck installed`;
 }
 
-function closedClaudeRestoreNotice(folder: ClosedFolder): string {
+function closedClaudeRestoreNotice(folder: ClosedFolder, run?: RestoreRun): string {
   const line = closedActiveLine({ where: folder.path, closed: { agent: "claude", ...(folder.error.code ? { code: folder.error.code } : {}) } });
-  return `${line}; Claude Code may still list Packdeck's plugins or marketplace; run packdeck restore again once Packdeck can open that folder`;
+  return `${line}; Claude Code may still list Packdeck's plugins or marketplace; run ${restoreCommand(run)} again once Packdeck can open that folder`;
 }
 
 function closedActiveLine(item: { where: string; closed: ClosedPluginNotice }): string {
@@ -1525,7 +1528,7 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
       // Both of Claude Code's lists and its copies are in this folder, so while it is closed one line stands for all three.
       const shut = closedOnRoute(path.join(claude, "plugins"), claude);
       if (shut) {
-        const notice = closedClaudeRestoreNotice(shut);
+        const notice = closedClaudeRestoreNotice(shut, run);
         noteClosed(shut.path, notice);
         run?.note("kept", "Claude Code's plugins folder", shut.path, notice);
         run?.leftover({ kind: "unverified", folder: shut.path }, notice);
@@ -1738,7 +1741,7 @@ function uninstallClaudePlugins(home: string, options: ApplyOptions, claude: str
     run?.leftover({ kind: "claude-cache", folder: copies, advice: line }, line);
     return [line];
   } catch (error) {
-    const line = `Packdeck could not read ${file} or the plugin copies beside it (${errorMessage(error)}), so Claude Code may still list Packdeck's plugins; repair that file, then run packdeck restore again to have them named`;
+    const line = `Packdeck could not read ${file} or the plugin copies beside it (${errorMessage(error)}), so Claude Code may still list Packdeck's plugins; repair that file, then run ${restoreCommand(run)} again to have them named`;
     run?.note("kept", "Claude Code's plugin list", file, line);
     return [line];
   }
@@ -1792,7 +1795,7 @@ function unlistClaudeMarketplace(home: string, options: ApplyOptions, claude: st
     text = readIf(file);
     listed = packdeckFolder(text, []);
   } catch (error) {
-    return `Packdeck could not read ${reading} (${errorMessage(error)}), so Claude Code's marketplace list may still name Packdeck's folder; repair that file, then run packdeck restore again`;
+    return `Packdeck could not read ${reading} (${errorMessage(error)}), so Claude Code's marketplace list may still name Packdeck's folder; repair that file, then run ${restoreCommand(run)} again`;
   }
   // Settings that named this library's folder before Packdeck's first change name it again after a Restore.
   const stays = declared !== null && placeKey(declared) === own;
@@ -8932,7 +8935,7 @@ function restoreCodex(home: string, options: ApplyOptions, state: StateFile, boo
   const installs = book.codexInstalls ?? [];
   const closed = installs.length ? closedOnRoute(path.join(codex, "plugins", "cache", "packdeck"), codex) : undefined;
   if (closed) {
-    const notice = closedCodexRestoreNotice(closed);
+    const notice = closedCodexRestoreNotice(closed, run);
     if (rememberClosed(closedReported, closed.path)) {
       notices.push(notice);
       run?.note("kept", closed.path === path.join(codex, "plugins") ? "Codex's plugins folder" : "Codex's plugin cache folder", closed.path, notice);
@@ -8958,7 +8961,7 @@ function restoreCodex(home: string, options: ApplyOptions, state: StateFile, boo
         run?.note("kept", `Codex plugin ${id}`, book.path, "left as it is while its copy cannot be opened");
       } else {
         run?.note("kept", `Codex plugin ${id}`, book.path, "its copy could not be checked, so Packdeck leaves it and its settings");
-        const line = `Codex's copy of ${id} could not be checked, since the Codex home now leads elsewhere, a folder on the way to it is a link, or its folder in Codex's cache cannot be read, so Packdeck left it and its Codex settings as they are; a later packdeck restore removes it only once Packdeck can read it in the Codex home ${codex} and it is still the copy Packdeck installed`;
+        const line = `Codex's copy of ${id} could not be checked, since the Codex home now leads elsewhere, a folder on the way to it is a link, or its folder in Codex's cache cannot be read, so Packdeck left it and its Codex settings as they are; a later ${restoreCommand(run)} removes it only once Packdeck can read it in the Codex home ${codex} and it is still the copy Packdeck installed`;
         notices.push(line);
         run?.leftover({ kind: "unverified", folder: codexCache(codex, slug) }, line);
       }

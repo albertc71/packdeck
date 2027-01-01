@@ -225,6 +225,28 @@ test("Undo after a confirmed shared switch puts each subagent back for every age
   assert.deepEqual(present(), ALL_ON);
 });
 
+// Intent: as above, while a folder Packdeck cannot open belongs to an agent that reads the file: Grok Build also loads
+// Claude Code's subagents.
+test("a subagent switched while Grok Build's folder is closed still gets an Undo", { skip: readsEverything || passesThrough }, async (t) => {
+  const { at, press, idle, batch, undo, present } = await subagents(t);
+  const reopen = denyRead(at(".grok"));
+  try {
+    press(`[data-focus-key="agent-switch:${REVIEWER}"]`);
+    await idle();
+    assert.deepEqual(present(), { ...ALL_ON, reviewer: false });
+    await undo("Switched off reviewer");
+    assert.deepEqual(present(), ALL_ON);
+    for (const id of [REVIEWER, PLANNER]) press(`[data-focus-key="agent-select:${id}"]`);
+    await batch("Turn off");
+    await idle();
+    assert.deepEqual(present(), { planner: false, reviewer: false, coder: true });
+    await undo("Switched off 2 subagents");
+    assert.deepEqual(present(), ALL_ON);
+  } finally {
+    reopen();
+  }
+});
+
 test("a selection with no agent filter is for every agent, so it goes at once", async (t) => {
   const { doc, press, idle, question, batch, present } = await subagents(t);
   for (const id of [REVIEWER, CODER]) press(`[data-focus-key="agent-select:${id}"]`);

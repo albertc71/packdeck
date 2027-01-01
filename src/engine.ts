@@ -400,8 +400,8 @@ export function openEngine(options: EngineOptions) {
   };
   // Undo goes through the batch switch even for one row. Check the whole selection before the first write:
   // several switches can edit one file, and a later inverse may depend on an earlier one in that file.
-  // The keys are worked out inside the switch too, which leaves out the folders Packdeck cannot open. Outside it, one
-  // closed folder would leave every item without an Undo.
+  // The keys are worked out inside the switch too, which leaves out the folders Packdeck cannot open. Outside it, Grok
+  // Build's closed folder would stop the reading of who loads a hook or subagent, and none would get an Undo.
   type Entity = HookRecord | AgentRecord | McpServerRecord | SlashCommandRecord;
   type EntityKind = EntityQuarantineEntry["entityKind"] | "mcp";
   const undoKeys = (kind: EntityKind, rows: Entity[]) => {

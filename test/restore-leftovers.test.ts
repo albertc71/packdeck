@@ -11,7 +11,7 @@ import { appendRestoreOther, isRestoreLeftoverDetail, summarizeRestoreLeftovers,
 import type { RestoreScope } from "../src/restore-groups.ts";
 import { fileOnlyEnv } from "./agent-env.ts";
 import { agentFolders, closed, passesThrough } from "./agent-folders.ts";
-import { readsEverything } from "./deny-read.ts";
+import { denyRead, readsEverything } from "./deny-read.ts";
 import { addExtraClaudePlugin, ensureClaudeSettings, restoreAgentRunner, writeRestoreToolkitPack, writeSkillFolder } from "./restore-leftovers-fixture.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
@@ -797,6 +797,36 @@ test("one-agent Restore names an old plugin copy without calling its approved pa
   const hook = `hook on PreToolUse is still in ${path.join(dailyCopy, "hooks", "hooks.json")}; remove that copy to take it out`;
   assert.ok(leftovers.details.includes(hook), leftovers.details.join("\n"));
   assert.doesNotMatch([...leftovers.details, ...effects].join("\n"), /current yes|no verified plugin/);
+});
+
+// Intent: as above. The command Restore gives for trying again keeps to the one agent, since packdeck restore alone restores
+// every agent, turns profiles off and takes back every yes.
+test("one-agent Restore that could not check its plugins names the command for that agent alone", { skip: readsEverything || passesThrough }, (t) => {
+  for (const [agent, place, spoil] of [
+    ["claude", "plugins", denyRead],
+    ["claude", "plugins/installed_plugins.json", (file: string) => { fs.writeFileSync(file, "["); }],
+    ["claude", "plugins/known_marketplaces.json", (file: string) => { fs.writeFileSync(file, "["); }],
+    ["codex", "plugins", denyRead],
+    ["codex", "plugins/cache/packdeck/pd-daily", (folder: string) => {
+      fs.renameSync(folder, `${folder}-moved`);
+      fs.symlinkSync(`${folder}-moved`, folder, "junction");
+    }],
+  ] as const) {
+    const { engine, homes } = openLeftoverScratch(t, { blockedSkill: false });
+    const approvals = path.join(homes.packdeck, "approvals.json");
+    const before = fs.readFileSync(approvals, "utf8");
+    const target = path.join(homes[agent], place);
+    const reopen = spoil(target);
+    let said: string;
+    try {
+      said = engine.restore(true, { scope: { kind: "agent", agent } }).join("\n");
+    } finally {
+      reopen?.();
+    }
+    assert.deepEqual([...new Set(said.match(/packdeck restore(?: --[a-z-]+ [a-z]+)?/g))], [`packdeck restore --agent ${agent}`], `${target}: ${said}`);
+    assert.ok(!said.includes(homes[agent === "claude" ? "codex" : "claude"]), said);
+    assert.equal(fs.readFileSync(approvals, "utf8"), before);
+  }
 });
 
 // Intent: as above, when a full disk stops the Restore partway.
