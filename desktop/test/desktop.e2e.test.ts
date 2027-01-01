@@ -1418,6 +1418,137 @@ journey("an agent's own folder the app cannot open is named while every other ag
   assert.match(await said("claude"), /\bDetected/);
 });
 
+// Intent: task goal and VISION.md ("Failures are named, never guessed") across the built desktop app.
+journey("closing an agent's own folder between check and Apply refuses naming that folder without calling its skills gone", {
+  skip: readsEverything || (windows && "Windows lets a path pass through a folder it may not list"), timeout: 90_000 + 3 * SHOT_ROOM_MS,
+}, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  const claude = env.PACKDECK_CLAUDE_HOME!;
+  const cursor = path.join(root, ".cursor");
+  env.PACKDECK_CLAUDE_SKILLS = path.join(claude, "skills");
+  env.PACKDECK_CURSOR_SKILLS = path.join(cursor, "skills");
+  for (const [folder, name, description] of [
+    [env.PACKDECK_CLAUDE_SKILLS, "release-notes", "Drafts release notes from merged pull requests"],
+    [env.PACKDECK_CURSOR_SKILLS, "refactor", "Splits a large module into smaller ones"],
+  ]) {
+    fs.mkdirSync(path.join(folder, name), { recursive: true });
+    fs.writeFileSync(path.join(folder, name, "SKILL.md"), `---\nname: ${name}\ndescription: ${description}\n---\n\nStart with the newest entry.\n`);
+  }
+  const codexSettings = path.join(root, "codex", "config.toml");
+  const claudeSettings = path.join(claude, "settings.json");
+  const originalClaude = fs.readFileSync(claudeSettings, "utf8");
+  const engine = engineFromEnv(env);
+  engine.scan();
+  engine.add(path.join(root, "matt"));
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", "installed:claude", "release-notes");
+  engine.createProfile("CursorWork");
+  engine.addToProfile("CursorWork", "installed:cursor", "refactor");
+  engine.createProfile("Notes");
+
+  const { page } = await launch(root, env);
+  const dialog = page.getByTestId("switch-preview");
+  // The panel re-checks an open preview soon after a folder changes, and a slow click would then meet a check that already
+  // knows the folder is closed. A hidden window puts that re-check off until it shows, so the press meets the earlier check.
+  const hide = (hidden: boolean) => page.evaluate((value) => {
+    Object.defineProperty(document, "hidden", { configurable: true, value });
+    document.dispatchEvent(new Event("visibilitychange"));
+  }, hidden);
+  await tab(page, "Home");
+  await hide(true);
+  await profileSwitch(page, "Daily").click();
+  await dialog.waitFor();
+  await dialog.locator('[data-focus-key="confirm-switch"]:not([disabled])').waitFor();
+  const codexBefore = fs.readFileSync(codexSettings, "utf8");
+  const reopenClaude1 = denyRead(claude);
+  try {
+    await dialog.locator('[data-focus-key="confirm-switch"]').click();
+    await page.waitForFunction(() => document.querySelector("#app")?.getAttribute("aria-busy") === "false"
+      && [...document.querySelectorAll('[data-testid="switch-preview"] [role="alert"]')].some((el) => /differs from what was shown/.test(el.textContent || "")));
+    await settled(page);
+    const alerts = await dialog.locator('[role="alert"]').allInnerTexts();
+    const reason = alerts.find((line) => /differs from what was shown/.test(line)) ?? "";
+    assert.ok(reason.includes(`Packdeck could not open ${claude} (EACCES)`), `no-scan dialog: ${reason}`);
+    assert.ok(!reason.includes("is no longer in") && !reason.includes("can no longer be read"), `no-scan dialog: ${reason}`);
+    assert.equal(fs.readFileSync(codexSettings, "utf8"), codexBefore, "refused Apply leaves Codex settings untouched");
+    await shot(page, "closed-mid-check-profile-no-scan");
+    await hide(false);
+    await dialog.locator('[data-focus-key="confirm-switch"]:not([disabled])').waitFor();
+    await dialog.locator('[data-focus-key="confirm-switch"]').click();
+    await dialog.waitFor({ state: "detached" });
+    await settled(page);
+    assert.match(fs.readFileSync(codexSettings, "utf8"), /pd-daily@packdeck/);
+  } finally {
+    reopenClaude1();
+  }
+  assert.equal(fs.readFileSync(claudeSettings, "utf8"), originalClaude, "closed Claude Code settings stay untouched");
+  await rescan(page);
+
+  // Plugins does not re-check on background watch refreshes, so it isolates post-scan refusals for settings and non-settings folders.
+  await tab(page, "Plugins");
+  const pasteAndReview = async (set: object) => {
+    await page.getByRole("button", { name: "Paste a change set", exact: true }).click();
+    await page.locator("textarea").fill(JSON.stringify(set, null, 2));
+    await page.getByRole("button", { name: "Review set", exact: true }).click();
+    await idle(page);
+    await page.waitForFunction(() => [...document.querySelectorAll("button")].some((btn) => btn.textContent?.trim() === "Apply" && !(btn as HTMLButtonElement).disabled));
+  };
+  const apply = page.getByRole("button", { name: "Apply", exact: true });
+  // Closing ~/.claude can also surface a settingsError alert in #messages after a watch refresh; read the action error specifically.
+  const actionError = async () => {
+    await idle(page);
+    const alert = page.locator("#messages .error").filter({ has: page.getByRole("button", { name: "Dismiss error", exact: true }) });
+    await alert.waitFor();
+    return (await alert.innerText()).trim();
+  };
+
+  await pasteAndReview({ title: "Turn off Daily", operations: [{ op: "switch", id: "profile:Daily", enabled: false }] });
+  const codexBeforeOff = fs.readFileSync(codexSettings, "utf8");
+  const reopenClaude2 = denyRead(claude);
+  try {
+    await page.evaluate(() => (window as any).packdeckRequest("packdeck.scan"));
+    await apply.click();
+    const text = await actionError();
+    await settled(page);
+    assert.ok(text.includes(`Packdeck could not open ${claude} (EACCES)`), `post-scan claude: ${text}`);
+    assert.ok(!text.includes("is no longer in") && !text.includes("can no longer be read"), `post-scan claude: ${text}`);
+    assert.equal(fs.readFileSync(codexSettings, "utf8"), codexBeforeOff, "refused post-scan switch writes nothing");
+    await shot(page, "closed-mid-check-plugins-claude-after-scan");
+  } finally {
+    reopenClaude2();
+  }
+  await page.getByRole("button", { name: "Discard", exact: true }).click();
+
+  const mixed = {
+    title: "Add tdd and turn on CursorWork",
+    operations: [
+      { op: "add-member", profile: "profile:Notes", pack: "pack:matt", skill: "tdd" },
+      { op: "switch", id: "profile:CursorWork", enabled: true },
+    ],
+  };
+  await pasteAndReview(mixed);
+  const codexBeforeMixed = fs.readFileSync(codexSettings, "utf8");
+  const reopenCursor = denyRead(cursor);
+  try {
+    await page.evaluate(() => (window as any).packdeckRequest("packdeck.scan"));
+    await apply.click();
+    const text = await actionError();
+    await settled(page);
+    assert.ok(text.includes(`Packdeck could not open ${cursor} (EACCES)`), `post-scan cursor: ${text}`);
+    assert.ok(!text.includes("is no longer in") && !text.includes("can no longer be read"), `post-scan cursor: ${text}`);
+    assert.equal(fs.readFileSync(codexSettings, "utf8"), codexBeforeMixed, "refused mixed set writes nothing");
+    await shot(page, "closed-mid-check-plugins-cursor");
+    await page.getByRole("button", { name: "Discard", exact: true }).click();
+    await pasteAndReview(mixed);
+    await apply.click();
+    await settled(page);
+    assert.match(fs.readFileSync(codexSettings, "utf8"), /pd-cursorwork@packdeck/);
+  } finally {
+    reopenCursor();
+  }
+});
+
 const hubTab = (page: Page, id: string) => page.locator(`[data-focus-key="hub-tab:${id}"]`);
 type ClosedKind = "Subagent" | "Hook" | "Command" | "Plugins" | "Profile plugin";
 const closedNotice = (page: Page, kind: ClosedKind) => page.getByRole("region", { name: `${kind} folders Packdeck could not open` });

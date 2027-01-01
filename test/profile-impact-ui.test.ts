@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
+import { denyRead, readsEverything } from './deny-read.ts';
+import { passesThrough } from './agent-folders.ts';
 import { setup, profileSwitch, confirmButton, confirmProfileImpact, openProfile, chooseMenu, waitForDom, type Answer } from './panel-setup.ts';
 
 // PACK-391: the first profile switch shows its impact before changing files and leaves a History receipt.
@@ -232,4 +234,61 @@ test('turning on a clashing off profile opens the preview and names the clash be
   await waitForDom(doc, 'Undo button for exclusive Review', () => doc.querySelector('[data-focus-key="undo"]'));
   doc.querySelector<HTMLButtonElement>('[data-focus-key="undo"]')!.click();
   await until('Undo back to Daily alone finishes quietly', () => doc.querySelector('#app[aria-busy=false]') && requests['packdeck.snapshot']().profiles.find(p => p.name === 'Daily')?.on === true && !doc.querySelector('[role="dialog"]'));
+});
+
+// Intent: task goal and VISION.md ("Failures are named, never guessed") for ProfileImpact dialog refusals.
+test('a switch preview refused when an agent folder closes names the closed folder instead of calling its skills gone', { skip: readsEverything || passesThrough }, async t => {
+  const { requests, doc, button, until, dir, refresh } = await setup(t, undefined, (scratch) => {
+    const claudeSkills = path.join(scratch, 'claude', 'skills');
+    fs.mkdirSync(path.join(claudeSkills, 'release-notes'), { recursive: true });
+    fs.writeFileSync(path.join(claudeSkills, 'release-notes', 'SKILL.md'), '---\nname: release-notes\ndescription: Writes release notes\n---\n\nStart with the newest entry.\n');
+    return {
+      homes: {
+        packdeck: path.join(scratch, 'packdeck'),
+        claude: path.join(scratch, 'claude'),
+        codex: path.join(scratch, 'codex'),
+        gemini: path.join(scratch, 'gemini'),
+        grok: path.join(scratch, 'grok'),
+        skillRoots: [{ id: 'claude', path: claudeSkills, harnesses: ['claude'], configHarnesses: ['claude'] }],
+      },
+    };
+  });
+  requests['packdeck.scan']();
+  requests['packdeck.profile.create']({ name: 'Daily' });
+  requests['packdeck.profile.add']({ name: 'Daily', pack: 'installed:claude', skill: 'release-notes' });
+  refresh();
+  await until('Daily profile ready', () => doc.querySelector('[data-focus-key="profile-switch:Daily"]') && doc.querySelector('#app[aria-busy=false]'));
+
+  const claude = path.join(dir, 'claude');
+  const refusal = () => [...doc.querySelectorAll('[role="dialog"] [role="alert"]')].map(node => node.textContent ?? '').find(line => /differs from what was shown/.test(line));
+
+  for (const rescan of [false, true]) {
+    profileSwitch(doc, 'Daily').click();
+    await until(`preview ready (scan=${rescan})`, () => confirmButton(doc)?.disabled === false);
+    const reopen = denyRead(claude);
+    try {
+      if (rescan) requests['packdeck.scan']();
+      confirmButton(doc)!.click();
+      await until(`refusal shown (scan=${rescan})`, () => doc.querySelector('#app[aria-busy=false]') && Boolean(refusal()));
+      const text = refusal()!;
+      assert.ok(text.includes(`Packdeck could not open ${claude} (EACCES)`), `scan=${rescan}: ${text}`);
+      assert.ok(!text.includes('is no longer in') && !text.includes('can no longer be read'), `scan=${rescan}: ${text}`);
+      if (rescan) {
+        await until('refreshed preview ready', () => confirmButton(doc)?.disabled === false);
+        confirmButton(doc)!.click();
+        await until('second press turns Daily on beside closed folder', () => doc.querySelector('#app[aria-busy=false]') && !doc.querySelector('[role="dialog"]'));
+        assert.equal(requests['packdeck.snapshot']().profiles.find(p => p.name === 'Daily')?.on, true);
+      } else {
+        button('Cancel').click();
+        await until('dialog closes', () => !doc.querySelector('[role="dialog"]'));
+      }
+    } finally {
+      reopen();
+    }
+    if (!rescan) {
+      requests['packdeck.scan']();
+      refresh();
+      await until('panel refreshed with open folder', () => doc.querySelector('#app[aria-busy=false]'));
+    }
+  }
 });

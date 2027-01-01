@@ -489,6 +489,7 @@ export function checkQuarantineRestore(
   if (!insideRoot(entry.originalPath, allowRoots)) {
     throw new PackdeckError(`refusing to restore outside allowed roots: ${entry.originalPath}`);
   }
+  refuseLeftOut(entry.originalPath);
   checkWriteRoute(entry.originalPath);
   checkWriteRoute(entry.quarantinePath);
   if (entry.isSymlink && !entry.symlinkTarget) {

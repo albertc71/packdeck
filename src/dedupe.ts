@@ -14,7 +14,7 @@ import { antigravityExcludes, antigravityRefusedEntries, buildInstalledInventory
 import { normalizeHookEvent } from "./hook-blocking.ts";
 import { plainlyQuoted, readHookHome, unknownHome, withoutComments, type HomeReading, type HookHome } from "./hook-home.ts";
 import { readAntigravityPluginLoads, resolveManifestSubpath, resolveWithinPlugin } from "./native-plugins.ts";
-import { insideRoot, insideSource, isPluginSlug, lstatOrAbsent, packFilesRoot, pluginSlug, resolveHarnessHomes, skillLinkName, skillNameKey } from "./paths.ts";
+import { insideRoot, insideSource, isPluginSlug, linkedTargets, lstatOrAbsent, packFilesRoot, pluginSlug, resolveHarnessHomes, skillLinkName, skillNameKey } from "./paths.ts";
 import { ANTIGRAVITY_EVENTS, askedProgram, CODEX_EVENTS, COMMAND_SKILL_FILE_RE, COMMANDS_RECORD, firstLineProgram, gateFrontMatter, installedAt, isSafeRelativeCommandPath, packParts, PARTS_RECORD, PLAIN_WORD, readCommandRecord, ROOT_WORD, targetEntry, withoutQuestion, type Inventory } from "./plugin-parts.ts";
 import { parkedNames } from "./plugin-writes.ts";
 import { profileOwnFile } from "./quarantine.ts";
@@ -208,6 +208,8 @@ export interface ProfilePluginDedupe {
 
 export interface ApplyDedupePlan {
   bySlug: Map<string, ProfilePluginDedupe>;
+  // Source file or folder (and any linked target) of the installed copy that caused an omission or standby, keyed by slug, harness, kind and key.
+  coveredAt?: Map<string, string[]>;
   grokMode: GrokDedupeMode;
   claudePdSlugs: Set<string>;
   omissions: DedupeOmission[];
@@ -1104,6 +1106,16 @@ export function selectHarnessDedupe(
   profileItems: readonly DedupeItem[],
   grokCompat?: GrokCompatState,
 ): HarnessDedupeSelection {
+  return selectHarnessDedupeInternal(harness, grokMode, rootItems, profileItems, grokCompat).selection;
+}
+
+function selectHarnessDedupeInternal(
+  harness: HarnessId,
+  grokMode: GrokDedupeMode,
+  rootItems: readonly DedupeItem[],
+  profileItems: readonly DedupeItem[],
+  grokCompat?: GrokCompatState,
+): { selection: HarnessDedupeSelection; covers: Map<DedupeOmission | DedupeStandby, DedupeItem> } {
   const reads = harnessReads(harness, grokMode, grokCompat);
   const activeItems: DedupeItem[] = [];
   const emittedProfileItems: DedupeItem[] = [];
@@ -1113,6 +1125,7 @@ export function selectHarnessDedupe(
   const omissions: DedupeOmission[] = [];
   const standbys: DedupeStandby[] = [];
   const warnings: DedupeWarning[] = [];
+  const covers = new Map<DedupeOmission | DedupeStandby, DedupeItem>();
 
   const everyCopy = harnessSpec(harness)?.loadsEveryCopy;
 
@@ -1267,7 +1280,7 @@ export function selectHarnessDedupe(
         : undefined;
       const identical = rootCover ?? sameProfileCover;
       if (identical) {
-        omissions.push({
+        const omission: DedupeOmission = {
           harness,
           kind,
           name: item.name,
@@ -1279,7 +1292,9 @@ export function selectHarnessDedupe(
           reason: identical.sourceKind === "root"
             ? `${harness} already loads identical ${kind} ${identical.name} from ${identical.root}`
             : `${harness} already receives identical ${kind} ${identical.name} in profile ${identical.profileName ?? identical.root}`,
-        });
+        };
+        omissions.push(omission);
+        if (identical.sourceKind === "root") covers.set(omission, identical);
         continue;
       }
 
@@ -1289,7 +1304,7 @@ export function selectHarnessDedupe(
         return identity.starts && identity.sha256 === asks.startedDirectly;
       });
       if (asks && started) {
-        standbys.push({
+        const standby: DedupeStandby = {
           harness,
           kind,
           name: item.name,
@@ -1299,7 +1314,9 @@ export function selectHarnessDedupe(
           coveredBy: started.id,
           program: asks.program,
           reason: `${harness} starts the same script from ${started.root} wherever it finds ${asks.program}`,
-        });
+        };
+        standbys.push(standby);
+        if (started.sourceKind === "root") covers.set(standby, started);
       }
 
       // Separate enabled profiles stay faithful to their own members (Packdeck surfaces profile overlap
@@ -1339,16 +1356,19 @@ export function selectHarnessDedupe(
   }
 
   return {
-    harness,
-    reads,
-    activeItems,
-    emittedProfileItems,
-    shadowed,
-    activeDuplicates,
-    symlinkAliases,
-    omissions,
-    standbys,
-    warnings,
+    selection: {
+      harness,
+      reads,
+      activeItems,
+      emittedProfileItems,
+      shadowed,
+      activeDuplicates,
+      symlinkAliases,
+      omissions,
+      standbys,
+      warnings,
+    },
+    covers,
   };
 }
 
@@ -2964,6 +2984,7 @@ export function buildApplyDedupePlan(
   grokMode: GrokDedupeMode,
   readSettings?: SettingsReader,
   skillsOf: typeof inventorySkills = pluginSkills,
+  trackCovered = false,
 ): ApplyDedupePlan {
   const closed = agentsLeftOut(homes);
   const recorded = copiesOutOfSight(home, homes, loadState(home).installedCopies);
@@ -2979,6 +3000,18 @@ export function buildApplyDedupePlan(
   const profileItems = buildProfileItems(home, profiles, packs, approvals, switches, inventory, warnings, true, homes, skillsOf);
   const activeSlugs = new Set(profiles.filter((profile) => profile.on).map((profile) => pluginSlug(profile.name)));
   const bySlug = new Map<string, ProfilePluginDedupe>();
+  const coveredAt = trackCovered ? new Map<string, string[]>() : undefined;
+  const coveredCache = trackCovered ? new Map<DedupeItem, string[]>() : undefined;
+  const coveredPathsFor = (covers: Map<DedupeOmission | DedupeStandby, DedupeItem>, entry: DedupeOmission | DedupeStandby): string[] | undefined => {
+    if (!coveredCache) return undefined;
+    const source = covers.get(entry);
+    if (!source) return undefined;
+    const cached = coveredCache.get(source);
+    if (cached) return cached;
+    const paths = [source.path, ...linkedTargets(source.path, source.kind === "skill" ? path.join(source.path, "SKILL.md") : source.path, source.identity.realPath ?? undefined)];
+    coveredCache.set(source, paths);
+    return paths;
+  };
   const omissions: DedupeOmission[] = [];
   const notices: string[] = [];
 
@@ -2993,7 +3026,7 @@ export function buildApplyDedupePlan(
 
   const planned = COPY_HARNESSES.filter((harness) => closed.includes(harness) || !homes.inactiveAgents?.includes(harness));
   for (const harness of planned) {
-    const selection = selectHarnessDedupe(harness, grokMode, rootItems, profileItems, grokCompat);
+    const { selection, covers } = selectHarnessDedupeInternal(harness, grokMode, rootItems, profileItems, grokCompat);
     for (const warning of selection.warnings) {
       if (warning.code !== "name-collision" || [...activeSlugs].some((slug) => warning.message.includes(`profile ${profiles.find((p) => pluginSlug(p.name) === slug)?.name ?? slug}`))) {
         warnings.push(warning);
@@ -3005,14 +3038,20 @@ export function buildApplyDedupePlan(
         const set = bucket.omitSkills.get(omission.skillKey) ?? new Set<CopyHarness>();
         set.add(harness);
         bucket.omitSkills.set(omission.skillKey, set);
+        const paths = coveredPathsFor(covers, omission);
+        if (paths) coveredAt!.set(`${omission.slug}\0${harness}\0skill\0${omission.skillKey}`, paths);
       } else if (omission.kind === "hook" && omission.partId) {
         const set = bucket.omitHooks.get(omission.partId) ?? new Set<CopyHarness>();
         set.add(harness);
         bucket.omitHooks.set(omission.partId, set);
+        const paths = coveredPathsFor(covers, omission);
+        if (paths) coveredAt!.set(`${omission.slug}\0${harness}\0hook\0${omission.partId}`, paths);
       } else if (omission.kind === "agent" && omission.partId) {
         const set = bucket.omitAgents.get(omission.partId) ?? new Set<CopyHarness>();
         set.add(harness);
         bucket.omitAgents.set(omission.partId, set);
+        const paths = coveredPathsFor(covers, omission);
+        if (paths) coveredAt!.set(`${omission.slug}\0${harness}\0agent\0${omission.partId}`, paths);
       }
       if (activeSlugs.has(omission.slug)) {
         omissions.push(omission);
@@ -3022,6 +3061,8 @@ export function buildApplyDedupePlan(
     for (const standby of selection.standbys) {
       const { askHooks } = ensureSlug(standby.slug);
       askHooks.set(standby.partId, new Set([...(askHooks.get(standby.partId) ?? []), harness]));
+      const paths = coveredPathsFor(covers, standby);
+      if (paths) coveredAt!.set(`${standby.slug}\0${harness}\0standby\0${standby.partId}`, paths);
       if (activeSlugs.has(standby.slug)) notices.push(`${standby.profileName}: hook ${standby.name} runs for ${harness} only where it cannot find ${standby.program} (${standby.reason})`);
     }
   }
@@ -3048,7 +3089,7 @@ export function buildApplyDedupePlan(
     return loadedBy.length ? [{ kind, name, root, path: at, realPath: identity.realPath, sha256: identity.sha256, loadedBy }] : [];
   });
 
-  return { bySlug, grokMode, claudePdSlugs, omissions, warnings, notices, installed };
+  return { bySlug, ...(coveredAt ? { coveredAt } : {}), grokMode, claudePdSlugs, omissions, warnings, notices, installed };
 }
 
 // What stops a check or a write that has to know what an agent's plugins folder, or one profile's plugin in it, holds. It
