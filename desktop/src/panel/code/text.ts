@@ -20,9 +20,9 @@ const BY_EXTENSION: Record<string, Lang> = {
   diff: "diff", patch: "diff",
 }
 const BY_SHEBANG: Record<string, Lang> = { sh: "bash", bash: "bash", zsh: "bash", dash: "bash", ksh: "bash", fish: "bash", node: "javascript", deno: "typescript", python: "python", ruby: "ruby", perl: "perl", pwsh: "powershell" }
-// env's options that take the next word as their value, and those that take none.
-const ENV_VALUE = /^(-[uCa]|--unset|--chdir|--argv0)$/
-const ENV_FLAG = /^(-[i0vS]*|--|--ignore-environment|--null|--debug|--list-signal-handling|--(default|ignore|block)-signal(=.*)?)$/
+// env's options that take the next word as their value, and those complete in one word.
+const ENV_VALUE = /^(-[i0vS]*[uCa]|--unset|--chdir|--argv0)$/
+const ENV_FLAG = /^(-[i0vS]*([uCa].+)?|--(unset|chdir|argv0)=.*|--ignore-environment|--null|--debug|--list-signal-handling|--(default|ignore|block)-signal(=.*)?)$/
 
 // A system reads only the start of a first line.
 const SHEBANG_CHARS = 256
@@ -40,12 +40,16 @@ function programOf(text: string): string {
   if (/(^|\/)env$/.test(program)) {
     program = ""
     const escaped = line.includes("\\")
+    // No option follows --, so a later word that starts with a dash is the program.
+    let options = true
     for (let at = 1; !escaped && at < words.length; at++) {
-      const word = words[at].replace(/^(-S|--split-string=?)/, "")
-      if (ENV_VALUE.test(word)) at++
-      else if (!word || ENV_FLAG.test(word) || (!word.startsWith("-") && word.includes("="))) continue
+      const word = options ? words[at].replace(/^(-S|--split-string=?)/, "") : words[at]
+      const option = options && word.startsWith("-")
+      if (option && word === "--") options = false
+      else if (option && ENV_VALUE.test(word)) at++
+      else if (!word || (option ? ENV_FLAG.test(word) : word.includes("="))) continue
       else {
-        program = word.startsWith("-") ? "" : word
+        program = option ? "" : word
         break
       }
     }

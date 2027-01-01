@@ -70,12 +70,10 @@ export function SideBySideWhole({
   // The right side is a text the checks read under this name, so its flagged lines are marked.
   checkFile?: string
 }) {
-  // Each side keeps its own page: after an inserted or removed line, matching lines can sit on different pages. Another
-  // pair of texts starts from its first ones.
-  const first = { left: 0, right: 0 }
-  const [turned, setTurned] = React.useState({ leftText, rightText, ...first })
-  const pagesFor = (state: typeof turned) => state.leftText === leftText && state.rightText === rightText ? state : first
-  const at = pagesFor(turned)
+  // Each side keeps its own page: after an inserted or removed line, matching lines can sit on different pages. Texts
+  // that change start from their first ones, also when earlier ones come back.
+  const [at, setTurned] = React.useState({ leftText, rightText, left: 0, right: 0 })
+  if (at.leftText !== leftText || at.rightText !== rightText) setTurned({ leftText, rightText, left: 0, right: 0 })
   const paged = React.useMemo(() => ({ left: wholePages(leftText), right: wholePages(rightText) }), [leftText, rightText])
   const { flags, failed } = useComparisonFlags(checkFile, rightText)
   const flagged = new Set(flags.map((flag) => flag.line))
@@ -89,10 +87,7 @@ export function SideBySideWhole({
         {sides.map(({ side, key, label, text, ariaLabel, all }) => {
           const page = at[side]
           const pages = Math.max(1, all.length)
-          const turn = (by: number) => setTurned((now) => {
-            const from = pagesFor(now)
-            return { leftText, rightText, left: from.left, right: from.right, [side]: from[side] + by }
-          })
+          const turn = (by: number) => setTurned((now) => ({ ...now, [side]: now[side] + by }))
           const shown = all[page]
           const lines = shown ? splitLines(text.slice(shown.from, shown.to)) : []
           return (

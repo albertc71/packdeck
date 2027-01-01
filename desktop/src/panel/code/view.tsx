@@ -165,6 +165,8 @@ export function CodeView({ text, file, lang, checkAs = file ?? null, checked = t
   const [turned, setTurned] = React.useState({ text, page: 0 })
   const last = Math.max(0, pages.length - 1)
   if (followEnd && turned.page !== last) setTurned({ text, page: last })
+  // Another text starts from its first page, also when an earlier one comes back.
+  else if (followEnd === undefined && turned.text !== text) setTurned({ text, page: 0 })
   const at = followEnd !== undefined || turned.text === text ? Math.min(turned.page, last) : 0
   const turn = (to: number) => { onTurnPage?.(); setTurned({ text, page: to }) }
   const page = pages[at]

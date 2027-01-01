@@ -62,7 +62,7 @@ async function openPanel(t: import("node:test").TestContext) {
   const row = '[data-hook-id*="PreToolUse"]';
   await waitForDom(doc, "the hook's row", () => doc.querySelector(row));
   return {
-    doc, ran, requests, edit, source, panel, panelButton,
+    doc, ran, requests, edit, source, script, panel, panelButton,
     show: async () => {
       await openItem(doc, doc.querySelector(row));
       await openPart(doc, "try");
@@ -98,6 +98,25 @@ test("a hook opened from an outdated list stays open when its script changes bet
   const first = shown();
   await refresh();
   assert.deepEqual([first, shown()], ["the hook", "the hook"]);
+});
+
+test("a script that changes and changes back is read from its first page", async (t) => {
+  const { doc, show, refresh, script, panel } = await openPanel(t);
+  const long = (mark: string) => "process.exit(2);\n".repeat(1_500) + `// ${mark}\n`;
+  fs.writeFileSync(script, long("first"));
+  await refresh();
+  await show();
+  await openPart(doc, "says");
+  const part = () => panel()!.querySelector<HTMLElement>('[data-part="says"]')!;
+  await waitForDom(doc, "the script's pages", () => part().textContent!.includes("Page 1 of 2"));
+  part().querySelector<HTMLButtonElement>('[aria-label="Next lines"]')!.click();
+  await waitForDom(doc, "the second page", () => part().textContent!.includes("Page 2 of 2"));
+  for (const mark of ["second", "first"]) {
+    fs.writeFileSync(script, long(mark));
+    await refresh();
+    await waitForDom(doc, `the ${mark} script`, () => part().textContent!.includes("Page "));
+  }
+  assert.ok(part().textContent!.includes("Page 1 of 2"), part().textContent!.match(/Page \d+ of \d+/)?.[0]);
 });
 
 // The rule: while its settings entry stays as it was, an open hook stays in its panel whenever its script changes,

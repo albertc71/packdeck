@@ -52,6 +52,12 @@ test("a hook's source is colored by its interpreter, else by its ending", () => 
   assert.equal(languageOf("guard", "#!/usr/bin/env -S -a python --argv0 python perl -w\n"), "perl");
   assert.equal(languageOf("guard", "#!/usr/bin/env -S --unknown python perl\n"), null);
   assert.equal(languageOf("guard", "#!/usr/bin/env -S -- python3\n"), "python");
+  // A value may stand in its option's own word.
+  for (const options of ["--unset=PYTHONHOME", "-uPYTHONHOME", "-iC/tmp", "--chdir=/tmp --argv0=ruby", "-iu PYTHONHOME"]) {
+    assert.equal(languageOf("guard", `#!/usr/bin/env -S ${options} python3\n`), "python", options);
+  }
+  // After -- the next word that is no setting is the program, dash or not.
+  assert.equal(languageOf("guard", "#!/usr/bin/env -S -- -i python3\n"), null);
   // A first line that runs past what a system reads of it is not guessed at.
   assert.equal(languageOf("guard", `#!/usr/bin/env -S python3 ${"x".repeat(300)}\n`), null);
 });

@@ -114,17 +114,20 @@ test("Plugins and Instructions show read-only data and which files differ, and t
 test("Compared files full of hidden characters are shown whole, each side a page at a time", async (t) => {
   // A lone carriage return ends a line of a comparison, and the last line here has no break.
   const full = `# Rules\rAlways test.\r\n${"\u200b".repeat(10_000)}\r\nlast`;
-  const { doc, nav } = await setup(
+  let geminiFile = "";
+  const { doc, nav, button, type } = await setup(
     t,
     (_name, result) => result,
     (dir) => {
+      geminiFile = path.join(dir, "gemini", "GEMINI.md");
       const homes = { packdeck: path.join(dir, "packdeck"), claude: path.join(dir, "claude"), codex: path.join(dir, "codex"), gemini: path.join(dir, "gemini"), grok: path.join(dir, "grok"), userHome: dir, skillRoots: [] };
       fs.mkdirSync(homes.claude, { recursive: true });
       fs.mkdirSync(homes.codex, { recursive: true });
       fs.writeFileSync(path.join(homes.claude, "CLAUDE.md"), full);
       fs.writeFileSync(path.join(homes.codex, "AGENTS.md"), "# Rules\nUse loose types.\n");
       fs.mkdirSync(homes.gemini, { recursive: true });
-      fs.writeFileSync(path.join(homes.gemini, "GEMINI.md"), `# Rules\n${"\u200b".repeat(6_000)}\n`);
+      // The same text as Codex's, so two pairs hold the same two sides.
+      fs.writeFileSync(path.join(homes.gemini, "GEMINI.md"), "# Rules\nUse loose types.\n");
       return { homes };
     },
   );
@@ -153,7 +156,7 @@ test("Compared files full of hidden characters are shown whole, each side a page
   assert.deepEqual(numbers, [["1", "2"], ["3"], [""], ["", "4"]]);
   assert.ok(read === full, `${read.length} of ${full.length} characters read back`);
 
-  // Another pair is read from its first page, whatever page the last one was on.
+  // Another pair is read from its first page, whatever page the last one was on, also one with the same two sides.
   const picker = [...doc.querySelectorAll("select")].find((select) => [...select.options].some((option) => option.value.includes("::")))!;
   const other = [...picker.options].map((option) => option.value).find((value) => value !== picker.value && value.startsWith("global:claude:"))!;
   picker.value = other;
@@ -162,6 +165,25 @@ test("Compared files full of hidden characters are shown whole, each side a page
   await waitForDom(doc, "the other pair", swapped);
   assert.match(swapped()!.querySelector('[data-page="left"]')!.textContent!, /^Page 1 of /);
   assert.ok(swapped()!.querySelector("pre.code-box .code-line"));
+
+  // A pair whose file changes and changes back while it is open is read from its first page each time.
+  const shownPage = () => swapped()!.querySelector('[data-page="left"]')!.textContent!;
+  const pageCount = () => swapped()!.querySelector('[data-page="right"]')!.textContent!;
+  swapped()!.querySelector<HTMLButtonElement>('[aria-label^="Next lines"]')!.click();
+  await waitForDom(doc, "the second page", () => shownPage().startsWith("Page 2 of"));
+  const refresh = async (text: string, right: RegExp) => {
+    fs.writeFileSync(geminiFile, text);
+    button("Search or ask").click();
+    await waitForDom(doc, "the palette", () => doc.querySelector('[aria-label="Command palette search"]'));
+    type(doc.querySelector<HTMLInputElement>('[aria-label="Command palette search"]')!, "Refresh");
+    const found = () => [...doc.querySelectorAll<HTMLButtonElement>(".command-palette button")].find((b) => b.textContent?.startsWith("Refresh"));
+    await waitForDom(doc, "the way to refresh", () => doc.querySelector('.command-palette [role="listbox"][aria-busy="false"]') && found());
+    found()!.click();
+    await waitForDom(doc, "the changed file", () => right.test(swapped()!.textContent!));
+  };
+  await refresh("# Rules\nUse strict types.\n", /Use strict types/);
+  await refresh("# Rules\nUse loose types.\n", /Use loose types/);
+  assert.match(shownPage(), /^Page 1 of /, pageCount());
 });
 
 test("Plugins says so when the only ones there were made by Packdeck", async (t) => {

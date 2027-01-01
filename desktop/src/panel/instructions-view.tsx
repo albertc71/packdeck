@@ -353,7 +353,7 @@ export function InstructionsView({ search, setSearch }: { search: string; setSea
                     ))}
                   </NativeSelect>
                 </div>
-                {selectedPair ? <DriftDiffPanel pair={selectedPair} /> : null}
+                {selectedPair ? <DriftDiffPanel key={selectedPair.id} pair={selectedPair} /> : null}
               </>
             )}
           </section>
