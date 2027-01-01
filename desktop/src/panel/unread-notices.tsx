@@ -11,7 +11,7 @@ function UnreadNotice({ label, title, detail, items }: { label: string; title: s
   return (
     <section
       aria-label={label}
-      className="mx-[18px] mt-2.5 flex max-h-40 shrink-0 gap-2 overflow-auto rounded-lg border border-warning-border bg-warning-soft px-3 py-2 text-xs text-warning-foreground"
+      className="mx-auto mb-3 flex max-h-40 w-[calc(100%-64px)] max-w-[836px] shrink-0 gap-2 overflow-auto rounded-xl border border-warning-border bg-warning-soft px-3.5 py-2.5 text-[13px] text-warning-foreground max-[700px]:w-[calc(100%-48px)]"
     >
       <TriangleAlertIcon className="mt-px size-3.5 shrink-0" />
       <div className="min-w-0 flex-1">
@@ -41,7 +41,7 @@ export function ClosedAgentFolders() {
   const subagents = unopened.filter((folder) => folder.subagentFolder)
   const hooks = unopened.filter((folder) => folder.hookFolder)
   const commands = unopened.filter((folder) => folder.commandFolder)
-  // The Third-party plugins tab lists what is in these folders and names them itself.
+  // Plugins names these folders in its own warnings.
   const plugins = state.hubTab === "native-plugins" ? [] : unopened.filter((folder) => folder.pluginFolder)
   const goesOn = (it: string, what: string, until = `you can open ${it} again`) => `Switches, profile changes, Undo and Restore still work for ${what} and change nothing in ${it} until ${until}.`
   const profilePlugins = unopened.filter((folder) => folder.profilePlugin)
@@ -141,8 +141,8 @@ export function UnreadNotices() {
 
 const PACK_TAB_WORDS: Partial<Record<HubTab, { label: string; items: string }>> = {
   hooks: { label: "Pack hook files Packdeck could not read", items: "hooks" },
-  mcp: { label: "Pack MCP server files Packdeck could not read", items: "MCP servers" },
-  commands: { label: "Pack command files Packdeck could not read", items: "slash commands" },
+  mcp: { label: "Pack tool server files Packdeck could not read", items: "tool servers" },
+  commands: { label: "Pack command files Packdeck could not read", items: "commands" },
   agents: { label: "Pack subagent files Packdeck could not read", items: "subagents" },
 }
 

@@ -36,13 +36,11 @@ test("a switches.json that is no list of switches is named above every screen, a
   const saved = fs.readFileSync(switches, "utf8");
   const write = (text: string) => { fs.writeFileSync(switches, text); tell({ paths: [switches], at: Date.now() }); };
   const nav = (view: string) => doc.querySelector<HTMLButtonElement>(`#nav [data-focus-key="nav:${view}"]`)!.click();
-  const button = (text: string) => [...doc.querySelectorAll<HTMLButtonElement>("button")].find((node) => node.textContent?.trim() === text)!;
   const shown = (what: string, words: string) => waitForDom(doc, `${what} shows ${words}`, () => doc.querySelector("#app[aria-busy=false]") && doc.querySelector("#content")?.textContent?.includes(words));
   const notice = () => doc.querySelector('[data-testid="switches-error"]')?.textContent ?? "";
   const master = () => doc.querySelector('[data-skill-key*="sql-review"] [role="switch"]')?.getAttribute("aria-checked");
   await waitForDom(doc, "the first screen is drawn", () => doc.querySelector("#app[aria-busy=false] #content button"));
   nav("skills");
-  button("All Skills").click();
   await shown("Skills", "code-review");
   await waitForDom(doc, "the saved switch shows off", () => master() === "false");
   assert.equal(notice(), "");

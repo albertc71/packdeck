@@ -2,19 +2,14 @@
 import * as React from "react"
 
 import { AgentImage } from "@/components/harness-icons"
-import { LibraryIcon, LinkIcon, ScanLineIcon } from "@/components/icons"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
-import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty"
 import { Item } from "@/components/ui/item"
 import { Switch } from "@/components/ui/switch"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 
-import { useMenuFocus } from "./home-parts"
 import { agentList, count, sharedSwitchText, skillIn, type Pack } from "./model"
 import { LIBRARY_AGENTS, type Reached } from "./skill-switches"
-import { usePanel } from "./panel-state"
 
 // What the plugin list's check found for an Agent step: its picture, each folder it reads, how to reload it and the
 // skills found there. Both change cards show it, so Apply never binds folders or skills the person did not see.
@@ -29,7 +24,7 @@ export function AgentStepDetail({ agent, children }: { agent: AgentStep; childre
       </div>
       {agent.folders?.map(({ kind, path }) => <div key={path}>
         <b className="font-semibold">{kind}</b>
-        <div className="font-mono text-[11px] text-muted-foreground">{path}</div>
+        <div className="font-mono text-xs text-muted-foreground">{path}</div>
       </div>)}
       {agent.folders ? <span className="text-muted-foreground">Skill switches move folders to quarantine. Reload: {agent.record.manifest?.reload}</span> : null}
       {agent.skills?.length ? <ul className="list-disc pl-4">{agent.skills.map((skill) => <li key={skill.folder} title={skill.folder}>{skill.name}</li>)}</ul> : null}
@@ -39,7 +34,7 @@ export function AgentStepDetail({ agent, children }: { agent: AgentStep; childre
 
 // A section's small upper-case heading, such as "Whole packs".
 export function Cap({ children, className = "" }: { children: React.ReactNode; className?: string }) {
-  return <div className={`text-[11px] font-semibold tracking-[.06em] text-muted-foreground uppercase ${className}`}>{children}</div>
+  return <div className={`text-xs font-semibold tracking-[.06em] text-muted-foreground uppercase ${className}`}>{children}</div>
 }
 
 export const builtLabel = (built: { localCopy?: boolean }) => built.localCopy ? "Local copy" : "Built with AI"
@@ -56,7 +51,7 @@ export function PackBadge({ pack }: { pack: Pack }) {
   if (pack.id.startsWith("installed:")) return null
   if (pack.libraryOnly) return <Badge variant="secondary">Library-only</Badge>
   if (pack.builtWithAi) return <Badge variant="brand" title={builtTitle(pack.builtWithAi)}>{builtLabel(pack.builtWithAi)}</Badge>
-  if (pack.commit) return <Badge variant="secondary" className="font-mono text-[10.5px]">@{pack.commit.slice(0, 7)}</Badge>
+  if (pack.commit) return <Badge variant="secondary" className="font-mono">@{pack.commit.slice(0, 7)}</Badge>
   return <Badge variant="secondary">Local</Badge>
 }
 
@@ -70,20 +65,7 @@ export function IconButton({ label, size = "icon", children, ...props }: Omit<Re
   )
 }
 
-export function SwitchActions({ label, action, disabled, onAction }: { label: string; action: string; disabled?: boolean; onAction: () => void }) {
-  const menu = useMenuFocus()
-  return (
-    <DropdownMenu onOpenChange={menu.onOpenChange}>
-      <DropdownMenuTrigger ref={menu.trigger} render={<Button variant="outline" size="xs" aria-label={label} />}>More</DropdownMenuTrigger>
-      <DropdownMenuContent align="end" finalFocus={menu.finalFocus}>
-        <DropdownMenuItem disabled={disabled} onClick={onAction}>{action}</DropdownMenuItem>
-      </DropdownMenuContent>
-    </DropdownMenu>
-  )
-}
-
 // A muted line of information inside a pane, such as "No packs or skills in this profile yet."
-// A brand note is the Library's Add to line.
 export function Note({ children, brand = false }: { children: React.ReactNode; brand?: boolean }) {
   return <div className={`note flex flex-wrap items-center gap-2 rounded-lg px-3 py-2 text-xs text-sidebar-foreground [&_svg]:size-3.5 ${brand ? "target bg-brand-soft" : "bg-muted"}`}>{children}</div>
 }
@@ -93,14 +75,14 @@ const agentsIn = (reach: Reached[]) => LIBRARY_AGENTS.filter((agent) => reach.so
 // Shown beside a library skill's main switch when the switch reaches more than this copy, whether or not the rest is
 // selected or shown: the other copies of its name in its pack, and other skills that agents switching by name or folder
 // switch with it, which are in other packs unless a folder shares its name with one in this pack.
-export function SharedSwitchBadge({ pack, name, copies, reach = [] }: { pack: string; name: string; copies: number; reach?: Reached[] }) {
+export function SharedSwitchBadge({ pack, name, copies, reach = [], className = "" }: { pack: string; name: string; copies: number; reach?: Reached[]; className?: string }) {
   const text = sharedSwitchText(pack, copies, reach)
   if (!text) return null
   const title = [
     copies > 1 ? `This switch turns all ${copies} copies of ${name} in this pack on or off together.` : "",
     reach.length ? `It also switches ${reach.map((where) => `${skillIn(where)} for ${agentList(where.agents)}`).join("; ")}, which switch by skill name or folder.` : "",
   ]
-  return <Badge variant="warning" className="shrink-0" title={title.filter(Boolean).join(" ")}>{text}</Badge>
+  return <Badge variant="warning" className={`shrink-0 ${className}`} title={title.filter(Boolean).join(" ")}>{text}</Badge>
 }
 
 export const switchLabel = (label: string, copies: number, pack = "", reach: Reached[] = []) => {
@@ -118,7 +100,7 @@ export function PanelSwitch({ checked, label, disabled, onChange, focusKey, allo
   return <Switch size={size} nativeButton render={<button type="button" />} checked={checked} aria-label={label} title={allowedOnly ? `${label}. Allowed in profiles; not currently active.` : undefined} className={allowedOnly ? "data-checked:bg-muted-foreground" : undefined} data-focus-key={focusKey} disabled={disabled} onCheckedChange={() => onChange()} />
 }
 
-// The left pane of Profiles and Library: a head with its controls over the rows.
+// The left pane of a screen: a head with its controls over the rows.
 export function ListPane({ head, children }: { head: React.ReactNode; children?: React.ReactNode }) {
   return (
     <div className="list flex min-h-0 w-[290px] shrink-0 flex-col border-r bg-surface max-[1000px]:w-[236px] max-[680px]:w-[38%]">
@@ -160,24 +142,5 @@ export function Row({ selected, title, sub, icon, focusKey, disabled = false, on
       </button>
       {children}
     </Item>
-  )
-}
-
-export function EmptyView() {
-  const { state, actions } = usePanel()
-  return (
-    <Empty className="m-auto max-w-md flex-none">
-      <EmptyHeader>
-        <EmptyMedia variant="icon" className="size-11 rounded-xl bg-brand-soft text-brand-foreground">
-          <LibraryIcon />
-        </EmptyMedia>
-        <EmptyTitle className="text-lg font-semibold">Your library is empty</EmptyTitle>
-        <EmptyDescription>Add a link or folder, or scan the skills your agents already have.</EmptyDescription>
-      </EmptyHeader>
-      <EmptyContent className="flex-row flex-wrap justify-center">
-        <Button variant="brand" onClick={actions.startAdd}><LinkIcon />Add link or folder</Button>
-        <Button variant="outline" disabled={state.busy} onClick={actions.scan}><ScanLineIcon />Scan installed skills</Button>
-      </EmptyContent>
-    </Empty>
   )
 }

@@ -11,13 +11,13 @@ import { agents, readJson, writeJson } from "./agent-commands.ts";
 import { closed, passesThrough } from "./agent-folders.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
 import { canLinkFiles } from "./link-swap.ts";
-import { openAgentSwitches, setup, waitForDom } from "./panel-setup.ts";
+import { closePanel, openItem, setup, skillRow, waitForDom } from "./panel-setup.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 // The README promises that Deduplicate leaves a person's own files in place. Each offer is checked against the warning
 // left after a real regeneration.
-test("bounded check: the Agent Inspector offers Deduplicate only for a warning that regeneration changes", async (t) => {
-  const { dir, doc, button, nav, requests, until } = await setup(t, undefined, (scratch) => {
+test("bounded check: a subagent's panel offers Deduplicate only for a warning that regeneration changes", async (t) => {
+  const { dir, doc, nav, requests, refresh, until } = await setup(t, undefined, (scratch) => {
     fs.renameSync(path.join(scratch, "grok"), path.join(scratch, "grok-elsewhere"));
     fs.symlinkSync(path.join(scratch, "grok-elsewhere"), path.join(scratch, "grok"), "junction");
     return {};
@@ -54,12 +54,10 @@ test("bounded check: the Agent Inspector offers Deduplicate only for a warning t
   const fixable = new Set([cases["the Cursor copy of those twins"], cases["a Cursor file behind Grok Build's"], cases["a Grok Build and a Cursor file with the same words"]].flat());
   const warnings = () => new Map(requests["packdeck.snapshot"]().subagents.map(({ id, duplicateStatus: { status, detail } }) => [id, status === "unique" ? "" : `${status}: ${detail}`]));
   const inspect = async (id: string, detail: string) => {
-    doc.querySelector<HTMLButtonElement>(`[data-focus-key="agent-inspect:${id}"]`)!.click();
-    const overview = () => doc.querySelector('[data-testid="agent-overview"]');
-    await waitForDom(doc, `the warning for ${id}`, () => overview()?.textContent?.includes(detail));
-    const offered = [...overview()!.querySelectorAll("button")].some((item) => item.textContent?.trim() === "Deduplicate");
-    button("Close inspector").click();
-    await waitForDom(doc, "the Inspector closes", () => !overview());
+    const panel = await openItem(doc, doc.querySelector(`[data-focus-key="agent-inspect:${id}"]`));
+    await waitForDom(doc, `the warning for ${id}`, () => panel.querySelector('[data-testid="duplicate-status"]')?.textContent?.includes(detail));
+    const offered = [...panel.querySelectorAll("button")].some((item) => item.textContent?.trim() === "Deduplicate");
+    await closePanel(doc);
     return offered;
   };
   nav("skills");
@@ -75,7 +73,7 @@ test("bounded check: the Agent Inspector offers Deduplicate only for a warning t
   ];
   for (const [stage, arrange] of stages) {
     arrange();
-    button("Refresh").click();
+    await refresh();
     await until("the refreshed subagents", () => doc.querySelector('#app[aria-busy="false"] [data-focus-key="hub-tab:agents"]'));
     doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:agents"]')!.click();
     const before = warnings();
@@ -96,7 +94,7 @@ test("bounded check: the Agent Inspector offers Deduplicate only for a warning t
   }
 });
 
-// One refusal stops the whole fix, so what Home and every Inspector offer is checked against the real fix in the same state.
+// One refusal stops the whole fix, so what Home and every panel offer is checked against the real fix in the same state.
 function refusalBox(t: TestContext) {
   const root = scratchFolder(t, "pd-fix-refused-");
   const homes = defaultHomes(root);
@@ -121,7 +119,7 @@ function refusalBox(t: TestContext) {
 }
 type RefusalBox = ReturnType<typeof refusalBox>;
 
-test("bounded check: neither Home nor any Inspector offers Deduplicate where a check or agent settings edit would stop the fix", (t) => {
+test("bounded check: neither Home nor any panel offers Deduplicate where a check or agent settings edit would stop the fix", (t) => {
   const moveBehindLink = (place: string, root: string, kind: "junction" | "file") => {
     const moved = path.join(root, "moved");
     if (fs.existsSync(place)) fs.renameSync(place, moved);
@@ -198,8 +196,8 @@ test("bounded check: neither Home nor any Inspector offers Deduplicate where a c
   }
 });
 
-test("the Skill Inspector still names a duplicate but offers no Deduplicate while the whole fix would stop", async (t) => {
-  const { dir, doc, button, nav, refresh, requests, until } = await setup(t, undefined, (dir) => {
+test("a skill's panel still names a duplicate but offers no Deduplicate while the whole fix would stop", async (t) => {
+  const { dir, doc, nav, refresh, requests, until } = await setup(t, undefined, (dir) => {
     const at = (name: string) => path.join(dir, name);
     return { homes: { packdeck: at("packdeck"), claude: at("claude"), codex: at("codex"), gemini: at("gemini"), grok: at("grok"),
       skillRoots: [{ id: "grok", path: at("grok/skills"), harnesses: ["grok"], configHarnesses: [] }] } };
@@ -213,14 +211,12 @@ test("the Skill Inspector still names a duplicate but offers no Deduplicate whil
   nav("skills");
   for (const refused of [true, false]) {
     fs.writeFileSync(settings, refused ? "{ nope" : whole);
-    refresh();
-    await until("the refreshed skill", () => doc.querySelector('#app[aria-busy="false"] .skill-card[data-skill-key="matt:skills/tdd"]'));
-    await openAgentSwitches(doc, doc.querySelector('.skill-card[data-skill-key="matt:skills/tdd"]')!);
-    const drawer = () => doc.querySelector(".inspector-drawer");
-    assert.ok(drawer()!.textContent!.includes("Active duplicate load"), `the duplicate is named, refused ${refused}`);
-    assert.equal([...drawer()!.querySelectorAll("button")].some((item) => item.textContent?.trim() === "Deduplicate"), !refused, `refused ${refused}`);
-    button("Close inspector").click();
-    await waitForDom(doc, "the Inspector closes", () => !drawer());
+    await refresh();
+    await until("the refreshed skill", () => doc.querySelector('#app[aria-busy="false"] [data-skill-key="matt:skills/tdd"]'));
+    const panel = await openItem(doc, skillRow(doc, "matt:skills/tdd"));
+    assert.ok(panel.querySelector('[data-testid="duplicate-status"]')?.textContent?.includes("Loads twice"), `the duplicate is named, refused ${refused}`);
+    assert.equal([...panel.querySelectorAll("button")].some((item) => item.textContent?.trim() === "Deduplicate"), !refused, `refused ${refused}`);
+    await closePanel(doc);
   }
 });
 
