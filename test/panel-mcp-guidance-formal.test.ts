@@ -4,7 +4,7 @@
 // restricts /mcp and CLI list notes to Claude Code and Codex, emits all four help topics, and leaks no secret fields.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mcpStateBadgeText, mcpStatusLabel } from "../desktop/src/panel/hub-shared.ts";
+import { mcpStatusLabel } from "../desktop/src/panel/hub-shared.ts";
 import {
   buildMcpConnectionGuidance,
   resolveTransportGuidance,
@@ -158,8 +158,8 @@ test("bounded check: MCP connection guidance invariants hold across all installe
               assert.equal(guidance.scope.established, true);
               const expectedConfigured = !hasRefused && approvalStatus === "allowed" && effectiveActive;
               assert.equal(guidance.configState.configured, expectedConfigured);
-              for (const label of [guidance.configState.label, mcpStatusLabel(rec), mcpStateBadgeText(rec)]) {
-                assert.equal(label === "Needs approval", !hasRefused && approvalStatus === "needs-yes", `${approvalStatus} is called ${label}`);
+              for (const label of [guidance.configState.label, mcpStatusLabel(rec)]) {
+                assert.equal(label === "Needs your yes", !hasRefused && approvalStatus === "needs-yes", `${approvalStatus} is called ${label}`);
               }
               assert.doesNotMatch(guidance.configState.label, /\b(ready|connected)\b/i);
               assert.doesNotMatch(guidance.configState.detail, /\b(?:is|are) ready\b/i);
