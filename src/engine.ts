@@ -4545,7 +4545,7 @@ export function openEngine(options: EngineOptions) {
   };
   const switchOn = (name: string): ApplyReport => {
     const report = switching(() => engine.on(name));
-    recordDirectReceipt(options.home, "profile", `Switch profile ${name} on`, report.effects, `Switch ${name} off to reverse, or use Restore agent settings (All agents also clears approvals).`);
+    recordDirectReceipt(options.home, "profile", `Switch profile ${name} on`, report.effects, `Switch ${name} off to reverse, or ${RESTORE_CLEARS}.`);
     return report;
   };
   const switchOff = (name: string): ApplyReport => {
@@ -4774,7 +4774,7 @@ export function openEngine(options: EngineOptions) {
               ? `Restore ${nameOf(scope.agent)}`
               : "Restore agent settings";
           const receiptRecovery = scope.kind === "all"
-            ? "Your library stays intact; turn profiles back on and re-approve any hooks or MCP servers you want active."
+            ? "Your library stays intact; turn profiles back on and approve any hooks or MCP servers that ask for it."
             : "Your library, active profiles, and SHA-256 approvals stay intact.";
           recordDirectReceipt(options.home, "restore", receiptLabel, result, receiptRecovery);
           return result;
@@ -4848,7 +4848,7 @@ export function openEngine(options: EngineOptions) {
       if (result.needsConfirmation) return { ...result, effects: [] };
       const [id, on, harness] = args;
       const action = result.notices.length ? "Restore shared hook" : `Switch hook ${id}${harness ? ` for ${harness}` : ""} ${on ? "on" : "off"}`;
-      recordHookSwitchReceipt(base, action, result, "Toggle the hook back, or use Restore agent settings (All agents also clears approvals).");
+      recordHookSwitchReceipt(base, action, result, `Toggle the hook back, or ${RESTORE_CLEARS}.`);
       return result;
     }),
     toggleHooksMany: (...args: Parameters<typeof engine.toggleHooksMany>) => locked(() => {
@@ -4859,13 +4859,13 @@ export function openEngine(options: EngineOptions) {
         return { ...done, undoKeys: undoKeys("hook", changedRows(done.hooks, done.changedTargets)) };
       });
       if (result.needsConfirmation) return { ...result, effects: [] };
-      recordHookSwitchReceipt(base, `Switch ${args[0].length} hook${args[0].length === 1 ? "" : "s"}`, result, "Toggle those hooks back, or use Restore agent settings (All agents also clears approvals).");
+      recordHookSwitchReceipt(base, `Switch ${args[0].length} hook${args[0].length === 1 ? "" : "s"}`, result, `Toggle those hooks back, or ${RESTORE_CLEARS}.`);
       return result;
     }),
     switchNamedHooks: (...args: Parameters<typeof engine.switchNamedHooks>) => locked(() => {
       const { base } = publicationHome(options.home);
       const result = switching(() => engine.switchNamedHooks(...args));
-      recordHookSwitchReceipt(base, `Switch ${args[0].length} hooks`, result, "Toggle those hooks back, or use Restore agent settings (All agents also clears approvals).");
+      recordHookSwitchReceipt(base, `Switch ${args[0].length} hooks`, result, `Toggle those hooks back, or ${RESTORE_CLEARS}.`);
       return result;
     }),
     toggleAgent: (...args: Parameters<typeof engine.toggleAgent>) => locked(() => {
@@ -4896,7 +4896,7 @@ export function openEngine(options: EngineOptions) {
         return { ...done, undoKeys: undoKeys("mcp", done.changed ? [done.mcp] : []) };
       }, nextSwitch);
       const [id, on, harness] = args;
-      recordDirectReceipt(base, "mcp", `Switch MCP server ${id}${harness ? ` for ${harness}` : ""} ${on ? "on" : "off"}`, result.effects, "Toggle the MCP server back, or use Restore agent settings (All agents also clears approvals).");
+      recordDirectReceipt(base, "mcp", `Switch MCP server ${id}${harness ? ` for ${harness}` : ""} ${on ? "on" : "off"}`, result.effects, `Toggle the MCP server back, or ${RESTORE_CLEARS}.`);
       return result;
     }),
     toggleMcpServersMany: (...args: Parameters<typeof engine.toggleMcpServersMany>) => locked(() => {
@@ -4906,7 +4906,7 @@ export function openEngine(options: EngineOptions) {
         const done = engine.toggleMcpServersMany(...args);
         return { ...done, undoKeys: undoKeys("mcp", done.results.filter((item) => item.changed).map((item) => item.mcp)) };
       });
-      recordDirectReceipt(base, "mcp", `Switch ${args[0].length} MCP server${args[0].length === 1 ? "" : "s"}`, result.effects, "Toggle those MCP servers back, or use Restore agent settings (All agents also clears approvals).");
+      recordDirectReceipt(base, "mcp", `Switch ${args[0].length} MCP server${args[0].length === 1 ? "" : "s"}`, result.effects, `Toggle those MCP servers back, or ${RESTORE_CLEARS}.`);
       return result;
     }),
     toggleCommand: (...args: Parameters<typeof engine.toggleCommand>) => locked(() => {
@@ -4929,6 +4929,8 @@ export function openEngine(options: EngineOptions) {
     }),
   };
 }
+
+const RESTORE_CLEARS = "use Restore agent settings (All agents also clears approvals, unless approvals.json cannot be read)";
 
 function recordHookSwitchReceipt(home: string, action: string, result: Pick<HookToggleResult, "effects" | "notices">, recovery: string): void {
   recordDirectReceipt(home, "hook", action, [...result.effects, ...result.notices], result.notices.length
@@ -5104,10 +5106,11 @@ export function envOptions(env: NodeJS.ProcessEnv, baseHomes: Homes, settings: P
 }
 
 // Settings that cannot be read are never taken as defaults: without them Packdeck cannot know every folder it may
-// have changed. Each step stops on the read error, except Restore: under the write lock and once no agent
-// command Packdeck started is running, it takes back every yes for All agents only, then reads the
-// settings and either cleans within the folders they name or says what it did not do. Each other step reads the
-// settings again, so once the file is repaired the next step opens Packdeck as usual without a restart.
+// have changed. Each step stops on the read error, except Restore, which goes the one way every Restore goes: under
+// the write lock and once no agent command Packdeck started is running, it takes back every yes for All agents only,
+// unless approvals.json is damaged, then reads the settings and either cleans within the folders they name or says what
+// it did not do. Each other step reads the settings again, so once the file is repaired the next step opens Packdeck as
+// usual without a restart.
 // Packdeck opened that way is kept: work it started, such as an import and its thread notes, Cancel and the quit's
 // stop, goes on with it even if the file becomes unreadable again, as it does in a worker that opened as usual,
 // whose own steps read the settings when they need them.

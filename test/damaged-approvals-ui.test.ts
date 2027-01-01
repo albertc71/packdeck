@@ -76,6 +76,14 @@ for (const [name, notice, what] of [["approvals.json", "approvals-error", "a lis
       assert.deepEqual(placed, [ledger ? ["approval-unread", true] : ["active", false]]);
       await open("plugins", "team");
       await open("settings", "Restore");
+      button("Restore settings")!.click();
+      await waitForDom(doc, "what Restore will do", () => doc.querySelector('[data-testid="restore-list"]'));
+      const kept = [...doc.querySelectorAll('[data-testid="restore-list"] section')].find((group) => group.textContent!.startsWith("Left as they are"))?.textContent ?? "";
+      const confirmation = doc.querySelector('[role="dialog"]')!.textContent!;
+      assert.ok(kept.includes(name), kept);
+      assert.deepEqual([/every setting/.test(confirmation), confirmation.includes("If approvals.json or disabled-hooks.json cannot be read, Restore leaves that file as it is.")], [false, true], confirmation);
+      button("Cancel")!.click();
+      await waitForDom(doc, "the dialog closes", () => !doc.querySelector('[role="dialog"]'));
       await open("studio", "Your drafts and replies will appear here.");
       await open("profiles", "Daily");
       assert.ok(said(), "the last screen keeps the error in sight");

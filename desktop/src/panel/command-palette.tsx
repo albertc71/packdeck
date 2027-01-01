@@ -172,7 +172,7 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
       id: "action:restore",
       kind: "action",
       title: "Restore agent settings",
-      subtitle: "Put back every setting Packdeck changed in your agents",
+      subtitle: "Put back the settings Packdeck changed in your agents",
       badge: "Action",
       icon: <RotateCcwIcon className="size-4 text-muted-foreground" />,
       run: () => { close(); set({ restoreOpen: true, reader: null }) },

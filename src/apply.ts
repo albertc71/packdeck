@@ -958,12 +958,13 @@ export function restore(home: string, optionsFor: (settings: PackdeckSettings) =
   }
   // Resolve Packdeck's home before publishing so a redirected home is not used as a source.
   const homePlace = placeKey(home);
-  // Only a full Restore withdraws every yes on record first, so neither a failure on the way nor a record that cannot be
-  // read can bring a part back with a later switch. Single-agent restores keep shared approvals and generated plugins
+  // Only a full Restore withdraws every yes on record first, so neither a failure on the way nor another record that cannot
+  // be read can bring a part back with a later switch. Single-agent restores keep shared approvals and generated plugins
   // intact for the other agents. Only that record is read before, to name what is taken back, and no trouble reading it
-  // stops Restore: it stays as it is, and the plugins are written without any yes. Claude Code loads Packdeck's plugins
-  // where they are, so every hook and tool server leaves them next. Both touch only Packdeck's own home, so they come
-  // before the Grok refusals, which stop only the agents' settings and copies.
+  // stops Restore: it stays as it is, so its yeses can apply again once it is repaired, and the plugins are written
+  // without any yes. Claude Code loads Packdeck's plugins where they are, so every hook and tool server leaves them next.
+  // Both touch only Packdeck's own home, so they come before the Grok refusals, which stop only the agents' settings and
+  // copies.
   const approved = scope.kind === "all" ? readApprovals(home) : null;
   const refused = run && approved ? loadRefusals(home) : [];
   const unread = listing || approved === null ? undefined : saveApprovals(home, [], "all");

@@ -38,7 +38,7 @@ function agentName(id: string, labels: AgentLabels): string {
 function restoreDescription(scope: RestoreScope, labels: AgentLabels): string {
   if (scope.kind === "switched-off") return "Returns items Packdeck switched off. Your skills stay on this computer."
   if (scope.kind === "agent") return `Puts back what Packdeck changed in ${agentName(scope.agent, labels)}. Your skills stay on this computer.`
-  return "Puts back every setting Packdeck changed in your agents. Your skills stay on this computer."
+  return "Puts back the settings Packdeck changed in your agents and lists anything it will leave as it is. Your skills stay on this computer."
 }
 
 function restoreActionLabel(scope: RestoreScope, labels: AgentLabels): string {
@@ -340,6 +340,11 @@ export function RestoreDialog() {
               <p>Only this agent’s settings, copies and stashes are restored. Profiles and approvals stay in place. To put back a shared folder, choose Return switched-off items or All agents.</p>
             )}
           </>
+        )}
+        {scope.kind === "all" ? (
+          <p>If approvals.json or disabled-hooks.json cannot be read, Restore leaves that file as it is. Once approvals.json is repaired, the approvals in it can apply again. Once disabled-hooks.json is repaired, run Restore again to put back the hooks it holds.</p>
+        ) : (
+          <p>If disabled-hooks.json cannot be read, Restore leaves that file as it is. Once it is repaired, run Restore again to put back the hooks it holds.</p>
         )}
         <p>If a config file was changed by hand after Packdeck edited it, Restore reports the conflict and leaves that stash for you to review. Your library stays intact.</p>
       </Fold>

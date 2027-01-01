@@ -627,7 +627,7 @@ test("Hooks and approvals and Restore agent settings are in the sidebar on every
     button("Restore agent settings").click();
     await waitForDom(doc, `the restore dialog on ${where}`, () => doc.querySelector('[role="dialog"] h2')?.textContent === "Restore agent settings?");
     // VISION.md, nothing is guessed: the panel knows which agents are installed, not which of them Packdeck changed.
-    assert.ok(doc.querySelector('[role="dialog"]')!.textContent!.includes("Puts back every setting Packdeck changed in your agents. Your skills stay on this computer."), `no number of agents is claimed on ${where}`);
+    assert.ok(doc.querySelector('[role="dialog"]')!.textContent!.includes("Puts back the settings Packdeck changed in your agents and lists anything it will leave as it is. Your skills stay on this computer."), `no number of agents is claimed on ${where}`);
     button("Cancel").click();
     await waitForDom(doc, "the dialog closes", () => !doc.querySelector('[role="dialog"]'));
   };
