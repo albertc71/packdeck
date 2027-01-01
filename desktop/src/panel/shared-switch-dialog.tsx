@@ -132,7 +132,7 @@ export function SharedSwitchDialog({ confirm }: { confirm: SharedSwitch }) {
                 {confirm.items.map((item) => (
                   <div key={`${item.id}:${item.requestedHarness}`} className="flex flex-col gap-1.5">
                     <div className="text-xs font-semibold text-foreground [overflow-wrap:anywhere]">{item.name}</div>
-                    <code className="rounded-md bg-muted px-2 py-1 font-mono text-[11px] break-all text-muted-foreground">
+                    <code className="rounded-md bg-muted px-2 py-1 font-mono text-xs break-all text-muted-foreground">
                       {item.sourceFile}
                     </code>
                     <div className="flex flex-wrap gap-1.5">

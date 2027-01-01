@@ -178,7 +178,7 @@ export function Library() {
         {kind === "skills" ? <UnreadNotices /> : null}
         <UnreadPackNotices tab={hubTab} />
         {rejection ? (
-          <div className="mx-auto w-full max-w-[900px] px-8 pb-3 max-[700px]:pr-4">
+          <div className={`${COLUMN} pb-3`}>
             <Alert variant="warning">
               <HarnessIcon harness="antigravity" className="size-4" />
               <AlertTitle>Antigravity did not load any hooks from this file</AlertTitle>

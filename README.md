@@ -402,7 +402,7 @@ Free code signing provided by [SignPath.io](https://signpath.io), certificate by
 
 The desktop app in `desktop` runs on Windows, macOS and Linux and follows the system's light or dark theme. [desktop/README.md](desktop/README.md) explains how to run it and build its installers.
 
-The slim sidebar has Search, Home, Library, Create and Settings, with Approvals (hooks and approvals) and Restore (restore agent settings) below them. Point at one for its full name. An agent shows there only when Packdeck can't open its folder; Settings lists every agent. Plugins and History open from Settings → Advanced or with Ctrl+K. Loadout is hidden until you enable it under Settings → Display → Loadout view.
+The slim sidebar has Search, Home, Library, Create and Settings, with Approvals (hooks and approvals) and Restore (restore agent settings) below them. Point at one for its full name. An agent shows there only when Packdeck can't open its folder or finds it emptied; Settings lists every agent. Plugins and History open from Settings → Advanced or with Ctrl+K. Loadout is hidden until you enable it under Settings → Display → Loadout view.
 
 The Library, its **View** button, the panel beside the list and the command palette work as described under [What it does](#what-it-does). In a narrow window the panel covers the list until you close it.
 
