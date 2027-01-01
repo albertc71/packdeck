@@ -10,7 +10,7 @@ import { INVISIBLE, type DiffRow } from "../../../src/line-diff.ts"
 import type { ReviewAccess, ReviewFile, ReviewPart } from "../../../src/update-review.ts"
 import { accessLine, CUT_WARNINGS, filesLine, partGroups, versionLine, warningPlace, warningsLine } from "../../../src/update-words.ts"
 import { EndingMark } from "./diff-view"
-import { MEDIUM, QUIET } from "./home-parts"
+import { COLUMN, MEDIUM, QUIET } from "./home-parts"
 import { holdsText } from "./item-panel"
 import { shownView, usePanel, type PendingUpdate } from "./panel-state"
 import { VIEW_NAMES } from "./shell"
@@ -171,11 +171,11 @@ export function UpdateReviewPage({ pending }: { pending: PendingUpdate }) {
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col" data-update-review={pending.id}>
       <div className="min-h-0 flex-1 overflow-y-auto [scrollbar-gutter:stable]">
-        <div className="mx-auto w-full max-w-[900px] px-8 pt-[26px] pb-4 max-[700px]:pr-4">
+        <div className={`${COLUMN} pt-[26px] pb-4 max-[900px]:pt-5`}>
           <div className="flex max-w-[640px] flex-col gap-3">
             <div>
-              <Button variant="ghost" className={`${QUIET} mb-2.5 -ml-1 gap-1`} data-focus-key="update-back" disabled={state.busy} onClick={actions.closeUpdate}><ChevronLeftIcon />{VIEW_NAMES[shownView(state)]}</Button>
-              <h1 ref={heading} tabIndex={-1} className="text-2xl leading-tight font-[650] tracking-[-.02em] outline-none [overflow-wrap:anywhere]">{`Update ${title}?`}</h1>
+              <Button variant="ghost" className={`${QUIET} -mt-2.5 mb-1.5 -ml-1.5 h-6 gap-0.5 py-0 pr-1.5 pl-0 text-[13px] font-normal`} data-focus-key="update-back" disabled={state.busy} onClick={actions.closeUpdate}><ChevronLeftIcon />{VIEW_NAMES[shownView(state)]}</Button>
+              <h1 ref={heading} tabIndex={-1} className="text-2xl font-semibold tracking-[-.015em] outline-none [overflow-wrap:anywhere]">{`Update ${title}?`}</h1>
               {version ? <p className="mt-1 text-sm text-muted-foreground">{version}</p> : null}
             </div>
             {stale ? <Alert><AlertDescription>The pack or its source changed after you read the last review, so nothing was replaced. This is what would change now.</AlertDescription></Alert> : null}
@@ -203,7 +203,7 @@ export function UpdateReviewPage({ pending }: { pending: PendingUpdate }) {
       </div>
       {/* Below the scrolled review, so both choices stay in reach however long it is. */}
       <div className="shrink-0 border-t">
-        <div className="mx-auto w-full max-w-[900px] px-8 py-3 max-[700px]:pr-4">
+        <div className={`${COLUMN} py-3`}>
           <div className="flex max-w-[640px] gap-2">
             <Button variant="brand" className={`${MEDIUM} flex-1`} data-focus-key="update-apply" disabled={state.busy} onClick={actions.applyUpdate}>Update</Button>
             <Button variant="outline" className={MEDIUM} data-focus-key="update-not-now" disabled={state.busy} onClick={actions.closeUpdate}>Not now</Button>
