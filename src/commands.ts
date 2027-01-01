@@ -573,7 +573,8 @@ export function scanCommands(homes: Homes, home: string, { unopened }: Pick<Disc
   const records: SlashCommandRecord[] = [];
   const roots = installedCommandRoots(homes);
   const quarantined = managedCommandQuarantine(home, roots);
-  const backups = new Map(quarantined.map((entry) => [entry.id, entry]));
+  // The first of two with one id is the one a switch finds.
+  const backups = new Map(quarantined.toReversed().map((entry) => [entry.id, entry]));
   const conflicts = new Map<string, Conflict>();
   const packs = loadPacks(home);
   const { activity, deliveries } = commandActivity(homes, home, readProfiles(home).profiles, packs);

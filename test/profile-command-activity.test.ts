@@ -467,6 +467,13 @@ test("a saved command with gated front matter still belongs to its backup when i
   assert.equal(engine.readCommand(id).command.activeInProfiles, undefined);
   assert.deepEqual(backup.duplicateStatus.harnesses, ["grok"]);
   const moved = loadEntityQuarantine(homes.packdeck).find((entry) => entry.id === id)!;
+  const damaged = { ...moved, sha256: 3 }, record = path.join(homes.packdeck, "disabled/entities.json");
+  for (const rows of [[damaged, moved], [moved, damaged]]) {
+    fs.writeFileSync(record, JSON.stringify(rows));
+    assert.deepEqual(engine.readCommand(`${id}#quarantined`).command.activeInProfiles, ["Notes"]);
+    assert.doesNotMatch(engine.readCommand(id).command.states[0].detail!, /unverified/);
+  }
+  fs.writeFileSync(record, JSON.stringify([moved]));
   fs.writeFileSync(moved.quarantinePath, "Changed backup.\n");
   const replacement = engine.readCommand(id).command;
   assert.equal(replacement.activeInProfiles, undefined);

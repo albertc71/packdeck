@@ -342,11 +342,14 @@ export function isRestorable(value: unknown): value is EntityQuarantineEntry {
 const orNull = <T>(holds: (value: unknown) => value is T) => (value: unknown): value is T | null => value === null || holds(value);
 
 // For a change: it stops on a file it cannot read, because saving again would replace what the file holds. Null when
-// there is no file. A link that leads nowhere, such as to a drive that is not there, is a file that cannot be read.
+// there is no file. One reached through a link that leads nowhere, such as to a drive that is not there, or through a file
+// where its folder should be, is a file that cannot be read.
 function parseSaved<T>(home: string, file: string, text: string | null, holds: (value: unknown) => value is T, what: string, advice: string): T | null {
   if (text === null) {
     for (let at = file; at !== "."; at = path.dirname(at)) {
-      if (isLink(path.join(home, at)) && !fs.existsSync(path.join(home, at))) throw new PackdeckError(`${file} is reached through a link that leads nowhere; ${advice}`);
+      const place = path.join(home, at), there = fs.existsSync(place);
+      if (!there && isLink(place)) throw new PackdeckError(`${file} is reached through a link that leads nowhere; ${advice}`);
+      if (there && at !== file && !isDirectory(place)) throw new PackdeckError(`${file} is reached through ${at}, which is not a folder; ${advice}`);
     }
     return null;
   }
@@ -947,10 +950,11 @@ export function loadEntityQuarantine(home: string): EntityQuarantineEntry[] {
   return [...entries.filter(isRestorable), ...entries.filter((entry) => !isRestorable(entry))];
 }
 
-// For Restore: the entries it can put back, and what is wrong with the record when it does not hold them all.
+// For Restore: the entries it can put back, one that is there twice only once, and what is wrong with the record when it
+// does not hold them all.
 export function restorableEntities(home: string): { entries: EntityQuarantineEntry[]; error?: string } {
   const { value, error } = readSaved(SWITCHED_OFF_FILES, () => switchedOffRecord(home), [], FIX_OR_PUT_BACK);
-  const entries = value.filter(isRestorable);
+  const entries = [...new Map(value.filter(isRestorable).map((entry) => [JSON.stringify(entry), entry])).values()];
   const wrong = value.flatMap((entry, at) => isRestorable(entry) ? [] : [isObject(entry) && isText(entry.name) && entry.name ? entry.name : `number ${at + 1}`]);
   if (error || wrong.length === 0) return { entries, ...(error ? { error } : {}) };
   // Not to put back a whole copy: the files of the other entries go back now, and it would still list them.
@@ -958,12 +962,13 @@ export function restorableEntities(home: string): { entries: EntityQuarantineEnt
   return { entries, error: `${SWITCHED_OFF_FILES} has ${what} Packdeck cannot use (${wrong.join(", ")}); fix ${fix} in the Packdeck folder` };
 }
 
-// Takes the entry of a file that went back off the record. Another entry with its id can be all that tells where a file of
-// its own goes, and one Packdeck cannot use stays.
-export function forgetSwitchedOff(home: string, entry: EntityQuarantineEntry): void {
-  const file = ["entityKind", "id", "originalPath", "quarantinePath", "symlinkTarget"] as const;
-  const wentBack = (other: unknown) => isObject(other) && isRestorable(other) === isRestorable(entry) && file.every((field) => other[field] === entry[field]);
-  saveEntityQuarantine(home, switchedOffRecord(home).filter((other) => !wentBack(other)));
+// Takes the entry of a file that went back off the record, and gives the place it had there. An entry that differs in
+// anything stays, whatever id and paths it has: it did not go back.
+export function forgetSwitchedOff(home: string, entry: EntityQuarantineEntry): number {
+  const record = switchedOffRecord(home), text = JSON.stringify(entry);
+  const wentBack = (other: unknown) => JSON.stringify(other) === text;
+  saveEntityQuarantine(home, record.filter((other) => !wentBack(other)));
+  return record.findIndex(wentBack);
 }
 
 export function saveEntityQuarantine(home: string, entries: unknown[]): void {

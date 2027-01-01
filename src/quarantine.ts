@@ -690,8 +690,8 @@ export function restoreAllQuarantined(
   return { restored, failed };
 }
 
-// Whether putting this folder back would fill the place.
-function fills(entry: QuarantineEntry, place: string): boolean {
+// Whether putting this folder or file back would fill the place.
+function fills(entry: QuarantineEntry | EntityQuarantineEntry, place: string): boolean {
   const rel = path.relative(path.resolve(entry.originalPath), path.resolve(place));
   if (rel === "") return true;
   return !rel.startsWith("..") && !path.isAbsolute(rel) && fs.lstatSync(path.join(entry.quarantinePath, rel), { throwIfNoEntry: false }) !== undefined;
@@ -889,20 +889,26 @@ export function checkEntityQuarantine(home: string, input: QuarantineEntityInput
   return { entry, confirmTarget, rawLink };
 }
 
+// at is the place in the record where an undo puts the entry back, whatever else the record holds.
 export function quarantineEntity(
   home: string,
   input: QuarantineEntityInput,
   allowRoots: string[],
+  at?: number,
 ): EntityQuarantineEntry {
   const manifest = switchedOffRecord(home);
-  const existing = loadEntityQuarantine(home).find((entry) => entry.entityKind === input.entityKind && entry.id === input.id);
-  // A file still there is not the one that entry tells of.
-  if (existing && !fs.existsSync(input.targetPath) && !isLink(input.targetPath)) return existing;
+  const existing = at === undefined && manifest.filter(isRestorable).find((entry) => entry.entityKind === input.entityKind && entry.id === input.id);
+  if (existing) {
+    if (!fs.existsSync(input.targetPath) && !isLink(input.targetPath)) return existing;
+    // Only one of the two could go back to that path.
+    throw new PackdeckError(`Cannot switch ${input.name}: another copy is already switched off`);
+  }
 
   const { entry, confirmTarget } = checkEntityQuarantine(home, input, allowRoots);
+  const record = manifest.toSpliced(at ?? manifest.length, 0, entry);
   const { originalPath: target, quarantinePath, isSymlink, isDirectory, sha256 } = entry;
   if (isSymlink) {
-    saveEntityQuarantine(home, [...manifest, entry]);
+    saveEntityQuarantine(home, record);
     try {
       removeLink(target, confirmTarget);
     } catch (error) {
@@ -936,7 +942,7 @@ export function quarantineEntity(
       if (verifyHash !== sha256) {
         throw new PackdeckError(`Quarantine copy verification failed for ${input.name}; original left intact`);
       }
-      saveEntityQuarantine(home, [...manifest, entry]);
+      saveEntityQuarantine(home, record);
       recorded = true;
       confirmTarget();
     } catch (innerError) {
@@ -959,7 +965,7 @@ export function quarantineEntity(
   }
 
   try {
-    saveEntityQuarantine(home, [...manifest, entry]);
+    saveEntityQuarantine(home, record);
   } catch (error) {
     undoOrReport(error, `${input.name} stays switched off at ${quarantinePath} without a saved switch record.`, () => {
       assertPlainAncestors(target, allowRoots, input.name);
@@ -978,17 +984,21 @@ export function assertEntityRestoreRoute(entry: EntityQuarantineEntry, allowRoot
   checkWriteRoute(entry.quarantinePath);
 }
 
-export function checkEntityRestore(entry: EntityQuarantineEntry, allowRoots: string[]): void {
+// earlier is what a listing said goes back before this entry: it moved nothing, so their places still look empty and
+// their copies still look there.
+export function checkEntityRestore(entry: EntityQuarantineEntry, allowRoots: string[], earlier: EntityQuarantineEntry[] = []): void {
   refuseLeftOut(entry.originalPath);
   assertEntityRestoreRoute(entry, allowRoots);
-  if (fs.existsSync(entry.originalPath) || isLink(entry.originalPath)) {
+  const filled = earlier.some((other) => fills(other, entry.originalPath) || insideRoot(other.originalPath, [entry.originalPath]));
+  if (filled || fs.existsSync(entry.originalPath) || isLink(entry.originalPath)) {
     throw new PackdeckError(`Cannot restore ${entry.name}: ${entry.originalPath} already exists`, "CONFLICT");
   }
   if (entry.isSymlink) {
     if (!entry.symlinkTarget) throw new PackdeckError(`Cannot restore linked ${entry.entityKind} ${entry.name}: missing symlink target`, "REFUSED");
   } else {
+    const taken = earlier.some((other) => !other.isSymlink && insideRoot(entry.quarantinePath, [other.quarantinePath]));
     const qStat = fs.lstatSync(entry.quarantinePath, { throwIfNoEntry: false });
-    if (!qStat) throw new PackdeckError(`Cannot restore ${entry.name}: quarantined copy is missing`, "NOT_FOUND");
+    if (taken || !qStat) throw new PackdeckError(`Cannot restore ${entry.name}: quarantined copy is missing`, "NOT_FOUND");
     if (entry.isDirectory && !qStat.isDirectory()) {
       throw new PackdeckError(`Cannot restore ${entry.name}: quarantined copy is not a plain directory`, "REFUSED");
     }
@@ -1006,8 +1016,8 @@ export function checkEntityRestore(entry: EntityQuarantineEntry, allowRoots: str
   }
 }
 
-// link is how a link that goes back is spelled, when not as the record has it.
-export function restoreQuarantinedEntity(home: string, entry: EntityQuarantineEntry, allowRoots: string[], link = entry.symlinkTarget): void {
+// link is how a link that goes back is spelled, when not as the record has it. Gives the place the entry had in the record.
+export function restoreQuarantinedEntity(home: string, entry: EntityQuarantineEntry, allowRoots: string[], link = entry.symlinkTarget): number {
   checkEntityRestore(entry, allowRoots);
   if (entry.isSymlink) {
     fs.mkdirSync(path.dirname(entry.originalPath), { recursive: true });
@@ -1038,8 +1048,9 @@ export function restoreQuarantinedEntity(home: string, entry: EntityQuarantineEn
       else fs.rmSync(entry.quarantinePath, { force: true });
     }
   }
-  forgetSwitchedOff(home, entry);
+  const at = forgetSwitchedOff(home, entry);
   pruneEmptyDirs(path.dirname(entry.quarantinePath), path.join(home, "disabled"));
+  return at;
 }
 
 // One part of a switch. run does it and gives what undoes it, when it can be undone after a later part fails.
@@ -1058,7 +1069,7 @@ export function checkedMove(home: string, input: QuarantineEntityInput, { enable
       confirmTarget();
       const entry = quarantineEntity(home, input, allowRoots);
       // The saved record resolves a relative link for Restore. An undo must put back its original spelling.
-      return () => restoreQuarantinedEntity(home, entry, allowRoots, rawLink);
+      return () => { restoreQuarantinedEntity(home, entry, allowRoots, rawLink); };
     };
   }
   if (!held && quarantined) throw new PackdeckError(`quarantined ${input.entityKind} record missing`, "NOT_FOUND");
@@ -1066,7 +1077,7 @@ export function checkedMove(home: string, input: QuarantineEntityInput, { enable
   checkEntityRestore(held, allowRoots);
   return () => {
     const digest = held.isSymlink ? undefined : writeDigest(held.quarantinePath);
-    restoreQuarantinedEntity(home, held, allowRoots);
+    const at = restoreQuarantinedEntity(home, held, allowRoots);
     return () => {
       const file = held.originalPath;
       // Windows gives a folder link back with a separator added to its target, so compare where the links lead.
@@ -1074,7 +1085,7 @@ export function checkedMove(home: string, input: QuarantineEntityInput, { enable
       if (held.isSymlink ? leads(fs.readlinkSync(file)) !== leads(held.symlinkTarget) : writeDigest(file) !== digest) {
         throw new PackdeckError(`${file} changed after restore`, "CONFLICT");
       }
-      quarantineEntity(home, { ...held, targetPath: file }, allowRoots);
+      quarantineEntity(home, { ...held, targetPath: file }, allowRoots, at);
     };
   };
 }
@@ -1118,10 +1129,7 @@ export function restoreAllQuarantinedEntities(
   for (const entry of entries.reverse()) {
     const name = `${entry.entityKind} ${entry.name}`;
     try {
-      if (run?.dry && restored.some((earlier) => path.resolve(earlier.originalPath) === path.resolve(entry.originalPath))) {
-        throw new PackdeckError(`Cannot restore ${entry.name}: ${entry.originalPath} already exists`, "CONFLICT");
-      }
-      if (run?.dry) checkEntityRestore(entry, allowRoots);
+      if (run?.dry) checkEntityRestore(entry, allowRoots, restored);
       else restoreQuarantinedEntity(home, entry, allowRoots);
       restored.push(entry);
       run?.note("folder", name, entry.originalPath);
