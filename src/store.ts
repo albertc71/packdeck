@@ -325,8 +325,7 @@ function isStateFile(value: unknown): value is StateFile {
     && missingOr((homes) => isObject(homes) && [homes.codex, homes.gemini, homes.grok, homes.claude].every(missingOr(isListOf(isText))))(value.agentHomes);
 }
 
-// For profiles.json and state.json, whose readers have always taken a file holding null as nothing saved: saving over it
-// loses nothing.
+// For readers that have always taken a file holding null as nothing saved: saving over it loses nothing.
 const orNull = <T>(holds: (value: unknown) => value is T) => (value: unknown): value is T | null => value === null || holds(value);
 
 // For a change: it stops on a file it cannot read, because saving again would replace what the file holds. Null when
@@ -389,12 +388,16 @@ export interface HeldNames {
   names: string[];
 }
 
+const HELD_NAMES_FILE = "held-names.json";
+
 function readHeldNames(home: string): HeldNames[] {
-  return readJson<HeldNames[]>(path.join(home, "held-names.json")) ?? [];
+  const isHeldNames = (value: unknown): value is HeldNames[] => isListOf((entry) => isObject(entry) && isText(entry.profile)
+    && isText(entry.packId) && isListOf(isText)(entry.names))(value);
+  return parseSaved(HELD_NAMES_FILE, readText(path.join(home, HELD_NAMES_FILE)), orNull(isHeldNames), "a list of held skill names", FIX_OR_PUT_BACK) ?? [];
 }
 
 function saveHeldNames(home: string, held: HeldNames[]): void {
-  atomicWrite(path.join(home, "held-names.json"), JSON.stringify(held, null, 2) + "\n");
+  atomicWrite(path.join(home, HELD_NAMES_FILE), JSON.stringify(held, null, 2) + "\n");
 }
 
 function wholeFolders(profile: Profile): string[] {
