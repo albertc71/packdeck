@@ -24,6 +24,7 @@ export type MatrixCellState =
   | "quarantined"
   | "on-elsewhere"
   | "stashed"
+  | "check-incomplete"
   | "shadowed"
   | "drifted"
   | "needs-approval"
@@ -109,6 +110,7 @@ export const MATRIX_STATE_RANK: Record<MatrixCellState, number> = {
   "not-applicable": 0,
   "read-only": 1,
   on: 2,
+  "check-incomplete": 2.5,
   shadowed: 3,
   drifted: 4,
   "off-packdeck": 5,
@@ -129,6 +131,7 @@ export const MATRIX_STATE_META: Record<Exclude<MatrixCellState, "not-applicable"
   quarantined: { short: "Quar.", label: "Quarantined" },
   "on-elsewhere": { short: "Still on", label: "Still on from another folder" },
   stashed: { short: "Stash", label: "Stashed" },
+  "check-incomplete": { short: "Unchecked", label: "Skill hooks unchecked" },
   shadowed: { short: "Shadow", label: "Shadowed" },
   drifted: { short: "Drift", label: "Drifted" },
   "needs-approval": { short: "Approve", label: "Needs approval" },
@@ -297,6 +300,17 @@ export function classifyMatrixCell(input: MatrixCellInput): MatrixCell {
       duplicateKind: dupKind,
     }
   }
+  if (dupKind === "check-incomplete") {
+    return {
+      state: dupKind,
+      label: MATRIX_STATE_META[dupKind].short,
+      detail: sortedDetail || MATRIX_STATE_META[dupKind].label,
+      canToggle: input.canToggle,
+      nextEnabled: false,
+      ...(sharedNotice ? { sharedNotice } : {}),
+      duplicateKind: dupKind,
+    }
+  }
   if (dupKind === "active-duplicate" || dupKind === "standby-duplicate" || dupKind === "inactive-duplicate" || dupKind === "shadowed") {
     const label = dupKind === "shadowed" ? MATRIX_STATE_META.shadowed.short : "Duplicate"
     return {
@@ -438,6 +452,7 @@ const ISSUE_STATES = new Set<MatrixCellState>([
   "quarantined",
   "on-elsewhere",
   "stashed",
+  "check-incomplete",
   "shadowed",
   "drifted",
   "needs-approval",

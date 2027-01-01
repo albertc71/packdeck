@@ -668,7 +668,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       const harness = flag(rest, "--harness") as HarnessId | undefined;
       const sourceKind = flag(rest, "--source") as "installed" | "library" | "policy" | undefined;
       const event = flag(rest, "--event");
-      const closed = new Map<string, NodeJS.ErrnoException>();
+      const closed = new Map<string, string>();
       let rejection = "";
       const list = engine.hooks({
         ...(harness ? { harness } : {}),
@@ -678,7 +678,12 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
         if ((!harness || harness === "antigravity") && (!sourceKind || sourceKind === "installed")) {
           rejection = `Antigravity did not load any hooks from ${file}: ${reason}`;
         }
-      }, (folder, error) => closed.set(folder, error));
+      }, (folder, error, contents) => {
+        const reason = contents === "skills"
+          ? "it could not check all the hooks Claude Code loads from skills there"
+          : "this list may not show which agents load a pack's hook from there";
+        closed.set(folder, `${couldNotOpen({ path: folder, error })}, so ${reason}.`);
+      });
       const unread = engine.unreadPackFiles({
         kind: "hook",
         ...(harness ? { harness } : {}),
@@ -714,7 +719,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
         console.log(MOD_WARNING);
       }
       for (const line of unseen) console.error(visible(`warning: ${line}`));
-      for (const [folder, error] of closed) console.error(visible(`${couldNotOpen({ path: folder, error })}, so this list may not show which agents load a pack's hook from there.`));
+      for (const warning of closed.values()) console.error(visible(warning));
       return;
     }
     if (action === "on" || action === "off") {

@@ -4142,6 +4142,10 @@ interface HookDedupePlan {
 }
 
 interface LoadedPackHooks {
+  closedSkills: Map<string, NodeJS.ErrnoException>;
+  uncheckedSkills: Set<string>;
+  // An older or missing pack cannot tell which settings hook a hidden declaration would match.
+  unknownSkillHook: boolean;
   loaded: Map<string, { harness: HarnessId; slug: string; standsBy?: string }[]>;
   // A missing hook is only known to be left out once the profile's hook file has been inspected.
   inspected: Map<HarnessId, Set<string>>;
@@ -4170,12 +4174,15 @@ function loadedPackHooks(
   home: string,
   homes: Homes,
   hooks: ReadonlyMap<string, { part: ExecPart; skill?: string }>,
-  declared: ReadonlyMap<string, { part: ExecPart; record: HookRecord }>,
+  declared: ReadonlyMap<string, { part: ExecPart; record: HookRecord; skill?: string }>,
   unopenedPlugins: DiscoverOptions["unopened"],
 ): LoadedPackHooks {
   const loaded: LoadedPackHooks["loaded"] = new Map();
   const inspected: LoadedPackHooks["inspected"] = new Map();
   const held: LoadedPackHooks["held"] = new Map();
+  const closedSkills: LoadedPackHooks["closedSkills"] = new Map();
+  const uncheckedSkills = new Set<string>();
+  let unknownSkillHook = false;
   const antigravityEvents = new Set([...ANTIGRAVITY_EVENTS].map(normalizeHookEvent));
   const readPlainJson = (file: string): { state: "missing" } | { state: "invalid" } | { state: "ok"; value: Record<string, unknown> } => {
     try {
@@ -4249,10 +4256,14 @@ function loadedPackHooks(
     // Only Antigravity's form of hooks.json depends on plugin.json.
     const manifest = harness === "antigravity" ? pluginJson(path.join(folder, "plugin.json")) : null;
     const pluginItems = pluginHooks(configJson, manifest, hooksFile, folder, harness, slug, true);
+    const hidden: string[] = [];
     if (inSkills) {
       // A caller that neither only shows nor hears of closed folders may be about to write, so it stops there by name.
       if (manifestClosed && !isShowing() && !unopenedPlugins) throw cannotCheckPlugins(harness, manifestClosed);
-      pluginItems.push(...pluginSkillHooks(folder, slug, true, manifestClosed ? null : undefined));
+      pluginItems.push(...pluginSkillHooks(folder, slug, true, manifestClosed ? null : undefined, (closed) => {
+        closedSkills.set(closed.path, closed.error);
+        hidden.push(closed.path);
+      }));
     }
     if (pluginItems.length) {
       // Only call a copy old when both selected routes are known and the replacement no longer runs this hook unconditionally.
@@ -4269,7 +4280,7 @@ function loadedPackHooks(
       }
       if (copies.length) held.set(harness, copies);
     }
-    if (!Array.isArray(written) || (!hooks.size && !declared.size)) continue;
+    if (!Array.isArray(written) || (!hooks.size && !declared.size && !hidden.length)) continue;
     const uncounted = new Map<string, Map<string, string[]>>();
     const eventsIn = (file: string) => {
       const known = uncounted.get(file);
@@ -4281,13 +4292,27 @@ function loadedPackHooks(
       uncounted.set(file, read);
       return read;
     };
+    // Claude Code alone reads skill hooks, in skills/ when every agent gets the skill and claude-skills/ otherwise.
+    const skillFiles = (name?: string) => harness === "claude" && name ? ["skills", "claude-skills"].map((root) => `${root}/${name}/SKILL.md`) : [];
+    const mayBeHidden = (name?: string) => {
+      if (!hidden.length || !name) return false;
+      // A skill is published in only one of the two roots. A readable copy rules out the closed sibling.
+      const files = skillFiles(name).map((file) => path.join(folder, file));
+      return files.some((file) => insideRoot(file, hidden)) &&
+        !files.some((file) => !insideRoot(file, hidden) && safeReadText(file) !== null);
+    };
     const remaining = pluginItems.filter((item) => !item.asksFirst);
     const stillActive: string[] = [];
     for (const row of written) {
       if (!isRecord(row) || typeof row.id !== "string") continue;
       const hook = hooks.get(row.id);
       if (!hook || row.hash !== hook.part.hash) {
-        if (declared.has(row.id)) stillActive.push(row.id);
+        const current = declared.get(row.id);
+        if (hidden.length && row.id.startsWith("hook-") && (!current || mayBeHidden(current.skill))) {
+          unknownSkillHook = true;
+          uncheckedSkills.add(row.id);
+        }
+        if (current) stillActive.push(row.id);
         continue;
       }
       const holds = (asks = false) => {
@@ -4299,9 +4324,7 @@ function loadedPackHooks(
         const entry = targetEntry(hook.part, form, asks);
         if ("reason" in entry) return false;
         const text = JSON.stringify({ ...(entry.matcher !== undefined ? { matcher: entry.matcher } : {}), hooks: [entry.entry] });
-        // Claude Code alone reads the hooks a skill's front matter declares, from the skill's own file: in skills/ when
-        // every agent gets the skill, in claude-skills/ when some do not.
-        const files = !hook.part.inText ? [config] : harness === "claude" && hook.skill ? ["skills", "claude-skills"].map((root) => `${root}/${hook.skill}/SKILL.md`) : [];
+        const files = hook.part.inText ? skillFiles(hook.skill) : [config];
         return files.some((file) => {
           const groups = eventsIn(file).get(hook.part.event ?? "") ?? [];
           const at = groups.indexOf(text);
@@ -4319,6 +4342,9 @@ function loadedPackHooks(
           const at = expected ? remaining.findIndex(({ identity }) => sameContent(identity, expected)) : -1;
           if (at >= 0) remaining.splice(at, 1);
         }
+      } else if (mayBeHidden(hook.skill)) {
+        // Denied listing need not prevent a read by name. Only a missing match is uncertain.
+        uncheckedSkills.add(hook.part.id);
       }
     }
     // Count a still-active row as running the pack's current hook only when an unconsumed entry in the copy still matches it.
@@ -4340,7 +4366,7 @@ function loadedPackHooks(
       }
     }
   }
-  return { loaded, inspected, held };
+  return { loaded, inspected, held, closedSkills, uncheckedSkills, unknownSkillHook };
 }
 
 export const LIBRARY_HOOK_HARNESSES: readonly HarnessId[] = ["claude", "codex", "antigravity", "grok"];
@@ -4348,7 +4374,7 @@ export const LIBRARY_HOOK_HARNESSES: readonly HarnessId[] = ["claude", "codex", 
 // Returns each hook as its pack declares it and what the agents load of them.
 function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[], readSettings?: SettingsReader, unopenedPlugins?: DiscoverOptions["unopened"]): LoadedPackHooks & { parts: Map<string, ExecPart> } {
   const declared = new Map<string, ExecPart>();
-  const declaredEntries = new Map<string, { part: ExecPart; record: HookRecord }>();
+  const declaredEntries = new Map<string, { part: ExecPart; record: HookRecord; skill?: string }>();
   const approved = new Map<string, { part: ExecPart; skill?: string }>();
   const packs = loadPacks(home);
   const approvals = loadApprovals(home);
@@ -4384,11 +4410,10 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[], rea
         const normEvent = displayHookEvent(hook.event ?? "Hook");
         const matcher = entry?.matcher ?? hook.matcher ?? "";
         const argv = hook.launch ?? (command ? splitShellWords(command) : []);
-        if (on) {
-          const declaredIn = path.resolve(parts.root, hook.config);
-          const skill = hook.inText && pack.skills.find((item) => path.resolve(item.directory, "SKILL.md") === declaredIn);
-          approved.set(hook.id, { part: hook, ...(skill ? { skill: skillLinkName(skill.name) } : {}) });
-        }
+        const declaredIn = path.resolve(parts.root, hook.config);
+        const skill = hook.inText && pack.skills.find((item) => path.resolve(item.directory, "SKILL.md") === declaredIn);
+        const entryInPack = { part: hook, ...(skill ? { skill: skillLinkName(skill.name) } : {}) };
+        if (on) approved.set(hook.id, entryInPack);
         const harnesses = [...LIBRARY_HOOK_HARNESSES];
         const files = hook.named.length > 0 ? [...hook.named] : [...hook.support.keys()];
         const unsupportedConditions = [
@@ -4448,7 +4473,7 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[], rea
           duplicateStatus: { status: "unique" },
         };
         declared.set(hook.id, hook);
-        declaredEntries.set(hook.id, { part: hook, record });
+        declaredEntries.set(hook.id, { ...entryInPack, record });
         records.push(record);
       }
     }
@@ -4609,7 +4634,7 @@ function appendQuarantinedAndStashedHooks(home: string, records: HookRecord[]): 
   }
 }
 
-function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held }: ReturnType<typeof scanLibraryHooks>, homes: Homes, plan?: HookDedupePlan): void {
+function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held, uncheckedSkills, unknownSkillHook }: ReturnType<typeof scanLibraryHooks>, homes: Homes, plan?: HookDedupePlan): void {
   const isActiveStatus = (status: EntityStateStatus) =>
     status === "on" || status === "allowed" || status === "enforced" || status === "still-active";
   const isActive = (hook: HookRecord) => hook.states.some((s) => isActiveStatus(s.status));
@@ -4807,6 +4832,16 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held }: 
     const program = idle.flatMap((harness) => copiesIn(hook, harness)).find((copy) => copy.standsBy)?.standsBy;
     const standby = alsoIn(idle.filter((harness) => copiesIn(hook, harness).length > 0));
     const elsewhere = alsoIn(idle.filter((harness) => copiesIn(hook, harness).length === 0));
+    const unchecked = running.includes("claude")
+      ? same.get("claude")?.some((other) => uncheckedSkills.has(other.id)) || (unknownSkillHook && hook.sourceKind !== "library" && !isHookFile(hook))
+      : uncheckedSkills.has(hook.id);
+    if (unchecked && !twice.harnesses.length) {
+      hook.duplicateStatus = {
+        status: "check-incomplete", harnesses: ["claude"], hookIds,
+        detail: "Packdeck could not check whether Claude Code loads this hook from a skill in a profile plugin.",
+      };
+      continue;
+    }
     hook.duplicateStatus = twice.harnesses.length > 0
       ? { status: "active-duplicate", harnesses: twice.harnesses, hookIds, detail: `Also active from ${twice.from} in ${twice.harnesses.join(", ")}` }
       : standby.harnesses.length > 0
@@ -4863,8 +4898,10 @@ function assignSettingsTagKeys(records: HookRecord[]): void {
   }
 }
 
+export type UnopenedHookPlugin = (folder: string, error: NodeJS.ErrnoException, contents?: "skills") => void;
+
 type HookScanOptions = Pick<DiscoverOptions, "unopened"> & {
-  unopenedPlugins?: DiscoverOptions["unopened"];
+  unopenedPlugins?: UnopenedHookPlugin;
   readSettings?: SettingsReader;
   rejectedAntigravityFile?: AntigravityRejectionReader;
 };
@@ -4895,7 +4932,8 @@ function scanHookInventory(homes: Homes, home: string, { unopened, unopenedPlugi
       }
     }
   }
-  const library = scanLibraryHooks(homes, home, records, readSettings, unopenedPlugins);
+  // Plugin discovery's third argument describes a parent folder, not the kind of hooks being checked.
+  const library = scanLibraryHooks(homes, home, records, readSettings, unopenedPlugins && ((folder, error) => unopenedPlugins(folder, error)));
   appendQuarantinedAndStashedHooks(home, records);
   return { records, library };
 }
@@ -4906,6 +4944,7 @@ export function scanHooks(homes: Homes, home: string, options?: HookScanOptions)
 
 export function readHooks(homes: Homes, home: string, options: HookScanOptions = {}) {
   const { records, library } = scanHookInventory(homes, home, options);
+  for (const [folder, error] of library.closedSkills) options.unopenedPlugins?.(folder, error, "skills");
   assignSettingsTagKeys(records);
   return (plan?: HookDedupePlan): HookRecord[] => {
     annotateHookDuplicates(records, library, homes, plan);
