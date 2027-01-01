@@ -428,6 +428,15 @@ export function sameEntry(before: fs.BigIntStats, after: fs.BigIntStats | null):
     before.nlink === after.nlink && before.ctimeNs === after.ctimeNs && before.mtimeNs === after.mtimeNs && before.size === after.size;
 }
 
+// Whether the file now at a name is the one saved earlier, each given as a string that ends in its creation time. Windows gives a
+// file that takes a name the creation time of the file that left it moments before, so a rename can change it there, but its file
+// number carries a reuse count. Elsewhere a number can be used again at once, and only the time tells two files apart.
+export function sameSavedFile(saved: string | null | undefined, now: string | null): boolean {
+  if (!saved || !now) return false;
+  const number = (id: string) => id.slice(0, id.lastIndexOf(":"));
+  return saved === now || (process.platform === "win32" && number(saved) === number(now));
+}
+
 // Check the opened file, not the pathname, so replacing it with a pipe cannot block the read.
 export function readBoundedFile(file: string, maxBytes: number): Buffer {
   const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));

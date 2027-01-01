@@ -10,6 +10,7 @@ import { assertUnambiguousMcpJson, insertMcpJson, loadStashedMcp, mcpArgsHideVal
 import { insideRoot, readPlain, resolveHarnessHomes, sameEntry } from "./paths.ts";
 import { checkWriteRoute, replacePluginPath, withPluginWrites } from "./plugin-writes.ts";
 import { reviewInstalledServerLaunch } from "./plugin-parts.ts";
+import { whileLinksSettle } from "./settings-staging.ts";
 import { packageRunnersAllowed, PackdeckError } from "./store.ts";
 import { formatTomlKey, tomlMcpNameTaken, tomlMcpServerDefinition, tomlStatements } from "./toml-edit.ts";
 import { atomicWrite, atomicWriteSettings } from "./transaction.ts";
@@ -148,7 +149,7 @@ function read(file: string, limit: number): Snapshot {
   if (!parent.isDirectory() || parent.ino === 0n) throw new PackdeckError("the settings folder cannot be identified safely");
   if (!stat) return { file, parent, text: null, sha256: null };
   if (!stat.isFile() || stat.nlink !== 1n || stat.ino === 0n || stat.size > limit) throw new PackdeckError("not a plain unlinked file within the size limit");
-  return { file, parent, stat, ...readText(file, stat) };
+  return whileLinksSettle([file], [stat], ([seen]) => ({ file, parent, stat: seen, ...readText(file, seen!) }));
 }
 
 function readText(file: string, stat: fs.BigIntStats): { text: string; sha256: string } {
@@ -181,11 +182,13 @@ function expected(before: Snapshot): [string, string] {
 }
 
 function confirm(before: Snapshot, limit: number): void {
-  const now = read(before.file, limit);
-  if (now.parent.dev !== before.parent.dev || now.parent.ino !== before.parent.ino || now.sha256 !== before.sha256 ||
-    (before.stat && !sameEntry(before.stat, now.stat ?? null))) {
-    throw new PackdeckError(`${before.file} changed while Packdeck prepared the write; preview it again`);
-  }
+  whileLinksSettle([before.file], [before.stat], ([seen]) => {
+    const now = read(before.file, limit);
+    if (now.parent.dev !== before.parent.dev || now.parent.ino !== before.parent.ino || now.sha256 !== before.sha256 ||
+      (seen && !sameEntry(seen, now.stat ?? null))) {
+      throw new PackdeckError(`${before.file} changed while Packdeck prepared the write; preview it again`);
+    }
+  });
 }
 
 function safeTarget(target: string, options: Options): string {

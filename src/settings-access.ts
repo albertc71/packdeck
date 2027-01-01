@@ -1,13 +1,15 @@
 import { spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
+import { MessageChannel, receiveMessageOnPort, Worker } from "node:worker_threads";
+import { readPlain } from "./paths.ts";
+import { nodeArgs, nodeWithFfi, powershellLimitedNote, withoutNodeVariables } from "./windows-job.ts";
 
 // Capture the real host OS at module load so tests overriding process.platform for path rules still invoke this host's OS tools.
 const HOST_PLATFORM = process.platform;
 const POSIX = HOST_PLATFORM !== "win32";
 export const ACL_HELPER_TIMEOUT_MS = HOST_PLATFORM === "win32" ? 15_000 : 5_000;
+const WINDOWS_HELPER_IDLE_MS = 5_000;
 
 export interface SettingsAccess {
   uid?: number;
@@ -81,7 +83,8 @@ export const settingsCopyOwners = (creator = process.getuid?.(), preserved?: num
   [creator, preserved].filter((uid): uid is number => uid !== undefined);
 
 export function settingsOwnersForFingerprint(owners: number[], exact: boolean, size: number): number[] | undefined {
-  // Only the creating owner can have a pre-write blank; access is restored after the bytes are written.
+  // On POSIX, only the creating owner can have a pre-write blank because ownership is restored after bytes land;
+  // Windows verifies saved access rules while empty without changing file ownership.
   return exact ? owners : size === 0 ? owners.slice(0, 1) : undefined;
 }
 
@@ -93,7 +96,7 @@ export function cleanupOwnedFile(
   identity: fs.BigIntStats | undefined,
   checkFolder?: () => void,
   expectedOwners = settingsCopyOwners(),
-  { expectEmpty = false }: { expectEmpty?: boolean } = {},
+  { expectEmpty = false, expected }: { expectEmpty?: boolean; expected?: string | Buffer } = {},
 ): boolean {
   // Verify parent folder identity and owned inode before unlinking so a moved folder or external collision never removes an unowned path.
   checkFolder?.();
@@ -103,8 +106,14 @@ export function cleanupOwnedFile(
   if (!identity) throw new Error("temporary file ownership could not be verified");
   if (identity.ino !== 0n && (now.dev !== identity.dev || now.ino !== identity.ino || now.birthtimeNs !== identity.birthtimeNs)) throw new Error("temporary file was replaced");
   if (!now.isFile() || now.nlink !== 1n) throw new Error("temporary path is no longer an owned plain file");
-  if (POSIX && expectedOwners.length && !expectedOwners.includes(Number(now.uid))) throw new Error("temporary file is no longer owned by the expected user");
+  if (POSIX && expectedOwners.length && !expectedOwners.includes(Number(now.uid))) throw new Error("temporary file is no longer owned by this user");
   if (expectEmpty && now.size !== 0n) throw new ChangedOutside(`${targetPath} was edited before its settings claim was saved`);
+  if (expected !== undefined) {
+    const bytes = typeof expected === "string" ? Buffer.from(expected) : expected;
+    if (now.size !== BigInt(bytes.length) || !readPlain(targetPath, targetPath, now, (fd) => fs.readFileSync(fd)).equals(bytes)) {
+      throw new ChangedOutside(`Packdeck kept ${targetPath}, which changed before cleanup`);
+    }
+  }
   try {
     fs.unlinkSync(targetPath);
     return true;
@@ -188,37 +197,340 @@ function extractDaclSection(rest: string): string | null {
   return depth === 0 ? rest.slice(0, end) : null;
 }
 
-// Extracts exact owner (SID or well-known SDDL alias) and DACL (D:..., without trailing SACL S:...) from Get-Acl SDDL.
+export interface ParsedWindowsDacl {
+  isNull: boolean;
+  isProtected: boolean;
+  aces: string[];
+  explicitAces: string[];
+  inheritedAces: string[];
+  normalized: string;
+}
+
+export interface WindowsApplyDaclPlan {
+  sddl: string;
+  mode: "protected" | "unprotected";
+  pureInherited: boolean;
+}
+
+export type WindowsSecurityBackendKind = "ffi" | "powershell";
+
+export interface WindowsSecurityBackendCommand {
+  kind: WindowsSecurityBackendKind;
+  file: string;
+  args: string[];
+  env: NodeJS.ProcessEnv;
+}
+
+// Extracts exact owner (SID or well-known SDDL alias) and DACL (D:..., without trailing SACL S:...) from Windows SDDL.
 export function parseWindowsSecuritySddl(sddl: string): { owner: string; dacl: string } | null {
   const head = /^O:(S-1-[0-9-]+|[A-Z]{2})(?:G:(?:S-1-[0-9-]+|[A-Z]{2}))?(D:.*)$/.exec(sddl.trim());
   const dacl = head ? extractDaclSection(head[2]) : null;
   return head && dacl ? { owner: head[1], dacl } : null;
 }
 
-export function parseWindowsIcaclsDacl(content: string): string | null {
-  const lines = content.replace(/^\uFEFF/, "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  return lines[1] ? extractDaclSection(lines[1]) : null;
+export function splitWindowsSddlAces(acesText: string): string[] | null {
+  const result: string[] = [];
+  let i = 0;
+  while (i < acesText.length) {
+    if (acesText[i] !== "(") return null;
+    const start = i;
+    let depth = 0;
+    for (; i < acesText.length; i++) {
+      if (acesText[i] === "(") depth++;
+      else if (acesText[i] === ")") {
+        if (--depth === 0) { i++; break; }
+      }
+    }
+    if (depth !== 0) return null;
+    result.push(acesText.slice(start, i));
+  }
+  return result;
+}
+
+function parseWindowsSddlAceInherited(ace: string): boolean | null {
+  if (ace.length < 7 || ace[0] !== "(" || ace[ace.length - 1] !== ")") return null;
+  const inner = ace.slice(1, -1);
+  // Conditional ACEs carry nested parentheses in their 7th field, so scan only top-level semicolons.
+  const semis: number[] = [];
+  let depth = 0;
+  for (let i = 0; i < inner.length; i++) {
+    if (inner[i] === "(") depth++;
+    else if (inner[i] === ")") { if (--depth < 0) return null; }
+    else if (depth === 0 && inner[i] === ";") {
+      semis.push(i);
+      if (semis.length === 5) break;
+    }
+  }
+  if (semis.length < 5) return null;
+  const aceType = inner.slice(0, semis[0]);
+  const aceFlags = inner.slice(semis[0] + 1, semis[1]);
+  const sidPart = inner.slice(semis[4] + 1);
+  if (!/^(?:[A-Z]{1,2}|0x[0-9a-fA-F]+)$/.test(aceType) || !sidPart) return null;
+  if (/^0x[0-9a-fA-F]+$/.test(aceFlags)) return (Number.parseInt(aceFlags, 16) & 0x10) !== 0;
+  if (!/^(?:[A-Z]{2})*$/.test(aceFlags)) return null;
+  for (let i = 0; i < aceFlags.length; i += 2) {
+    if (aceFlags.slice(i, i + 2) === "ID") return true;
+  }
+  return false;
+}
+
+// NTFS can add AI/AR on restore. Keep P even for null DACLs: it controls whether future folder rules apply.
+export function parseWindowsDacl(dacl: string): ParsedWindowsDacl | null {
+  const trimmed = dacl.trim();
+  if (!trimmed.startsWith("D:")) return null;
+  const body = trimmed.slice(2);
+  if (/^(?:P|AI|AR)*NO_ACCESS_CONTROL$/.test(body)) {
+    const isProtected = body.includes("P");
+    return { isNull: true, isProtected, aces: [], explicitAces: [], inheritedAces: [], normalized: isProtected ? "D:PNO_ACCESS_CONTROL" : "D:NO_ACCESS_CONTROL" };
+  }
+  const aceStart = body.indexOf("(");
+  const flags = aceStart === -1 ? body : body.slice(0, aceStart);
+  const acesText = aceStart === -1 ? "" : body.slice(aceStart);
+  if (!/^(?:P|AI|AR)*$/.test(flags)) return null;
+  const aces = splitWindowsSddlAces(acesText);
+  if (!aces) return null;
+  const explicitAces: string[] = [];
+  const inheritedAces: string[] = [];
+  for (const ace of aces) {
+    const inherited = parseWindowsSddlAceInherited(ace);
+    if (inherited === null) return null;
+    (inherited ? inheritedAces : explicitAces).push(ace);
+  }
+  const isProtected = flags.includes("P");
+  return {
+    isNull: false,
+    isProtected,
+    aces,
+    explicitAces,
+    inheritedAces,
+    normalized: `D:${isProtected ? "P" : ""}${aces.join("")}`,
+  };
+}
+
+export function sameWindowsDacl(left: string, right: string): boolean {
+  const a = parseWindowsDacl(left);
+  const b = parseWindowsDacl(right);
+  return a !== null && b !== null && a.normalized === b.normalized;
+}
+
+export function windowsApplyDaclPlan(desiredDacl: string): WindowsApplyDaclPlan | null {
+  const parsed = parseWindowsDacl(desiredDacl);
+  if (!parsed) return null;
+  if (parsed.isNull || parsed.isProtected) {
+    return { sddl: parsed.normalized, mode: parsed.isProtected ? "protected" : "unprotected", pureInherited: false };
+  }
+  // Strip inherited ACEs when restoring an unprotected DACL so Windows merges live parent inheritance cleanly;
+  // read-back verification then refuses if the parent's current inheritable rules no longer match desiredDacl.
+  return { sddl: `D:${parsed.explicitAces.join("")}`, mode: "unprotected", pureInherited: parsed.explicitAces.length === 0 };
+}
+
+export function windowsPrivateLockDacl(sid: string): string {
+  if (!/^S-1-[0-9-]+$/i.test(sid)) throw new Error("Packdeck could not validate the current Windows user SID for private staging");
+  return `D:P(A;;FA;;;${sid})`;
 }
 
 export function isWindowsOwnerOnlyProtectedSddl(sddl: string, ownerSid: string): boolean {
   const dacl = sddl.startsWith("O:") ? parseWindowsSecuritySddl(sddl)?.dacl : sddl.trim();
-  if (!dacl || !/^D:[^(\r\n]*P/.test(dacl) || !/^D:[A-Z]*(?:\([^()]+\))+$/.test(dacl)) return false;
-  return [...dacl.matchAll(/\(([^)]*)\)/g)].every((m) => {
-    const f = m[1].split(";");
+  const parsed = dacl ? parseWindowsDacl(dacl) : null;
+  if (!parsed || parsed.isNull || !parsed.isProtected || parsed.aces.length === 0) return false;
+  return parsed.aces.every((ace) => {
+    if (ace.slice(1, -1).includes("(") || ace.slice(1, -1).includes(")")) return false;
+    const f = ace.slice(1, -1).split(";");
     return f.length === 6 && f[0] === "A" && sameWindowsPrincipal(f[5], ownerSid);
   });
 }
 
-export const formatWindowsIcaclsRestore = (basename: string, dacl: string): Buffer => Buffer.from(`\uFEFF${basename}\r\n${dacl}\r\n`, "utf16le");
-export const windowsPrivateLockArgs = (target: string, sid: string): string[] => [target, "/inheritance:r", "/grant:r", `*${sid}:(F)`, "/L", "/q"];
-export const windowsResetAclArgs = (target: string): string[] => [target, "/reset", "/L", "/q"];
-export const windowsRestoreAclArgs = (parentDir: string, savedPath: string): string[] => [parentDir, "/restore", savedPath, "/L", "/q"];
+// Used only when node:ffi is unavailable and PowerShell is in Constrained Language Mode; omits /L because
+// icacls /inheritance:r /L keeps SYSTEM and Administrators as explicit rules under non-AI parents such as .claude.
+export const windowsPrivateLockArgs = (target: string, sid: string): string[] => [target, "/inheritance:r", "/grant:r", `*${sid}:(F)`, "/q"];
+export const windowsResetAclArgs = (target: string): string[] => [target, "/reset", "/q"];
 
-// Mirrors src/accounts.ts: built-in Get-Acl works under Constrained Language Mode on every supported Node version
-// without .ps1 files, .NET calls, or cmd.exe, and passes paths strictly through the environment.
-export function windowsSecurityCommand(targets: string[]): { file: string; args: string[]; env: NodeJS.ProcessEnv } {
+// Pure ASCII JSON so Windows PowerShell 5.1 reads Unicode paths accurately regardless of system code page.
+export function encodeWindowsSecurityRequest(payload: Record<string, unknown>): string {
+  return JSON.stringify(payload).replace(/[\u007f-\uffff]/g, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+
+// Direct Win32 DACL helper for Node 26.1+ and the desktop app's bundled node.exe: opens handles with
+// FILE_FLAG_OPEN_REPARSE_POINT so symlinks are refused untouched, writes only DACL_SECURITY_INFORMATION
+// (requiring only WRITE_DAC, never SeSecurityPrivilege or SeRestorePrivilege), and works under PowerShell CLM.
+const WINDOWS_FFI_SECURITY_SCRIPT = `const ffi = require("node:ffi");
+const readline = require("node:readline");
+if (!["x64", "arm64"].includes(process.arch)) process.exit(2);
+const p = "pointer", u = "uint32", i = "int32";
+const { functions: k } = ffi.dlopen("kernel32.dll", {
+  CreateFileW: { return: p, arguments: [p, u, u, p, u, u, p] },
+  GetFileInformationByHandle: { return: i, arguments: [p, p] },
+  CloseHandle: { return: i, arguments: [p] },
+  LocalFree: { return: p, arguments: [p] },
+  GetLastError: { return: u, arguments: [] },
+  FormatMessageW: { return: u, arguments: [u, p, u, u, p, u, p] },
+});
+const { functions: a } = ffi.dlopen("advapi32.dll", {
+  GetSecurityInfo: { return: u, arguments: [p, u, u, p, p, p, p, p] },
+  SetSecurityInfo: { return: u, arguments: [p, u, u, p, p, p, p] },
+  ConvertSecurityDescriptorToStringSecurityDescriptorW: { return: i, arguments: [p, u, u, p, p] },
+  ConvertStringSecurityDescriptorToSecurityDescriptorW: { return: i, arguments: [p, u, p, p] },
+  GetSecurityDescriptorDacl: { return: i, arguments: [p, p, p, p] },
+  GetSecurityDescriptorControl: { return: i, arguments: [p, p, p] },
+});
+const wide = (text) => Buffer.from(text + "\\0", "utf16le");
+const winPath = (target) => target.length >= 248 && /^[A-Za-z]:\\\\/.test(target) && !target.startsWith("\\\\\\\\?\\\\") ? "\\\\\\\\?\\\\" + target : target;
+const badHandle = (h) => h === null || h === 0n || BigInt.asUintN(64, h) === 0xffffffffffffffffn;
+const winErr = (what, code = k.GetLastError()) => {
+  const buf = Buffer.alloc(1024);
+  const len = k.FormatMessageW(0x1200, null, code, 0, buf, 512, null);
+  return new Error((len ? buf.toString("utf16le", 0, len * 2).trim() : what + " failed") + " (Windows error " + code + ")");
+};
+const openPlainFile = (target, access, expectedLinks) => {
+  // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE (7), OPEN_EXISTING (3), FILE_FLAG_OPEN_REPARSE_POINT (0x200000).
+  const h = k.CreateFileW(wide(winPath(target)), access, 7, null, 3, 0x200000, null);
+  if (badHandle(h)) throw winErr("CreateFileW");
+  try {
+    const info = Buffer.alloc(52);
+    if (!k.GetFileInformationByHandle(h, info)) throw winErr("GetFileInformationByHandle");
+    const attrs = info.readUInt32LE(0);
+    const nlink = info.readUInt32LE(40);
+    if ((attrs & 0x400) !== 0) throw new Error("target is a symbolic link or reparse point");
+    if ((attrs & 0x10) !== 0) throw new Error("target is a directory");
+    if (expectedLinks !== undefined && nlink !== expectedLinks) {
+      throw new Error(nlink > expectedLinks ? "target has multiple hard links" : "target link count does not match expected staging links");
+    }
+    return h;
+  } catch (err) {
+    k.CloseHandle(h);
+    throw err;
+  }
+};
+const readHandleSddl = (h) => {
+  const sdBuf = Buffer.alloc(8), daclBuf = Buffer.alloc(8);
+  // SE_FILE_OBJECT (1), OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION (5).
+  const rc = a.GetSecurityInfo(h, 1, 5, null, null, daclBuf, null, sdBuf);
+  if (rc !== 0) throw winErr("GetSecurityInfo", rc);
+  const sd = sdBuf.readBigUInt64LE(0);
+  try {
+    // A null pointer has no ACL to stringify. Read SE_DACL_PROTECTED directly and convert just the owner.
+    let nullDacl = "";
+    if (!daclBuf.readBigUInt64LE(0)) {
+      const control = Buffer.alloc(2);
+      if (!a.GetSecurityDescriptorControl(sd, control, Buffer.alloc(4))) throw winErr("GetSecurityDescriptorControl");
+      const flags = control.readUInt16LE(0);
+      if (!(flags & 4)) throw new Error("missing DACL in security descriptor");
+      nullDacl = (flags & 0x1000) ? "D:PNO_ACCESS_CONTROL" : "D:NO_ACCESS_CONTROL";
+    }
+    const strPtrBuf = Buffer.alloc(8), strLenBuf = Buffer.alloc(4);
+    if (!a.ConvertSecurityDescriptorToStringSecurityDescriptorW(sd, 1, nullDacl ? 1 : 5, strPtrBuf, strLenBuf)) {
+      throw winErr("ConvertSecurityDescriptorToStringSecurityDescriptorW");
+    }
+    const strPtr = strPtrBuf.readBigUInt64LE(0);
+    const chars = strLenBuf.readUInt32LE(0);
+    try {
+      if (!strPtr || chars === 0) throw new Error("empty security descriptor string");
+      return Buffer.from(ffi.toBuffer(strPtr, chars * 2)).toString("utf16le").replace(/\\0+$/, "") + nullDacl;
+    } finally {
+      if (strPtr) k.LocalFree(strPtr);
+    }
+  } finally {
+    if (sd) k.LocalFree(sd);
+  }
+};
+const setHandleDacl = (h, sddl, mode) => {
+  // DACL_SECURITY_INFORMATION with PROTECTED (0x80000000) or UNPROTECTED (0x20000000).
+  const secInfo = mode === "protected" ? 0x80000004 : 0x20000004;
+  if (sddl === "D:NO_ACCESS_CONTROL" || sddl === "D:PNO_ACCESS_CONTROL") {
+    const rc = a.SetSecurityInfo(h, 1, secInfo, null, null, null, null);
+    if (rc !== 0) throw winErr("SetSecurityInfo", rc);
+    return;
+  }
+  const sdBuf = Buffer.alloc(8);
+  if (!a.ConvertStringSecurityDescriptorToSecurityDescriptorW(wide(sddl), 1, sdBuf, null)) {
+    throw winErr("ConvertStringSecurityDescriptorToSecurityDescriptorW");
+  }
+  const sd = sdBuf.readBigUInt64LE(0);
+  try {
+    const presentBuf = Buffer.alloc(4), daclPtrBuf = Buffer.alloc(8), defaultedBuf = Buffer.alloc(4);
+    if (!a.GetSecurityDescriptorDacl(sd, presentBuf, daclPtrBuf, defaultedBuf) || !presentBuf.readInt32LE(0)) {
+      throw new Error("missing DACL in security descriptor");
+    }
+    const daclPtr = daclPtrBuf.readBigUInt64LE(0);
+    if (!daclPtr) throw new Error("unexpected null DACL");
+    const rc = a.SetSecurityInfo(h, 1, secInfo, null, null, daclPtr, null);
+    if (rc !== 0) throw winErr("SetSecurityInfo", rc);
+  } finally {
+    if (sd) k.LocalFree(sd);
+  }
+};
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  let req;
+  try { req = JSON.parse(line); } catch (err) { process.stdout.write("ERR 0 " + String(err.message || err).replace(/[\\r\\n]+/g, " ") + "\\n"); return; }
+  const id = Number(req.id) || 0;
+  try {
+    if (req.op === "read") {
+      const out = [];
+      for (const target of req.targets) {
+        const h = openPlainFile(String(target), 0x20000);
+        try { out.push(readHandleSddl(h)); } finally { k.CloseHandle(h); }
+      }
+      process.stdout.write("OK " + id + " " + out.join("\\t") + "\\n");
+    } else if (req.op === "set") {
+      const expectedLinks = req.links === undefined ? 1 : Number(req.links);
+      if (expectedLinks !== 1 && expectedLinks !== 2) throw new Error("invalid expected link count");
+      const h = openPlainFile(String(req.target), 0x60000, expectedLinks);
+      try {
+        setHandleDacl(h, String(req.sddl), String(req.mode));
+        process.stdout.write("OK " + id + " " + readHandleSddl(h) + "\\n");
+      } finally {
+        k.CloseHandle(h);
+      }
+    } else {
+      process.stdout.write("ERR " + id + " unknown op\\n");
+    }
+  } catch (err) {
+    process.stdout.write("ERR " + id + " " + String(err && err.message ? err.message : err).replace(/[\\r\\n]+/g, " ").trim() + "\\n");
+  }
+});
+rl.on("close", () => process.exit(0));
+`;
+
+// A PowerShell descriptor must report the same protection as Windows. Missing DACL text also fails closed
+// in parseWindowsSecuritySddl rather than treating an omitted list as a grant to everyone.
+const WINDOWS_PS_READ = `function Read-Security($target) {
+  $acl = Get-Acl -LiteralPath $target
+  $sddl = $acl.Sddl
+  if ($sddl -match 'NO_ACCESS_CONTROL' -and $acl.AreAccessRulesProtected -ne ($sddl -match 'D:(?:AI|AR)*P')) {
+    throw 'cannot verify null DACL protection'
+  }
+  $sddl
+}`;
+
+// Fallback for Node 22/24 without node:ffi: uses -InputFormat None with [Console]::In.ReadLine() so stdin streams
+// line-by-line without waiting for EOF; under Constrained Language Mode it emits CLM and exits immediately so callers
+// switch to CLM-safe one-shot Get-Acl reads and icacls (without /L) for locks, resets, and pure-inherited restores.
+const WINDOWS_PS_SECURITY_SCRIPT = `$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') { 'CLM'; exit 0 }; ${WINDOWS_PS_READ}; [Console]::Out.WriteLine("READY"); [Console]::Out.Flush(); while ($null -ne ($line = [Console]::In.ReadLine())) { if ($line.Trim() -eq '') { continue }; $req = $line | ConvertFrom-Json; $id = $req.id; try { if ($req.op -eq 'read') { $out = @(); foreach ($target in $req.targets) { $t = [string]$target; $attrs = [System.IO.File]::GetAttributes($t); if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'target is a symbolic link or reparse point' }; if (($attrs -band [System.IO.FileAttributes]::Directory) -ne 0) { throw 'target is a directory' }; $out += (Read-Security $t) }; [Console]::Out.WriteLine("OK $id " + ($out -join "\`t")) } elseif ($req.op -eq 'set') { $t = [string]$req.target; $attrs = [System.IO.File]::GetAttributes($t); if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'target is a symbolic link or reparse point' }; if (($attrs -band [System.IO.FileAttributes]::Directory) -ne 0) { throw 'target is a directory' }; $acl = New-Object System.Security.AccessControl.FileSecurity; $acl.SetSecurityDescriptorSddlForm([string]$req.sddl, [System.Security.AccessControl.AccessControlSections]::Access); [System.IO.File]::SetAccessControl($t, $acl); [Console]::Out.WriteLine("OK $id " + (Read-Security $t)) } else { [Console]::Out.WriteLine("ERR $id unknown op") } } catch { $msg = ("$_" -replace "[\\r\\n]+", ' ').Trim(); [Console]::Out.WriteLine("ERR $id $msg") }; [Console]::Out.Flush() }`;
+
+export function windowsSecurityBackendCommand(nodePath = nodeWithFfi()): WindowsSecurityBackendCommand {
   const systemRoot = process.env.SystemRoot ?? "C:\\Windows";
-  const script = "$ErrorActionPreference = 'Stop'; foreach ($target in $env:PACKDECK_SECURITY_PATHS -split \"`n\") { (Get-Acl -LiteralPath $target).Sddl }";
+  if (nodePath) {
+    return {
+      kind: "ffi",
+      file: nodePath,
+      args: nodeArgs(WINDOWS_FFI_SECURITY_SCRIPT),
+      env: { ...withoutNodeVariables(process.env), SystemRoot: systemRoot },
+    };
+  }
+  return {
+    kind: "powershell",
+    file: path.join(systemRoot, "System32", "WindowsPowerShell\\v1.0\\powershell.exe"),
+    args: ["-NoProfile", "-NonInteractive", "-InputFormat", "None", "-Command", WINDOWS_PS_SECURITY_SCRIPT],
+    env: { SystemRoot: systemRoot },
+  };
+}
+
+// One-shot CLM-safe Get-Acl reader used only when PowerShell reports Constrained Language Mode without node:ffi.
+export function windowsSecurityClmReadCommand(targets: string[]): { file: string; args: string[]; env: NodeJS.ProcessEnv } {
+  const systemRoot = process.env.SystemRoot ?? "C:\\Windows";
+  const script = `${WINDOWS_PS_READ}; $ErrorActionPreference = 'Stop'; foreach ($target in $env:PACKDECK_SECURITY_PATHS -split "\`n") { Read-Security $target }`;
   return {
     file: path.join(systemRoot, "System32", "WindowsPowerShell\\v1.0\\powershell.exe"),
     args: ["-NoProfile", "-NonInteractive", "-Command", script],
@@ -229,7 +541,6 @@ export function windowsSecurityCommand(targets: string[]): { file: string; args:
 let cachedPathKey = "";
 const resolvedTools = new Map<string, string | null>();
 let cachedWindowsSid: string | undefined;
-let cachedWindowsCreatedOwner: string | undefined;
 
 const winTool = (exe: string) => {
   const base = exe.replace(/\.exe$/i, "");
@@ -371,11 +682,224 @@ function currentWindowsUserSid(): string {
   return (cachedWindowsSid = match[1]);
 }
 
-function readWindowsSecurityMany(targets: string[]): { owner: string; dacl: string }[] {
-  const cmd = windowsSecurityCommand(targets);
-  const stdout = execTool("powershell", [cmd.file], cmd.args, "reading access rules", targets[0] ?? "settings", undefined, cmd.env);
+type WindowsHelperReply = { ok: boolean; clm?: boolean; payload?: string; error?: string };
+
+// Holds one warm Windows helper child inside an unref'd worker thread so synchronous settings writes avoid
+// paying PowerShell/Node startup on every file while still enforcing per-call deadlines and killing any live child on exit.
+const WINDOWS_HELPER_BRIDGE_SCRIPT = `const { parentPort, workerData } = require("node:worker_threads");
+const { spawn } = require("node:child_process");
+const { file, args, env, idleMs, ctrlBuf } = workerData;
+const ctrl = new Int32Array(ctrlBuf);
+let child = null;
+let partial = "";
+let pending = null;
+let idleTimer = null;
+function send(c) {
+  if (Atomics.load(ctrl, 0) !== 0) return;
+  if (workerData.powershell) {
+    Atomics.store(pending.signal, 1, 1);
+    Atomics.notify(pending.signal, 1, 1);
+  }
+  c.stdin.write(pending.line + "\\n");
+  pending.line = null;
+}
+function finish(reply) {
+  if (!pending) return;
+  const p = pending;
+  pending = null;
+  p.port.postMessage(reply);
+  Atomics.store(p.signal, 0, 1);
+  Atomics.notify(p.signal, 0, 1);
+  if (p.line !== null) {
+    Atomics.store(p.signal, 1, 1);
+    Atomics.notify(p.signal, 1, 1);
+  }
+  scheduleIdle();
+}
+function killChild(reason) {
+  clearTimeout(idleTimer);
+  idleTimer = null;
+  const c = child;
+  child = null;
+  partial = "";
+  Atomics.store(ctrl, 1, 0);
+  if (c) {
+    try { c.stdin.end(); } catch {}
+    try { c.kill("SIGKILL"); } catch {}
+  }
+  if (pending) finish({ ok: false, error: reason || "helper exited" });
+}
+function scheduleIdle() {
+  clearTimeout(idleTimer);
+  if (!child || pending) return;
+  idleTimer = setTimeout(() => killChild("idle"), idleMs);
+  idleTimer.unref();
+}
+function ensureChild() {
+  if (child) return child;
+  if (Atomics.load(ctrl, 0) !== 0) return null;
+  const c = spawn(file, args, { env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+  Atomics.store(ctrl, 1, c.pid || 0);
+  if (Atomics.load(ctrl, 0) !== 0) {
+    try { c.stdin.end(); } catch {}
+    try { c.kill("SIGKILL"); } catch {}
+    Atomics.store(ctrl, 1, 0);
+    return null;
+  }
+  child = c;
+  let stderr = "";
+  c.stdout.setEncoding("utf8");
+  c.stderr.setEncoding("utf8");
+  c.stderr.on("data", (d) => { if (stderr.length < 4096) stderr += d; });
+  c.stdout.on("data", (chunk) => {
+    if (child !== c) return;
+    const lines = (partial + chunk).split("\\n");
+    partial = lines.pop();
+    for (const raw of lines) {
+      const line = raw.replace(/\\r$/, "");
+      if (!line || !pending) continue;
+      if (line === "CLM" && pending.line !== null) {
+        finish({ ok: false, clm: true, payload: "" });
+        killChild("clm");
+        return;
+      }
+      if (pending.line !== null) {
+        if (line !== "READY") { killChild("protocol mismatch before startup"); return; }
+        send(c);
+        continue;
+      }
+      const match = /^(OK|ERR) (\\d+)(?: (.*))?$/.exec(line);
+      if (!match || Number(match[2]) !== pending.id) {
+        killChild("protocol mismatch: " + line.slice(0, 200));
+        return;
+      }
+      finish({ ok: match[1] === "OK", payload: match[3] || "" });
+    }
+  });
+  c.on("error", (err) => {
+    if (child === c) killChild(err.message);
+    if (Atomics.load(ctrl, 0) !== 0) process.exit(0);
+  });
+  // PowerShell can exit before its CLM line reaches stdout. Retire the PID at exit but let the pipes drain.
+  c.on("exit", () => {
+    if (child === c) Atomics.store(ctrl, 1, 0);
+  });
+  c.on("close", (code, sig) => {
+    if (child === c) killChild(stderr.trim() || ("exit " + (code ?? sig ?? "unknown")));
+    if (Atomics.load(ctrl, 0) !== 0) process.exit(0);
+  });
+  c.stdin.on("error", (err) => {
+    if (child === c && err.code !== "EPIPE" && err.code !== "ECONNRESET") killChild(err.message);
+  });
+  c.stdout.on("error", (err) => { if (child === c) killChild(err.message); });
+  c.stderr.on("error", (err) => { if (child === c) killChild(err.message); });
+  return c;
+}
+process.on("uncaughtException", (err) => killChild(err && err.message ? err.message : String(err)));
+parentPort.on("message", (msg) => {
+  if (msg.close) {
+    const hadChild = Boolean(child);
+    killChild("closed");
+    if (!hadChild) process.exit(0);
+    return;
+  }
+  clearTimeout(idleTimer);
+  idleTimer = null;
+  pending = msg;
+  try {
+    const starting = workerData.powershell && !child;
+    const c = ensureChild();
+    if (!c) { killChild("helper cancelled"); return; }
+    if (!starting) send(c);
+  } catch (err) {
+    killChild(err && err.message ? err.message : String(err));
+  }
+});
+`;
+
+let activeWinBridge: { key: string; worker: Worker; ctrl: Int32Array } | undefined;
+let winExitHookRegistered = false;
+let winRequestSeq = 0;
+let winPsClm = false;
+
+function closeWindowsSecurityHelper(): void {
+  const bridge = activeWinBridge;
+  activeWinBridge = undefined;
+  winPsClm = false;
+  if (!bridge) return;
+  // Sequentially consistent cancel flag pairs with ensureChild() so a spawn racing timeout cannot survive.
+  Atomics.store(bridge.ctrl, 0, 1);
+  const pid = Atomics.load(bridge.ctrl, 1);
+  if (pid > 0) {
+    try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ }
+    Atomics.store(bridge.ctrl, 1, 0);
+  }
+  // Let the worker reap its exited child before terminating so POSIX does not keep a defunct zombie.
+  try { bridge.worker.postMessage({ close: true }); } catch { /* worker already closing */ }
+  setTimeout(() => { void bridge.worker.terminate(); }, 2_000).unref();
+}
+
+function runWindowsHelper(cmd: WindowsSecurityBackendCommand, payload: Record<string, unknown>, action: string, file: string): WindowsHelperReply {
+  const id = ++winRequestSeq;
+  const line = encodeWindowsSecurityRequest({ ...payload, id });
+  const key = `${cmd.kind}:${cmd.file}:${cmd.env.SystemRoot ?? ""}`;
+  if (activeWinBridge && activeWinBridge.key !== key) closeWindowsSecurityHelper();
+  if (!activeWinBridge) {
+    const ctrl = new Int32Array(new SharedArrayBuffer(8));
+    const worker = new Worker(WINDOWS_HELPER_BRIDGE_SCRIPT, {
+      eval: true,
+      // A caller using --input-type=module must not change how the worker evaluates require().
+      execArgv: ["--input-type=commonjs"],
+      workerData: { file: cmd.file, args: cmd.args, env: cmd.env, powershell: cmd.kind === "powershell", idleMs: WINDOWS_HELPER_IDLE_MS, ctrlBuf: ctrl.buffer },
+    });
+    worker.unref();
+    worker.on("error", () => { if (activeWinBridge?.worker === worker) closeWindowsSecurityHelper(); });
+    worker.on("exit", () => { if (activeWinBridge?.worker === worker) activeWinBridge = undefined; });
+    if (!winExitHookRegistered) {
+      winExitHookRegistered = true;
+      process.once("exit", () => closeWindowsSecurityHelper());
+    }
+    activeWinBridge = { key, worker, ctrl };
+  }
+  const bridge = activeWinBridge;
+  // Separate words keep a delayed startup notification from waking the reply wait.
+  const signal = new Int32Array(new SharedArrayBuffer(8));
+  const { port1, port2 } = new MessageChannel();
+  bridge.worker.postMessage({ id, line, signal, port: port2 }, [port2]);
+  // A cold PowerShell, including one restarted after idle, has not received a request
+  // until it signals readiness. A CLM reply or a launch error can go straight to done.
+  if (cmd.kind === "powershell" && Atomics.wait(signal, 1, 0, settingsAclOps.startupTimeoutMs) === "timed-out") {
+    port1.close();
+    closeWindowsSecurityHelper();
+    throw new Error(`Packdeck timed out starting PowerShell before ${action} for ${file}`);
+  }
+  const wait = Atomics.wait(signal, 0, 0, settingsAclOps.timeoutMs);
+  const reply = wait === "timed-out" ? undefined : (receiveMessageOnPort(port1)?.message as WindowsHelperReply | undefined);
+  port1.close();
+  if (wait === "timed-out") {
+    closeWindowsSecurityHelper();
+    throw new Error(`Packdeck timed out ${action} for ${file}`);
+  }
+  return reply ?? { ok: false, error: "helper returned no reply" };
+}
+
+function invokeWindowsSecurity(payload: Record<string, unknown>, action: string, file: string): WindowsHelperReply {
+  const command = settingsAclOps.windowsHelper();
+  if (command.kind === "powershell" && winPsClm) return { ok: false, clm: true };
+  const reply = runWindowsHelper(command, payload, action, file);
+  if (reply.clm) winPsClm = true;
+  return reply;
+}
+
+function readWindowsSecurityClmOneShot(targets: string[]): { owner: string; dacl: string }[] {
+  for (const target of targets) {
+    const st = fs.lstatSync(target, { bigint: true, throwIfNoEntry: false });
+    if (!st || !st.isFile()) throw new Error(`Packdeck could not read access rules for ${target}: target is not a plain file`);
+  }
+  const cmd = settingsAclOps.windowsClmRead ? settingsAclOps.windowsClmRead(targets) : windowsSecurityClmReadCommand(targets);
+  const stdout = execTool("powershell-clm", [cmd.file], cmd.args, "reading access rules", targets[0], undefined, cmd.env);
   const lines = stdout.split(/\r?\n/).map((line) => line.trim()).filter((line) => line.startsWith("O:"));
-  if (lines.length !== targets.length) throw new Error(`Packdeck could not read access rules for ${targets[0] ?? "settings"}`);
+  if (lines.length !== targets.length) throw new Error(`Packdeck could not read access rules for ${targets[0]}`);
   return lines.map((line, i) => {
     const parsed = parseWindowsSecuritySddl(line);
     if (!parsed) throw new Error(`Packdeck could not read access rules for ${targets[i]}`);
@@ -383,82 +907,157 @@ function readWindowsSecurityMany(targets: string[]): { owner: string; dacl: stri
   });
 }
 
-// Fast native icacls /save /L read for DACL-only checks (staging lock, reset verify, post-restore verify, final confirm)
-// so brand-new files invoke zero PowerShell processes and existing files need Get-Acl only once for owner + DACL.
-function readWindowsDaclIcacls(file: string): string {
-  const saved = path.join(os.tmpdir(), `.packdeck-acl-${randomUUID()}.sddl`);
-  try {
-    execTool("icacls", winTool("icacls.exe"), [file, "/save", saved, "/L", "/q"], "reading access rules", file);
-    const dacl = parseWindowsIcaclsDacl(fs.readFileSync(saved, "utf16le"));
-    if (!dacl) throw new Error(`Packdeck could not read access rules for ${file}`);
-    return dacl;
-  } finally {
-    fs.rmSync(saved, { force: true });
+function readWindowsSecurityMany(targets: string[]): { owner: string; dacl: string }[] {
+  if (targets.length === 0) return [];
+  const file = targets[0];
+  const reply = invokeWindowsSecurity({ op: "read", targets }, "reading access rules", file);
+  if (reply.clm) return readWindowsSecurityClmOneShot(targets);
+  if (!reply.ok) {
+    const detail = (reply.payload || reply.error || "").trim();
+    throw new Error(`Packdeck could not read access rules for ${file}${detail ? `: ${detail}` : ""}`);
+  }
+  const lines = (reply.payload ?? "").split("\t").map((line) => line.trim()).filter(Boolean);
+  if (lines.length !== targets.length) throw new Error(`Packdeck could not read access rules for ${file}`);
+  return lines.map((line, i) => {
+    const parsed = parseWindowsSecuritySddl(line);
+    if (!parsed) throw new Error(`Packdeck could not read access rules for ${targets[i]}`);
+    return parsed;
+  });
+}
+
+function assertPlainNonSymlinkBeforeIcacls(target: string, file: string, links: 1n | 2n = 1n): void {
+  const st = fs.lstatSync(target, { bigint: true, throwIfNoEntry: false });
+  if (!st || !st.isFile() || st.nlink !== links) {
+    throw new Error(`Packdeck's staging file for ${file} is no longer an owned plain file`);
   }
 }
 
-function ensureWindowsPrivateStaging(sourceFile: string, target: string): void {
+function setWindowsDacl(
+  file: string,
+  target: string,
+  sddl: string,
+  mode: WindowsApplyDaclPlan["mode"],
+  action: string,
+  links: 1n | 2n = 1n,
+  clmFallback?: () => { owner: string; dacl: string },
+): { owner: string; dacl: string } {
+  const reply = invokeWindowsSecurity({ op: "set", target, sddl, mode, links: Number(links) }, action, file);
+  if (reply.clm) {
+    if (clmFallback) return clmFallback();
+    throw new Error(`${file} has custom access rules that Packdeck cannot restore while ${powershellLimitedNote()}`);
+  }
+  if (!reply.ok) {
+    const detail = (reply.payload || reply.error || "").trim();
+    throw new Error(`Packdeck could not ${action} for ${file}${detail ? `: ${detail}` : ""}`);
+  }
+  const parsed = parseWindowsSecuritySddl(reply.payload ?? "");
+  if (!parsed) throw new Error(`Packdeck could not verify access rules for ${file}`);
+  return parsed;
+}
+
+export function ensureWindowsPrivateStaging(sourceFile: string, target: string, links: 1n | 2n = 1n): void {
   const sid = settingsAclOps.currentWindowsSid();
-  execTool("icacls", winTool("icacls.exe"), windowsPrivateLockArgs(target, sid), "locking private staging access", sourceFile);
-  if (!isWindowsOwnerOnlyProtectedSddl(readWindowsDaclIcacls(target), sid)) {
+  const result = setWindowsDacl(sourceFile, target, windowsPrivateLockDacl(sid), "protected", "locking private staging access", links, () => {
+    assertPlainNonSymlinkBeforeIcacls(target, sourceFile, links);
+    execTool("icacls", winTool("icacls.exe"), windowsPrivateLockArgs(target, sid), "locking private staging access", sourceFile);
+    assertPlainNonSymlinkBeforeIcacls(target, sourceFile, links);
+    return settingsAclOps.readWindowsSecurity([target])[0];
+  });
+  if (!isWindowsOwnerOnlyProtectedSddl(result.dacl, sid)) {
     throw new Error(`Packdeck could not verify private staging access for ${sourceFile}`);
   }
 }
 
-function resetWindowsNewFileAcl(file: string, target: string): void {
-  execTool("icacls", winTool("icacls.exe"), windowsResetAclArgs(target), "restoring default access rules", file);
-  if (/^D:[^(\r\n]*P/.test(readWindowsDaclIcacls(target))) {
+export function resetWindowsNewFileAcl(file: string, target: string, links: 1n | 2n = 1n): void {
+  const result = setWindowsDacl(file, target, "D:", "unprotected", "restoring default access rules", links, () => {
+    assertPlainNonSymlinkBeforeIcacls(target, file, links);
+    execTool("icacls", winTool("icacls.exe"), windowsResetAclArgs(target), "restoring default access rules", file);
+    assertPlainNonSymlinkBeforeIcacls(target, file, links);
+    return settingsAclOps.readWindowsSecurity([target])[0];
+  });
+  const parsed = parseWindowsDacl(result.dacl);
+  if (!parsed || parsed.isProtected) {
     throw new Error(`Packdeck could not verify default inherited access rules on new settings file ${file}`);
   }
 }
 
-function applyWindowsAcl(file: string, target: string, access: SettingsAccess): void {
+export function applyWindowsAcl(file: string, target: string, access: SettingsAccess, links: 1n | 2n = 1n): void {
   if (access.acl === null) throw new Error(`Packdeck is missing saved access rules for ${file}`);
+  const plan = windowsApplyDaclPlan(access.acl);
+  if (!plan) throw new Error(`Packdeck could not parse saved access rules for ${file}`);
   if (access.winOwner !== undefined) {
-    cachedWindowsCreatedOwner ??= settingsAclOps.readWindowsSecurity([target])[0].owner;
-    if (!sameWindowsPrincipal(cachedWindowsCreatedOwner, access.winOwner)) {
+    const current = settingsAclOps.readWindowsSecurity([target])[0];
+    if (!sameWindowsPrincipal(current.owner, access.winOwner)) {
       throw new Error(`${file} belongs to another owner, so Packdeck cannot replace it while keeping its owner`);
     }
+    if (sameWindowsDacl(current.dacl, access.acl)) return;
   }
-  const saved = path.join(os.tmpdir(), `.packdeck-acl-${randomUUID()}.sddl`);
-  try {
-    fs.writeFileSync(saved, formatWindowsIcaclsRestore(path.basename(target), access.acl), { flag: "wx", mode: 0o600 });
-    execTool("icacls", winTool("icacls.exe"), windowsRestoreAclArgs(path.dirname(target), saved), "preserving custom access rules", file);
-  } finally {
-    fs.rmSync(saved, { force: true });
+  const result = setWindowsDacl(
+    file,
+    target,
+    plan.sddl,
+    plan.mode,
+    "preserving custom access rules",
+    links,
+    plan.pureInherited
+      ? () => {
+          assertPlainNonSymlinkBeforeIcacls(target, file, links);
+          execTool("icacls", winTool("icacls.exe"), windowsResetAclArgs(target), "restoring inherited access rules", file);
+          assertPlainNonSymlinkBeforeIcacls(target, file, links);
+          return settingsAclOps.readWindowsSecurity([target])[0];
+        }
+      : () => {
+          const current = settingsAclOps.readWindowsSecurity([target])[0];
+          if (sameWindowsDacl(current.dacl, access.acl!)) return current;
+          throw new Error(`${file} has custom access rules that Packdeck cannot restore while ${powershellLimitedNote()}`);
+        },
+  );
+  const ownerMatches = access.winOwner === undefined || sameWindowsPrincipal(result.owner, access.winOwner);
+  if (ownerMatches && sameWindowsDacl(result.dacl, access.acl)) return;
+  if (ownerMatches && plan.mode === "unprotected") {
+    const saved = parseWindowsDacl(access.acl);
+    const actual = parseWindowsDacl(result.dacl);
+    if (saved && actual && !saved.isNull && !actual.isProtected && !actual.isNull &&
+        actual.explicitAces.join("") === saved.explicitAces.join("") &&
+        actual.inheritedAces.join("") !== saved.inheritedAces.join("")) {
+      throw new Error(`The inherited access rules on ${file} differ from the rules its folder now supplies. To use the folder’s current rules, reset inheritance on the file and try again.`);
+    }
   }
-  if (readWindowsDaclIcacls(target) !== access.acl) {
-    throw new Error(`Packdeck could not verify preserved permissions, owner, or access rules on ${file}`);
-  }
+  throw new Error(`Packdeck could not verify preserved permissions, owner, or access rules on ${file}`);
 }
 
 export const settingsAclOps = {
   timeoutMs: ACL_HELPER_TIMEOUT_MS,
+  startupTimeoutMs: 45_000,
+  windowsHelper: windowsSecurityBackendCommand,
+  windowsClmRead: undefined as ((targets: string[]) => { file: string; args: string[]; env: NodeJS.ProcessEnv }) | undefined,
+  closeWindowsHelper: closeWindowsSecurityHelper,
   readAcl: (file: string): string | null =>
     HOST_PLATFORM === "linux" ? readLinuxAcl(file) :
     HOST_PLATFORM === "darwin" ? readDarwinParsed(file).canonical :
-    HOST_PLATFORM === "win32" ? readWindowsDaclIcacls(file) : null,
+    HOST_PLATFORM === "win32" ? settingsAclOps.readWindowsSecurity([file])[0].dacl : null,
   readWindowsSecurity: readWindowsSecurityMany,
   currentWindowsSid: currentWindowsUserSid,
-  resetNewFileAcl(file: string, target: string): void {
-    if (HOST_PLATFORM === "win32") resetWindowsNewFileAcl(file, target);
+  resetNewFileAcl(file: string, target: string, links?: 1n | 2n): void {
+    if (HOST_PLATFORM === "win32") resetWindowsNewFileAcl(file, target, links);
   },
   ensurePrivateStaging(sourceFile: string, target: string, identity: fs.BigIntStats, links?: 1n | 2n): void {
     const now = assertOwnedTemp(target, identity, `Packdeck could not verify private staging file for ${sourceFile}`, { expectZero: true, links });
     if (POSIX && (now.mode & 0o777n) !== 0o600n) throw new Error(`Packdeck could not verify private 0o600 staging permissions for ${sourceFile}`);
     if (HOST_PLATFORM === "darwin") ensureDarwinPrivateStaging(sourceFile, target);
-    else if (HOST_PLATFORM === "win32") ensureWindowsPrivateStaging(sourceFile, target);
+    else if (HOST_PLATFORM === "win32") ensureWindowsPrivateStaging(sourceFile, target, links);
   },
-  applyAcl(file: string, target: string, access: SettingsAccess): void {
+  applyAcl(file: string, target: string, access: SettingsAccess, links?: 1n | 2n): void {
     if (HOST_PLATFORM === "linux") applyLinuxAcl(file, target, access);
     else if (HOST_PLATFORM === "darwin") applyDarwinAcl(file, target, access);
-    else if (HOST_PLATFORM === "win32") applyWindowsAcl(file, target, access);
+    else if (HOST_PLATFORM === "win32") applyWindowsAcl(file, target, access, links);
     else if (POSIX && access.mode !== undefined) fs.chmodSync(target, access.mode);
   },
 };
 
-// Exclusively creates an empty staging or recovery file, locks and verifies private access before any settings bytes
-// are written, then writes and flushes the bytes while retaining ownership metadata for safe cleanup on failure.
+// Restoring an unprotected Windows DACL merges the folder's current rules, which can include new readers.
+// Verify that result while the copy is empty. Keep the original handle so a deny-write rule cannot force
+// a second open after verification, or redirect the write to a different file.
 export function createPrivateOwnedFile(
   sourceFile: string,
   targetPath: string,
@@ -466,6 +1065,7 @@ export function createPrivateOwnedFile(
   writeVia: "path" | "fd",
   checkFolder?: () => void,
   stage?: { anchor: string; expose: (owned: OwnedFileHandle) => boolean; cleanup: (checkFolder?: () => void) => void; conflictPath?: (error: unknown) => string },
+  access?: SettingsAccess,
 ): OwnedFileHandle {
   const parent = path.dirname(targetPath);
   const parentStat = fs.statSync(parent, { bigint: true });
@@ -473,45 +1073,54 @@ export function createPrivateOwnedFile(
   const fd = fs.openSync(stage?.anchor ?? targetPath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0), 0o600);
   let owned: OwnedFileHandle | undefined;
   let linked = false;
+  let complete = false;
   try {
+    let writable = targetPath;
+    let links: 1n | 2n = 1n;
     try {
       const identity = fs.fstatSync(fd, { bigint: true });
       const handle: OwnedFileHandle = {
         identity, parentStat, parentReal,
         cleanup(overrideCheckFolder) {
           if (stage) stage.cleanup(overrideCheckFolder ?? checkFolder);
-          else cleanupOwnedFile(parent, targetPath, parentStat, parentReal, identity, overrideCheckFolder ?? checkFolder, settingsCopyOwners(Number(identity.uid)));
+          else cleanupOwnedFile(parent, targetPath, parentStat, parentReal, identity, overrideCheckFolder ?? checkFolder, settingsCopyOwners(Number(identity.uid)), { expected: complete ? contents : undefined });
         },
       };
       owned = handle;
       linked = stage?.expose(handle) ?? false;
       if (POSIX) fs.fchmodSync(fd, 0o600);
-    } catch (error) {
-      try { fs.closeSync(fd); } catch { /* report original error */ }
-      throw error;
-    }
-    fs.closeSync(fd);
-    const { identity } = owned;
-    const links = linked ? 2n : 1n;
-    const writable = stage && !linked ? stage.anchor : targetPath;
-    settingsAclOps.ensurePrivateStaging(sourceFile, writable, identity, links);
-    assertOwnedTemp(writable, identity, `Packdeck's private staging file for ${sourceFile} changed before writing bytes`, { expectZero: true, links });
-    if (stage && linked) assertOwnedTemp(stage.anchor, identity, `Packdeck's private witness for ${sourceFile} changed before writing bytes`, { expectZero: true, links });
-    if (writeVia === "path") {
-      fs.writeFileSync(writable, contents, { flag: "r+", flush: true });
-    } else {
-      const writeFd = fs.openSync(writable, fs.constants.O_WRONLY | (fs.constants.O_NOFOLLOW ?? 0));
-      try {
-        const opened = fs.fstatSync(writeFd, { bigint: true });
+      links = linked ? 2n : 1n;
+      writable = stage && !linked ? stage.anchor : targetPath;
+      settingsAclOps.ensurePrivateStaging(sourceFile, writable, identity, links);
+      const changed = `Packdeck's private staging file for ${sourceFile} changed before writing bytes`;
+      assertOwnedTemp(writable, identity, changed, { expectZero: true, links });
+      if (stage && linked) assertOwnedTemp(stage.anchor, identity, `Packdeck's private witness for ${sourceFile} changed before writing bytes`, { expectZero: true, links });
+      if (!POSIX && access) {
+        applySettingsAccess(sourceFile, writable, access, links);
+        assertOwnedTemp(writable, identity, changed, { expectZero: true, links });
+        if (stage && linked) assertOwnedTemp(stage.anchor, identity, `Packdeck's private witness for ${sourceFile} changed before writing bytes`, { expectZero: true, links });
+      }
+      if (writeVia === "path" && POSIX) {
+        fs.writeFileSync(writable, contents, { flag: "r+", flush: true });
+        complete = true;
+      } else {
+        const opened = fs.fstatSync(fd, { bigint: true });
         if (!opened.isFile() || opened.nlink !== links || (identity.ino !== 0n && (opened.dev !== identity.dev || opened.ino !== identity.ino || opened.birthtimeNs !== identity.birthtimeNs))) {
-          throw new Error(`Packdeck's private recovery file for ${sourceFile} changed before writing bytes`);
+          throw new Error(`Packdeck's private ${writeVia === "path" ? "staging" : "recovery"} file for ${sourceFile} changed before writing bytes`);
         }
-        const buf = typeof contents === "string" ? Buffer.from(contents, "utf8") : contents;
-        for (let offset = 0; offset < buf.length; ) offset += fs.writeSync(writeFd, buf, offset, buf.length - offset);
-        fs.fsyncSync(writeFd);
-      } finally { fs.closeSync(writeFd); }
-    }
-    assertOwnedTemp(writable, identity, `Packdeck's private staging file for ${sourceFile} changed after writing bytes`, { links });
+        if (writeVia === "path") {
+          fs.writeFileSync(fd, contents, { flag: "r+", flush: true });
+          complete = true;
+          fs.fsyncSync(fd);
+        } else {
+          const buf = typeof contents === "string" ? Buffer.from(contents, "utf8") : contents;
+          for (let offset = 0; offset < buf.length; ) offset += fs.writeSync(fd, buf, offset, buf.length - offset);
+          complete = true;
+          fs.fsyncSync(fd);
+        }
+      }
+    } finally { fs.closeSync(fd); }
+    assertOwnedTemp(writable, owned.identity, `Packdeck's private staging file for ${sourceFile} changed after writing bytes`, { links });
     return owned;
   } catch (error) {
     try { owned?.cleanup(); } catch (cleanupError) {
@@ -553,29 +1162,36 @@ function preserveOwner(file: string, target: string, access: SettingsAccess): vo
 export function settingsAccessEqual(left: SettingsAccess, right: SettingsAccess): boolean {
   const ownerEqual = left.winOwner === right.winOwner ||
     (left.winOwner !== undefined && right.winOwner !== undefined && sameWindowsPrincipal(left.winOwner, right.winOwner));
-  return left.uid === right.uid && left.gid === right.gid && left.mode === right.mode && left.acl === right.acl && ownerEqual;
+  const isWindows = left.winOwner !== undefined || right.winOwner !== undefined;
+  const aclEqual = left.acl === right.acl ||
+    (isWindows && left.acl !== null && right.acl !== null && sameWindowsDacl(left.acl, right.acl));
+  return left.uid === right.uid && left.gid === right.gid && left.mode === right.mode && aclEqual && ownerEqual;
 }
 
-export function applySettingsAccess(file: string, target: string, access: SettingsAccess): void {
+export function applySettingsAccess(file: string, target: string, access: SettingsAccess, links?: 1n | 2n): void {
   preserveOwner(file, target, access);
-  settingsAclOps.applyAcl(file, target, access);
+  settingsAclOps.applyAcl(file, target, access, links);
 }
 
 export function verifySettingsAclExternal(file: string, expected: SettingsAccess): void {
-  if (settingsAclOps.readAcl(file) !== expected.acl) {
+  const actual = settingsAclOps.readAcl(file);
+  const match = HOST_PLATFORM === "win32"
+    ? actual !== null && expected.acl !== null && sameWindowsDacl(actual, expected.acl)
+    : actual === expected.acl;
+  if (!match) {
     throw new Error(`${file} changed permissions, owner, or access rules while Packdeck was preparing to write it`);
   }
 }
 
 // Durable recovery can run in a fresh process after a crash without a prior ctimeNs baseline, so Windows verifies
-// both owner and DACL together in one batched Get-Acl call.
+// both owner and DACL together in one batched call.
 export function verifySettingsAclExternalMany(items: Array<{ file: string; expected: SettingsAccess; errorMessage: string; createError?: () => Error }>): void {
   if (items.length === 0) return;
   if (HOST_PLATFORM === "win32") {
     const results = settingsAclOps.readWindowsSecurity(items.map((item) => item.file));
     for (let i = 0; i < items.length; i++) {
       const { expected, errorMessage, createError } = items[i];
-      if (results[i].dacl !== expected.acl || (expected.winOwner !== undefined && !sameWindowsPrincipal(results[i].owner, expected.winOwner))) {
+      if (expected.acl === null || !sameWindowsDacl(results[i].dacl, expected.acl) || (expected.winOwner !== undefined && !sameWindowsPrincipal(results[i].owner, expected.winOwner))) {
         throw createError ? createError() : new ChangedOutside(errorMessage);
       }
     }

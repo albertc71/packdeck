@@ -216,7 +216,7 @@ export const nodeArgs = (script: string) => ["--experimental-ffi", "--disable-wa
 
 // Variables that change how Node.js itself starts, such as NODE_OPTIONS, or that can stop it.
 const changesNode = (name: string) => /^(NODE_|OPENSSL_)/i.test(name);
-const withoutNodeVariables = (env: NodeJS.ProcessEnv) => Object.fromEntries(Object.entries(env).filter(([name]) => !changesNode(name)));
+export const withoutNodeVariables = (env: NodeJS.ProcessEnv) => Object.fromEntries(Object.entries(env).filter(([name]) => !changesNode(name)));
 
 // The desktop app's own Node.js is built without node:ffi, so the Windows app carries Node.js's node.exe beside it.
 export function candidateNode(versions: NodeJS.ProcessVersions, execPath: string, resourcesPath: string | undefined): string | null {
@@ -229,7 +229,7 @@ let workingNode: string | undefined;
 
 // The Node.js that can call Windows here, or null. node:ffi is experimental, so a version that should have it is asked
 // first. A failure is not remembered: a busy PC can fail one probe, and PowerShell answers meanwhile.
-function nodeWithFfi(): string | null {
+export function nodeWithFfi(): string | null {
   if (workingNode) return workingNode;
   const node = candidateNode(process.versions, process.execPath, (process as { resourcesPath?: string }).resourcesPath);
   if (!node) return null;

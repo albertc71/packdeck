@@ -10,21 +10,23 @@ import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { recoverPluginWrites, replacePluginPath, withPluginWrites, writeDigest } from "../src/plugin-writes.ts";
 import {
-  formatWindowsIcaclsRestore,
+  encodeWindowsSecurityRequest,
   isWindowsOwnerOnlyProtectedSddl,
   parseDarwinLsAcl,
   parseLinuxLsMarker,
   parseLinuxPosixAcl,
-  parseWindowsIcaclsDacl,
+  parseWindowsDacl,
   parseWindowsSecuritySddl,
   planDarwinAclApply,
+  sameWindowsDacl,
   sameWindowsPrincipal,
   settingsAclOps,
   settingsAccessEqual,
+  windowsApplyDaclPlan,
   windowsPrivateLockArgs,
+  windowsPrivateLockDacl,
   windowsResetAclArgs,
-  windowsRestoreAclArgs,
-  windowsSecurityCommand,
+  windowsSecurityBackendCommand,
 } from "../src/settings-access.ts";
 import { atomicWrite, atomicWriteSettings } from "../src/transaction.ts";
 import type { Homes } from "../src/types.ts";
@@ -32,6 +34,7 @@ import { assignableSecondaryGid } from "./assignable-gid.ts";
 import { scratch as harnessScratch } from "./harness-fixture.ts";
 import { canLinkFiles } from "./link-swap.ts";
 import { plainFolder } from "./scratch-folder.ts";
+import { writtenPath } from "./written-path.ts";
 
 // Intent: A program that reads an agent's settings file while Packdeck switches something finds the old text or the new
 // text, never an empty file; links stay links, and the file's mode, owner, and custom access rules are preserved across
@@ -49,6 +52,9 @@ const matt = fileURLToPath(new URL("./fixtures/matt", import.meta.url));
 const posix = process.platform !== "win32";
 const nonRootPosix = posix && process.getuid?.() !== 0;
 
+// Codex stores a portable marketplace path; Claude and individual skill entries use native paths.
+const codexSource = (root: string) => JSON.stringify(`${root.split(path.sep).join("/")}/.packdeck/generated/marketplace`);
+
 function expectedVersions(root: string) {
   const marketplace = path.join(root, ".packdeck", "generated", "marketplace");
   const tddSkill = path.join(root, ".packdeck", "library", "matt", "files", "skills", "tdd", "SKILL.md");
@@ -60,9 +66,9 @@ function expectedVersions(root: string) {
     claudeTddOff: `{\n  "skillOverrides": {"tdd": "off"},\n  "enabledPlugins": {"pd-daily@packdeck": true},\n  "extraKnownMarketplaces": {"packdeck": {"source":{"source":"directory","path":${mpJson}}}},"theme":"dark"}\n`,
     claudeOff: `{\n  "enabledPlugins": {"pd-daily@packdeck": false},\n  "extraKnownMarketplaces": {"packdeck": {"source":{"source":"directory","path":${mpJson}}}},"theme":"dark"}\n`,
     codexInit: 'model = "gpt-5"\n',
-    codexOn: `model = "gpt-5"\n\n[marketplaces.packdeck]\nsource_type = "local"\nsource = ${JSON.stringify(marketplace)}\n\n[plugins."pd-daily@packdeck"]\nenabled = true\n`,
-    codexTddOff: `model = "gpt-5"\n\n[marketplaces.packdeck]\nsource_type = "local"\nsource = ${JSON.stringify(marketplace)}\n\n[plugins."pd-daily@packdeck"]\nenabled = true\n\n[[skills.config]]\npath = '${tddSkill}'\nenabled = false\n`,
-    codexOff: `model = "gpt-5"\n\n[marketplaces.packdeck]\nsource_type = "local"\nsource = ${JSON.stringify(marketplace)}\n\n[plugins."pd-daily@packdeck"]\nenabled = false\n`,
+    codexOn: `model = "gpt-5"\n\n[marketplaces.packdeck]\nsource_type = "local"\nsource = ${codexSource(root)}\n\n[plugins."pd-daily@packdeck"]\nenabled = true\n`,
+    codexTddOff: `model = "gpt-5"\n\n[marketplaces.packdeck]\nsource_type = "local"\nsource = ${codexSource(root)}\n\n[plugins."pd-daily@packdeck"]\nenabled = true\n\n[[skills.config]]\npath = '${tddSkill}'\nenabled = false\n`,
+    codexOff: `model = "gpt-5"\n\n[marketplaces.packdeck]\nsource_type = "local"\nsource = ${codexSource(root)}\n\n[plugins."pd-daily@packdeck"]\nenabled = false\n`,
     agyInit: '{"theme":"dark"}\n',
     agyOn: '{\n  "plugins": {"pd-daily": {"enabled":true}},"theme":"dark"}\n',
     agyOff: '{\n  "plugins": {"pd-daily": {"enabled":false}},"theme":"dark"}\n',
@@ -193,7 +199,7 @@ test("bounded check: every filesystem step across switches, hooks, MCP, register
 
     const mocks = [
       t.mock.method(fs, "writeFileSync", (target: fs.PathOrFileDescriptor, data: string | NodeJS.ArrayBufferView, options?: fs.WriteFileOptions) => {
-        const resolved = typeof target === "string" ? path.resolve(target) : null;
+        const resolved = writtenPath(target, dirs);
         if (resolved && watched.includes(resolved)) directWrites.push(resolved);
         if (resolved && dirs.some((dir) => path.dirname(resolved) === path.resolve(dir)) && resolved.endsWith(".tmp")) {
           if (!options || typeof options !== "object" || options.flush !== true) unflushedTemps.push(resolved);
@@ -348,14 +354,14 @@ test("bounded check: every filesystem step across switches, hooks, MCP, register
     const zero = makeHomes(t, false);
     fs.writeFileSync(zero.files.codex, "");
     zero.engine.on("Daily");
-    const expectedNonEmpty = `[marketplaces.packdeck]\nsource_type = "local"\nsource = ${JSON.stringify(path.join(zero.root, ".packdeck", "generated", "marketplace"))}\n\n[plugins."pd-daily@packdeck"]\nenabled = true\n`;
+    const expectedNonEmpty = `[marketplaces.packdeck]\nsource_type = "local"\nsource = ${codexSource(zero.root)}\n\n[plugins."pd-daily@packdeck"]\nenabled = true\n`;
     assert.equal(fs.readFileSync(zero.files.codex, "utf8"), expectedNonEmpty);
     const seen: Array<string | null> = [];
     const origRename = fs.renameSync;
     const origWrite = fs.writeFileSync;
     let directWrite = false;
     t.mock.method(fs, "writeFileSync", (target: fs.PathOrFileDescriptor, data: string | NodeJS.ArrayBufferView, options?: fs.WriteFileOptions) => {
-      if (typeof target === "string" && path.resolve(target) === path.resolve(zero.files.codex)) directWrite = true;
+      if (writtenPath(target, [zero.homes.codex]) === path.resolve(zero.files.codex)) directWrite = true;
       seen.push(readMaybe(zero.files.codex));
       const out = (origWrite as (...args: unknown[]) => unknown)(target, data, options);
       seen.push(readMaybe(zero.files.codex));
@@ -489,7 +495,7 @@ test("bounded check: every filesystem step across switches, hooks, MCP, register
       const origWrite = fs.writeFileSync;
       const origRename = fs.renameSync;
       t.mock.method(fs, "writeFileSync", (target: fs.PathOrFileDescriptor, data: string | NodeJS.ArrayBufferView, options?: fs.WriteFileOptions) => {
-        if (typeof target === "string" && path.resolve(target) === path.resolve(made.file)) directWrite = true;
+        if (writtenPath(target, [path.dirname(made.file)]) === path.resolve(made.file)) directWrite = true;
         seen.push(readMaybe(made.file));
         const out = (origWrite as (...args: unknown[]) => unknown)(target, data, options);
         seen.push(readMaybe(made.file));
@@ -540,7 +546,7 @@ test("bounded check: ENOSPC across profile on, restore, and rollback leaves exac
       if (stage === "write-temp") {
         let writeCount = 0;
         t.mock.method(fs, "writeFileSync", (target: fs.PathOrFileDescriptor, data: string | NodeJS.ArrayBufferView, options?: fs.WriteFileOptions) => {
-          if (isClaudeTemp(target)) {
+          if (isClaudeTemp(writtenPath(target, [homes.claude]))) {
             writeCount++;
             if ((op !== "rollback" && writeCount === 1) || (op === "rollback" && writeCount === 2)) {
               tripped = true;
@@ -858,16 +864,26 @@ test("bounded check: private pre-write staging, ownership, real Linux POSIX ACLs
     assert.deepEqual(planDarwinAclApply(stagingInheritedDeny, null), { action: "reset-then-insert", rules: [] });
     assert.deepEqual(planDarwinAclApply(darwinPlain, darwinMixed.canonical), { action: "refuse" });
 
-    // Windows CLM-safe Get-Acl SDDL parsing (full SID, well-known LA alias, trailing SACL stripped),
-    // principal comparison, protected owner-only SDDL verification, and non-shell icacls /L arguments.
+    // Windows SDDL parsing (full SID, well-known LA alias, trailing SACL stripped), DACL normalization and equality,
+    // apply planning, principal comparison, protected owner-only verification, and non-shell backend commands.
     const win1 = parseWindowsSecuritySddl("O:S-1-5-21-100-200-300-1001G:S-1-5-21-100-200-300-513D:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)")!;
     const win2 = parseWindowsSecuritySddl("O:S-1-5-21-100-200-300-1001G:S-1-5-21-100-200-300-513D:AI(A;ID;FA;;;SY)(A;ID;FR;;;BU)")!;
+    const winNoAi = parseWindowsSecuritySddl("O:S-1-5-21-100-200-300-1001G:S-1-5-21-100-200-300-513D:(A;ID;FA;;;SY)(A;ID;FA;;;BA)")!;
     const winAdmin = parseWindowsSecuritySddl("O:LAG:S-1-5-21-100-200-300-513D:P(A;;FA;;;LA)S:AI(ML;;NW;;;ME)")!;
     assert.deepEqual(win1, { owner: "S-1-5-21-100-200-300-1001", dacl: "D:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)" });
     assert.deepEqual(winAdmin, { owner: "LA", dacl: "D:P(A;;FA;;;LA)" });
-    assert.equal(parseWindowsIcaclsDacl("\uFEFFsettings.json\r\nD:P(A;;FA;;;LA)S:AI(ML;;NW;;;ME)\r\n"), "D:P(A;;FA;;;LA)");
     assert.equal(parseWindowsSecuritySddl("D:P(A;;FA;;;LA)"), null);
     assert.equal(parseWindowsSecuritySddl("O:LAG:SYD:P(A;;FA;;;LA"), null);
+
+    assert.equal(sameWindowsDacl(win1.dacl, winNoAi.dacl), true);
+    assert.equal(sameWindowsDacl("D:P(A;;FA;;;LA)", "D:PAI(A;;FA;;;LA)"), true);
+    assert.equal(sameWindowsDacl("D:P(A;;FA;;;LA)", "D:AI(A;;FA;;;LA)"), false);
+    assert.equal(sameWindowsDacl("D:NO_ACCESS_CONTROL", "D:"), false);
+    assert.equal(parseWindowsDacl("D:X(A;;FA;;;LA)"), null);
+    assert.deepEqual(windowsApplyDaclPlan(winNoAi.dacl), { sddl: "D:", mode: "unprotected", pureInherited: true });
+    assert.deepEqual(windowsApplyDaclPlan("D:AI(A;;FR;;;BU)(A;ID;FA;;;SY)"), { sddl: "D:(A;;FR;;;BU)", mode: "unprotected", pureInherited: false });
+    assert.deepEqual(windowsApplyDaclPlan("D:PAI(A;;FR;;;BU)(A;;FA;;;LA)"), { sddl: "D:P(A;;FR;;;BU)(A;;FA;;;LA)", mode: "protected", pureInherited: false });
+    assert.equal(windowsPrivateLockDacl("S-1-5-21-1-1001"), "D:P(A;;FA;;;S-1-5-21-1-1001)");
 
     assert.equal(sameWindowsPrincipal("LA", "S-1-5-21-100-200-300-500"), true);
     assert.equal(sameWindowsPrincipal("S-1-5-21-100-200-300-500", "LA"), true);
@@ -876,6 +892,7 @@ test("bounded check: private pre-write staging, ownership, real Linux POSIX ACLs
     assert.equal(sameWindowsPrincipal("BA", "S-1-5-32-544"), true);
 
     assert.equal(settingsAccessEqual({ acl: win1.dacl, winOwner: win1.owner }, { acl: win2.dacl, winOwner: win2.owner }), false);
+    assert.equal(settingsAccessEqual({ acl: win1.dacl, winOwner: win1.owner }, { acl: winNoAi.dacl, winOwner: winNoAi.owner }), true);
     assert.equal(settingsAccessEqual({ acl: winAdmin.dacl, winOwner: "LA" }, { acl: winAdmin.dacl, winOwner: "S-1-5-21-100-200-300-500" }), true);
     assert.equal(settingsAccessEqual({ acl: win1.dacl, winOwner: win1.owner }, { acl: win1.dacl, winOwner: "S-1-5-21-100-200-300-1002" }), false);
 
@@ -885,16 +902,14 @@ test("bounded check: private pre-write staging, ownership, real Linux POSIX ACLs
     assert.equal(isWindowsOwnerOnlyProtectedSddl("D:P(A;;FA;;;LA)(A;;FR;;;BU)", "S-1-5-21-100-200-300-500"), false);
     assert.equal(isWindowsOwnerOnlyProtectedSddl("D:P(A;;FA;;;LA)EXTRA", "S-1-5-21-100-200-300-500"), false);
 
-    const trickyPath = "C:\\Users\\A & B %TEMP% | ^test\\settings.json";
-    const winCmd = windowsSecurityCommand([trickyPath]);
-    assert.match(winCmd.file, /powershell\.exe$/i);
-    assert.equal(winCmd.args.some((arg) => arg.includes(trickyPath)), false, "Windows path must travel via env, never command line");
-    assert.equal(winCmd.env.PACKDECK_SECURITY_PATHS, trickyPath);
-    assert.ok(windowsPrivateLockArgs(trickyPath, "S-1-5-21-1-1001").includes("/L"));
-    assert.ok(windowsResetAclArgs(trickyPath).includes("/L"));
+    const trickyPath = "C:\\Users\\A & B %TEMP% | ^test [café]\\settings.json";
+    const psCmd = windowsSecurityBackendCommand(null);
+    assert.match(psCmd.file, /powershell\.exe$/i);
+    assert.equal("PSModulePath" in psCmd.env, false);
+    assert.match(encodeWindowsSecurityRequest({ op: "read", targets: [trickyPath] }), /\\u00e9/);
+    assert.equal(windowsPrivateLockArgs(trickyPath, "S-1-5-21-1-1001").includes("/L"), false);
+    assert.equal(windowsResetAclArgs(trickyPath).includes("/L"), false);
     assert.ok(windowsResetAclArgs(trickyPath).includes("/reset"));
-    assert.ok(windowsRestoreAclArgs("C:\\Users\\A & B", "C:\\temp\\a.sddl").includes("/L"));
-    assert.equal(formatWindowsIcaclsRestore(".tmp", "D:P(A;;FA;;;SY)").toString("utf16le"), "\uFEFF.tmp\r\nD:P(A;;FA;;;SY)\r\n");
   }
 
   // Private pre-write staging verifies 0 bytes and 0o600 BEFORE any bytes are written, and refusal writes 0 bytes.
@@ -923,7 +938,8 @@ test("bounded check: private pre-write staging, ownership, real Linux POSIX ACLs
       throw new Error(`Packdeck could not ensure private staging access for ${sourceFile}`);
     });
     t.mock.method(fs, "writeFileSync", (target: fs.PathOrFileDescriptor, data: string | NodeJS.ArrayBufferView, options?: fs.WriteFileOptions) => {
-      if (typeof target === "string" && path.dirname(target) === path.resolve(homes.claude) && target.endsWith(".tmp")) {
+      const file = writtenPath(target, [homes.claude]);
+      if (file && path.dirname(file) === path.resolve(homes.claude) && file.endsWith(".tmp")) {
         wroteDuringRefusal = true;
       }
       return (origWrite as (...args: unknown[]) => unknown)(target, data, options);
@@ -1325,7 +1341,8 @@ test("bounded check: late chmod during final ACL probe, mid-journaling mutations
     let mutated = false;
     t.mock.method(fs, "writeFileSync", (target: fs.PathOrFileDescriptor, data: string | NodeJS.ArrayBufferView, options?: fs.WriteFileOptions) => {
       const out = (origWrite as (...args: unknown[]) => unknown)(target, data, options);
-      if (!mutated && typeof target === "string" && path.dirname(target) === path.resolve(homes.claude) && path.basename(target).startsWith(".settings.json.")) {
+      const file = writtenPath(target, [homes.claude]);
+      if (!mutated && file && path.dirname(file) === path.resolve(homes.claude) && path.basename(file).startsWith(".settings.json.")) {
         mutated = true;
         item.mutate(files.claude, root);
       }
@@ -1392,14 +1409,15 @@ test("bounded check: late chmod during final ACL probe, mid-journaling mutations
     assert.deepEqual(strayTemps([homes.claude]), []);
   }
 
-  // No settings change can be published if Packdeck cannot finish the private copy it would need to put those settings back.
+  // No settings change can be published if Packdeck cannot finish the private recovery copy; match it by identity so journal writes are unaffected.
   {
     const { homes, files, v } = makeHomes(t, true);
     const beforeDigest = writeDigest(files.claude);
     const origWriteSync = fs.writeSync;
     let failedBackup = false;
-    t.mock.method(fs, "writeSync", ((...args: unknown[]) => {
-      if (!failedBackup) {
+    t.mock.method(fs, "writeSync", ((...args: [number, ...unknown[]]) => {
+      const file = writtenPath(args[0], [homes.claude]);
+      if (!failedBackup && file && path.basename(file).startsWith(".plugin-backup-")) {
         failedBackup = true;
         throw Object.assign(new Error("ENOSPC backup write"), { code: "ENOSPC" });
       }

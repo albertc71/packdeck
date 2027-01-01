@@ -62,7 +62,7 @@ import { isOpenFolder } from "./harnesses.ts";
 import { isPlainFile, readHookHome, readShHome, unknownHome, type HomeReader, type HomeReading } from "./hook-home.ts";
 import { isRecord, MAX_SCAN_FILE_BYTES, parseJsonOrJsonc } from "./hook-settings.ts";
 import { HOOK_MATCHER_MAX } from "./hook-trigger-preview.ts";
-import { entityAllowRoots, insideRoot, linkPlaces, packFilesRoot, resolveHarnessHomes, sameSpelling, skillLinkName } from "./paths.ts";
+import { entityAllowRoots, insideRoot, linkPlaces, packFilesRoot, resolveHarnessHomes, sameSavedFile, sameSpelling, skillLinkName } from "./paths.ts";
 import { ANTIGRAVITY_EVENTS, antigravityHookGrouped, antigravityMatcher, askedProgram, CODEX_EVENTS, DECLARATION_FILES, gateFrontMatter, MANIFESTS, packParts, packPreToolUseHasWrongCase, PARTS_RECORD, ROOT_WORD, SOURCE_LIMITS, targetEntry, type ExecPart, type Inventory } from "./plugin-parts.ts";
 import { checkedMove, runAllOrNone, type QuarantineEntityInput, type SwitchStep } from "./quarantine.ts";
 import { resolveLinks } from "./resolve-links.ts";
@@ -1478,7 +1478,7 @@ function writeStashSwitch(home: string, { sourceFile, place, text, entries, enab
       if (!stat) {
         throw new PackdeckError(`${publishedFile.path} is no longer present after Packdeck ${verb} it; it was left untouched`);
       }
-      if (createdEntryIdentity(stat, "file") !== publishedFile.identity) {
+      if (!sameSavedFile(publishedFile.identity, createdEntryIdentity(stat, "file"))) {
         throw new PackdeckError(`${publishedFile.path} was replaced after Packdeck ${verb} it; it was left untouched`);
       }
     }
@@ -1742,7 +1742,7 @@ function writeStashSwitch(home: string, { sourceFile, place, text, entries, enab
     // An atomic undo publishes a new file even when it restores the exact bytes. Follow only a successful
     // sibling's replacement of this step's own publication, never a fresh stat of a possibly replaced path.
     const sibling = restored?.get(place);
-    if (sibling && publishedFile?.identity === sibling.previous) publishedFile.identity = sibling.current;
+    if (publishedFile && sameSavedFile(sibling?.previous, publishedFile.identity)) publishedFile.identity = sibling!.current;
     transition(enabled, text[1], text[0], "inverse", false);
     const problems = cleanupCreatedDirs();
     if (problems.length > 0) throw new PackdeckError(problems.join("; "));

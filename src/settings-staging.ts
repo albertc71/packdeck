@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { readPlain, sameEntry } from "./paths.ts";
-import { assertOwnedTemp, ChangedOutside, cleanupOwnedFile, createPrivateOwnedFile, sameParentDirectory, settingsCopyOwners, settingsOwnersForFingerprint } from "./settings-access.ts";
+import { readPlain, sameEntry, sameSavedFile } from "./paths.ts";
+import { assertOwnedTemp, ChangedOutside, cleanupOwnedFile, createPrivateOwnedFile, sameParentDirectory, settingsCopyOwners, settingsOwnersForFingerprint, type SettingsAccess } from "./settings-access.ts";
 
 const digest = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
 // A drive may get a different device number when it reconnects. Only the checks within one run compare it.
@@ -194,11 +194,11 @@ function stageEntries(stage: SettingsStage) {
   if (cellStat && (!cellStat.isDirectory() || identity(cellStat) !== stage.cell)) throw stageChanged(stage, cell);
   const copy = stageStat(stage.copy);
   const witness = cellStat && stageStat(stage.anchor);
-  const anchor = witness?.isFile() && identity(witness) === stage.file ? witness : undefined;
+  const anchor = witness?.isFile() && sameSavedFile(stage.file, identity(witness)) ? witness : undefined;
   if (witness && !anchor) throw stageChanged(stage, stage.anchor);
-  const owned = copy?.isFile() && identity(copy) === stage.file ? copy : undefined;
+  const owned = copy?.isFile() && sameSavedFile(stage.file, identity(copy)) ? copy : undefined;
   const published = !copy && stageStat(stage.publishTo);
-  return { copy, owned, anchor, cell: cellStat, published: Boolean(published && published.isFile() && identity(published) === stage.file && published.nlink === 1n) };
+  return { copy, owned, anchor, cell: cellStat, published: Boolean(published && published.isFile() && sameSavedFile(stage.file, identity(published)) && published.nlink === 1n) };
 }
 
 export function settingsStageAway(stage: SettingsStage): boolean {
@@ -224,6 +224,28 @@ export function assertStagedSettings({ stage, identity }: StageEntry, message: s
   const links = stage.privateOnly ? 1n : 2n;
   if (!entries?.anchor || entries.anchor.nlink !== links || (stage.privateOnly && entries.copy)) throw new ChangedOutside(message);
   return assertOwnedTemp(settingsStagingPath(stage), before ?? identity, message, { links, checkMetadata: before !== undefined });
+}
+
+const SETTLE_ATTEMPTS = 20;
+
+const onlyChangeTimeMoved = (before: fs.BigIntStats, now: fs.BigIntStats | undefined) =>
+  now?.dev === before.dev && now.ino === before.ino && now.birthtimeNs === before.birthtimeNs && now.mode === before.mode &&
+  now.nlink === before.nlink && now.mtimeNs === before.mtimeNs && now.size === before.size;
+
+// Windows takes a removed link off its file only when the last program reading it lets go, and that moves the change time of the
+// file, under whatever name it has by then. So a virus scanner can move it at any point after Packdeck unlinks a staged copy.
+// The whole check then runs again from the new times: it passes only when nothing moved from its first look to its last, so check
+// must also compare the access and contents it depends on. files[i] had seen[i], or undefined when nothing is compared with it.
+export function whileLinksSettle<T>(files: string[], seen: (fs.BigIntStats | undefined)[], check: (seen: (fs.BigIntStats | undefined)[]) => T): T {
+  for (let attempt = 0; ; attempt++) {
+    try { return check(seen); } catch (error) {
+      const now = files.map((file, i) => seen[i] && safeStageStat(file));
+      const settling = seen.every((stat, i) => !stat || onlyChangeTimeMoved(stat, now[i])) && seen.some((stat, i) => stat?.ctimeNs !== now[i]?.ctimeNs);
+      if (process.platform !== "win32" || attempt >= SETTLE_ATTEMPTS || !settling) throw error;
+      seen = now;
+    }
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, attempt + 1);
+  }
 }
 
 function checkStageBytes(stage: SettingsStage, file: string, info: fs.BigIntStats, creatorOnly: boolean, finished = stage.complete): void {
@@ -267,13 +289,19 @@ export function cleanSettingsStage(stage: SettingsStage, save: () => void, creat
     // Once the exposed copy Packdeck named was edited and then removed or moved off-volume,
     // retire the hidden witness inode too; an edited private-only anchor stays until moved aside itself.
     const retireEditedWitness = !creatorOnly && (stage.edited === "copy" || (stage.edited === true && at.anchor.nlink !== 1n));
-    if (!retireEditedWitness) checkOwnedBytes(stage.anchor, at.anchor, "anchor");
-    if (at.anchor.nlink !== 1n && !retireEditedWitness) return false;
-  } else if (!at.published && !stage.retiring && !stage.edited) return false;
-  retireStage();
-  if (at.anchor) {
-    if (!sameEntry(at.anchor, stageEntries(stage)?.anchor ?? null)) throw stageChanged(stage, stage.anchor);
-    fs.unlinkSync(stage.anchor);
+    const removed = whileLinksSettle([stage.anchor], [at.anchor], ([seen]) => {
+      const anchor = seen!;
+      if (!retireEditedWitness) checkOwnedBytes(stage.anchor, anchor, "anchor");
+      if (anchor.nlink !== 1n && !retireEditedWitness) return false;
+      retireStage();
+      if (!sameEntry(anchor, stageEntries(stage)?.anchor ?? null)) throw stageChanged(stage, stage.anchor);
+      fs.unlinkSync(stage.anchor);
+      return true;
+    });
+    if (!removed) return false;
+  } else {
+    if (!at.published && !stage.retiring && !stage.edited) return false;
+    retireStage();
   }
   if (at.cell) removeSettingsCell(stage.anchor, stage.cell);
   return true;
@@ -299,7 +327,7 @@ function removeSettingsCell(anchor: string, cell: string): void {
 
 // Preserve access inheritance at the exposed name, but publish from the private name so a live
 // settings file never has two links, even if the process stops during rename.
-export function prepareSettingsPublication(stage: SettingsStage, target: string): () => void {
+export function prepareSettingsPublication(stage: SettingsStage, target: string): { source: string; stat: fs.BigIntStats; publish: () => void } {
   const at = stageEntries(stage);
   if (path.resolve(target) !== stage.publishTo || !at?.anchor || (at.copy && (stage.privateOnly || !at.owned || at.anchor.nlink !== 2n)) || (!at.copy && at.anchor.nlink !== 1n)) {
     throw stageChanged(stage, at?.copy ? stage.copy : settingsStagePath(stage));
@@ -313,17 +341,24 @@ export function prepareSettingsPublication(stage: SettingsStage, target: string)
     single.anchor.mode !== at.anchor.mode || single.anchor.uid !== at.anchor.uid || single.anchor.gid !== at.anchor.gid) {
     throw stageChanged(stage, single?.copy ? stage.copy : stage.anchor);
   }
-  checkStageBytes(stage, stage.anchor, single.anchor, false, true);
-  return () => {
-    fs.renameSync(stage.anchor, target);
-    // A later write may replace the published inode before this empty staging folder can be removed.
-    stage.retiring = true;
+  const checked = whileLinksSettle([stage.anchor], [single.anchor], ([anchor]) => {
+    checkStageBytes(stage, stage.anchor, anchor!, false, true);
+    return anchor!;
+  });
+  return {
+    source: stage.anchor,
+    stat: checked,
+    publish: () => {
+      fs.renameSync(stage.anchor, target);
+      // A later write may replace the published inode before this empty staging folder can be removed.
+      stage.retiring = true;
+    },
   };
 }
 
-export function createSettingsStage(source: string, copy: string, bytes: string | Buffer, writeVia: "path" | "fd", target: string, owner: number | undefined,
+export function createSettingsStage(source: string, copy: string, bytes: string | Buffer, writeVia: "path" | "fd", target: string, access: SettingsAccess | undefined,
   remember: (stage: SettingsStage, created: fs.BigIntStats) => { save: () => void; forget: () => void; unrecorded?: () => boolean }, checkFolder?: () => void,
-): StageEntry & { cleanup: (checkFolder?: () => void) => void; finish: () => void } {
+): StageEntry & { parentStat: fs.BigIntStats; parentReal: string; cleanup: (checkFolder?: () => void) => void; finish: () => void } {
   copy = path.resolve(copy);
   const parent = path.dirname(copy);
   const real = fs.realpathSync.native(parent);
@@ -353,7 +388,7 @@ export function createSettingsStage(source: string, copy: string, bytes: string 
         created = owned.identity;
         const file = identity(created);
         if (!file || !sameParentDirectory(parent, before, real) || owned.identity.dev !== before.dev) throw new ChangedOutside(`Packdeck cannot identify its staging file for ${source}`);
-        stage = { copy, anchor, real, folder, cell: cellId, file, expected: digest(bytes), size: Buffer.byteLength(bytes), owners: settingsCopyOwners(Number(created.uid), owner), publishTo: path.resolve(target) };
+        stage = { copy, anchor, real, folder, cell: cellId, file, expected: digest(bytes), size: Buffer.byteLength(bytes), owners: settingsCopyOwners(Number(created.uid), access?.uid), publishTo: path.resolve(target) };
         record = remember(stage, created);
         record.save();
         armed = true;
@@ -374,7 +409,7 @@ export function createSettingsStage(source: string, copy: string, bytes: string 
           return false;
         }
       },
-    });
+    }, access);
     if (!stage || !record || !created) throw new Error(`Packdeck could not record its staged settings for ${source}`);
     const ready = stage;
     const saved = record;
@@ -387,7 +422,7 @@ export function createSettingsStage(source: string, copy: string, bytes: string 
       throw error;
     }
     return {
-      stage: ready, identity: created, cleanup: clean,
+      stage: ready, identity: created, parentStat: before, parentReal: real, cleanup: clean,
       finish() {
         // The rename already succeeded. A failed retirement save must not strand an empty cell
         // that can still be removed before another write replaces the published inode.

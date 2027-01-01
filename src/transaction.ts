@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { removeTree } from "./remove-tree.ts";
 import { checkWriteRoute, heldFile, noteKept, preparePluginCopy, preparePluginSettingsCopy, recoverPluginWrites, replacePluginPath, pluginWriteActive } from "./plugin-writes.ts";
-import { assertStagedSettings, createSettingsStage, recoverSettingsCopy, settingsConflictPath, settingsStagePath, settingsStageRecord, settingsStagingPath } from "./settings-staging.ts";
+import { assertStagedSettings, createSettingsStage, recoverSettingsCopy, settingsConflictPath, settingsStagePath, settingsStageRecord, settingsStagingPath, whileLinksSettle } from "./settings-staging.ts";
 import {
   applySettingsAccess,
   assertOwnedTemp,
@@ -12,9 +12,11 @@ import {
   captureSettingsAccess,
   cleanupOwnedFile,
   createPrivateOwnedFile,
+  sameParentDirectory,
   settingsAclOps,
   settingsAccessEqual,
   verifySettingsAclExternal,
+  verifySettingsAclExternalMany,
   verifySettingsFastStat,
   type SettingsAccess,
 } from "./settings-access.ts";
@@ -410,42 +412,72 @@ export function atomicWriteSettings(file: string, contents: string | Buffer, opt
     const targetAccess = priorAccess ?? options.restoreAccess;
     const home = writingHome.getStore();
     if (inPluginWrite || home !== undefined) {
-      stage = createSettingsStage(file, temporary, contents, "path", file, targetAccess?.uid,
+      stage = createSettingsStage(file, temporary, contents, "path", file, targetAccess,
         (copy, created) => inPluginWrite ? preparePluginSettingsCopy(copy, created) : settingsStageRecord(home!, copy), options.checkFolder);
     }
-    const prepared = staged = stage ?? createPrivateOwnedFile(file, temporary, contents, "path", options.checkFolder);
+    const prepared = staged = stage ?? createPrivateOwnedFile(file, temporary, contents, "path", options.checkFolder, undefined, targetAccess);
+    const { parentStat, parentReal } = prepared;
     const writable = stage ? settingsStagingPath(stage.stage) : temporary;
-    if (targetAccess) applySettingsAccess(file, writable, targetAccess);
-    else if (POSIX) fs.chmodSync(writable, options.createMode !== undefined ? options.createMode & 0o777 : 0o666 & ~process.umask());
-    else settingsAclOps.resetNewFileAcl(file, writable);
+    const links = stage && !stage.stage.privateOnly ? 2n : 1n;
+    if (targetAccess) {
+      if (POSIX) applySettingsAccess(file, writable, targetAccess, links);
+    } else if (POSIX) {
+      fs.chmodSync(writable, options.createMode !== undefined ? options.createMode & 0o777 : 0o666 & ~process.umask());
+    } else {
+      settingsAclOps.resetNewFileAcl(file, writable, links);
+    }
     const changed = `Packdeck's pending write for ${file} changed before publication`;
     const stagedStat = stage ? assertStagedSettings(stage, changed) : assertOwnedTemp(temporary, prepared.identity, changed);
-    const confirmLive = () => {
+    const expectedBytes = typeof contents === "string" ? Buffer.from(contents) : contents;
+    const confirmLive = (seen: fs.BigIntStats | undefined) => {
       options.checkFolder?.();
+      if (!POSIX && !sameParentDirectory(path.dirname(file), parentStat, parentReal)) throw new Error(`${file} parent folder changed`);
       const now = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
       assertPlainWritableSettingsTarget(file, now);
       if (!priorStat && now) throw new Error(`${file} appeared while Packdeck was preparing to write it`);
       if (priorStat && !now) throw new Error(`${file} disappeared while Packdeck was preparing to write it`);
-      if (priorStat && now && priorAccess) verifySettingsFastStat(file, priorAccess, priorStat, now);
+      if (priorStat && now && priorAccess) verifySettingsFastStat(file, priorAccess, seen, now);
     };
     const checkAcl = () => {
+      const currentStaging = stage ? settingsStagingPath(stage.stage) : temporary;
+      const errorMessage = `${file} changed permissions, owner, or access rules while Packdeck was preparing to write it`;
       if (priorStat && priorAccess) {
         assertPlainWritableSettingsTarget(file, fs.lstatSync(file, { bigint: true, throwIfNoEntry: false }));
-        verifySettingsAclExternal(file, priorAccess);
+        if (POSIX) {
+          verifySettingsAclExternal(file, priorAccess);
+          if (stage && priorAccess.acl !== null) verifySettingsAclExternal(currentStaging, priorAccess);
+        } else {
+          verifySettingsAclExternalMany([{ file, expected: priorAccess, errorMessage }, { file: currentStaging, expected: priorAccess, errorMessage }]);
+        }
+      } else if (!priorStat && options.restoreAccess) {
+        if (POSIX) {
+          if (stage && options.restoreAccess.acl !== null) verifySettingsAclExternal(currentStaging, options.restoreAccess);
+        } else {
+          verifySettingsAclExternalMany([{ file: currentStaging, expected: options.restoreAccess, errorMessage }]);
+        }
       }
     };
-    // Slow ACL probes precede detachment, but the configured route and bytes are checked after it.
+    const confirmCopy = (expectedStat: fs.BigIntStats, checkBytes = !POSIX) => {
+      const currentStaging = stage ? settingsStagingPath(stage.stage) : temporary;
+      const copy = stage
+        ? assertStagedSettings(stage, changed, expectedStat)
+        : assertOwnedTemp(temporary, expectedStat, changed, { checkMetadata: true });
+      if (checkBytes && (copy.ctimeNs !== expectedStat.ctimeNs || !fs.readFileSync(currentStaging).equals(expectedBytes))) {
+        throw new Error(changed);
+      }
+    };
+    // Check staged metadata before detaching the exposed link, then verify access, detached copy and live target before publication.
+    // The live target comes last: publishing destroys an edit made there after its check, but only carries one made in the copy.
     const ownedStage = stage;
     const confirmStaging = ownedStage && (() => {
-      checkAcl();
-      assertStagedSettings(ownedStage, changed, stagedStat);
+      confirmCopy(stagedStat);
     });
-    const finalConfirm = () => {
-      if (!stage) checkAcl();
+    const finalConfirm = (detached?: { stat?: fs.BigIntStats }) => whileLinksSettle([file, stage ? settingsStagingPath(stage.stage) : temporary], [priorStat, detached?.stat ?? stagedStat], ([live, copy]) => {
+      checkAcl();
       options.confirm?.();
-      confirmLive();
-      if (!stage) assertOwnedTemp(temporary, stagedStat, changed, { checkMetadata: true });
-    };
+      confirmCopy(copy!, Boolean(detached) || !POSIX);
+      confirmLive(live);
+    });
     if (inPluginWrite) {
       options.confirm?.();
       options.checkFolder?.();
@@ -474,13 +506,13 @@ export function atomicRemoveSettings(file: string, options: { confirm: () => voi
   if (!initial) throw new Error(`${file} disappeared while Packdeck was preparing to remove it`);
   const access = captureSettingsAccess(file, initial);
   // Run slow external ACL probe first, then cheap content and stat checks immediately before removal.
-  const finalRemoveGuard = () => {
+  const finalRemoveGuard = () => whileLinksSettle([file], [initial], ([live]) => {
     assertPlainWritableSettingsTarget(file, fs.lstatSync(file, { bigint: true, throwIfNoEntry: false }));
     verifySettingsAclExternal(file, access);
     options.confirm();
     const now = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
-    verifySettingsFastStat(file, access, initial, now);
-  };
+    verifySettingsFastStat(file, access, live, now);
+  });
   if (inPluginWrite) {
     replacePluginPath(file, undefined, {
       ...(options.expected !== undefined ? { expected: options.expected } : {}),
