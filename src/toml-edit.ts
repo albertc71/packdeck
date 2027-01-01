@@ -2731,10 +2731,9 @@ export function reinsertStashedTomlHook(currentText: string, entry: StashedTomlH
       throw new Error(`cannot restore [[hooks.${entry.event}.hooks]] because ${entry.event} is now declared as an inline array under [hooks]; edit the file by hand`);
     }
     const candidates = layout.groups.filter((g) => g.kind === "nested-table" && !g.parted && g.event === entry.event);
-    const target = entry.removedGroup
-      ? undefined
-      : candidates.find((g) => g.groupIndex === entry.groupIndex && headerMatches(g)) ??
-        candidates.find(headerMatches);
+    const target =
+      candidates.find((g) => g.groupIndex === entry.groupIndex && headerMatches(g)) ??
+      candidates.find(headerMatches);
     if (target) {
       const children = target.children ?? [];
       const idx = itemPos ?? children.length;

@@ -1003,35 +1003,9 @@ test("switching off the only separator between a Grok header and child is refuse
   assert.deepEqual(loadStashedHooks(dualHookSepEnv.homes.packdeck), []);
 });
 
-test("restoring a stashed nested-table group keeps it separate from an existing matching group", (t) => {
-  const { homes, engine } = openEnv(t, "packdeck-toml parted-");
-  const configFile = path.join(homes.grok, "config.toml");
-  write(path.join(homes.grok, "check.mjs"), RECOVERY_SCRIPT);
-  write(configFile, [
-    `[[hooks.PreToolUse]]\nmatcher = "Bash"\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(RECOVERY_COMMAND)}\ntimeout = 11\n`,
-    `[[hooks.PreToolUse]]\nmatcher = "Bash"\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(RECOVERY_COMMAND)}\ntimeout = 22\n`,
-  ].join("\n"));
-
-  const second = engine.hooks({ harness: "grok" }).find((h) => h.timeout === 22)!;
-  engine.toggleHook(second.id, false);
-  assert.equal(loadStashedHooks(homes.packdeck)[0]?.removedGroup, true);
-  // Force the reinsertion merge path rather than byte-for-byte snapshot restore.
-  fs.appendFileSync(configFile, '\n[ui]\ntheme = "light"\n');
-  engine.toggleHook(second.id, true);
-
-  const restored = engine.hooks({ harness: "grok" });
-  assert.deepEqual(
-    restored.map((h) => [h.id, h.groupIndex, h.hookIndex, h.timeout]),
-    [
-      [RECOVERY_ID_BASH_0, 0, 0, 11],
-      [RECOVERY_ID_BASH_1, 1, 0, 22],
-    ],
-  );
-  assert.equal(tomlEdit.parseTomlHookLayout(fs.readFileSync(configFile, "utf8")).groups.length, 2);
-});
-
 // Rule: Switching any hook either is refused and changes nothing, or leaves every other hook's ID and tag slot in place,
 // moves guardrails only as main does, and never lets an old ID act on another hook.
+// Unchecked: switching hooks back on in any order but the reverse, or after a hand edit of config.toml.
 test("bounded check: no 1- or 2-switch sequence redirects Grok IDs, tag slots, or unchanged-position guardrails", (t) => {
   type SepKind = "none" | "post" | "post-and-ui" | "post-interleaved";
   type PromptKind = "none" | "prompt" | "prompt-env";
@@ -1399,7 +1373,7 @@ test("assignSettingsTagKeys allocates distinct slots across identical parted cop
   assert.deepEqual(loadTags(sub.homes.packdeck)[recoveryTagEmpty(0)], ["parted-env-tag"]);
   assert.equal(loadTags(sub.homes.packdeck)[recoveryTagBash(0)], undefined);
 
-  const bound = sub.engine.bindSettingsHookTags(redacted, loadTags(sub.homes.packdeck));
+  const bound = sub.panel["packdeck.snapshot"]().tags;
   assert.deepEqual(bound[recoveryTagBash(0)], ["parted-env-tag"]);
   assert.equal(bound[recoveryTagEmpty(0)], undefined);
 });

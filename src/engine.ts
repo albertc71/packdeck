@@ -3422,11 +3422,16 @@ export function openEngine(options: EngineOptions) {
       rejectedAntigravityFile?: (issue: AntigravityHookFileRejection) => void,
     ) {
       const finish = readHooks(options.homes, options.home, { unopened, rejectedAntigravityFile });
-      return (harnesses?: DedupeReport["harnesses"]) => finish(harnesses && {
-        harnesses,
-        // Without agent commands the generated plugin changes but Codex's cache does not.
-        installsInCodex: Boolean(options.registerWithCli && options.runner) && harnesses.some(({ harness }) => harness === "codex"),
-      }).map(publicHookRecord);
+      return (harnesses?: DedupeReport["harnesses"]) => {
+        const all = finish(harnesses && {
+          harnesses,
+          // Without agent commands the generated plugin changes but Codex's cache does not.
+          installsInCodex: Boolean(options.registerWithCli && options.runner) && harnesses.some(({ harness }) => harness === "codex"),
+        });
+        const mapped = all.map(publicHookRecord);
+        rawHooksForSnapshot.set(mapped, all);
+        return mapped;
+      };
     },
     hooks(
       filters?: { harness?: HarnessId; sourceKind?: HookRecord["sourceKind"]; event?: string },
@@ -3435,17 +3440,13 @@ export function openEngine(options: EngineOptions) {
       unopenedPlugins?: UnopenedHookPlugin,
     ): HookRecord[] {
       const all = scanHooks(options.homes, options.home, { unopened, unopenedPlugins, rejectedAntigravityFile });
-      const selected = !filters
-        ? all
-        : all.filter((item) => {
-            if (filters.harness && !item.harnesses.includes(filters.harness)) return false;
-            if (filters.sourceKind && item.sourceKind !== filters.sourceKind) return false;
-            if (filters.event && item.event.toLowerCase() !== filters.event.toLowerCase()) return false;
-            return true;
-          });
-      const mapped = selected.map(publicHookRecord);
-      rawHooksForSnapshot.set(mapped, all);
-      return mapped;
+      if (!filters) return all.map(publicHookRecord);
+      return all.filter((item) => {
+        if (filters.harness && !item.harnesses.includes(filters.harness)) return false;
+        if (filters.sourceKind && item.sourceKind !== filters.sourceKind) return false;
+        if (filters.event && item.event.toLowerCase() !== filters.event.toLowerCase()) return false;
+        return true;
+      }).map(publicHookRecord);
     },
     readHook(id: string): HookSourceRead {
       return readHookSource(options.homes, options.home, id);
