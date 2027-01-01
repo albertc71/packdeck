@@ -1226,7 +1226,7 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
     if (!folder || !noteClosed(folder, refusal.notice)) return;
     const inCopy = insideRoot(folder, [refusal.copy]);
     run?.note("kept", inCopy ? `Antigravity's copy of ${slug}` : "Antigravity's plugins folder", folder,
-      inCopy ? "Packdeck cannot open it, so the affected Antigravity plugin settings are left as they are and it may still hold hooks or tool servers" : refusal.notice);
+      inCopy ? "Packdeck cannot open it, so the affected Antigravity plugin settings are left as they are and it may still hold hooks or MCP servers" : refusal.notice);
     run?.leftover({ kind: "unverified", folder: inCopy ? refusal.copy : folder }, refusal.notice);
   };
   // Check each retained copy under the Antigravity home's place as Restore starts.
@@ -8644,7 +8644,7 @@ function foreignAntigravityCopy(configured: string, home: string, state: StateFi
     status: "unchecked",
     copy,
     closedFolder: closed.path,
-    notice: `Packdeck could not check ${closed.path}, since it cannot open it; the affected Antigravity plugin settings were left as they are, and it may still hold hooks or tool servers`,
+    notice: `Packdeck could not check ${closed.path}, since it cannot open it; the affected Antigravity plugin settings were left as they are, and it may still hold hooks or MCP servers`,
   });
   const homeFault = antigravityHomeFault(configured, home);
   if (homeFault !== null) return refuse("unchecked", `could not be checked, since ${homeFault}`);
@@ -8997,7 +8997,7 @@ function registerCodex(
     if (problem.denied) {
       if (!rememberClosed(closedReported, problem.denied.path)) return;
       const what = path.resolve(problem.denied.path) === path.resolve(codexCache(verified, slug)) ? id : "Codex plugins";
-      notices.push(`Packdeck could not check ${problem.denied.path}, since it cannot open it; Packdeck did not install ${what} over it, and it may still hold hooks or tool servers`);
+      notices.push(`Packdeck could not check ${problem.denied.path}, since it cannot open it; Packdeck did not install ${what} over it, and it may still hold hooks or MCP servers`);
     } else {
       notices.push(`Codex plugin ${id} is installed, but this Packdeck library cannot verify it installed that copy, so Packdeck did not install over it; ${codexChoices(verified, id)}`);
     }
@@ -9078,7 +9078,7 @@ function registerCodex(
           save();
         }
         if (denied) {
-          if (rememberClosed(closedReported, denied.path)) notices.push(`Codex: installed ${id}, but Packdeck could not check ${denied.path}, since it cannot open it, so Packdeck could not record that copy and switches nothing with agent commands on while it stays closed; it may still hold hooks or tool servers, and once you can open it, try again so Packdeck can check it`);
+          if (rememberClosed(closedReported, denied.path)) notices.push(`Codex: installed ${id}, but Packdeck could not check ${denied.path}, since it cannot open it, so Packdeck could not record that copy and switches nothing with agent commands on while it stays closed; it may still hold hooks or MCP servers, and once you can open it, try again so Packdeck can check it`);
         } else {
           // An empty listing means Codex left no cached copy at all, which a later switch does not refuse; null means a
           // copy is there but this file system gives it no lasting identity, and UNCHECKED that Packdeck could not read it,
@@ -9134,10 +9134,10 @@ function restoreCodex(home: string, options: ApplyOptions, state: StateFile, boo
       deferred.push(id);
       if (denied) {
         if (rememberClosed(closedReported, denied.path)) {
-          const line = `Packdeck could not check ${denied.path}, since it cannot open it; the affected Codex plugin settings were left as they are, and it may still hold hooks or tool servers`;
+          const line = `Packdeck could not check ${denied.path}, since it cannot open it; the affected Codex plugin settings were left as they are, and it may still hold hooks or MCP servers`;
           notices.push(line);
           const label = insideRoot(denied.path, [codexCache(codex, slug)]) ? `Codex's copy of ${id}` : "Codex's plugin cache folder";
-          run?.note("kept", label, denied.path, "Packdeck cannot open it, so the affected Codex plugin settings are left as they are and it may still hold hooks or tool servers");
+          run?.note("kept", label, denied.path, "Packdeck cannot open it, so the affected Codex plugin settings are left as they are and it may still hold hooks or MCP servers");
           run?.leftover({ kind: "unverified", folder: closedPlace(denied, codexCache(codex, slug)) }, line);
         }
         run?.note("kept", `Codex plugin ${id}`, book.path, "left as it is while its copy cannot be opened");

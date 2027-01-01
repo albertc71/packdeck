@@ -1498,8 +1498,8 @@ const CLAUDE = ".claude/plugins/cache/packdeck/pd-daily";
 const COPY_ADVICE = /remove that copy|uninstall the plugin|reinstall the plugin|codex plugin remove|could not be checked, so Packdeck does not know/;
 const readByNameIn = (copy: string) => [copy, `${copy}/.claude-plugin`, `${copy}/.codex-plugin`, `${copy}/hooks`];
 const antigravityUnchecked = (folder: string) => path.basename(folder) === "plugins"
-  ? `Packdeck could not open ${folder} (EACCES), so it changed nothing there and left Antigravity's settings for unchecked profile plugins as they are; any copy there may still run hooks or tool servers`
-  : `Packdeck could not check ${folder}, since it cannot open it; the affected Antigravity plugin settings were left as they are, and it may still hold hooks or tool servers`;
+  ? `Packdeck could not open ${folder} (EACCES), so it changed nothing there and left Antigravity's settings for unchecked profile plugins as they are; any copy there may still run hooks or MCP servers`
+  : `Packdeck could not check ${folder}, since it cannot open it; the affected Antigravity plugin settings were left as they are, and it may still hold hooks or MCP servers`;
 const namesClosed = (line: string, folder: string) => line.startsWith(`Packdeck could not check ${folder}, since it cannot open it`)
   || line.startsWith(`Packdeck could not open ${folder} (EACCES), so `)
   || line.startsWith(`Packdeck could not list ${folder} (EACCES), so `);
@@ -1720,7 +1720,7 @@ test("beside a closed folder in Codex's, Claude Code's or Antigravity's copy, br
       const { effects } = engine.off("Daily");
       const about = effects.filter((line) => line.includes(at(rel)) && !line.startsWith("Antigravity's copy at "));
       assert.deepEqual(about, [
-        ...[broken, at(`${rel}/${missing}`)].map((file) => expectUnread("hooks or tool servers Packdeck cannot read", file)),
+        ...[broken, at(`${rel}/${missing}`)].map((file) => expectUnread("hooks or MCP servers Packdeck cannot read", file)),
         unchecked(at(`${rel}/skills`)),
         ...(agent === "Claude Code" ? [] : [
           agent === "Antigravity"
@@ -1743,7 +1743,7 @@ test("beside a closed folder in Codex's, Claude Code's or Antigravity's copy, br
       closed([...shut], () => {
         const { effects } = world2.engine.off("Daily");
         const about = effects.filter((line) => line.includes(world2.at(rel)) && !line.startsWith("Antigravity's copy at "));
-        assert.deepEqual(about, ["hooks.json", "codex-hooks.json"].map((file) => expectUnread("hooks or tool servers Packdeck cannot read", path.join(hooks, file))), `${agent} symlink to ${what}`);
+        assert.deepEqual(about, ["hooks.json", "codex-hooks.json"].map((file) => expectUnread("hooks or MCP servers Packdeck cannot read", path.join(hooks, file))), `${agent} symlink to ${what}`);
       });
       fs.unlinkSync(hooks);
     }
@@ -1926,7 +1926,7 @@ test("with agent commands on, a closed Codex cache folder or parent refuses swit
       assert.equal(reads, closeAtRead, `branch ${closeAtRead} triggered`);
       assert.deepEqual(sent, [], `branch ${closeAtRead} did not run codex plugin add`);
       const checked = effects.filter((line) => line.includes("Packdeck could not check ") || COPY_ADVICE.test(line));
-      assert.deepEqual(checked, [`Packdeck could not check ${cache}, since it cannot open it; Packdeck did not install pd-daily@packdeck over it, and it may still hold hooks or tool servers`], `branch ${closeAtRead}:\n${effects.join("\n")}`);
+      assert.deepEqual(checked, [`Packdeck could not check ${cache}, since it cannot open it; Packdeck did not install pd-daily@packdeck over it, and it may still hold hooks or MCP servers`], `branch ${closeAtRead}:\n${effects.join("\n")}`);
     } finally {
       spy.mock.restore();
       reopen?.();
@@ -1948,7 +1948,7 @@ test("with agent commands on, a closed Codex cache folder or parent refuses swit
       const { effects } = engine.on("Daily");
       assert.deepEqual(sent, [["plugin", "add", "pd-daily@packdeck"]], "post-install branch ran codex plugin add");
       const checked = effects.filter((line) => line.includes("Packdeck could not check ") || COPY_ADVICE.test(line));
-      assert.deepEqual(checked, [`Codex: installed pd-daily@packdeck, but Packdeck could not check ${cache}, since it cannot open it, so Packdeck could not record that copy and switches nothing with agent commands on while it stays closed; it may still hold hooks or tool servers, and once you can open it, try again so Packdeck can check it`], `post-install:\n${effects.join("\n")}`);
+      assert.deepEqual(checked, [`Codex: installed pd-daily@packdeck, but Packdeck could not check ${cache}, since it cannot open it, so Packdeck could not record that copy and switches nothing with agent commands on while it stays closed; it may still hold hooks or MCP servers, and once you can open it, try again so Packdeck can check it`], `post-install:\n${effects.join("\n")}`);
     } finally {
       onCodexRun = undefined;
       reopen?.();
@@ -2174,7 +2174,7 @@ test("a recorded Antigravity copy or closed plugins parent combines ownership an
     for (const other of [CODEX, CLAUDE]) fs.rmSync(at(other), { recursive: true, force: true });
     closed([at(ANTIGRAVITY)], () => {
       const { effects } = engine.off("Daily");
-      assert.ok(effects.includes(`Antigravity's copy at ${at(ANTIGRAVITY)} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`), effects.join("\n"));
+      assert.ok(effects.includes(`Antigravity's copy at ${at(ANTIGRAVITY)} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or MCP servers`), effects.join("\n"));
       assert.deepEqual(effects.filter((line) => line.includes("Packdeck could not check ")), [unchecked(at(ANTIGRAVITY))], effects.join("\n"));
     }, denyRead);
   }
@@ -2314,8 +2314,8 @@ test("Restore leftover summary marks closed recorded Antigravity and Claude cach
 // finish removing deferred installs once the folder opens.
 test("Restore with recorded Codex installs names a closed slug folder or shared parent once across notices, preview and leftover rows", { skip }, (t) => {
   const codexRestoreUnchecked = (place: string, sharedParent: boolean) => sharedParent
-    ? `Packdeck could not open ${place} (EACCES), so it changed nothing there and left the unchecked profile copies' Codex settings and records as they are; any copy there may still hold hooks or tool servers, and a later packdeck restore removes them only once Packdeck can open that folder and each copy is still the one Packdeck installed`
-    : `Packdeck could not check ${place}, since it cannot open it; the affected Codex plugin settings were left as they are, and it may still hold hooks or tool servers`;
+    ? `Packdeck could not open ${place} (EACCES), so it changed nothing there and left the unchecked profile copies' Codex settings and records as they are; any copy there may still hold hooks or MCP servers, and a later packdeck restore removes them only once Packdeck can open that folder and each copy is still the one Packdeck installed`
+    : `Packdeck could not check ${place}, since it cannot open it; the affected Codex plugin settings were left as they are, and it may still hold hooks or MCP servers`;
   const closedDetails = (details: string[], place: string) => details.filter((line) =>
     namesClosed(line, place) || line.includes("could not be checked") || COPY_ADVICE.test(line));
   const setupRegistered = (twoProfiles: boolean) => {
