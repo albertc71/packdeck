@@ -7265,7 +7265,7 @@ test("restore keeps the settings of a Codex install it put off, though the cache
   });
   sent.length = 0;
   const notices = engine.restore();
-  assert.ok(notices.some((line) => line.startsWith("Codex's copy of pd-work@packdeck could not be checked")), notices.join("\n"));
+  assert.ok(notices.includes(`Packdeck could not check ${cache}, since it cannot open it; the affected Codex plugin settings were left as they are, and it may still hold hooks or tool servers`), notices.join("\n"));
   assert.deepEqual(sent, []);
   assert.match(fs.existsSync(config) ? fs.readFileSync(config, "utf8") : "", /\[plugins\."pd-work@packdeck"\]/);
   listing.mock.restore();
