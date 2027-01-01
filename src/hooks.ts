@@ -6057,8 +6057,10 @@ export function toggleHooksMany(
     }
     return { shared, needsAsk };
   };
+  // With every item left out, neither check below looks anything up, since that could stop at another closed folder first:
+  // the switch itself refuses, naming the folder of the item.
   // Refuse a single-agent switch on any pack hook before mutating earlier items, so a batch naming one changes nothing.
-  if (items.some((item) => item.harness !== undefined)) {
+  if (open.length && items.some((item) => item.harness !== undefined)) {
     const hooks = scanHooks(options.homes, home);
     for (const item of items) {
       if (item.harness === undefined) continue;
@@ -6067,9 +6069,8 @@ export function toggleHooksMany(
         throw new PackdeckError(`${libraryHookHarness(hook.id, item.harness)}; nothing was changed`, "REFUSED");
       }
     }
-    // Check shared readers across the whole batch before mutating any earlier single-agent item. With every item left out
-    // there is nothing to confirm, and the switch below refuses, naming the folder.
-    if (mode?.askShared && open.length) {
+    // Check shared readers across the whole batch before mutating any earlier single-agent item.
+    if (mode?.askShared) {
       const { shared, needsAsk } = collectShared(hooks);
       if (needsAsk && shared.length > 0) {
         return { hooks: hooks.map(publicHookRecord), changed: false, changedTargets: [], effects: [], notices: [], needsConfirmation: shared, leftOut };
@@ -6078,7 +6079,7 @@ export function toggleHooksMany(
   }
   // Said before the first switch: an item that needs a record Packdeck cannot read would otherwise stop the batch with
   // the items before it already switched.
-  if (readApprovals(home).error !== undefined || readStashedHooks(home).error !== undefined) {
+  if (open.length && (readApprovals(home).error !== undefined || readStashedHooks(home).error !== undefined)) {
     const found = new Map(scanHooks(options.homes, home).map((hook) => [hook.id, hook]));
     for (const { id, harness, enabled } of open) {
       const hook = found.get(id);

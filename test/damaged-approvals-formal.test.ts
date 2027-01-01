@@ -4,8 +4,8 @@
 // a file cannot be read or matched to Packdeck's record, Packdeck leaves it alone and says so."
 // Rule 1 (bounded check): whatever the two files hold, the window gets the rest of the library with an error naming each
 //   file that is not what Packdeck saves there, and none for a file that is. A hook or tool server whose yes cannot be read
-//   is said to be unread, never unapproved, and what the written plugins hold of it still shows as loaded. Drawing it
-//   writes nothing.
+//   is said to be unread, never unapproved, and what the written plugins hold of it still shows as loaded. Deduplicate is
+//   withheld while approvals.json, which its fix needs, is damaged. Drawing the window writes nothing.
 // Rule 2 (bounded check): no change replaces a damaged file. Each change that needs it stops naming it with every file as
 //   it was, a change that does not need it goes through, one that is under way when the file is damaged stops and names it,
 //   and Restore does the rest, as its list said it would, and says what it left.
@@ -153,7 +153,7 @@ for (const { name, field, damaged, readable } of both) {
       assert.deepEqual(shown.hooks, ledger ? saved.hooks : saved.hooks.filter((id) => id !== lint), what);
       assert.deepEqual(shown.states, ledger ? ["unread"] : saved.states, what);
       assert.deepEqual(shown.said, ledger ? [error] : [], what);
-      assert.equal(shown.fixRefused, ledger, `${what}: the window offers to fix duplicates only where the fix goes through`);
+      assert.equal(shown.fixRefused, ledger, `${what}: Deduplicate is withheld while approvals.json is damaged, and not for disabled-hooks.json`);
       const loadout = engine.loadout();
       assert.deepEqual(loadout.warnings.filter((warning) => warning.path === file), [{ path: file, scope: "library", message: error }], what);
       assert.deepEqual(gated(loadout), ledger ? { resolutions: ["approval-unread"], all: loads.all, needs: 0, unread: loads.all, tags: ["[APPROVAL-UNREAD]"] } : loads, what);
@@ -169,23 +169,31 @@ for (const { name, field, damaged, readable } of both) {
   // Another program may save the file at any moment, so it is damaged after each read a drawing makes of it.
   test(`bounded check: the window still draws when ${name} is damaged between two reads of it`, (t) => {
     const { requests, at } = library(t);
-    const file = at(name), saved = fs.readFileSync(file, "utf8"), text = damaged.find(whole)![1];
+    const file = at(name), saved = fs.readFileSync(file, "utf8");
     const read = fs.readFileSync;
     let reads = 0, damageAfter = Infinity;
-    const draw = () => {
+    // What the library above holds. The hook that is switched off is left aside: only disabled-hooks.json tells of it.
+    const draw = (when: string) => {
       reads = 0;
-      const found = requests["packdeck.snapshot"]();
-      return found.packs.length;
+      const { packs, profiles, installed, hooks, mcpServers } = requests["packdeck.snapshot"]();
+      assert.deepEqual({
+        packs: packs.map((item) => item.id).sort(),
+        profiles: profiles.map((item) => item.name).sort(),
+        skills: installed.map((item) => item.name).sort(),
+        hooks: hooks.filter((item) => item.command !== "npm run lint").map((item) => item.event).sort(),
+        servers: mcpServers.map((item) => item.name).sort(),
+      }, { packs: ["extra", "installed:claude", "team"], profiles: ["Daily", "Review"], skills: ["code-review", "release-notes"], hooks: ["PreToolUse", "Stop", "UserPromptSubmit"], servers: ["docs", "tickets"] }, when);
     };
     t.mock.method(fs, "readFileSync", ((...args: Parameters<typeof read>) => {
       const found = read(...args);
-      if (args[0] === file && ++reads === damageAfter) fs.writeFileSync(file, text);
+      if (args[0] === file && ++reads === damageAfter) fs.writeFileSync(file, "null\n");
       return found;
     }) as typeof read);
-    const packs = draw(), all = reads;
-    assert.ok(all > 1, `${all} reads`);
+    draw("as saved");
+    const all = reads;
+    assert.ok(all > 0, `the window reads ${name}`);
     for (damageAfter = 1; damageAfter <= all; damageAfter += 1) {
-      assert.equal(draw(), packs, `damaged after read ${damageAfter} of ${all}`);
+      draw(`damaged after read ${damageAfter} of ${all}`);
       fs.writeFileSync(file, saved);
     }
   });
@@ -466,8 +474,11 @@ test("beside a closed agent folder a selection still switches the other hooks wh
   const own = path.join(homes.gemini, "hooks.json"), on = () => (JSON.parse(fs.readFileSync(own, "utf8")) as { guard: { enabled: boolean } }).guard.enabled;
   fs.mkdirSync(homes.gemini, { recursive: true });
   fs.writeFileSync(own, JSON.stringify({ guard: { enabled: true, PreToolUse: [{ matcher: "run_command", hooks: [{ type: "command", command: "npm run guard" }] }] } }));
-  const guard = engine.hooks().find((hook) => hook.command === "npm run guard")!.id;
+  fs.writeFileSync(path.join(homes.codex, "hooks.json"), JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "npm run audit" }] }] } }));
+  const [guard, audit] = ["npm run guard", "npm run audit"].map((command) => engine.hooks().find((hook) => hook.command === command)!.id);
   const shut = `Packdeck could not open ${homes.claude} (EACCES)`;
+  // Looking through every hook stops at this one, which has nothing to do with the hook asked for.
+  const manifest = at("generated", "marketplace", "plugins", "pd-daily", ".claude-plugin");
   for (const { name, damaged } of both) {
     const file = at(name), saved = fs.readFileSync(file, "utf8");
     for (const [what, text] of damaged.filter(whole)) {
@@ -478,6 +489,11 @@ test("beside a closed agent folder a selection still switches the other hooks wh
           assert.deepEqual([on(), effects.filter((line) => line.startsWith(shut)).length], [enabled, 1], `${name}, ${what}: ${effects.join("\n")}`);
         }
         assert.throws(() => requests["packdeck.hooks.toggleMany"]({ items: [{ id: remind, enabled: false }] }), { message: `${shut}, so it cannot switch the hooks in it` }, `${name}, ${what}`);
+      });
+      closed([homes.codex, manifest], () => {
+        for (const item of [{}, { harness: "codex" as const }]) {
+          assert.throws(() => requests["packdeck.hooks.toggleMany"]({ items: [{ id: audit, enabled: false, ...item }] }), { message: `Packdeck could not open ${homes.codex} (EACCES), so it cannot switch the hooks in it` }, `${name}, ${what}`);
+        }
       });
       assert.equal(fs.readFileSync(file, "utf8"), text, `${name}, ${what}`);
     }

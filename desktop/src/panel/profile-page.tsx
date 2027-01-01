@@ -202,7 +202,8 @@ export function ProfilePage({ profile: p, onExport }: { profile: Profile; onExpo
 
 const Kind = ({ children }: { children: string }) => <span className="shrink-0 text-[13px] text-muted-foreground">{children}</span>
 
-// `active`: the agents can use it now. The name of one they cannot is lighter, as in the Library.
+// A lighter name says the agents cannot use it, as in the Library. `active` keeps the name dark, also while Packdeck cannot
+// tell, as for a part whose yes could not be read.
 function ItemRow({ name, active = false, detail, wrapDetail, clash, omission, onOpen, focusKey, menu, children }: { name: string; active?: boolean; detail?: React.ReactNode; wrapDetail?: boolean; clash?: string; omission?: SkillOmission; onOpen?: () => void; focusKey?: string; menu: RowMenu; children?: React.ReactNode }) {
   const { state } = usePanel()
   const words = (
