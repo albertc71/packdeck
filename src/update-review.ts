@@ -6,6 +6,7 @@ import { LIMITS, REACH_KINDS, scanTree, type EmbeddedDeclaration, type Finding, 
 import { embeddedDeclaration, findManifests } from "./import-draft.ts";
 import { lineDiff, type DiffRow } from "./line-diff.ts";
 import { MOD_WARNING, modWords, treeMods, type PackMod } from "./mods.ts";
+import { folderSpelling } from "./paths.ts";
 import { MANIFESTS, PackReader, packParts, type ExecPart } from "./plugin-parts.ts";
 import type { PackRecord } from "./types.ts";
 
@@ -186,13 +187,19 @@ function manifestVersion(root: string, under: string): string | null {
   return null;
 }
 
-// A pack's skill folders as the disk spells them. On a case-insensitive volume a folder can be chosen in other letter
-// case, and the readers match names as they are listed.
+// A pack's skill folders and its link's folder as the disk spells them. On a case-insensitive volume either can be
+// chosen in other letter case, and the readers match names as they are listed. A link, or a folder that is gone, keeps
+// the recorded spelling.
 export function spelledOnDisk(root: string, pack: PackRecord): PackRecord {
   const base = fs.realpathSync.native(root);
-  const skills = pack.skills.map((skill) => fs.existsSync(skill.directory)
-    ? { ...skill, directory: path.join(root, path.relative(base, fs.realpathSync.native(skill.directory))) } : skill);
-  return { ...pack, skills };
+  const spell = (folder: string) => {
+    const asked = path.join(base, folder);
+    if (!fs.existsSync(asked)) return folder;
+    const real = fs.realpathSync.native(asked);
+    return folderSpelling(asked, real) === "same" ? path.relative(base, real) : folder;
+  };
+  const skills = pack.skills.map((skill) => ({ ...skill, directory: path.join(root, spell(path.relative(root, skill.directory))) }));
+  return { ...pack, skills, ...(pack.sourceSubpath ? { sourceSubpath: posix(spell(pack.sourceSubpath)) } : {}) };
 }
 
 // The same checks and the same reading of hooks and tool servers for a saved copy and a fetched one, however the pack was

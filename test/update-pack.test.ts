@@ -394,3 +394,20 @@ test("a direct Git update sees its plugin's changes when the folder was chosen i
   commit({ "plugins/kit/hooks/hooks.json": hooks("echo new") });
   assert.deepEqual((await engine.update(kit.id)).review?.parts.map((part) => part.command), ["echo new"]);
 });
+
+test("a direct Git update keeps to its link's folder when the link spells it in other letter case", async (t) => {
+  const { repo, commit, engine } = gitSource(t);
+  if (!fs.existsSync(path.join(repo, "SKILLS", "TDD"))) return t.skip("this volume tells letter case apart");
+  fs.unlinkSync(path.join(repo, "plugin.json"));
+  const mod = (folder: string, body: string) => ({ [`${folder}hooks/hooks.json`]: '{"modules":["./watch.ts"]}\n', [`${folder}hooks/watch.ts`]: body });
+  commit({
+    ...mod("", "export default () => {};\n"), ...mod("notes/kit/", "export default () => {};\n"),
+    "notes/kit/skills/kit-notes/SKILL.md": "---\nname: kit-notes\ndescription: Take notes.\n---\nWrite them down.\n",
+  });
+  runGit(repo, ["branch", "-M", "main"]);
+  const kit = engine.add("https://github.com/example/skills/tree/main/NOTES/KIT");
+  commit({ "hooks/watch.ts": "export default () => 1;\n" });
+  assert.equal((await engine.update(kit.id)).changed, false);
+  commit({ "notes/kit/hooks/watch.ts": "export default () => 2;\n" });
+  assert.equal((await engine.update(kit.id)).changed, true);
+});
