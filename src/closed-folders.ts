@@ -214,41 +214,6 @@ export function outermostClosed(folder: string): ClosedFolder | undefined {
   return { path: outermost, error };
 }
 
-// The first folder or plain file in folder, by name, that cannot be opened, within limit entries. Links are not followed.
-export function unopenedTree(folder: string, limit: number): ClosedFolder | undefined {
-  let left = limit;
-  let at = folder;
-  const open = (target: string): void => {
-    at = target;
-    const stat = fs.lstatSync(target);
-    if (stat.isFile()) fs.closeSync(fs.openSync(target, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0)));
-    if (!stat.isDirectory()) return;
-    const names: string[] = [];
-    const dir = fs.opendirSync(target);
-    try {
-      for (let entry = dir.readSync(); entry !== null; entry = dir.readSync()) {
-        if (left <= 0) break;
-        left -= 1;
-        names.push(entry.name);
-      }
-    } finally {
-      dir.closeSync();
-    }
-    if (names.length === 0) {
-      const error = closedBy(target);
-      if (error) throw error;
-    }
-    for (const name of names.sort()) open(path.join(target, name));
-  };
-  try {
-    open(folder);
-    return undefined;
-  } catch (error) {
-    if (isGone(error)) return undefined;
-    return outermostClosed(at) ?? { path: at, error: error as NodeJS.ErrnoException };
-  }
-}
-
 // The closed folder keeping Packdeck from opening target's parent or looking up target inside it, if any.
 export function unopenedParent(target: string): ClosedFolder | undefined {
   const parent = path.dirname(target);

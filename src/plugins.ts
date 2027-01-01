@@ -951,7 +951,7 @@ export interface Host {
   // made since the set, or null.
   undoTrouble(removed: string[], restored: ReadonlyMap<string, string>, profiles: string | null | undefined, existingQuarantine: Set<string>, existingSwitches: Set<string>): string | null;
   // What a person should do or know after agent settings went back.
-  notices(files: string[], closedGrok?: ReadonlyArray<{ dest: string; closed: ClosedFolder }>): string[];
+  notices(files: string[]): string[];
 }
 
 export interface HistoryEntry {
@@ -1852,9 +1852,8 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
     if (earlier === null) fs.rmdirSync(historyDir(home));
   } catch { /* other copies remain */ }
   effects.push(...awaitingCleanup(home));
-  const closedGrokList = [...closedGrok.entries()].map(([dest, { closed }]) => ({ dest, closed }));
-  for (const { dest, closed } of closedGrokList) effects.push(closedGrokNotice(dest, closed));
-  if (entry.touchesSettings) effects.push(...host.notices(restoredFiles, closedGrokList));
+  for (const [dest, { closed }] of closedGrok) effects.push(closedGrokNotice(dest, closed));
+  if (entry.touchesSettings) effects.push(...host.notices(restoredFiles));
   return { id: entry.id, steps: entry.summary, effects: [...new Set(effects)], commands: [] };
 }
 

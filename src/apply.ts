@@ -11,7 +11,7 @@ import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { blockedByPlainFile, configHarnessesForRoot, entityAllowRoots, insideRoot, installedAgentPlace, installedCommandPlace, isPluginSlug, linkedTargets, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, readPlain, resolveHarnessHomes, routeLeaf, type RouteWatch, indexFolderSpellings, sameFolderSpelledPlainly, skillLinkName, skillNameKey } from "./paths.ts";
 import { HARNESSES, reloadLine, type HarnessSpec } from "./harness-registry.ts";
-import { closedBy, couldNotOpen, emptiedAgentFolders, foldersToLeaveOut, isLeftOut, leavingOut, leftOutAt, placesBesideJournals, refuseLeftOut, unopenedParent, unopenedTree, whileShowing, type ClosedFolder } from "./closed-folders.ts";
+import { closedBy, couldNotOpen, emptiedAgentFolders, foldersToLeaveOut, isLeftOut, leavingOut, leftOutAt, placesBesideJournals, refuseLeftOut, unopenedParent, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { absentAgents, blockedSettingsAgents, isFolder, readersOfRoot, withPresentAgents } from "./harnesses.ts";
 import { antigravityConfigFaults, antigravityRepeatedKeyLabels, normalizePath, readAntigravitySettings, readGrokDisabled, type SettingsReader } from "./harness-state.ts";
 import { modLeftOut, modsBesideParts } from "./mods.ts";
@@ -5366,55 +5366,6 @@ export function safeUndoGrokSettings(
   return { text: result, held: true, journal };
 }
 
-// Like stillActive for Undo, collapsing unverified audit rows under a closed Grok Build plugin folder (or closed
-// ~/.grok/plugins) into one explicit warning per unopened path instead of advising deletion on unreadable guesses.
-export function undoStillActive(
-  home: string,
-  homes: Homes,
-  approvals: Approval[],
-  closedGrok: ReadonlyArray<{ dest: string; closed: ClosedFolder }> = [],
-): string[] {
-  if (closedGrok.length === 0) return stillActive(home, homes, approvals);
-  try {
-    const items = activeCopies(home, homes, approvals);
-    const lines: string[] = [];
-    const warned = new Set<string>();
-    const under = (target: string, base: string) =>
-      insideRoot(target, [base]) || insideRoot(placeKey(target), [placeKey(base)]);
-    const closedPathFor = (item: (typeof items)[number]): string | undefined => {
-      if (!item.unverified) return undefined;
-      for (const { dest, closed } of closedGrok) {
-        if (under(item.where, closed.path)) return closed.path;
-        const partsFile = path.join(dest, PARTS_RECORD);
-        if (item.id === "unreadable list of hooks and tool servers" && sameFile(item.where, dest)) {
-          if (under(partsFile, closed.path)) return closed.path;
-          const part = unopenedTree(partsFile, 0) ?? unopenedParent(partsFile);
-          if (["EACCES", "EPERM"].includes(part?.error.code ?? "")) return part!.path;
-        }
-        if (under(item.where, dest)) {
-          const part = unopenedTree(item.where, 0) ?? unopenedParent(item.where);
-          if (["EACCES", "EPERM"].includes(part?.error.code ?? "")) return part!.path;
-        }
-      }
-      return undefined;
-    };
-    for (const item of items) {
-      const unopened = closedPathFor(item);
-      if (unopened !== undefined) {
-        if (!warned.has(unopened)) {
-          warned.add(unopened);
-          lines.push(`Packdeck could not check ${unopened}, since it cannot open it; it may still hold hooks or tool servers`);
-        }
-        continue;
-      }
-      lines.push(activeLine(item));
-    }
-    return lines;
-  } catch (error) {
-    return [`the agents' copies could not be checked: ${errorMessage(error)}`];
-  }
-}
-
 // What the writer put in a staged plugin: each file's digest and length, and every folder those files and the skills folder
 // sit in.
 type Staged = { files: Map<string, { sum: string; len: number }>; dirs: Set<string> };
@@ -6220,12 +6171,15 @@ function unopenedIn(folder: string, left: number = SOURCE_LIMITS.files): ClosedF
     if (stat.isFile()) fs.closeSync(fs.openSync(target, OPEN_PLAIN));
     if (!stat.isDirectory()) return;
     const names: string[] = [];
-    eachEntry(target, (entry) => {
+    const listed = eachEntry(target, (entry) => {
       if (left <= 0) return false;
       left -= 1;
       names.push(entry.name);
       return true;
     });
+    // Without search permission a folder still lists, and an empty one has no name inside that would fail to open.
+    const error = listed && names.length === 0 ? closedBy(target) : undefined;
+    if (error) throw error;
     for (const name of names.sort()) open(path.join(target, name));
   };
   try {
@@ -6411,7 +6365,7 @@ export function grokUndoUnopened(home: string, dest: string, afterAbsent = false
     closed = unopenedParent(dest);
     return closed ? { key, closed } : undefined;
   }
-  closed = unopenedParent(dest) ?? unopenedTree(dest, SOURCE_LIMITS.files);
+  closed = unopenedParent(dest) ?? unopenedIn(dest);
   return closed ? { key, closed } : undefined;
 }
 
