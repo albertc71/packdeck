@@ -30,7 +30,7 @@ import { computeSnapshotDrift } from "./doctor.ts";
 import { computeHealth, type HealthReport } from "./health.ts";
 import { computeTriggerTest } from "./trigger-test.ts";
 import { computeBlindSpots, type BlindSpotOptions } from "./blind-spots.ts";
-import { closedAgentFolders, couldNotOpen, emptiedAgentFolders, foldersToLeaveOut, insideClosed, isLeftOut, isShowing, leavingOut, leftOutAt, whileShowing, type ClosedFolder } from "./closed-folders.ts";
+import { closedAgentFolders, closedWhileShowing, couldNotOpen, emptiedAgentFolders, foldersToLeaveOut, insideClosed, isLeftOut, isShowing, leavingOut, leftOutAt, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { computeLoadout, type LoadoutReport } from "./loadout.ts";
 import { configHarnessesForRoot, defaultHomes, entityAllowRoots, envValue, harnessRootForInstalledPack, harnessesForRoot, homesFromEnv, libraryRoot, packDir, packFilesRoot, pathsOverlap, pluginSlug, readPlain, resolveInstalledAgentFile, resolveInstalledCommandFile, routeLeaf, sameEntry, skillLinkName, skillNameKey, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
 import { antigravityExcludes, buildInstalledInventory, normalizePath, type InstalledSkillView } from "./harness-state.ts";
@@ -1975,8 +1975,8 @@ export function openEngine(options: EngineOptions) {
       const packs = loadPacks(options.home).map((pack) => pack.origin === "installed" ? pack : { ...pack, skills: addressed(pack) });
       return { packs, skills: packs.flatMap((pack) => pack.skills) };
     },
-    scan() {
-      return scanInstalled(options.homes, options.home);
+    scan(unopened?: DiscoverOptions["unopened"]) {
+      return scanInstalled(options.homes, options.home, { unopened });
     },
     createProfile(name: string): Profile {
       const profiles = loadProfiles(options.home);
@@ -3003,7 +3003,7 @@ export function openEngine(options: EngineOptions) {
       const skills = scanInstalled(options.homes, options.home, { unopened });
       // Only a caller told which folders could not be opened goes on without them.
       let items = collectingSettingsErrors(library, () => {
-        const absent = unopened ? whileShowing(() => absentAgents(options.homes), library?.closed.filter((folder) => folder.emptied)) : absentAgents(options.homes);
+        const absent = unopened ? whileShowing(() => absentAgents(options.homes), library ? library.closed.filter((folder) => folder.emptied) : engine.emptiedAgentFolders()) : absentAgents(options.homes);
         return buildInstalledInventory(options.homes, options.home, skills, absent);
       });
       if (filters?.harness && filters.harness !== "all") {
@@ -3457,8 +3457,8 @@ export function openEngine(options: EngineOptions) {
         return true;
       }).map(publicHookRecord);
     },
-    readHook(id: string): HookSourceRead {
-      return readHookSource(options.homes, options.home, id);
+    readHook(id: string, unopened?: DiscoverOptions["unopened"]): HookSourceRead {
+      return readHookSource(options.homes, options.home, id, unopened);
     },
     previewHookTest(id: string, hookOptions: HookTestOptions = {}): HookTestPreview {
       return previewHookTest(options.homes, options.home, id, {
@@ -3472,8 +3472,8 @@ export function openEngine(options: EngineOptions) {
         baseEnv: hookOptions.baseEnv ?? options.crewEnv,
       });
     },
-    hookGuardrails(id: string) {
-      return hookGuardrails(options.homes, options.home, id);
+    hookGuardrails(id: string, unopened?: DiscoverOptions["unopened"]) {
+      return hookGuardrails(options.homes, options.home, id, unopened);
     },
     saveHookGuardrail(id: string, input: HookGuardrailInput) {
       return draftStep("save a hook guardrail", () => saveHookGuardrail(options.homes, options.home, id, input, options.crewEnv));
@@ -3525,8 +3525,8 @@ export function openEngine(options: EngineOptions) {
         return true;
       });
     },
-    readAgent(id: string): AgentSourceRead {
-      return readAgentSource(options.homes, options.home, id);
+    readAgent(id: string, unopened?: DiscoverOptions["unopened"]): AgentSourceRead {
+      return readAgentSource(options.homes, options.home, id, unopened);
     },
     toggleAgent(id: string, enabled: boolean, harness?: HarnessId, mode?: "named", told?: HarnessId[]): AgentToggleResult {
       return toggleAgent(options.home, options, id, enabled, harness, mode, told);
@@ -3656,8 +3656,8 @@ export function openEngine(options: EngineOptions) {
       });
     },
     // The Claude Code mods of one library pack, or with no id those of every library pack and installed plugin.
-    // unseen says where one may be that Packdeck does not look.
-    mods(filters: { packId?: string; harness?: HarnessId; sourceKind?: HookRecord["sourceKind"] } = {}): { mods: ListedMod[]; unseen: string[] } {
+    // unseen says where one may be that Packdeck does not look, with the folder when it could not open one.
+    mods(filters: { packId?: string; harness?: HarnessId; sourceKind?: HookRecord["sourceKind"] } = {}): { mods: ListedMod[]; unseen: { warning: string; folder?: ClosedFolder }[] } {
       if (filters.harness && filters.harness !== "claude") return { mods: [], unseen: [] };
       const { packId, sourceKind } = filters;
       const library: ListedMod[] = sourceKind && sourceKind !== "library" ? [] : loadPacks(options.home)
@@ -3665,9 +3665,11 @@ export function openEngine(options: EngineOptions) {
         // One pack is asked for after an add or update, whose answer names nothing else that could not be read.
         .flatMap((pack) => (packId === undefined ? modsBesideParts : packMods)(packFilesRoot(options.home, pack.id), pack));
       if (packId !== undefined || (sourceKind && sourceKind !== "installed")) return { mods: library, unseen: [] };
-      const report = scanNativePlugins(options.homes, options.home);
+      const folders = new Map<string, ClosedFolder>();
+      const report = scanNativePlugins(options.homes, options.home, (folder, warning) => folders.set(warning, folder));
       const installed = report.plugins.flatMap((plugin) => (plugin.mods ?? []).map((mod) => ({ ...mod, pluginId: plugin.pluginId, state: plugin.state })));
-      return { mods: [...installed, ...library], unseen: report.unseenMods ?? [] };
+      // A caller that only shows names a closed ~/.claude itself, so the folders in it are not named again.
+      return { mods: [...installed, ...library], unseen: closedWhileShowing(options.homes.claude) ? [] : (report.unseenMods ?? []).map((warning) => ({ warning, folder: folders.get(warning) })) };
     },
     // Every plugin part of the library's packs, or of the packs and individual hooks or agents one profile holds, with what each needs to run.
     parts(profileName?: string, opts?: { summary?: boolean }) {
@@ -4057,7 +4059,7 @@ export function openEngine(options: EngineOptions) {
   return {
     ...engine,
     add: (...args: Parameters<typeof engine.add>) => locked(() => engine.add(...args)),
-    scan: () => locked(() => engine.scan()),
+    scan: (...args: Parameters<typeof engine.scan>) => locked(() => engine.scan(...args)),
     createProfile: (...args: Parameters<typeof engine.createProfile>) => locked(() => engine.createProfile(...args)),
     renameProfile: (...args: Parameters<typeof engine.renameProfile>) => locked(() => {
       const renamed = engine.renameProfile(...args);
