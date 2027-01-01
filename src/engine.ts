@@ -14,7 +14,7 @@ import { GROK_EFFECT, publicationHome, publicationPacks, profileOmissions, saved
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { jobLauncher, launcherEnv, POWERSHELL_LIMITED, powershellLimitedNote } from "./windows-job.ts";
 import { isSavedCopy } from "./copy-switches.ts";
-import { assertPluginsOpen, closedSubagentFolders, runDedupeCheck, type DedupeReport, type UnopenedPlugin } from "./dedupe.ts";
+import { assertPluginsOpen, closedSubagentFolders, runDedupeCheck, type DedupeReport, type DedupeWarning, type UnopenedPlugin } from "./dedupe.ts";
 import {
   listBindingViews,
   prepareBindingProfileDelete,
@@ -3258,7 +3258,11 @@ export function openEngine(options: EngineOptions) {
       }, named, (once) => `it changed nothing there and kept its record of what it wrote there. ${once}, run packdeck dedupe --fix again.`));
       // Only the folders the fix named are left out, so one that closed since then stops the check by name. The writer
       // can omit recorded duplicates for a closed agent, but the report cannot check what that agent currently loads.
-      return { ...leavingOut(left, () => check(registry().homes)), applied };
+      const report = leavingOut(left, () => check(registry().homes));
+      const warnings = applied.effects.length
+        ? report.warnings.map((warn) => closedPluginWarningCovered(warn, applied.effects) ? { ...warn, inEffects: true as const } : warn)
+        : report.warnings;
+      return { ...report, warnings, applied };
     },
     loadout(opts?: { workspaceDir?: string; pendingReloads?: string[] }): LoadoutReport {
       const expanded = auditWorkspace(opts?.workspaceDir, os.homedir());
@@ -3774,7 +3778,7 @@ export function openEngine(options: EngineOptions) {
       // nothing an agent may run is missing from the list. A profile's list names only copies of that profile's plugin, and
       // a closed plugins folder, which may hold one.
       const slug = profileName === undefined ? null : pluginSlug(profileName);
-      const unknown = unlistedParts(active.filter(({ id, where, copy, unopened }) => !listed.has(id) && (slug === null || (unopened && copy === undefined) || where.split(/[\\/]/).includes(slug))));
+      const unknown = unlistedParts(active.filter(({ id, where, copy, unopened, closed }) => !listed.has(id) && (slug === null || ((unopened || closed) && copy === undefined) || where.split(/[\\/]/).includes(slug))));
       // What is at a generated plugin's staging name is no copy agents load: it is listed as kept, with the
       // profile whose plugin that name is for.
       const kept = audited.filter((item) => item.kept && (slug === null || item.slug === slug));
@@ -5162,6 +5166,31 @@ function appendProfileMember(profile: Profile, item: ProfileMember): void {
         ? { packId: item.packId, skillName: item.skillName }
         : { packId: item.packId, skillName: item.skillName, relativePath: item.relativePath },
   );
+}
+
+// Whether dedupe --fix's applied.effects already names this closed Antigravity, Codex or Claude Code plugins or cache
+// folder in plain words (resolving linked agent homes so both CLI and desktop app agree).
+function closedPluginWarningCovered(warn: DedupeWarning, effects: readonly string[]): boolean {
+  if (warn.code !== "unreadable-path" || !warn.path) return false;
+  if (!warn.message.startsWith(`${warn.path} could not be read (`) && !warn.message.startsWith(`${warn.path} could not be listed (`)) return false;
+  const places = [warn.path];
+  try {
+    const real = fs.realpathSync.native(warn.path);
+    if (real !== warn.path) places.push(real);
+  } catch {
+    try {
+      const realParent = fs.realpathSync.native(path.dirname(warn.path));
+      const joined = path.join(realParent, path.basename(warn.path));
+      if (joined !== warn.path) places.push(joined);
+    } catch {}
+  }
+  return places.some((place) => effects.some((line) =>
+    ((line.startsWith(`Packdeck could not open ${place} (`) || line.startsWith(`Packdeck could not open ${place}, `))
+      && (line.includes(", so it changed nothing there and left Antigravity's settings for unchecked profile plugins")
+        || line.includes(", so it changed nothing there and could not check ")))
+    || ((line.startsWith(`Packdeck could not list ${place} (`) || line.startsWith(`Packdeck could not list ${place}, `))
+      && line.includes(", so it could not check all of "))
+  ));
 }
 
 export type { Homes };

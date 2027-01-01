@@ -1902,13 +1902,29 @@ journey("Antigravity's and Codex's plugins folders closed as a whole are named i
     await tab(page, "Home");
     await click(page, "Show duplicates");
     assert.equal(await page.locator("#content").getByText("could not be read").count(), 0, "Home does not name the folders a second time");
+    const assertPlainClosedBanner = async (where: string) => {
+      const text = await messages.locator(".notice .text").first().innerText();
+      const lines = text.split("\n").map((line) => line.trim()).filter(Boolean);
+      assert.doesNotMatch(text, /permission denied|lstat|readdir/i, `${where}: ${text}`);
+      assert.doesNotMatch(text, /remove that copy|reinstall the plugin there|copies Packdeck cannot check/i, `${where}: ${text}`);
+      for (const folder of folders) {
+        const hits = lines.filter((line) => line.includes(folder));
+        assert.equal(hits.length, 1, `${where}: expected 1 line for ${folder}: ${text}`);
+        assert.ok(hits[0].startsWith(`Packdeck could not open ${folder} (EACCES), so `), `${where}: ${hits[0]}`);
+        assert.ok(!lines.some((line) => line.includes(`${folder}${path.sep}`)), `${where}: child path named inside ${folder}: ${text}`);
+      }
+    };
     await page.locator('[data-focus-key="dedupe-fix"]').click();
     await messages.getByText("Deduplication applied.").waitFor();
+    await assertPlainClosedBanner("Deduplicate");
     await shot(page, "closed-plugins-folders-deduplicate");
+    await page.locator('#messages button[aria-label="Dismiss notice"]').click();
     await profileSwitch(page, "Release").click();
     await page.waitForFunction(() => document.querySelector('[role="dialog"] [data-focus-key="confirm-switch"]') || document.querySelector('[data-focus-key="profile-switch:Release"]')?.getAttribute("aria-checked") === "true");
     await confirmImpactIfOpen(page);
     assert.equal(await profileSwitch(page, "Release").getAttribute("aria-checked"), "true", await messages.innerText());
+    await messages.locator(".notice .text").first().waitFor();
+    await assertPlainClosedBanner("switching Release on");
 
     open();
     await tab(page, "Installed");
