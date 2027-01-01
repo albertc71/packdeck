@@ -29,7 +29,6 @@ import {
   agentTagKey,
   canAddAgentToProfile,
   entityStateLabel,
-  firstToggleableAgentHarness,
 } from "./hub-shared"
 import { useInspectorCopy } from "./inspector-copy"
 import { tagBadgeClass } from "./model"
@@ -130,7 +129,7 @@ export function AgentInspector({ agentId }: { agentId: string }) {
               checked={isOn}
               label={`Switch agent ${agent.name}`}
               disabled={busy}
-              onChange={() => actions.toggleAgentEntity(agent.id, !isOn, firstToggleableAgentHarness(agent))}
+              onChange={() => actions.toggleAgentEntity(agent.id, !isOn)}
             />
           ) : null}
           <Button variant="outline" size="sm" disabled={!fullContent} onClick={() => void copyText("all", fullContent)}>

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import os from "node:os";
-import { markAgentPluginDuplicates } from "./agents.ts";
+import { markAgentPluginDuplicates, type AgentSwitch } from "./agents.ts";
 import { startsProgram } from "./ai-programs.ts";
 import { engineFromEnv, type SendStage } from "./engine.ts";
 import { liveText } from "./live-text.ts";
@@ -746,10 +746,11 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     },
     "packdeck.agents.list": ({ harness, sourceKind, agentKind }: { harness?: HarnessId; sourceKind?: "installed" | "library"; agentKind?: "agent" | "persona" } = {}) =>
       engine.agents({ ...(harness ? { harness } : {}), ...(sourceKind ? { sourceKind } : {}), ...(agentKind ? { agentKind } : {}) }),
-    "packdeck.agents.toggle": ({ id, enabled, harness }: { id: string; enabled: boolean; harness?: HarnessId }) =>
-      engine.toggleAgent(id, enabled, harness),
-    "packdeck.agents.toggleMany": ({ items }: { items: Array<{ id: string; enabled: boolean; harness?: HarnessId }> }) =>
-      engine.toggleAgentsMany(items),
+    // A press that names an agent is for that agent alone until the person was told which others the switch reaches.
+    "packdeck.agents.toggle": ({ id, enabled, harness, told = harness ? [harness] : undefined }: AgentSwitch) =>
+      engine.toggleAgent(id, enabled, harness, undefined, told),
+    "packdeck.agents.toggleMany": ({ items }: { items: AgentSwitch[] }) =>
+      engine.toggleAgentsMany(items.map(({ told, ...item }) => ({ ...item, told: told ?? (item.harness ? [item.harness] : undefined) }))),
     "packdeck.agents.read": ({ id }: { id: string }) => whileShowing(() => engine.readAgent(id), engine.emptiedAgentFolders()),
     "packdeck.nativePlugins.list": () => engine.nativePlugins(),
     "packdeck.instructions.list": () => engine.instructions(),
