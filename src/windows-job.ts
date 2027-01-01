@@ -29,6 +29,12 @@ export interface LauncherCommand {
 export const POWERSHELL_LIMITED = "powershell-limited";
 const CHECK_LIMITED = 3;
 
+// One argument of a Windows command line, quoted as programs split it.
+export function quoteWindowsArgument(argument: string): string {
+  if (argument !== "" && !/[\s"]/.test(argument)) return argument;
+  return `"${argument.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1")}"`;
+}
+
 // The environment for the job launcher: none of its own controls is inherited in any spelling, so each caller's
 // launcher waits as that caller sets it, whatever Packdeck itself was started with.
 export function launcherEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
@@ -245,6 +251,12 @@ function powershell(script: string): { file: string; args: string[] } {
   };
 }
 
+// An environment for Node.js to start in and the variables that would change how it starts, which its script gives back
+// to the command it starts.
+export function nodeEnv(env: NodeJS.ProcessEnv): { env: NodeJS.ProcessEnv; aside: string } {
+  return { env: withoutNodeVariables(env), aside: JSON.stringify(Object.fromEntries(Object.entries(env).filter(([name]) => changesNode(name)))) };
+}
+
 // The program that runs the job, for a caller to start with the command's own input, output and folder.
 export function jobLauncher(env: NodeJS.ProcessEnv, job: WindowsJob, node = nodeWithFfi()): LauncherCommand {
   const base = launcherEnv(env);
@@ -257,8 +269,8 @@ export function jobLauncher(env: NodeJS.ProcessEnv, job: WindowsJob, node = node
     ...(job.endWithCommand ? { PACKDECK_JOB_END_WITH_COMMAND: "1" } : {}),
   };
   if (!node) return { ...powershell(powershellLauncher), env: { ...base, ...controls } };
-  const aside = Object.fromEntries(Object.entries(base).filter(([name]) => changesNode(name)));
-  return { file: node, args: nodeArgs(nodeLauncher), env: { ...withoutNodeVariables(base), ...controls, PACKDECK_JOB_ASIDE: JSON.stringify(aside) } };
+  const { env: nodes, aside } = nodeEnv(base);
+  return { file: node, args: nodeArgs(nodeLauncher), env: { ...nodes, ...controls, PACKDECK_JOB_ASIDE: aside } };
 }
 
 // Whether the named job is gone. "limited" means PowerShell could not look because Windows limits it.

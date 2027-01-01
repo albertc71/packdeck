@@ -5,5 +5,7 @@ dist-gallery/
 dist-runner/
 dist-node/
 dist-node.partial/
+dist-store/
+release-store/
 dist-runner-validation/
 release-runner-validation.json

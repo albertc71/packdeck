@@ -184,6 +184,18 @@ jobs:
           path: ${{ env.PACKDECK_SIGNING_ROOT }}\deliverables\*
           if-no-files-found: error
           retention-days: 14
+      # Unsigned, since the Microsoft Store signs what it publishes. It comes after the signed files are saved, so a
+      # failure here cannot lose them.
+      - name: Build the Microsoft Store package
+        working-directory: desktop
+        run: node scripts/build-store.mjs
+      - name: Save the Microsoft Store package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-store-package
+          path: desktop/release-store/*.appx
+          if-no-files-found: error
+          retention-days: 14
       - name: Stop unfinished builder
         if: always()
         working-directory: desktop

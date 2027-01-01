@@ -24,7 +24,9 @@ Download the desktop app from the [latest release](https://github.com/albertc71/
 - **Mac with Apple silicon:** `Packdeck-<version>-arm64.dmg`. See [Install the app on a Mac](#install-the-app-on-a-mac).
 - **Linux x64:** `packdeck-desktop_<version>_amd64.deb` for Debian and Ubuntu, or `Packdeck-<version>.AppImage`. The release notes say what each needs.
 
-To get the `packdeck` command without Node.js or a clone of this repository, open **Settings → Advanced → Command line** in the app and press **Install command**. It installs or removes a small `packdeck` launcher for your user account, which runs the desktop app in its headless `--cli` mode. On Windows it also adds the launcher's folder to your user PATH; new terminals are sure to find it once you sign in to Windows again. On macOS and Linux the app shows the line to add if that folder is not on your PATH. Electron's `runAsNode` fuse stays off. [The packdeck command](#the-packdeck-command) lists what to run next; skip its two `npm` lines, which are for a clone.
+To get the `packdeck` command with one of these downloads, without Node.js or a clone of this repository, open **Settings → Advanced → Command line** in the app and press **Install command**. It installs or removes a small `packdeck` launcher for your user account, which runs the desktop app in its headless `--cli` mode. On Windows it also adds the launcher's folder to your user PATH; new terminals are sure to find it once you sign in to Windows again. On macOS and Linux the app shows the line to add if that folder is not on your PATH. Electron's `runAsNode` fuse stays off. [The packdeck command](#the-packdeck-command) lists what to run next; skip its two `npm` lines, which are for a clone.
+
+The Microsoft Store package for Windows 11 brings the `packdeck` command with it, so it has no setup under Command line and leaves your PATH alone. [The Microsoft Store package](docs/windows-store.md) says what else differs.
 
 ### Run from source
 
@@ -66,6 +68,8 @@ The app and the command share one library, so a profile you make in one shows up
 ### Windows x64 downloads
 
 Use the NSIS installer, or extract the whole of `Packdeck-<version>-win.zip` to a folder and open `Packdeck.exe` there without installing. Keep the other files beside the executable. You need not install Node.js for either; releases after 0.3.0 carry Node.js's own signed `node.exe`, which runs agent commands. The ZIP uses the same user-profile data, `~/.packdeck` library and agent settings as the installed app, so your data does not travel with it. Unsigned builds can trigger SmartScreen warnings, and Smart App Control can block them.
+
+The release workflow also builds an unsigned [Microsoft Store package](docs/windows-store.md) for Windows 11. It is for the Store to sign, not for installing by hand.
 
 ### Install the app on a Mac
 
@@ -208,7 +212,7 @@ The panels of skills and subagents have a **Test in terminal** button. A row has
 - **Add a link or folder:** Adds a pack from a link or a folder in its own review dialog, separate from Create. It is **Add** in the Library, and is also under New on Home, where you can browse for the folder. Check choices runs the checks on the skills you chose, and Save to library then adds them.
 - **Create:** Writes a request for a new skill or plugin and shows it to you in full, so you can copy it into your own AI app. Paste the reply back and Packdeck checks it. It can also send the request for you, as [AI routes and Send](#ai-routes-and-send) describes.
 - **Plugins and History:** Open it from **Settings → Advanced** or with Ctrl+K. It lists what Packdeck is made of, including its locked core and local views. Switch a view off and press Apply, and Change set history lists the change with an Undo, next to the Direct switch receipts.
-- **Settings:** The basic settings are Display, Pack updates, Custom skill folders (with folder browsing), the detected Agents with a plain explanation of how each is switched, and Restore settings, which puts Packdeck's settings changes back as Restore in the sidebar does. Advanced holds Packdeck modules (Plugins and History), Command line, Switching, Create, AI connections and Diagnostics. Infinitary badges appear only when the Infinitary crew plugin is enabled.
+- **Settings:** The basic settings are Display, Pack updates, Custom skill folders (with folder browsing), the detected Agents with a plain explanation of how each is switched, and Restore settings, which puts Packdeck's settings changes back as Restore in the sidebar does. Advanced holds Packdeck modules (Plugins and History), Command line (except in the Microsoft Store package), Switching, Create, AI connections and Diagnostics. Infinitary badges appear only when the Infinitary crew plugin is enabled.
 
 ## Keys
 

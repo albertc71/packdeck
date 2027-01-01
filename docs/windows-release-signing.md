@@ -1,6 +1,6 @@
 # Windows release signing
 
-The protected Windows release workflow is intended for SignPath Foundation after the project is accepted. It does not publish a GitHub release. It retains the verified installer, the portable `Packdeck-<version>-win.zip`, and `SHA256SUMS` as a workflow artifact for a maintainer to review. The ordinary desktop `dist` command and pull request builds remain unsigned. Extract the complete ZIP and open `Packdeck.exe` without installing. It uses the same user-profile data, `~/.packdeck` library, and agent settings as the installer. Unsigned Windows builds can trigger SmartScreen warnings and can be blocked by Smart App Control.
+The protected Windows release workflow is intended for SignPath Foundation after the project is accepted. It does not publish a GitHub release. It retains the verified installer, the portable `Packdeck-<version>-win.zip`, and `SHA256SUMS` as a workflow artifact for a maintainer to review. After that it builds the unsigned [Microsoft Store package](windows-store.md) and keeps it as a second artifact, `windows-store-package`. The ordinary desktop `dist` command and pull request builds remain unsigned. Extract the complete ZIP and open `Packdeck.exe` without installing. It uses the same user-profile data, `~/.packdeck` library, and agent settings as the installer. Unsigned Windows builds can trigger SmartScreen warnings and can be blocked by Smart App Control.
 
 ## Owner setup before a release
 

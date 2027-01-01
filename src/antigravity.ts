@@ -6,13 +6,15 @@
 //
 // An agent with tools must not read text from a download, so reviews, imports and copies are refused before the
 // program starts. Each Send runs in an empty scratch folder where the program writes a build's files.
-import { spawn, spawnSync } from "node:child_process";
+import { spawn, spawnSync, type ChildProcessByStdio } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import type { Readable, Writable } from "node:stream";
 import { frontMatterText } from "./front-matter.ts";
 import { readFolderFiles, readReplyFolder } from "./reply-folder.ts";
 import { PackdeckError, STOP_CONFIRM_MS, StopNotConfirmed, visible } from "./store.ts";
+import { inStorePackage, spawnOutsidePackage } from "./store-package.ts";
 import type { AskPerson, OnText, PermissionAsk, PermissionOption } from "./types.ts";
 
 export interface AgyProgram {
@@ -127,7 +129,11 @@ interface Limits {
 function connect(program: AgyProgram, cwd: string, onRequest: RequestHandler, onNotification: (method: string, params: unknown) => void, limits: Limits) {
   // A process group of its own, so the commands and tool servers the agent started are ended with it.
   const env = programEnv(program.env ?? process.env);
-  const child = spawn(program.command, [...program.args, "acp"], { cwd, env, stdio: ["pipe", "pipe", "ignore"], windowsHide: true, detached: process.platform !== "win32" });
+  const options = { cwd, env, stdio: ["pipe", "pipe", "ignore"] satisfies ["pipe", "pipe", "ignore"], windowsHide: true, detached: process.platform !== "win32" };
+  // The Store package runs agy outside itself, or the new folders agy makes would be redirected.
+  const child = inStorePackage()
+    ? spawnOutsidePackage(program.command, [...program.args, "acp"], options) as ChildProcessByStdio<Writable, Readable, null>
+    : spawn(program.command, [...program.args, "acp"], options);
   const end = (signal: NodeJS.Signals) => {
     if (child.pid === undefined) return;
     if (process.platform !== "win32") {

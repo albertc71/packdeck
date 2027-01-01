@@ -36,6 +36,8 @@ On Linux x86-64, `npm run dist` also needs a native GNU Rust toolchain and the l
 
 `npm run dist` builds an NSIS installer and `Packdeck-<version>-win.zip` on Windows x64, a dmg on macOS, and an AppImage and a deb on Linux, in `release`. On Windows it first downloads Node.js's own `node.exe`, checks it against the SHA-256 in `node-windows.json` and puts it unchanged in the app's `resources/node`, since the Node.js inside Electron lacks the `node:ffi` module that [agent commands](../docs/agent-commands.md#windows-pcs-that-limit-powershell) need; set `PACKDECK_NODE_ARCHIVE` to a downloaded archive to build offline. Extract the entire ZIP and run its `Packdeck.exe` without installing. It uses the same user-profile data, `~/.packdeck` library, and agent settings as the installed app. If you install the `packdeck` command from the extracted app, the shim points to that folder; update it from Settings if you move the folder.
 
+On Windows x64, `npm run dist:store` builds the unsigned [Microsoft Store package](../docs/windows-store.md) in `release-store`.
+
 Local builds are not code signed and nothing is published. Unsigned Windows builds can trigger SmartScreen warnings and can be blocked by Smart App Control. On macOS no certificate is looked up: the app keeps only the ad hoc signature written after its fuses are set. The app does not update itself.
 
 The **Mac release build** workflow runs on a `v*` tag, or by hand from the Actions tab. It builds the Apple silicon disk image on GitHub's `macos-26` runner from that commit. A tag must be `v` followed by the version in `package.json`. The run keeps the disk image and its `SHA256SUMS` as the `mac-release` artifact for 14 days, and publishes nothing.
