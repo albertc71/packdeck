@@ -18,6 +18,7 @@ import type { NetworkOptions, ResolvedAddress, TransportResponse } from "../src/
 import { defaultHomes, libraryRoot, packDir, packFilesRoot } from "../src/paths.ts";
 import { recoverPluginWrites } from "../src/plugin-writes.ts";
 import { loadPacks, PackdeckError } from "../src/store.ts";
+import { caseSensitive } from "./case-folders.ts";
 import { codePackage, guest, standInWorker } from "./code-fixtures.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
 import { answer, gitArchive, githubAddress, githubCertificate, plainRepository, refList, runGit, serveRepository, stubNetwork } from "./local-git.ts";
@@ -834,34 +835,6 @@ test("refuses linked, non-file or unreadable entries without following or hangin
     assert.deepEqual(contents(slot), older, "recovery restored older pack.json once occupied slot was cleared");
   }
 
-  // 10. Distinct case-only-differing folders stay distinct (no blind whole-path case folding), while genuine aliases match.
-  {
-    const caseBase = fs.realpathSync(scratchFolder(t, "packdeck-case-identity-"));
-    const caseParent = path.join(caseBase, "parent");
-    const upper = path.join(caseParent, "Handbook");
-    const lower = path.join(caseParent, "handbook");
-    writeSkill(path.join(upper, "skills", "api-design"), "api-design", "Capital Handbook.");
-    writeSkill(path.join(lower, "skills", "api-design"), "api-design", "Lowercase handbook.");
-    const caseHomes = defaultHomes(caseBase);
-    const caseEngine = openEngine({ home: caseHomes.packdeck, homes: caseHomes, allowRoots: [caseBase], registerWithCli: false });
-    const upperPack = caseEngine.add(upper);
-    const upperFiles = packFilesRoot(caseHomes.packdeck, upperPack.id);
-    fs.rmSync(upperFiles, { recursive: true });
-
-    // Only assert distinct folders when the host volume actually created two distinct directories (case-sensitive).
-    if (fs.lstatSync(upper, { bigint: true }).ino !== fs.lstatSync(lower, { bigint: true }).ino) {
-      const lowerDraft = caseEngine.stageFolder(lower);
-      assert.equal(lowerDraft.packId, "handbook", "stageFolder treats lowercase folder as distinct from capitalized Handbook");
-      caseEngine.cancelDraft(lowerDraft.id);
-      caseEngine.add(lower);
-      assert.equal(fs.existsSync(upperFiles), false, "adding lowercase folder never fills Handbook's lost slot");
-    }
-    const genuineAlias = path.join(caseBase, "alias-handbook");
-    fs.symlinkSync(upper, genuineAlias, process.platform === "win32" ? "junction" : "dir");
-    caseEngine.add(genuineAlias);
-    assert.equal(fs.readFileSync(path.join(upperFiles, "skills", "api-design", "SKILL.md"), "utf8"), skillText("api-design", "Capital Handbook."));
-  }
-
   // 11. Ordinary fresh desktop save uses replacePluginPath directly without creating a plugin-write journal.
   {
     const freshBase = fs.realpathSync(scratchFolder(t, "packdeck-fresh-save-"));
@@ -928,6 +901,35 @@ test("refuses linked, non-file or unreadable entries without following or hangin
   intactEngine.add(source);
   assert.equal(fs.readFileSync(savedSkill, "utf8"), skillText("api-design", "Local hand edit."));
   assert.throws(() => intactEngine.stageFolder(source), /^PackdeckError: pack already exists$|pack already exists/);
+});
+
+test("on a case-sensitive folder, distinct case-only-differing folders stay distinct during lost-pack recovery", (t) => {
+  const caseBase = fs.realpathSync(scratchFolder(t, "packdeck-case-identity-"));
+  // Probe and enable case sensitivity on the empty root before creating parent/ or .packdeck/library/ so both inherit it on Windows.
+  if (!caseSensitive(caseBase)) return t.skip("no case-sensitive folder on this computer");
+  const caseParent = path.join(caseBase, "parent");
+  const upper = path.join(caseParent, "Handbook");
+  const lower = path.join(caseParent, "handbook");
+  writeSkill(path.join(upper, "skills", "api-design"), "api-design", "Capital Handbook.");
+  writeSkill(path.join(lower, "skills", "api-design"), "api-design", "Lowercase handbook.");
+  assert.notEqual(fs.lstatSync(upper, { bigint: true }).ino, fs.lstatSync(lower, { bigint: true }).ino);
+  const caseHomes = defaultHomes(caseBase);
+  const caseEngine = openEngine({ home: caseHomes.packdeck, homes: caseHomes, allowRoots: [caseBase], registerWithCli: false });
+  const upperPack = caseEngine.add(upper);
+  assert.equal(upperPack.id, "Handbook");
+  const upperFiles = packFilesRoot(caseHomes.packdeck, upperPack.id);
+  fs.rmSync(upperFiles, { recursive: true });
+
+  const lowerDraft = caseEngine.stageFolder(lower);
+  assert.equal(lowerDraft.packId, "handbook", "stageFolder treats lowercase folder as distinct from capitalized Handbook");
+  caseEngine.cancelDraft(lowerDraft.id);
+  caseEngine.add(lower);
+  assert.equal(fs.existsSync(upperFiles), false, "adding lowercase folder never fills Handbook's lost slot");
+
+  const genuineAlias = path.join(caseBase, "alias-handbook");
+  fs.symlinkSync(upper, genuineAlias, process.platform === "win32" ? "junction" : "dir");
+  caseEngine.add(genuineAlias);
+  assert.equal(fs.readFileSync(path.join(upperFiles, "skills", "api-design", "SKILL.md"), "utf8"), skillText("api-design", "Capital Handbook."));
 });
 
 // End-to-end CLI reproduction: pack.json remains while files/ is deleted under an active profile.
@@ -1348,19 +1350,26 @@ test("specialized import sources restore lost files through the unified recovery
   assert.equal(fs.existsSync(path.join(catFiles, "skills", "alpha", "SKILL.md")), true);
 
   // 5. Source parser restores through the parser (refresh.kind === "parser") and refuses direct non-parser import of the archive.
-  const plugins = codeViews(homes.packdeck);
-  const parserId = "code:catalog";
-  const pkgDir = codePackage(root, parserId, "source", parserHost, guest(JSON.stringify({ source: parserArchiveUrl, pin: fullZipSha })));
-  plugins.add(pkgDir);
-  plugins.review(parserId).apply();
-  const shown = await engine.sourceChoice(parserLink, parserId);
-  const parserPack = await confirm(parserLink, undefined, { parser: parserId, destination: shown.destination });
-  assert.equal(parserPack.refresh?.kind, "parser");
-  const parserFiles = packFilesRoot(homes.packdeck, parserPack.id);
-  fs.rmSync(parserFiles, { recursive: true });
+  // codeViews refuses local code plugins off Linux x64 (VISION.md: only the Linux x64 worker is verified).
+  await t.test(
+    "source parsers restore lost files through the unified recovery path and refuse direct archive imports",
+    { skip: (process.platform !== "linux" || process.arch !== "x64") && "runs only on Linux x64" },
+    async () => {
+      const plugins = codeViews(homes.packdeck);
+      const parserId = "code:catalog";
+      const pkgDir = codePackage(root, parserId, "source", parserHost, guest(JSON.stringify({ source: parserArchiveUrl, pin: fullZipSha })));
+      plugins.add(pkgDir);
+      plugins.review(parserId).apply();
+      const shown = await engine.sourceChoice(parserLink, parserId);
+      const parserPack = await confirm(parserLink, undefined, { parser: parserId, destination: shown.destination });
+      assert.equal(parserPack.refresh?.kind, "parser");
+      const parserFiles = packFilesRoot(homes.packdeck, parserPack.id);
+      fs.rmSync(parserFiles, { recursive: true });
 
-  await assert.rejects(engine.stageImport(`${parserArchiveUrl}#sha256=${fullZipSha}`), /different source/i);
-  const restoredParser = await confirm(parserLink, undefined, { parser: parserId, destination: shown.destination });
-  assert.equal(restoredParser.refresh?.kind, "parser");
-  assert.equal(fs.existsSync(path.join(parserFiles, "skills", "alpha", "SKILL.md")), true);
+      await assert.rejects(engine.stageImport(`${parserArchiveUrl}#sha256=${fullZipSha}`), /different source/i);
+      const restoredParser = await confirm(parserLink, undefined, { parser: parserId, destination: shown.destination });
+      assert.equal(restoredParser.refresh?.kind, "parser");
+      assert.equal(fs.existsSync(path.join(parserFiles, "skills", "alpha", "SKILL.md")), true);
+    },
+  );
 });
