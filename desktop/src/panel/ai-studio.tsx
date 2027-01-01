@@ -630,7 +630,7 @@ function ReviewCard({ id, kind, draft, checks: report, busy, compared = true, on
 }
 
 function SavedCard({ saved, text, addOnly }: { saved: { id?: string; name?: string; libraryOnly?: boolean } | null; text: string; addOnly: boolean }) {
-  const { state, set, run, profiles, actions } = usePanel()
+  const { state, set, run, profiles, profilesError, actions } = usePanel()
   const [profile, setProfile] = React.useState(profiles[0]?.name ?? "")
   const [newProfile, setNewProfile] = React.useState(saved?.id ?? "")
   const added = saved?.id ? profiles.find((p) => p.name === profile)?.members.some((m) => isWholePackMember(m) && m.packId === saved.id) : false

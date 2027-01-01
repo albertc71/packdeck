@@ -386,6 +386,7 @@ export type CatalogSkill = {
   isOn: boolean
   // The skill's saved switch is off and no agent was found whose state would show it.
   savedOff?: boolean
+  // Left out for a library skill while the profiles could not be read, which profiles null tells buildCatalogSkills.
   activeInProfile?: boolean
   omissions?: (SkillOmission & { profile: string })[]
   missingFor?: HarnessId[]
@@ -545,7 +546,7 @@ export function buildCatalogSkills(
         isOn,
         // With every agent switched off in Plugins no switch is saved, so there is nothing to be off.
         savedOff: !pack.libraryOnly && !enabled.agents.length && enabled.active.length > 0 && !isOn,
-        ...(isOn ? profileActivity(profiles, skill) : { activeInProfile: false }),
+        ...(profiles ? (isOn ? profileActivity(profiles, skill) : { activeInProfile: false }) : { activeInProfile: undefined }),
         hasExternalOff: grokSettings === "off-external",
         tags: tagsMap[key] ?? [],
         copies: switchedCopies(pack, skill.name),

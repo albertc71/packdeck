@@ -8,6 +8,7 @@ import { Item } from "@/components/ui/item"
 import { Switch } from "@/components/ui/switch"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 
+import { ACTIVE_UNKNOWN } from "./hub-shared"
 import { agentList, count, sharedSwitchText, skillIn, type Pack } from "./model"
 import { LIBRARY_AGENTS, type Reached } from "./skill-switches"
 

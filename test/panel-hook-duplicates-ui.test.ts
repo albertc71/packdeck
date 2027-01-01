@@ -18,7 +18,7 @@ import { closePanel, itemPanel, openItem, setup, showDetails, waitForDom } from 
 installStandIns("sh", "echo");
 const echo = process.env.PATH!.split(path.delimiter).map((folder) => path.join(folder, process.platform === "win32" ? "echo.exe" : "echo")).find((file) => fs.existsSync(file));
 
-test("pack hooks distinguish another copy, two active copies and standby, with Deduplicate only where it clears a duplicate", async (t) => {
+test("pack hooks distinguish another copy, two active copies and standby, with Deduplicate only where it clears a duplicate, and a possible duplicate while the profiles cannot be read", async (t) => {
   const { dir, requests, doc, refresh, until } = await setup(t, undefined, (dir) => ({
     homes: { packdeck: path.join(dir, "packdeck"), claude: path.join(dir, "claude"), codex: path.join(dir, "codex"), gemini: path.join(dir, "gemini"), grok: path.join(dir, "grok"), skillRoots: [], userHome: dir },
   }));
@@ -46,7 +46,7 @@ test("pack hooks distinguish another copy, two active copies and standby, with D
   doc.querySelector<HTMLButtonElement>('#nav [data-focus-key="nav:skills"]')!.click();
   doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:hooks"]')!.click();
 
-  const known = ["Loads twice", "Another copy runs instead", "Duplicate, on standby"];
+  const known = ["Loads twice", "Another copy runs instead", "Duplicate, on standby", "Possible duplicate"];
   const row = (id: string) => doc.querySelector<HTMLElement>(`[data-hook-id="${id}"]`);
   const says = (part: HTMLElement | null) => known.filter((words) => part?.textContent?.includes(words));
   const shows = async (id: string, words: string, offersDeduplicate: boolean) => {
@@ -75,6 +75,16 @@ test("pack hooks distinguish another copy, two active copies and standby, with D
   const twice = requests["packdeck.hooks.list"]({}).filter(({ duplicateStatus }) => duplicateStatus.status === "active-duplicate");
   assert.deepEqual(twice.map(({ sourceKind, matcher }) => `${sourceKind} ${matcher || "*"}`).sort(), ["installed", "library"].flatMap((kind) => Object.keys(offers).map((matcher) => `${kind} ${kind === "installed" && matcher === "Read" ? agyRead : matcher}`)).sort());
   for (const { id, matcher } of twice) await shows(id, "Loads twice", offers[matcher === agyRead ? "Read" : matcher || "*"]);
+  const personal = twice.find((hook) => hook.matcher === agyRead)!;
+  const profilesFile = path.join(dir, "packdeck", "profiles.json");
+  const savedProfiles = fs.readFileSync(profilesFile, "utf8");
+  write(profilesFile, "{}\n");
+  await refresh();
+  for (const { id, matcher } of twice) await shows(id, matcher === agyRead || matcher === "Read" ? "Loads twice" : "Possible duplicate", false);
+  write(profilesFile, savedProfiles);
+  await refresh();
+  await until("Loads twice returns after restoring profiles.json", () => says(row(twice[0].id)).includes("Loads twice"));
+
   requests["packdeck.dedupe"]({ fix: true });
   await refresh();
   const after = (matcher: string) => matcher === "Read" || !offers[matcher] ? "Loads twice" : ["Edit", "Glob"].includes(matcher) ? "Another copy runs instead" : "Duplicate, on standby";
@@ -84,7 +94,6 @@ test("pack hooks distinguish another copy, two active copies and standby, with D
   requests["packdeck.profile.remove"]({ name: "Work", pack: "guard" });
   requests["packdeck.pack.remove"]({ pack: "guard" });
   await refresh();
-  const personal = twice.find((hook) => hook.matcher === agyRead)!;
   await until("the pack is gone from Hooks", () => !doc.querySelector(`[data-hook-id="${packHooks[0].id}"]`) && doc.querySelector(`[data-hook-id="${personal.id}"]`));
   await shows(personal.id, "Loads twice", false);
 });

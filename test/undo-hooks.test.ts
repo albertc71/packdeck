@@ -5,7 +5,6 @@ import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
-import type { StateFile } from "../src/types.ts";
 import { fileOnlyEnv } from "./agent-env.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
 import { scratchFolder } from "./scratch-folder.ts";
@@ -351,7 +350,7 @@ test("Undo refreshes an unchanged Grok Build folder and rebases unchanged journa
     }
     const grokPlugin = path.join(homes.grok, "plugins/pd-work");
     const grokSettings = path.join(homes.grok, "hooks/mine.json");
-    return { root, bin, engine, first, second, third, ownA, ownB, grokPlugin, grokSettings, stateFile, write };
+    return { root, bin, engine, first, second, third, ownA, ownB, grokPlugin, grokSettings, stateFile, guardId: guard.id, write };
   };
 
   const flow = setupCodexJournal(t);
@@ -389,7 +388,7 @@ test("Undo refreshes an unchanged Grok Build folder and rebases unchanged journa
   tampered.write(tampered.grokSettings, JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: `"${tampered.ownA}"` }] }] } }));
   const codexKey = (state: Journal) => Object.values(state.files).flatMap(({ entries }) => entries).find((entry) => entry.pointer.startsWith('toml-key:[plugins."'))!;
   for (const outside of [
-    (state: Journal) => { state.takeovers.push({ harness: "grok", path: "outside-edit" }); },
+    (state: Journal) => { state.takeovers.push({ agent: "claude", pluginId: "guard@team", packId: tampered.guardId }); },
     (state: Journal) => { codexKey(state).wrote = "false"; },
     (state: Journal) => { delete codexKey(state).wrote; },
   ]) {

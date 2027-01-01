@@ -1496,7 +1496,7 @@ function usePanelState() {
         }
       }
       return { effects, commands }
-    }, `${nextEnabled ? "Enabling" : "Disabling"} ${count(installedItems.length + libraryItems.length, "skill")}`),
+    }, `${nextEnabled ? "Enabling" : "Disabling"} ${count(switchedItems.length + leftOutItems.length + libraryItems.length, "skill")}`),
     readDraftFile: (file: string) => {
       const r = state.reader
       if (!r || (r.kind && r.kind !== "skill") || !r.draft) return
@@ -1941,7 +1941,7 @@ function usePanelState() {
   const descriptionStore = React.useMemo(() => ({ descriptions: descriptions.current, subscribeDescriptions }), [subscribeDescriptions])
   return {
     state, set, keep, run, showLastLibrary, actions, latestActions, librarySearch, getCatalog, wantMany, forgetDescriptions, generation, descriptionStore,
-    agents, labels, profiles, bindings, bindingsError, packs, installed, hooks, subagents, mcpServers, commands, parts, partsError, dedupe, skillsLoaded: state.data?.skillsLoaded, getSkillDuplicates, tags, packFor, profileFor, target, memberSkills, enabled, clashes, allClashes, needs, needsProfilePreview, undoOf, recentRoutes,
+    agents, labels, profiles, profilesError, bindings, bindingsError, packs, installed, hooks, subagents, mcpServers, commands, parts, partsError, dedupe, skillsLoaded: state.data?.skillsLoaded, getSkillDuplicates, tags, packFor, profileFor, target, memberSkills, enabled, clashes, allClashes, needs, needsProfilePreview, undoOf, recentRoutes,
   }
 }
 

@@ -31,8 +31,9 @@ import { defaultHomes } from "../src/paths.ts";
 import type { LoadoutWarning } from "../src/loadout.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 import { replacePluginPath, withPluginWrites, writeDigest } from "../src/plugin-writes.ts";
-import type { Profile, StateFile } from "../src/types.ts";
-import { mcpStateBadgeText } from "../desktop/src/panel/hub-shared.ts";
+import type { AgentRecord, Profile, SlashCommandRecord, StateFile } from "../src/types.ts";
+import { ACTIVE_UNKNOWN, furtherStateLabels } from "../desktop/src/panel/hub-shared.ts";
+import { agentEntry, commandEntry, filterOptions, NO_FILTERS } from "../desktop/src/panel/library-model.ts";
 import { resolveMcpConfigScope, resolveMcpConfigState } from "../desktop/src/panel/mcp-guidance.ts";
 import { agents as agentCommands } from "./agent-commands.ts";
 import { stripAgentEnv } from "./agent-env.ts";
@@ -132,7 +133,7 @@ function library(t: TestContext) {
 }
 
 // What a text about an approved tool server says of it.
-const says = (text: string) => /profiles (?:not|could not be) read|could not read your profiles/.test(text) ? "unknown" : /inactive|not active|not present|not placed/.test(text) ? "inactive" : "active";
+const says = (text: string) => /profiles (?:not|could not be) read|could not read your profiles/i.test(text) ? "unknown" : /inactive|not active|not in use|not present|not placed/i.test(text) ? "inactive" : "active";
 
 for (const { name, field, damaged, readable } of both) {
   test(`bounded check: whatever ${name} holds, the window gets the rest of the library, and a damaged one is named`, (t) => {
@@ -146,17 +147,17 @@ for (const { name, field, damaged, readable } of both) {
     // its own page have it, and the skills each agent loads, which the profiles' own copies are part of.
     const read = () => {
       const { profiles: list, profilesError, stateError, bindings, bindingsError, dedupe, grokSkillsOff, mcpServers, skillsLoaded, allClashes, ...rest } = requests["packdeck.snapshot"]();
-      const { warnings, clean, grokFallbacks, ...duplicates } = dedupe;
+      const { warnings, clean, fixRefused, grokFallbacks, ...duplicates } = dedupe;
       const parts = rest.partSummaries.filter((item) => item.kind !== "unknown"), unchecked = rest.partSummaries.filter((item) => item.kind === "unknown").map((item) => item.id);
       const installed = mcpServers.find((server) => server.sourceKind === "installed" && server.name === "tickets")!;
       const servers = mcpServers.map((server) => server.id === ticketsId ? ticketsId : server === installed ? { ...server, duplicateStatus: undefined } : server);
       const tickets = mcpServers.find((item) => item.id === ticketsId)!, opened = engine.readMcpServer(ticketsId).mcp;
       const activity = [tickets, { ...opened, duplicateStatus: tickets.duplicateStatus }].map((server) =>
-        [mcpStateBadgeText(server)!, resolveMcpConfigState(server).detail, resolveMcpConfigScope(server).detail, server.duplicateStatus.detail!].map(says));
-      return { list, profilesError, stateError, bindings, bindingsError, warnings, clean, grokFallbacks, unchecked, activity, installedTickets: installed.duplicateStatus, skillsLoaded, allClashes, rest: { ...rest, mcpServers: servers, partSummaries: parts, duplicates, grokSkillsOff: grokSkillsOff.map((item) => item.name) } };
+        [furtherStateLabels(server)[0], resolveMcpConfigState(server).detail, resolveMcpConfigScope(server).detail, server.duplicateStatus.detail!].map(says));
+      return { list, profilesError, stateError, bindings, bindingsError, warnings, clean, fixRefused, grokFallbacks, unchecked, activity, installedTickets: installed.duplicateStatus, skillsLoaded, allClashes, rest: { ...rest, mcpServers: servers, partSummaries: parts, duplicates, grokSkillsOff: grokSkillsOff.map((item) => item.name) } };
     };
     const saved = read();
-    assert.deepEqual([saved.list.map((profile) => profile.name), saved.profilesError, saved.stateError, saved.warnings], [["Daily", "Review"], undefined, undefined, []]);
+    assert.deepEqual([saved.list.map((profile) => profile.name), saved.profilesError, saved.stateError, saved.warnings, saved.fixRefused], [["Daily", "Review"], undefined, undefined, [], false]);
     assert.deepEqual([saved.rest.installed.map((item) => item.name), saved.rest.hooks.length, saved.rest.mcpServers.length, saved.rest.subagents.length], [["code-review", "release-notes"], 3, 3, 1]);
     assert.deepEqual(saved.allClashes, [{ name: "test-first", profiles: ["Daily", "Review"] }]);
     const every = (word: string) => [Array(4).fill(word), Array(4).fill(word)];
@@ -179,7 +180,7 @@ for (const { name, field, damaged, readable } of both) {
       fs.writeFileSync(file, text);
       const before = files();
       const shown = read();
-      assert.deepEqual([shown[field], shown[other], shown.clean], [error, undefined, false], what);
+      assert.deepEqual([shown[field], shown[other], shown.clean, shown.fixRefused], [error, undefined, false, true], what);
       assert.deepEqual(shown.warnings, [{ code: "unreadable-path", path: file, message: error }], what);
       assert.deepEqual(shown.list.map((profile) => profile.name), name === "profiles.json" ? [] : ["Daily", "Review"], what);
       assert.equal(shown.bindingsError, name === "profiles.json" ? error : undefined, what);
@@ -573,6 +574,23 @@ for (const { name, field, damaged, readable } of both) {
     assert.deepEqual([fs.existsSync(plugin), runs("pd-daily")], [true, []]);
   });
 }
+
+// VISION.md: "Failures are named, never guessed." The Library's rows of a pack's subagents and commands follow the profiles.
+test("bounded check: a pack's subagent or command is neither on, off nor out of use in the Library while the profiles cannot be read (6 rows, every status filter)", () => {
+  const made = { id: "team:review", name: "review", sourceKind: "library" as const, rootId: "team", packId: "team", relativePath: "review.md", sourceFile: "/packs/team/review.md",
+    harnesses: ["claude" as const], states: [], quarantined: false, sha256: "a".repeat(64), duplicateStatus: { status: "unique" as const } };
+  const agent = { ...made, agentKind: "markdown" } as AgentRecord;
+  const command = (inUse: boolean) => ({ ...made, slashName: "/review", storage: "claude-command", ...(inUse ? { activeInProfiles: ["Daily"], activeHarnesses: ["claude"] } : {}) }) as SlashCommandRecord;
+  for (const [known, text, hits] of [[undefined, "Profiles not read", []], [true, "On in a profile", ["on"]], [false, "Not in use", ["off"]]] as const) {
+    for (const entry of [agentEntry(agent, [], {}, known), commandEntry(command(known === true), [], {}, known === undefined)]) {
+      const { control } = entry;
+      assert.ok(control.type === "fixed" && control.text === text, `${entry.kind}: ${JSON.stringify(control)}`);
+      assert.equal(control.why === ACTIVE_UNKNOWN, known === undefined, entry.kind);
+      const listed = filterOptions(entry.kind, [entry], NO_FILTERS, {}).status.filter(([, , matches]) => matches).map(([status]) => status);
+      assert.deepEqual(listed, hits, `${entry.kind}, ${text}`);
+    }
+  }
+});
 
 // VISION.md: "Failures are named, never guessed." A copy Packdeck cannot check is said not to be checked: an approved part
 // in it is not called one without a yes, nor is the person told to remove a plugin that never held the withdrawn part.

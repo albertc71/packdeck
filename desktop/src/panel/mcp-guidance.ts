@@ -2,7 +2,7 @@
 // Never launches an agent, probes endpoints, reads credentials, persists results, or infers live status.
 import { agentName } from "../../../src/harness-registry.ts"
 import type { HarnessId, McpServerRecord, McpTransportKind } from "../../../src/types.ts"
-import { entityStateLabel, mcpForAgent } from "./hub-shared.ts"
+import { ACTIVE_UNKNOWN, entityStateLabel, mcpForAgent } from "./hub-shared.ts"
 
 export const CONNECTION_NOT_CHECKED_LABEL = "Connection not checked" as const
 
@@ -196,7 +196,7 @@ export function resolveMcpConfigState(mcp: Pick<
         }
       }
       if (mcp.profilesUnread) {
-        return { configured: false, label: "Approved · profiles not read", detail: `Exact bytes approved. ${ACTIVE_UNKNOWN}` }
+        return { configured: false, label: `${entityStateLabel("allowed")} · ${entityStateLabel("profiles-unread")}`, detail: `Exact bytes approved. ${ACTIVE_UNKNOWN}` }
       }
       return {
         configured: false,

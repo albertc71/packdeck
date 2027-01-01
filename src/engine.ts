@@ -3288,7 +3288,8 @@ export function openEngine(options: EngineOptions) {
       const settings = loadSettings(options.home);
       const { profiles, error: profilesError } = readProfiles(options.home);
       const { switches, error: switchesError } = readSwitches(options.home);
-      const held = loadHeldNames(options.home);
+      const { error: stateError } = readState(options.home);
+      const held = loadHeldNames(options.home, profiles);
       const hasWhole = profiles.some((profile) => profile.members.some((member) => isWholePackMember(member) && member.packId.startsWith("installed:")));
       const packs = held.length > 0 || hasWhole ? loadPacks(options.home) : [];
       const { goneNames, unopenedWholeFolders } = hasWhole ? wholeFolderStatus(profiles, packs, held, currentHomes()) : { goneNames: [], unopenedWholeFolders: [] };

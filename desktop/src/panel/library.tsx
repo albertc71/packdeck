@@ -32,7 +32,7 @@ import { ClosedAgentFolders, UnreadNotices, UnreadPackNotices } from "./unread-n
 const focusSoon = (selector: string) => setTimeout(() => document.querySelector<HTMLElement>(selector)?.focus())
 
 export function useLibraryEntries(kind: LibraryKind): LibraryEntry[] {
-  const { state, getCatalog, getSkillDuplicates, hooks, subagents, mcpServers, commands, tags, labels, profiles } = usePanel()
+  const { state, getCatalog, getSkillDuplicates, hooks, subagents, mcpServers, commands, tags, labels, profiles, profilesError } = usePanel()
   const catalog = getCatalog(), duplicates = getSkillDuplicates()
   const unwritable = Boolean(state.data?.mcpStashError)
   // One agent can still load an old copy of a tool server, so a picked agent answers for itself.
@@ -44,12 +44,12 @@ export function useLibraryEntries(kind: LibraryKind): LibraryEntry[] {
   return React.useMemo(() => {
     const entries = kind === "skills" ? catalog.map((item) => skillEntry(item, duplicates.get(item.key)))
       : kind === "hooks" ? hooks.map((hook) => hookEntry(hook, tags[hookTagKey(hook)] ?? [], labels))
-      : kind === "agents" ? subagents.map((agent) => agentEntry(agent, tags[agentTagKey(agent.id)] ?? [], labels, inUse!.has(agent.id)))
+      : kind === "agents" ? subagents.map((agent) => agentEntry(agent, tags[agentTagKey(agent.id)] ?? [], labels, profilesError ? undefined : inUse!.has(agent.id)))
       : kind === "mcp" ? mcpServers.map((server) => serverEntry(mcpForAgent(server, serverAgent), tags[mcpTagKey(server.id)] ?? [], labels, unwritable))
-      : commands.map((command) => commandEntry(command, tags[commandTagKey(command.id)] ?? [], labels))
+      : commands.map((command) => commandEntry(command, tags[commandTagKey(command.id)] ?? [], labels, Boolean(profilesError)))
     // What waits for a yes comes first, so the mark on its type leads straight to it.
     return entries.some((entry) => entry.waits) ? [...entries.filter((entry) => entry.waits), ...entries.filter((entry) => !entry.waits)] : entries
-  }, [kind, catalog, duplicates, hooks, subagents, mcpServers, commands, tags, labels, inUse, unwritable, serverAgent])
+  }, [kind, catalog, duplicates, hooks, subagents, mcpServers, commands, tags, labels, inUse, unwritable, serverAgent, profilesError])
 }
 
 // How many plugins and instruction files there are is read from the disk, so it is asked only once the Library is open,
@@ -67,7 +67,7 @@ function useTypeCounts() {
     void Promise.all([
       tally(
         "packdeck.nativePlugins.list",
-        (value) => value.summary.thirdParty,
+        (value) => value.summary.thirdParty + (value.summary.unknownOrigin ?? 0),
         (value) => value.warnings.length > 0 || value.plugins.some((plugin: { warnings?: unknown[] }) => (plugin.warnings?.length ?? 0) > 0),
       ),
       tally(

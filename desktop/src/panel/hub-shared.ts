@@ -19,6 +19,8 @@ export const wordList = (words: string[]) =>
   words.length > 1 ? `${words.slice(0, -1).join(", ")} and ${words[words.length - 1]}` : words.join("")
 export const HARNESS_LABELS: Record<string, string> = Object.fromEntries(HARNESSES.map((agent) => [agent.id, agent.short]))
 export const agentList = (agents: HarnessId[]) => wordList(agents.map((agent) => HARNESS_LABELS[agent]))
+// Said wherever the window would otherwise call a pack's part inactive: with no profiles read, that is not known.
+export const ACTIVE_UNKNOWN = "Your profiles could not be read, so Packdeck cannot tell whether it is active."
 export const isSkillMember = (m: Member) => !m.kind || m.kind === "skill"
 export const isWholePackMember = (m: Member) => isSkillMember(m) && !m.skillName
 // A pack can hold two skills of one name in different folders. A profile that names a folder holds the one there alone.
@@ -105,8 +107,8 @@ export function duplicateLabel(status: DuplicateStatus): string {
 const ENTITY_STATES = {
   on: "On", "off-packdeck": "Off", "off-external": "Off in the agent's settings", quarantined: "Moved aside", stashed: "Moved aside", enforced: "Always on",
   "needs-yes": "Needs your yes", allowed: "Allowed", changed: "Changed since your yes", refused: "Refused", "still-active": "On without your yes", "not-loaded": "Not loaded",
-  "in-profile": "On in a profile", "not-in-use": "Not in use",
-  "active-duplicate": "Loads twice", "standby-duplicate": "Duplicate, on standby", "inactive-duplicate": "Another copy runs instead", shadowed: "Hidden by another copy", "duplicate-name": "Duplicate name", "symlink-alias": "Same folder as another", "check-incomplete": "Skill hooks unchecked", collision: "Same name as a skill",
+  "in-profile": "On in a profile", "not-in-use": "Not in use", "profiles-unread": "Profiles not read",
+  "active-duplicate": "Loads twice", "standby-duplicate": "Duplicate, on standby", "inactive-duplicate": "Another copy runs instead", "possible-duplicate": "Possible duplicate", shadowed: "Hidden by another copy", "duplicate-name": "Duplicate name", "symlink-alias": "Same folder as another", "check-incomplete": "Skill hooks unchecked", collision: "Same name as a skill",
 }
 export const entityStateLabel = (status: string): string => (ENTITY_STATES as Record<string, string>)[status] ?? "Read-only"
 
@@ -581,7 +583,7 @@ export function commandReadOnlyLabel(cmd: SlashCommandRecord): string {
 // it, and a command that was moved aside can still be on through a profile's copy.
 const furtherStates = (part: McpServerRecord | SlashCommandRecord): string[] => [
   "transport" in part
-    ? part.sourceKind !== "library" || part.refused || part.approvalStatus !== "allowed" ? "" : part.effectiveActive ? "in-profile" : "not-in-use"
+    ? part.sourceKind !== "library" || part.refused || part.approvalStatus !== "allowed" ? "" : part.effectiveActive ? "in-profile" : part.profilesUnread ? "profiles-unread" : "not-in-use"
     : part.quarantined && part.activeInProfiles?.length ? "in-profile" : "",
   part.duplicateStatus.status === "unique" ? "" : "transport" in part ? part.duplicateStatus.status : commandDuplicateState(part),
   "skillCollision" in part && part.skillCollision ? "collision" : "",
