@@ -524,6 +524,14 @@ export function checkQuarantineRestore(
   return { destination, stamp, copy, merge: exists, present, ...(existingDigest !== undefined ? { existingDigest } : {}) };
 }
 
+function removeRestored(entry: QuarantineEntry): void {
+  try {
+    removeTree(entry.quarantinePath, true);
+  } catch (cause) {
+    throw new PackdeckError(`${entry.name} is switched on at ${entry.originalPath}, but removal of ${entry.quarantinePath} did not finish: ${cause instanceof Error ? cause.message : String(cause)}`, { cause });
+  }
+}
+
 export function restoreQuarantinedSkill(home: string, entry: QuarantineEntry, allowRoots: string[], reviewed?: string, rehearse = false): MergeRestoreUndo | undefined {
   refuseLeftOut(entry.originalPath);
   const journaled = pluginWriteActive();
@@ -575,13 +583,6 @@ export function restoreQuarantinedSkill(home: string, entry: QuarantineEntry, al
       removeTree(staged, true);
     }
     saveQuarantine(home, remaining);
-    return undefined;
-  }
-
-  if (entry.isSymlink) {
-    fs.symlinkSync(entry.symlinkTarget!, entry.originalPath, process.platform === "win32" ? "junction" : "dir");
-    saveQuarantine(home, remaining);
-    pruneEmptyDirs(path.dirname(entry.quarantinePath), path.join(home, "disabled"));
     return undefined;
   }
 
@@ -645,19 +646,54 @@ export function restoreQuarantinedSkill(home: string, entry: QuarantineEntry, al
     return { present, createdDirs };
   }
 
-  try {
-    fs.renameSync(entry.quarantinePath, entry.originalPath);
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code !== "EXDEV") throw error;
-    fs.cpSync(entry.quarantinePath, entry.originalPath, { recursive: true, verbatimSymlinks: true });
-    if (entry.sha256 && hashSkill(entry.originalPath) !== entry.sha256) {
-      removeTree(entry.originalPath, true);
-      throw new PackdeckError(`Restore copy verification failed for ${entry.name}; quarantined folder left intact`);
+  // Unset for a finished copy from another disk, since no check could tell that nobody has changed it.
+  let undo: (() => void) | undefined;
+  if (entry.isSymlink) {
+    fs.symlinkSync(entry.symlinkTarget!, entry.originalPath, process.platform === "win32" ? "junction" : "dir");
+    const made = switchRoutes(entry.originalPath);
+    undo = () => removeLink(entry.originalPath, () => made.confirm(entry.originalPath, entry.name, "link"));
+  } else {
+    try {
+      fs.renameSync(entry.quarantinePath, entry.originalPath);
+      const made = switchRoutes(entry.originalPath);
+      undo = () => {
+        made.confirm(entry.originalPath, entry.name, "folder");
+        fs.renameSync(entry.originalPath, entry.quarantinePath);
+      };
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "EXDEV") throw error;
+      // The copy takes its place only once it is whole, so cleaning up never reaches a folder somebody else put there.
+      const staged = path.join(path.dirname(entry.originalPath), `.packdeck-restore-${randomUUID()}`);
+      fs.mkdirSync(staged);
+      const made = switchRoutes(staged);
+      const confirm = () => made.confirm(staged, entry.name, "folder");
+      try {
+        // The filter is there for the reason quarantineSkill gives.
+        fs.cpSync(entry.quarantinePath, staged, { recursive: true, verbatimSymlinks: true, filter: () => true });
+        if (entry.sha256 && hashSkill(staged) !== entry.sha256) {
+          throw new PackdeckError(`Restore copy verification failed for ${entry.name}; quarantined folder left intact`);
+        }
+        checkQuarantineRestore(entry, allowRoots, false);
+        fs.chmodSync(staged, fs.statSync(entry.quarantinePath).mode);
+        fs.renameSync(staged, entry.originalPath);
+      } catch (cause) {
+        undoOrReport(cause, `Packdeck could not clean up its unfinished copy of ${entry.name}. Check ${staged}.`, () => {
+          confirm();
+          removeTree(staged, true, confirm);
+        });
+      }
     }
-    removeTree(entry.quarantinePath, true);
   }
-  saveQuarantine(home, remaining);
+  try {
+    saveQuarantine(home, remaining);
+  } catch (error) {
+    const stays = `${entry.name} stays switched on at ${entry.originalPath}, though its switch record still says it is off.`;
+    if (undo) undoOrReport(error, stays, undo);
+    throw new PackdeckError(`${error instanceof Error ? error.message : String(error)}. ${stays} Packdeck's own copy is still at ${entry.quarantinePath}.`, { cause: error });
+  }
+  // Only now, so that the record never names a folder that is gone.
+  if (!undo) removeRestored(entry);
   pruneEmptyDirs(path.dirname(entry.quarantinePath), path.join(home, "disabled"));
   return undefined;
 }

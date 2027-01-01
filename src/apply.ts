@@ -379,7 +379,7 @@ export function publicationPacks(home: string, configured: string, packs = loadP
 export function apply(
   configured: string,
   rawOptions: ApplyOptions,
-  pending?: { profiles?: Profile[]; switches?: SkillSwitch[]; selectedSwitches?: SkillSwitch[]; keepSwitches?: SkillSwitch[]; approvals?: Approval[]; checkedHomes?: Homes; agentsOff?: SwitchedOffAgent[]; plugins?: PluginWrites; profileSwitch?: boolean; removedSkillNames?: string[]; savedCopiesBefore?: SavedCopy[] },
+  pending?: { profiles?: Profile[]; switches?: SkillSwitch[]; selectedSwitches?: SkillSwitch[]; keepSwitches?: SkillSwitch[]; approvals?: Approval[]; checkedHomes?: Homes; agentsOff?: SwitchedOffAgent[]; plugins?: PluginWrites; profileSwitch?: boolean; removedSkillNames?: string[]; savedCopiesBefore?: SavedCopy[]; settled?: () => void },
 ): ApplyReport {
   const destination = publicationHome(configured, pending?.plugins?.base);
   const home = destination.base;
@@ -558,6 +558,8 @@ export function apply(
     if (retained.length > 0) throw new PackdeckError(`${errorMessage(error)}. ${retained.join(". ")}`);
     throw error;
   }
+  // From here on nothing takes the settings back, so a caller that moved folders for them must leave those moved too.
+  pending?.settled?.();
   for (const settle of grok.settle) {
     try {
       const left = settle();

@@ -174,3 +174,64 @@ for (const failure of ["bulk undo", "link undo", "manifest save", "copy cleanup"
     assert.deepEqual(loadQuarantine(homes.packdeck).map((entry) => entry.name), bulk || failure === "source removal" ? ["triage"] : []);
   });
 }
+
+// The same rule for a skill switched back on, with what a person or a sync does while Packdeck works. VISION: Packdeck
+// never deletes a folder edited by hand, so only its own unfinished copy may go.
+const interruptions: Record<string, { apart: boolean; copying?: (place: string) => void; saving?: (place: string) => void; place: string | null; names: string[]; tidy: boolean }> = {
+  "another folder takes the skill's place during the copy": { apart: true, copying: (place) => skill(place, "triage", "sales"), place: "sales", names: ["place", "already exists"], tidy: true },
+  "the copy stops part way": { apart: true, copying: () => { throw new Error("no space left"); }, place: null, names: [], tidy: true },
+  "the skills folder is replaced during the copy": {
+    apart: true, copying: (place) => { fs.renameSync(path.dirname(place), `${path.dirname(place)}-before`); fs.mkdirSync(path.dirname(place)); }, place: null, names: ["unfinished"], tidy: true,
+  },
+  "the finished copy is edited before a failed save": { apart: true, saving: (place) => skill(place, "triage", "sales"), place: "sales", names: ["place", "held"], tidy: true },
+  "another folder replaces the moved one before a failed save": {
+    apart: false, saving: (place) => { fs.renameSync(place, `${place}-before`); skill(place, "triage", "sales"); }, place: "sales", names: ["place"], tidy: false,
+  },
+};
+for (const [what, { apart, copying, saving, place, names, tidy }] of Object.entries(interruptions)) {
+  test(`switching a skill back on removes no folder but its own unfinished copy when ${what}`, (t) => {
+    const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-back-")));
+    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+    const homes = defaultHomes(base);
+    const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [base], registerWithCli: false });
+    const skills = homes.skillRoots.find((r) => r.id === "cursor")!.path;
+    const source = path.join(skills, "triage"), held = path.join(homes.packdeck, "disabled", "cursor", "triage");
+    const item = { packId: "installed:cursor", relativePath: "triage", harness: "cursor" } as const;
+    skill(source, "triage", "support");
+    skill(path.join(skills, "release"), "release", "release");
+    engine.toggleInstalledMany({ items: [item, { ...item, relativePath: "release" }], enabled: false });
+    const { renameSync: rename, cpSync: copy } = fs;
+    let unfinished = "";
+    const mocks = [
+      t.mock.method(fs, "renameSync", (from: string, to: string) => {
+        if (apart && from === held) throw Object.assign(new Error("Cross-device rename"), { code: "EXDEV" });
+        if (saving && to === path.join(homes.packdeck, "disabled", "manifest.json")) {
+          mocks[0].mock.restore();
+          saving(source);
+          throw new Error("no space left");
+        }
+        rename(from, to);
+      }),
+      t.mock.method(fs, "cpSync", (from: string, to: string, options: fs.CopySyncOptions) => {
+        if (from !== held) return copy(from, to, options);
+        unfinished = to;
+        copy(from, to, { recursive: true });
+        copying?.(source);
+      }),
+    ];
+    assert.throws(() => engine.toggleInstalledSkill({ ...item, enabled: true }), (error: Error) => {
+      for (const name of names) assert.ok(error.message.includes({ place: source, held, unfinished }[name] ?? name), `${name}: ${error.message}`);
+      return true;
+    });
+    for (const { mock } of mocks) mock.restore();
+    if (place) assert.equal(read(source), text("triage", place));
+    assert.deepEqual(fs.readdirSync(skills).filter((name) => tidy || !name.endsWith("-before")), place ? ["triage"] : []);
+    assert.equal(read(tidy ? held : `${source}-before`), text("triage", "support"));
+    assert.deepEqual(loadQuarantine(homes.packdeck).map((entry) => entry.name).sort(), ["release", "triage"]);
+    // Once what is in the way is gone, the switch goes through.
+    if (!tidy) rename(`${source}-before`, held);
+    fs.rmSync(source, { recursive: true, force: true });
+    engine.toggleInstalledSkill({ ...item, enabled: true });
+    assert.equal(read(source), text("triage", "support"));
+  });
+}
