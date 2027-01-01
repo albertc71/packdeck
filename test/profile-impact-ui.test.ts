@@ -256,7 +256,7 @@ test('a switch preview refused when an agent folder closes names the closed fold
   requests['packdeck.scan']();
   requests['packdeck.profile.create']({ name: 'Daily' });
   requests['packdeck.profile.add']({ name: 'Daily', pack: 'installed:claude', skill: 'release-notes' });
-  refresh();
+  await refresh();
   await until('Daily profile ready', () => doc.querySelector('[data-focus-key="profile-switch:Daily"]') && doc.querySelector('#app[aria-busy=false]'));
 
   const claude = path.join(dir, 'claude');
@@ -287,7 +287,7 @@ test('a switch preview refused when an agent folder closes names the closed fold
     }
     if (!rescan) {
       requests['packdeck.scan']();
-      refresh();
+      await refresh();
       await until('panel refreshed with open folder', () => doc.querySelector('#app[aria-busy=false]'));
     }
   }
