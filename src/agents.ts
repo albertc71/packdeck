@@ -16,6 +16,7 @@ import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter
 import { HARNESSES, agentName, reloadLine } from "./harness-registry.ts";
 import { normalizePath } from "./harness-state.ts";
 import { isOpenFolder, sharedFolderAgents } from "./harnesses.ts";
+import type { HookLeftOut } from "./hooks.ts";
 import { entityAllowRoots, insideRoot, linkPlaces, linkSteps, packFilesRoot, readBoundedFile, resolveHarnessHomes, sameSpelling } from "./paths.ts";
 import { packParts, SOURCE_LIMITS, type Inventory } from "./plugin-parts.ts";
 import { checkedMove, quarantineEntity, restoreQuarantinedEntity, runAllOrNone, type QuarantineEntityInput, type SwitchStep } from "./quarantine.ts";
@@ -141,13 +142,14 @@ function agentReaders(homes: Homes): AgentReaders[] {
 
 const agentHarnessList = new Intl.ListFormat("en-GB");
 
-// Why this switch cannot be for one agent alone, or null when it can or changes nothing. The readers are looked up now:
-// a quarantined record names only those of when it was switched off, and a link can lead another agent to the same file
-// or folder. Grok Build's [subagents.toggle] edits only its own config, so mode "config" never affects another agent.
-function sharedAgentHarness(readBy: AgentReaders[], agent: AgentRecord, enabled: boolean, harness: HarnessId): string | null {
+// The agents this switch would change when it cannot be for one agent alone, or none when it can or changes nothing. The
+// readers are looked up now: a quarantined record names only those of when it was switched off, and a link can lead
+// another agent to the same file or folder. Grok Build's [subagents.toggle] edits only its own config, so mode "config"
+// never affects another agent.
+function sharedAgentReaders(readBy: AgentReaders[], agent: AgentRecord, enabled: boolean, harness: HarnessId): HarnessId[] {
   const { mode } = agent.states.find((state) => state.harness === harness)!;
-  if (mode !== "quarantine") return null;
-  if (enabled !== Boolean(agent.quarantined)) return null;
+  if (mode !== "quarantine") return [];
+  if (enabled !== Boolean(agent.quarantined)) return [];
   const target = agent.quarantineTarget ?? agent.sourceFile;
   const isDir = path.resolve(agent.sourceFile) !== path.resolve(target);
   const name = path.basename(target);
@@ -166,8 +168,14 @@ function sharedAgentHarness(readBy: AgentReaders[], agent: AgentRecord, enabled:
       return isDir ? (asFolder && insideRoot(spelled, [place])) : (!asFolder && spelled === place);
     });
   }).flatMap(({ agents }) => agents));
-  if ([...readers].every((reader) => reader === harness)) return null;
-  return `agent ${agent.id} comes from ${target}, which ${agentHarnessList.format(readers)} read${readers.size === 1 ? "s" : ""}, so it cannot be switched for ${harness} alone`;
+  return [...readers].every((reader) => reader === harness) ? [] : [...readers];
+}
+
+// Why a command cannot switch this subagent for the one agent it names, or null when it can.
+function sharedAgentHarness(readBy: AgentReaders[], agent: AgentRecord, enabled: boolean, harness: HarnessId): string | null {
+  const readers = sharedAgentReaders(readBy, agent, enabled, harness);
+  if (!readers.length) return null;
+  return `agent ${agent.id} comes from ${agent.quarantineTarget ?? agent.sourceFile}, which ${agentHarnessList.format(readers)} read${readers.length === 1 ? "s" : ""}, so it cannot be switched for ${harness} alone`;
 }
 
 function harnessReloadLine(harness: HarnessId): string | null {
@@ -690,9 +698,19 @@ export function scanAgents(homes: Homes, home: string, { unopened }: Pick<Discov
   return records;
 }
 
+// A subagent whose switch for one agent would also switch it for these readers.
+export interface SharedAgentSwitch {
+  id: string;
+  name: string;
+  target: string;
+  readers: HarnessId[];
+}
+
 export interface AgentToggleResult {
   agent: AgentRecord;
   changed: boolean;
+  // Set when nothing was switched, because the person has not been told of every agent the switch would reach.
+  shared?: SharedAgentSwitch[];
   effects: string[];
   notices: string[];
   // The agents' own commands that writing the saved profiles ran.
@@ -706,7 +724,10 @@ export function toggleAgent(
   enabled: boolean,
   harness?: HarnessId,
   mode?: "named",
+  told?: HarnessId[],
 ): AgentToggleResult {
+  const untold = untoldAgents(home, options, [{ id, enabled, harness, told }]);
+  if (untold) return { agent: untold.agents.find((item) => item.id === id)!, changed: false, effects: [], notices: [], commands: [], shared: untold.shared };
   const { moved, ...result } = switchAgent(home, options, id, enabled, harness, mode);
   const { effects, commands } = withProfiles(home, options, result.effects, moved ? [result.agent] : []);
   return { ...result, effects, commands };
@@ -767,8 +788,7 @@ function switchAgent(
   id: string,
   enabled: boolean,
   harness?: HarnessId,
-  // For a command, which must not switch a subagent for an agent it did not name. The app's main switch for a subagent
-  // names its first agent and means all of them.
+  // For a command, which must not switch a subagent for an agent it did not name.
   mode?: "named",
 ): Omit<AgentToggleResult, "commands"> & { moved: boolean } {
   const closed = leftOutSwitch(options.homes, id, harness);
@@ -816,7 +836,33 @@ function switchAgent(
   return { agent: refreshed, changed, effects, notices, moved };
 }
 
-type AgentSwitch = { id: string; enabled: boolean; harness?: HarnessId };
+// told names the agents the person was shown this switch reaches. Without it, nobody is asked.
+export type AgentSwitch = { id: string; enabled: boolean; harness?: HarnessId; told?: HarnessId[] };
+
+// Every subagent here that a switch for one agent would change for others too, once any of them reaches an agent the
+// person was not told of, so that one question covers the whole selection. leftOut are those in a folder Packdeck cannot
+// open, which the switch skips. Null when the switch can go ahead.
+function untoldAgents(home: string, options: ApplyOptions, items: AgentSwitch[]): { agents: AgentRecord[]; shared: SharedAgentSwitch[]; leftOut: HookLeftOut[] } | null {
+  if (!items.some((item) => item.harness && item.told)) return null;
+  const agents = scanAgents(options.homes, home);
+  const readBy = agentReaders(options.homes);
+  let untold = false;
+  const leftOut: HookLeftOut[] = [];
+  const shared = items.flatMap(({ id, enabled, harness, told }): SharedAgentSwitch[] => {
+    const closed = leftOutSwitch(options.homes, id, harness);
+    if (closed) {
+      leftOut.push({ id, harness, why: couldNotOpen(closed) });
+      return [];
+    }
+    const agent = agents.find((item) => item.id === id);
+    if (!harness || !told || !agent?.states.some((state) => state.harness === harness)) return [];
+    const readers = sharedAgentReaders(readBy, agent, enabled, harness);
+    if (!readers.length) return [];
+    untold ||= readers.some((reader) => !told.includes(reader));
+    return [{ id, name: agent.name, target: agent.quarantineTarget ?? agent.sourceFile, readers }];
+  });
+  return untold ? { agents, shared, leftOut } : null;
+}
 
 // Unlike a selection in the app, a command names every id it expects the exit status to cover. Check them
 // under the write lock, including the copies that would move, before switching even the first one.
@@ -895,8 +941,10 @@ export function toggleAgentsMany(
   options: ApplyOptions,
   items: AgentSwitch[],
   mode?: "named",
-): { agents: AgentRecord[]; changed: boolean; effects: string[]; notices: string[]; commands: ApplyReport["commands"] } {
+): { agents: AgentRecord[]; changed: boolean; effects: string[]; notices: string[]; commands: ApplyReport["commands"]; shared?: SharedAgentSwitch[]; leftOut?: HookLeftOut[] } {
   if (mode === "named") return switchNamedAgents(home, options, items);
+  const untold = untoldAgents(home, options, items);
+  if (untold) return { ...untold, changed: false, effects: [], notices: [], commands: [] };
   const done: ReturnType<typeof switchAgent>[] = [];
   const settle = () => {
     const effects = [...new Set(done.flatMap((item) => item.effects))];
