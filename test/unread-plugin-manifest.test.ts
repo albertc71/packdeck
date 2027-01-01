@@ -15,24 +15,39 @@ const ANTIGRAVITY = ".gemini/config/plugins/pd-daily";
 const IN_CODEX = ".codex/plugins/cache/packdeck/pd-daily/0.0.0";
 const GROK = ".grok/plugins/pd-daily";
 
-// A profile Daily whose plugin leaves out what each agent already has of its own: the subagent reviewer for Claude Code and
-// the Grok Build terminal, the subagent tester for Antigravity and the hook for Codex.
+// A profile Daily whose plugin leaves out what each agent already has of its own: the subagent reviewer and the skill
+// code-review for Claude Code and the Grok Build terminal, the subagent tester for Antigravity, and the hook changed-files.sh
+// and the skills deploy-checks and branch-rules for Codex. Packdeck puts a skill that only some agents get in a folder named after each of them.
 function daily(t: TestContext, codexInstalled: boolean) {
   const { home, engine, write, skill } = agentFolders(t);
   const at = (file: string) => path.join(home, file);
-  const script = at("team/hooks/changed-files.sh");
-  const hooks = (command: string) => JSON.stringify({ hooks: { PostToolUse: [{ matcher: "Edit", hooks: [{ type: "command", command }] }] } });
-  const own = hooks(JSON.stringify(script));
+  const team = at("team").split(path.sep).join("/");
+  const on = (matcher: string, folder: string, script: string) => [{ matcher, hooks: [{ type: "command", command: `"${folder}/hooks/${script}"` }] }];
+  const hooks = (folder: string, scripts = ["changed-files.sh", "check-types.sh"]) => ({ PostToolUse: scripts.flatMap((script) => on("Edit", folder, script)) });
+  const branchRules = `---
+name: branch-rules
+description: Checks a branch before a command changes it
+hooks: ${JSON.stringify({ PreToolUse: on("Bash", "${CLAUDE_PLUGIN_ROOT}", "check-branch.sh") })}
+---
+
+Read the project's instructions first.
+`;
+  write("team/.claude-plugin/plugin.json", JSON.stringify({ name: "team", version: "1.0.0", description: "The team's skills" }));
   skill("team/skills/sprint-notes", "Writes the notes of a sprint");
   skill("team/skills/meeting-notes", "Writes the notes of a meeting");
-  write("team/.claude-plugin/plugin.json", JSON.stringify({ name: "team", version: "1.0.0", description: "The team's skills" }));
-  write("team/hooks/hooks.json", hooks("${CLAUDE_PLUGIN_ROOT}/hooks/changed-files.sh"));
-  write("team/hooks/changed-files.sh", "#!/bin/sh\ngit diff --name-only main\n");
-  fs.chmodSync(script, 0o755);
+  skill("team/skills/code-review", "Reviews a pull request for regressions");
+  skill("team/skills/deploy-checks", "Runs the checks a deploy needs");
+  for (const folder of ["team", ".codex"]) write(`${folder}/skills/branch-rules/SKILL.md`, branchRules);
+  write("team/commands/standup.md", "---\ndescription: Sums up yesterday's work\n---\n\nList what changed since yesterday.\n");
+  write("team/hooks/hooks.json", JSON.stringify({ hooks: hooks("${CLAUDE_PLUGIN_ROOT}") }));
+  for (const [script, text] of [["changed-files.sh", "git diff --name-only main"], ["check-types.sh", "npx tsc --noEmit"], ["check-branch.sh", "git status --short"]]) {
+    write(`team/hooks/${script}`, `#!/bin/sh\n${text}\n`);
+    fs.chmodSync(at(`team/hooks/${script}`), 0o755);
+  }
   write("team/agents/reviewer.md", fs.readFileSync(at(".claude/agents/reviewer.md"), "utf8"));
   write("team/agents/tester.md", "---\nname: tester\ndescription: Tests a change before it is merged\n---\n\nReport each failure.\n");
   write(".gemini/config/agents/tester.md", fs.readFileSync(at("team/agents/tester.md"), "utf8"));
-  write(".codex/hooks.json", own);
+  write(".codex/hooks.json", JSON.stringify({ hooks: hooks(team, ["changed-files.sh"]) }));
   engine.createProfile("Daily");
   engine.addToProfile("Daily", engine.add(at("team")).id);
   for (const part of engine.parts()) if ("hash" in part && part.hash) engine.allowPart(part.id, part.hash);
@@ -44,18 +59,31 @@ function daily(t: TestContext, codexInstalled: boolean) {
   assert.deepEqual(manifest(`${ANTIGRAVITY}/plugin.json`).agents, ["./agents/reviewer.md"]);
   assert.equal(manifest(`${OWN}/.codex-plugin/plugin.json`).hooks, "./hooks/codex-hooks.json");
   return {
-    at, requests, reports: (): Record<string, DedupeReport> => ({ check: engine.dedupe(), app: requests["packdeck.snapshot"]().dedupe }),
-    // Copies of what the plugin does hold, one or more for each agent, which each then loads twice. Cursor loads no plugin,
-    // but reads the skills folders of both Claude Code and Codex.
+    at, reports: (): Record<string, DedupeReport> => ({ check: engine.dedupe(), app: requests["packdeck.snapshot"]().dedupe }),
+    // Copies of what the plugin does hold for each agent, which that agent then loads twice. Codex has its own changed-files.sh
+    // and Claude Code its own code-review already, and the plugin holds neither for them.
     addDuplicates: () => {
-      for (const folder of [".claude/skills", ".codex/skills", ".gemini/config/skills"]) skill(`${folder}/sprint-notes`, "Writes the notes of a sprint");
-      write(".claude/settings.json", own);
+      for (const [folder, skills] of [
+        [".claude/skills", ["skills/sprint-notes", "claude-skills/deploy-checks"]],
+        [".codex/skills", ["skills/sprint-notes", "codex-skills/code-review", "command-skills/standup"]],
+        [".gemini/config/skills", ["skills/sprint-notes", "antigravity-skills/code-review", "antigravity-skills/deploy-checks", "command-skills/standup"]],
+        [".grok/skills", ["grok-skills/deploy-checks"]],
+      ] as const) for (const from of skills) fs.cpSync(at(`${OWN}/${from}`), at(`${folder}/${path.basename(from)}`), { recursive: true });
+      write(".claude/settings.json", JSON.stringify({ hooks: { ...hooks(team), PreToolUse: on("Bash", team, "check-branch.sh") } }));
+      write(".codex/hooks.json", JSON.stringify({ hooks: hooks(team) }));
       write(".grok/agents/tester.md", fs.readFileSync(at("team/agents/tester.md"), "utf8"));
     },
   };
 }
-const DUPLICATES = ["antigravity skill sprint-notes", "claude hook", "claude skill sprint-notes", "codex skill sprint-notes", "cursor skill sprint-notes", "grok agent tester", "grok hook", "grok skill sprint-notes"];
-const duplicatesIn = (report: DedupeReport) => report.activeDuplicates.map((item) => `${item.harness} ${item.kind}${item.kind === "hook" ? "" : ` ${item.name}`}`).sort();
+// Cursor loads no plugin, but reads the skills folders of Claude Code, Codex and the Grok Build terminal.
+const DUPLICATES = [
+  "antigravity skill code-review", "antigravity skill deploy-checks", "antigravity skill sprint-notes", "antigravity skill standup",
+  "claude hook changed-files.sh", "claude hook check-branch.sh", "claude hook check-types.sh", "claude skill deploy-checks", "claude skill sprint-notes",
+  "codex hook check-types.sh", "codex skill code-review", "codex skill sprint-notes", "codex skill standup",
+  "cursor skill code-review", "cursor skill deploy-checks", "cursor skill deploy-checks", "cursor skill sprint-notes",
+  "grok agent tester", "grok hook changed-files.sh", "grok hook check-types.sh", "grok skill deploy-checks", "grok skill sprint-notes",
+];
+const duplicatesIn = (report: DedupeReport) => report.activeDuplicates.map((item) => `${item.harness} ${item.kind} ${item.kind === "hook" ? /[^/"]+(?="?$)/.exec(item.name)![0] : item.name}`).sort();
 
 // Puts something in the manifest's place that gives Packdeck no record of what the plugin holds, and returns how to undo it.
 const replaced = (put: (file: string) => void) => (file: string) => {
@@ -112,23 +140,25 @@ for (const [what, file, codexInstalled] of [
   }
 });
 
-test("without a plugin.json, or with one that lists no subagents, Claude Code loads every subagent in the plugin, so the one it also has itself counts as a duplicate", (t) => {
+test("a plugin with no folder of skills for only some agents gets no other warning while no plugin.json can be used", (t) => {
   const { at, reports } = daily(t, false);
-  const file = at(`${OWN}/.claude-plugin/plugin.json`);
-  for (const change of [() => fs.writeFileSync(file, "{}"), () => fs.rmSync(file)]) {
-    change();
-    for (const [who, report] of Object.entries(reports())) assert.deepEqual([duplicatesIn(report), report.warnings], [["claude agent reviewer"], []], who);
+  for (const plugin of [OWN, ANTIGRAVITY, GROK]) {
+    for (const name of fs.readdirSync(at(plugin))) if (name.endsWith("-skills")) fs.rmSync(at(`${plugin}/${name}`), { recursive: true });
   }
+  const files = [`${OWN}/.claude-plugin/plugin.json`, `${OWN}/.codex-plugin/plugin.json`, `${ANTIGRAVITY}/plugin.json`, `${GROK}/plugin.json`].map(at);
+  for (const file of files) fs.writeFileSync(file, '{ "name": "pd-daily",');
+  for (const [who, report] of Object.entries(reports())) assert.deepEqual([duplicatesIn(report), report.warnings.map((warning) => warning.path).sort()], [[], [...files].sort()], who);
 });
 
-test("Deduplicate writes an unusable plugin.json of a profile's plugin again, and the check is then complete", (t) => {
-  const { at, reports, requests } = daily(t, false);
-  for (const folder of [".claude-plugin", ".codex-plugin"]) {
-    const file = at(`${OWN}/${folder}/plugin.json`);
-    const written = fs.readFileSync(file, "utf8");
-    fs.writeFileSync(file, '{ "name": "pd-daily",');
-    requests["packdeck.dedupe"]({ fix: true });
-    assert.equal(fs.readFileSync(file, "utf8"), written);
-    for (const [who, report] of Object.entries(reports())) assert.equal(report.clean, true, `${who}, ${folder}`);
+test("without a plugin.json, or with one that lists nothing, the check counts what Claude Code loads from the plugin's usual folders", (t) => {
+  const { at, reports, addDuplicates } = daily(t, false);
+  const file = at(`${OWN}/.claude-plugin/plugin.json`);
+  const apart = ["claude hook check-branch.sh", "claude skill deploy-checks"];
+  addDuplicates();
+  for (const change of [() => fs.writeFileSync(file, "{}"), () => fs.rmSync(file)]) {
+    change();
+    for (const [who, report] of Object.entries(reports())) {
+      assert.deepEqual([duplicatesIn(report), report.warnings], [["claude agent reviewer", ...DUPLICATES.filter((item) => !apart.includes(item))].sort(), []], who);
+    }
   }
 });

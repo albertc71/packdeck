@@ -3604,12 +3604,17 @@ function scanPublishedPluginForHarness(
   const rootManifest = readHookMeta && (!boundary || resolveWithinPlugin(manifestPath, boundary.root, boundary.realRoot).status === "inside")
     ? readJsonSafe(manifestPath, warnings, harness)
     : null;
-  const itemsManifest = options.itemsManifest !== undefined ? options.itemsManifest : rootManifest;
-  const scanItems = options.scanItems !== false;
   // Without a manifest an agent loads the plugin's usual folders. One that is there but cannot be read may have left some of
   // what they hold out for this agent, so taking it as absent would report those as loaded.
   const manifestUnread = options.itemsManifest === undefined && rootManifest === null &&
     fs.lstatSync(manifestPath, { throwIfNoEntry: false }) !== undefined;
+  // Packdeck keeps what it gives only some agents apart: a skill in a folder named after the agent, a command written as a
+  // skill in command-skills/, which Grok Build may not have been given, and Codex's hooks in a file of their own. Only the
+  // subagents share one folder, so there the manifest alone tells which were left out.
+  const itemsManifest = options.itemsManifest !== undefined ? options.itemsManifest
+    : manifestUnread ? { skills: ["./skills/", `./${harness}-skills/`, ...(harness === "codex" || harness === "antigravity" ? ["./command-skills/"] : [])] }
+    : rootManifest;
+  const scanItems = options.scanItems !== false;
   if (manifestUnread && !warnings.some((warning) => warning.path === manifestPath)) {
     pushWarningOnce(warnings, { code: "unreadable-path", harness, path: manifestPath, message: `${manifestPath} does not hold a JSON object` });
   }
@@ -3642,9 +3647,9 @@ function scanPublishedPluginForHarness(
   }
 
   // 2. Published hooks keep the bounded root manifest so hooks.ts and dedupe agree on hook eligibility.
-  // Only Codex's manifest names its hooks file: the usual one holds Claude Code's hooks.
-  if (readHookMeta && !(harness === "codex" && manifestUnread)) {
+  if (readHookMeta) {
     const hooksRel = harness === "antigravity" ? "hooks.json"
+      : harness === "codex" && manifestUnread ? "hooks/codex-hooks.json"
       : harness === "codex" && typeof rootManifest?.hooks === "string" ? rootManifest.hooks : "hooks/hooks.json";
     const hooksFile = path.resolve(pluginDir, hooksRel);
     const hooksInside = !boundary || resolveWithinPlugin(hooksFile, boundary.root, boundary.realRoot).status === "inside";
