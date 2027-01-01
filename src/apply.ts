@@ -1125,7 +1125,7 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
     if (!folder || !noteClosed(folder, refusal.notice)) return;
     const inCopy = insideRoot(folder, [refusal.copy]);
     run?.note("kept", inCopy ? `Antigravity's copy of ${slug}` : "Antigravity's plugins folder", folder,
-      "Packdeck cannot open it, so the affected Antigravity plugin settings are left as they are and it may still hold hooks or tool servers");
+      inCopy ? "Packdeck cannot open it, so the affected Antigravity plugin settings are left as they are and it may still hold hooks or tool servers" : refusal.notice);
     run?.leftover({ kind: "unverified", folder: inCopy ? refusal.copy : folder }, refusal.notice);
   };
   // Check each retained copy under the Antigravity home's place as Restore starts.
@@ -1393,7 +1393,7 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
             if (refusal) {
               if (refusal.closedFolder) {
                 noteAntigravityDenied(refusal, plugin);
-                run?.note("kept", `Antigravity plugin ${plugin}`, journal.path, "left as it is while its copy cannot be opened");
+                run?.note("kept", `Antigravity plugin ${plugin}`, journal.path, "its copy could not be checked, so Packdeck leaves it and its settings");
               } else {
                 run?.note("kept", `Antigravity plugin ${plugin}`, journal.path, refusal.notice);
                 notices.push(refusal.notice);

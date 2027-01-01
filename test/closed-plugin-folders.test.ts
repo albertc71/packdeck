@@ -1968,12 +1968,14 @@ test("a recorded Antigravity copy or closed plugins parent combines ownership an
         const sharedParent = targetRel === ".gemini/config/plugins";
         const plan = engine.restorePlan();
         assert.deepEqual(plan.changes.filter((change) => change.file?.includes(`${path.sep}config${path.sep}config${path.sep}plugins`)), [], `${label} (${deny.name}) preview has no doubled config folder`);
-        const closedNotes = plan.changes.filter((change) => change.group === "kept" && change.reason?.includes("Packdeck cannot open it"));
+        const closedNotes = plan.changes.filter((change) => change.group === "kept" && change.file === target);
         assert.equal(closedNotes.length, 1, `${label} (${deny.name}) preview has one closed-path explanation: ${JSON.stringify(plan.changes)}`);
-        assert.equal(closedNotes[0].file, target, `${label} (${deny.name}) preview points to closed path`);
+        assert.match(closedNotes[0].reason ?? "", sharedParent ? /^Packdeck could not open it \(EACCES\), so / : /^Packdeck cannot open it, so /, `${label} (${deny.name}) preview explains why that path was left`);
         const heldSettings = plan.changes.filter((change) => change.group === "kept" && change.file === config);
         assert.deepEqual(heldSettings.map((change) => change.name).sort(), sharedParent ? ["Antigravity plugin pd-daily", "Antigravity plugin pd-release"] : ["Antigravity plugin pd-daily"], `${label} (${deny.name}) preview keeps affected settings`);
-        assert.ok(heldSettings.every((change) => !change.reason?.includes("Packdeck could not check ") && !change.reason?.includes("Packdeck cannot open it")), `${label} (${deny.name}) preview held settings do not repeat closed-path reason`);
+        for (const change of heldSettings) {
+          assert.equal(change.reason, "its copy could not be checked, so Packdeck leaves it and its settings", `${label} (${deny.name}) preview held settings do not repeat closed-path reason`);
+        }
         if (!sharedParent) {
           assert.ok(plan.changes.some((change) => change.group === "removed" && change.name === "plugins.pd-release" && change.file === config), `${label} (${deny.name}) preview still removes open Release setting`);
         }
