@@ -1262,6 +1262,7 @@ test("Restore beside Claude Code's closed plugins or cache folder names it once 
     [plugins, denyEntry, true],
     [`${plugins}/cache`, denyRead, false],
     [`${plugins}/cache/packdeck`, denyRead, false],
+    [`${plugins}/cache/packdeck`, denyEntry, false],
     [`${plugins}/cache/packdeck`, denyList, false],
   ] as const) {
     const world = daily(t, true, release);

@@ -639,8 +639,8 @@ function closedCodexRestoreNotice(folder: ClosedFolder): string {
 }
 
 function closedClaudeRestoreNotice(folder: ClosedFolder): string {
-  const code = folder.error.code ? ` (${folder.error.code})` : "";
-  return `Packdeck could not open ${folder.path}${code}, so it changed nothing there and could not check Claude Code's plugin copies; Claude Code may still list Packdeck's plugins or marketplace; run packdeck restore again once Packdeck can open that folder`;
+  const line = closedActiveLine({ where: folder.path, closed: { agent: "claude", ...(folder.error.code ? { code: folder.error.code } : {}) } });
+  return `${line}; Claude Code may still list Packdeck's plugins or marketplace; run packdeck restore again once Packdeck can open that folder`;
 }
 
 function closedActiveLine(item: { where: string; closed: ClosedPluginNotice }): string {
@@ -1644,11 +1644,11 @@ function uninstallClaudePlugins(home: string, options: ApplyOptions, claude: str
       return [line];
     }
     const copies = path.join(claude, "plugins", "cache", "packdeck");
-    if (listed.size > 0) return [];
+    // The check of the agents' copies names a cache folder that is closed or cannot be listed.
+    if (listed.size > 0 || closedBy(copies)) return [];
     try {
       if (!isFolder(copies) || fs.readdirSync(copies).length === 0) return [];
     } catch (error) {
-      // The check of the agents' copies names a cache folder that is closed or cannot be listed.
       if (["EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")) return [];
       throw error;
     }
