@@ -8516,9 +8516,7 @@ function antigravityHomeFault(configured: string, place: string): string | null 
 function confirmAntigravity(geminiHome: string, state: StateFile, slugs: string[]): void {
   const refusal = slugs.map((slug) => foreignAntigravityCopy(geminiHome, geminiHome, state, slug)).find((item) => item !== null);
   if (refusal) {
-    throw new PackdeckError(refusal.denied
-      ? `Packdeck could not check ${refusal.denied.path}, since it cannot open it; Antigravity's settings were not written`
-      : `${refusal.notice}; Antigravity's settings were not written`);
+    throw new PackdeckError(`${refusal.notice}; Antigravity's settings were not written`);
   }
 }
 

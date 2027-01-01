@@ -2177,7 +2177,11 @@ test("Restore leftover summary marks closed recorded Antigravity and Claude cach
 // closed path (never N+1 notices or rows), keep affected Codex settings deferred, preserve today's line for links, and
 // finish removing deferred installs once the folder opens.
 test("Restore with recorded Codex installs names a closed slug folder or shared parent once across notices, preview and leftover rows", { skip }, (t) => {
-  const codexRestoreUnchecked = (place: string) => `Packdeck could not check ${place}, since it cannot open it; the affected Codex plugin settings were left as they are, and it may still hold hooks or tool servers`;
+  const codexRestoreUnchecked = (place: string, sharedParent: boolean) => sharedParent
+    ? `Packdeck could not open ${place} (EACCES), so it changed nothing there and left the unchecked profile copies' Codex settings and records as they are; any copy there may still hold hooks or tool servers, and a later packdeck restore removes them only once Packdeck can open that folder and each copy is still the one Packdeck installed`
+    : `Packdeck could not check ${place}, since it cannot open it; the affected Codex plugin settings were left as they are, and it may still hold hooks or tool servers`;
+  const closedDetails = (details: string[], place: string) => details.filter((line) =>
+    namesClosed(line, place) || line.includes("could not be checked") || COPY_ADVICE.test(line));
   const setupRegistered = (twoProfiles: boolean) => {
     const sent: string[][] = [];
     const world = agentFolders(t, {
@@ -2225,7 +2229,7 @@ test("Restore with recorded Codex installs names a closed slug folder or shared 
         assert.match(leftovers.folders[0].summary, /Packdeck could not check or verify this folder and left it as it is/, `${label} (${deny.name}): summary`);
         assert.doesNotMatch(leftovers.folders[0].summary, /\b(?:remove|delete|uninstall|reinstall)\b/i, `${label} (${deny.name}): no removal advice in summary`);
         assert.deepEqual(leftovers.other, [], `${label} (${deny.name}): combined denial covered by folder row`);
-        assert.deepEqual(leftovers.details.filter((line) => line.includes("Packdeck could not check ") || line.includes("could not be checked") || COPY_ADVICE.test(line)), [codexRestoreUnchecked(target)], `${label} (${deny.name}): exactly one combined notice`);
+        assert.deepEqual(closedDetails(leftovers.details, target), [codexRestoreUnchecked(target, rel !== CODEX)], `${label} (${deny.name}): exactly one combined notice`);
         assert.equal(sent.length, 0, `${label} (${deny.name}): zero codex commands while closed`);
         assert.match(fs.readFileSync(configPath, "utf8"), /\[plugins\."pd-daily@packdeck"\]/, `${label} (${deny.name}): pd-daily setting stays held`);
       }, deny);
@@ -2254,10 +2258,7 @@ test("Restore with recorded Codex installs names a closed slug folder or shared 
         assert.ok(leftovers, `${label} (${deny.name}): leftovers returned`);
         assert.deepEqual(leftovers.folders.map((row) => ({ folder: row.folder, removable: row.removable })), [{ folder: target, removable: false }], `${label} (${deny.name}): one leftover row, never N+1`);
         assert.deepEqual(leftovers.other, [], `${label} (${deny.name}): no ungrouped notice in other`);
-        const notices = leftovers.details.filter((line) => namesClosed(line, target) || line.includes("could not be checked") || COPY_ADVICE.test(line));
-        assert.equal(notices.length, 1, `${label} (${deny.name}): one combined notice, never N+1`);
-        if (sharedParent) assert.match(notices[0], /left the unchecked profile copies' Codex settings and records as they are/);
-        else assert.equal(notices[0], codexRestoreUnchecked(target));
+        assert.deepEqual(closedDetails(leftovers.details, target), [codexRestoreUnchecked(target, sharedParent)], `${label} (${deny.name}): one combined notice, never N+1`);
         const cfg = fs.readFileSync(configPath, "utf8");
         assert.match(cfg, /\[plugins\."pd-daily@packdeck"\]/, `${label} (${deny.name}): pd-daily setting stays held`);
         if (sharedParent) {
