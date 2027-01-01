@@ -15,7 +15,7 @@ import { agentName } from "./harness-registry.ts";
 import { antigravityRefusedEntries, antigravityRepeatedKeyLabels, parseAntigravityConfig } from "./harness-state.ts";
 import { exceedsCodexJsonDepth } from "./hook-blocking.ts";
 import { jsonObjectEntries, wellFormedJsonStrings } from "./json-edit.ts";
-import { pluginMods, type Mod, type PluginFolder } from "./mods.ts";
+import { insidePlugin, pluginMods, type Mod, type PluginFolder } from "./mods.ts";
 import { insideRoot, isPluginSlug, resolveHarnessHomes, sameEntry } from "./paths.ts";
 import { resolveLinks, spellOut, stepsBack } from "./resolve-links.ts";
 import { isGone } from "./skills.ts";
@@ -87,6 +87,9 @@ export interface NativePluginRecord {
 
 export interface NativeMod extends Mod {
   installPath: string;
+  // Set when one of the plugin's warnings is about the file or folder Packdeck could not read here. A warning's text cannot
+  // tell: a file can be named like another one's warning.
+  warned?: true;
 }
 
 interface PluginDiscovery {
@@ -1230,7 +1233,7 @@ function inspectPluginDirectory(
     stateOnly?: boolean;
   } = {},
 ): { mods?: NativeMod[]; manifest: Record<string, unknown> | null; parts: NativePluginParts; unopenedFolders: NativePluginUnopenedFolder[]; realRoot?: string; manifestStatus?: ManifestStatus; manifestFile?: string; grokConvention?: string | null } {
-  const unseen = (problem: string) => (options.modsFor === undefined ? {} : { mods: [unseenCopy(options.modsFor, installPath, problem)] });
+  const unseen = (problem: string) => (options.modsFor === undefined ? {} : { mods: [{ ...unseenCopy(options.modsFor, installPath, problem), warned: true as const }] });
   const rootProbe = probeLstat(installPath);
   if (!rootProbe.ok) {
     if (rootProbe.gone) {
@@ -1268,7 +1271,17 @@ function inspectPluginDirectory(
     };
   }
 
-  const reading: ManifestReading = options.preloadedManifest ?? (agent === "codex"
+  const warnedPlaces = new Set<string>();
+  const about: WarningsAbout = (place, read) => {
+    const before = warnings.length;
+    const result = read(place);
+    if (warnings.length > before) warnedPlaces.add(insidePlugin(place) ?? place);
+    return result;
+  };
+  // The caller read this one, and a manifest it could not read left a warning.
+  if (options.preloadedManifest && !options.preloadedManifest.manifest) warnedPlaces.add(".claude-plugin/plugin.json");
+  // Claude Code's manifest comes first. Any other is read only when that one is missing, or unread and warned about itself.
+  const reading: ManifestReading = options.preloadedManifest ?? about(".claude-plugin/plugin.json", () => agent === "codex"
     ? inspectCodexManifest(installPath, realRoot, warnings, tracker.record)
     : inspectManifestAt(installPath, realRoot, warnings, tracker.record,
       agent === "antigravity" ? ANTIGRAVITY_MANIFEST_ORDER : agent === "grok" ? GROK_MANIFEST_ORDER : MANIFEST_ORDER));
@@ -1277,12 +1290,16 @@ function inspectPluginDirectory(
   const declared = mods.filter((mod) => !mod.unknown).length;
   const grokConvention = agent === "grok" && !manifest && status === "checked"
     ? grokConventionName(realRoot, path.basename(installPath)) : null;
-  const parts = options.stateOnly ? EMPTY_PARTS() : inspectPluginParts(installPath, realRoot, agent, reading, warnings, tracker, declared, grokConvention);
+  const parts = options.stateOnly ? EMPTY_PARTS() : inspectPluginParts(installPath, realRoot, agent, reading, warnings, about, tracker, declared, grokConvention);
 
   const finalized = tracker.finalize();
   for (const item of finalized) warnings.push(item.warning);
+  const warned = ({ declaredIn, problem, unknown }: NativeMod) => {
+    const named = (place: string) => place === "." || declaredIn === place || declaredIn.startsWith(`${place}/`);
+    return unknown && ([...warnedPlaces].some(named) || finalized.some(({ folder, code }) => named(folder) && problem?.endsWith(code)));
+  };
   return {
-    ...(mods.length > 0 ? { mods } : {}),
+    ...(mods.length > 0 ? { mods: mods.map((mod) => (warned(mod) ? { ...mod, warned: true as const } : mod)) } : {}),
     manifest,
     parts,
     realRoot,
@@ -1295,12 +1312,16 @@ function inspectPluginDirectory(
 
 const MONITORED_CONFIGS = new Set([".mcp.json", "mcp_config.json", "codex-mcp.json", "hooks/hooks.json", "hooks.json", ".lsp.json"]);
 
+// Runs read, and keeps the file or folder it is about when that left a warning.
+type WarningsAbout = <T>(place: string, read: (label: string) => T) => T;
+
 function inspectPluginParts(
   installPath: string,
   realRoot: string,
   agent: NativePluginAgent,
   { manifest, status, relativePath, codexHooks }: ManifestReading,
   warnings: string[],
+  about: WarningsAbout,
   tracker: ReturnType<typeof createUnopenedTracker>,
   declaredMods: number,
   grokConvention: string | null | undefined,
@@ -1342,7 +1363,7 @@ function inspectPluginParts(
     if (error.code === "ENAMETOOLONG" && MONITORED_CONFIGS.has(configLabel(rel).toLowerCase())) return;
     tracker.record(folder, error);
   };
-  const readPluginJson = (file: string, rel: string, seen?: Set<string>, parse?: (text: string) => string): Record<string, unknown> | null => {
+  const readPluginJson = (file: string, rel: string, seen?: Set<string>, parse?: (text: string) => string): Record<string, unknown> | null => about(rel, () => {
     const resolved = resolveWithinPlugin(file, installPath, realRoot);
     if (resolved.status === "closed") {
       recordConfigError(rel, resolved);
@@ -1356,7 +1377,7 @@ function inspectPluginParts(
     }
     seen?.add(normalizeKeyPath(resolved.realPath));
     return safeReadJson(file, realRoot, warnings, rel, undefined, parse);
-  };
+  });
 
   const collectMarkdownParts = (folders: readonly string[], partKind: "agent" | "command"): string[] => {
     const names = new Set<string>();
@@ -1365,7 +1386,7 @@ function inspectPluginParts(
       if (!probeLstat(dir).ok) continue;
       const dirResolved = resolveWithinPlugin(dir, installPath, realRoot);
       if (dirResolved.status === "outside") {
-        warnings.push(`Skipped ${folder}/ symlink outside plugin root`);
+        about(folder, () => warnings.push(`Skipped ${folder}/ symlink outside plugin root`));
         continue;
       }
       if (dirResolved.status === "closed") {
@@ -1413,7 +1434,7 @@ function inspectPluginParts(
     const resolved = resolveWithinPlugin(defaultSkills, installPath, realRoot);
     if (resolved.status === "inside") addSkillDir(defaultSkills, resolved.realPath);
     else if (resolved.status === "closed") tracker.record(resolved.folder, resolved.error);
-    else if (resolved.status === "outside") warnings.push("Skipped symlinked skills folder outside plugin root");
+    else if (resolved.status === "outside") about("skills", () => warnings.push("Skipped symlinked skills folder outside plugin root"));
   }
   for (const entry of declaredSkills) {
     const resolved = resolveManifestSubpath(installPath, entry, realRoot);
@@ -1503,7 +1524,7 @@ function inspectPluginParts(
   if (probeLstat(hooksDir).ok) {
     const hooksDirResolved = resolveWithinPlugin(hooksDir, installPath, realRoot);
     if (hooksDirResolved.status === "outside") {
-      warnings.push("Skipped hooks/ symlink outside plugin root");
+      about("hooks", () => warnings.push("Skipped hooks/ symlink outside plugin root"));
     } else if (hooksDirResolved.status === "closed") {
       tracker.record(hooksDirResolved.folder, hooksDirResolved.error);
     } else if (hooksDirResolved.status === "inside") {
@@ -1535,7 +1556,7 @@ function inspectPluginParts(
         const key = normalizeKeyPath(resolved.realPath);
         if (!seenHookFiles.has(key)) {
           seenHookFiles.add(key);
-          const parsed = safeReadJson(resolved.realPath, realRoot, warnings, manifest.hooks);
+          const parsed = about(manifest.hooks, (label) => safeReadJson(resolved.realPath, realRoot, warnings, label));
           if (parsed) hookCount += countHooksFile(parsed);
         }
       }
@@ -1573,7 +1594,7 @@ function inspectPluginParts(
         const key = normalizeKeyPath(resolved.realPath);
         if (seenMcpFiles.has(key)) return;
         seenMcpFiles.add(key);
-        collectMcpNames(safeReadJson(resolved.realPath, realRoot, warnings, declaration), mcpNames);
+        collectMcpNames(about(declaration, (label) => safeReadJson(resolved.realPath, realRoot, warnings, label)), mcpNames);
       }
     }
   };
@@ -1675,14 +1696,14 @@ function inspectPluginParts(
     if (parsed) collectMcpNames(parsed, lspNames);
     if (lspNames.size > 0) other.push({ kind: "lsp-servers", count: lspNames.size });
   }
-  for (const rel of watched) {
+  for (const rel of watched) about(rel, () => {
     const file = path.join(installPath, rel);
     const scanned = probes.get(file);
     const entry = scanned ?? probeLstat(file);
-    if (!entry.ok || entry.stat.isFile()) continue;
+    if (!entry.ok || entry.stat.isFile()) return;
     if (!entry.stat.isSymbolicLink()) {
       warnings.push(`Could not read ${rel} (not a regular file)`);
-      continue;
+      return;
     }
     const target = resolveWithinPlugin(file, installPath, realRoot);
     if (target.status === "gone" || (target.status === "closed" && target.error.code === "ENAMETOOLONG")) {
@@ -1692,7 +1713,7 @@ function inspectPluginParts(
     } else if (target.status === "outside" && !scanned) {
       warnings.push(`Skipped symlink outside boundary: ${rel}`);
     }
-  }
+  });
   if (declaredMods > 0) other.push({ kind: "mod", count: declaredMods });
   parts.other = other.sort((a, b) => a.kind.localeCompare(b.kind));
 
@@ -1979,13 +2000,13 @@ function scanClaudePlugins(
       const resolvedInstall = resolveWithinRoots(installPath, allowedInstallRoots);
       if (resolvedInstall.status === "outside") {
         warnings.push("Skipped installPath outside user home directory");
-        mods.push(unseenCopy(name, installPath, "it is outside your home folder, where Packdeck does not look"));
+        mods.push({ ...unseenCopy(name, installPath, "it is outside your home folder, where Packdeck does not look"), warned: true });
       } else if (resolvedInstall.status === "gone") {
         warnings.push("installPath recorded in installed_plugins.json does not exist on disk");
       } else if (resolvedInstall.status === "closed") {
         unopenedFolders = [{ folder: ".", path: installPath, code: errorCode(resolvedInstall.error) }];
         warnings.push(unopenedWarningText(".", resolvedInstall.error, installPath));
-        mods.push(unseenCopy(name, installPath, errorReason(resolvedInstall.error)));
+        mods.push({ ...unseenCopy(name, installPath, errorReason(resolvedInstall.error)), warned: true });
       } else {
         const inspected = inspectPluginDirectory("claude", installPath, warnings, { modsFor: name });
         manifest = inspected.manifest;

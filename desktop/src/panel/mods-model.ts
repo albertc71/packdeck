@@ -56,35 +56,8 @@ export function modCounts(mods: readonly Mod[]): string[] {
   return [...(named ? [count(named, "mod")] : []), ...(possible ? [count(possible, "possible mod")] : [])]
 }
 
-// A warning has the manifest's spelling, such as "./config/./more.json", and a mod the plain "config/more.json". A path that
-// leads out of the plugin gets no warning.
-function plainPath(written: string) {
-  const kept: string[] = []
-  for (const name of written.split("/")) {
-    if (name === "..") kept.pop()
-    else if (name && name !== ".") kept.push(name)
-  }
-  return kept.join("/")
-}
-
-// The file, or the folder with its "/", that one of a plugin's warnings names.
-function warnedPlace(warning: string) {
-  const file = /^(?:Invalid JSON in|Could not read|Skipped (?:symlink|path) outside boundary:|Skipped oversized file \(\d+ bytes\):) (.+)$/.exec(warning)
-  const folder = /^Skipped (?:(.+)\/ symlink|symlinked (skills) folder) outside plugin root$/.exec(warning)
-  return file ? plainPath(file[1]) : folder ? `${folder[1] ?? folder[2]}/` : undefined
-}
-
-// A plugin's warnings speak only for the copy whose parts Packdeck lists, and there not for every file that may declare a
-// mod. One of them gives its reason after the file.
-function inWarnings(plugin: NativePluginRecord, { installPath, declaredIn, problem }: NativeMod) {
-  if (installPath !== plugin.installPath) return false
-  return declaredIn === "."
-    || plugin.warnings.map(warnedPlace).some((place) => place === declaredIn || place === `${declaredIn} (${problem})` || (place?.endsWith("/") && declaredIn.startsWith(place)))
-    || Boolean(plugin.unopenedFolders?.some(({ folder, code }) => (folder === "." || declaredIn.startsWith(`${folder}/`)) && problem?.endsWith(code)))
-}
-
 // What a plugin's card lists: its mods, and each place that may hold one and that its warnings leave out.
-export const shownMods = (plugin: NativePluginRecord) => (plugin.mods ?? []).filter((mod) => !mod.unknown || !inWarnings(plugin, mod))
+export const shownMods = (plugin: NativePluginRecord) => (plugin.mods ?? []).filter((mod) => !mod.warned)
 
 // A skill or part picked alone brings its pack's mod no more than the whole pack does, so each pack a profile takes from counts.
 export const modsLeftOutOf = (profile: Profile, mods: readonly ModRecord[]) =>
