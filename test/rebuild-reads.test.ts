@@ -9,10 +9,12 @@ import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { createLiveWatcher, readsForWatchEnv, type LiveWatcherOptions } from "../desktop/src/file-watcher.ts";
 import { createLastRead } from "../desktop/src/last-read.ts";
+import { comparableHookIdentity } from "../src/dedupe.ts";
 import { engineFromEnv } from "../src/engine.ts";
-import { createPanelRequests } from "../src/panel-requests.ts";
+import { createPanelRequests, createSnapshotMemory } from "../src/panel-requests.ts";
 import { MANIFESTS } from "../src/plugin-parts.ts";
 import { claudeServersDigest, type RebuildReads } from "../src/rebuild-reads.ts";
+import { scopeExecutableSearch, writeExecutableStandIn } from "./executable-stand-in.ts";
 import { canLinkFiles } from "./link-swap.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
@@ -204,7 +206,8 @@ function traced(run: () => void): { seen: Set<string>; listed: Set<string>; glan
   return { seen, listed, glanced, opened };
 }
 
-const inside = (file: string, folder: string) => file === folder || file.startsWith(folder + path.sep);
+// A folder of PATH is on the list as PATH spells it, which may end in a slash.
+const inside = (file: string, folder: string) => path.join(file, path.sep).startsWith(path.join(folder, path.sep));
 
 const lockFolder = (file: string, packdeck: string) =>
   path.dirname(file) === packdeck && /^\.(?:lock-[A-Za-z0-9]{6}|retired-lock-[0-9a-f-]{36}|write-lock)$/.test(path.basename(file));
@@ -291,6 +294,98 @@ test("a refresh reads nothing outside the list, and each file and folder on the 
     assert.deepEqual([home, path.dirname(kimi)].filter((folder) => listed.has(folder) || glanced.has(folder)), [], `folders that hold more than an agent's own: ${layout}`);
   }
   assert.deepEqual([...all].filter((entry) => !read.has(entry)), [], "on the list, and read in no layout");
+});
+
+// A published plugin pins the program it found at switch time, even after the folder leaves PATH (docs/plugin-parts.md).
+test("a refresh accounts for the program pinned before PATH changed without following it", (t) => {
+  const home = scratchFolder(t, "packdeck-pinned-");
+  liveIn(t, home);
+  const old = writeExecutableStandIn(path.join(home, "old bin"), "guard");
+  const current = writeExecutableStandIn(path.join(home, "new bin"), "guard");
+  const source = path.join(home, "checks");
+  put(path.join(home, ".claude", "settings.json"), "{}");
+  put(path.join(source, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "checks", version: "1.0.0" }));
+  put(path.join(source, "hooks", "hooks.json"), JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: "guard --strict" }] }] } }));
+  const env = () => ({ PATH: process.env.PATH, HOME: home, USERPROFILE: home, PACKDECK_REGISTER_CLI: "0" });
+  const search = (program: string) => scopeExecutableSearch([path.dirname(program), process.env.PATH].join(path.delimiter));
+  const restore = search(old);
+  try {
+    const requests = createPanelRequests(engineFromEnv(env()));
+    const { id } = requests["packdeck.add"]({ source, folders: [] });
+    const [hook] = requests["packdeck.hooks.list"]({ sourceKind: "library" });
+    requests["packdeck.part.allow"]({ id: hook.id, hash: hook.approvalHash! });
+    requests["packdeck.profile.create"]({ name: "Daily" });
+    requests["packdeck.profile.add"]({ name: "Daily", pack: id });
+    requests["packdeck.profile.switch"]({ name: "Daily", enabled: true });
+  } finally { restore(); }
+
+  t.after(search(current));
+  const memory = createSnapshotMemory();
+  const reopened = createPanelRequests(engineFromEnv(env()), { memory });
+  const { seen, opened, listed, glanced } = traced(() => {
+    for (const name of REFRESH) reopened[name]({} as never);
+    reopened["packdeck.doctor"]({ folders: false });
+  });
+  const lookup = process.platform === "win32" ? old : path.dirname(old);
+  assert.ok(seen.has(lookup), lookup);
+  assert.ok(!opened.has(old) && !listed.has(path.dirname(old)) && !glanced.has(path.dirname(old)));
+  const list = readsForWatchEnv(env(), memory.reads.programLookups);
+  assert.deepEqual(list.unfollowed.filter((entry) => inside(entry.path, path.dirname(old))).map(({ path, itself }) => ({ path, itself })), [{ path: lookup, itself: true }]);
+  assert.deepEqual([...list.files, ...list.scripts, ...list.markers, ...list.folders].filter((file) => inside(file, path.dirname(old))), []);
+});
+
+// A zero timeout rules out the hook before launch inspection. The program is outside the refresh inventory even
+// when Loadout previews the profile that would claim it.
+test("Loadout leaves a refused pack hook alone without probing its launcher", (t) => {
+  const home = scratchFolder(t, "packdeck-refused-hook-");
+  liveIn(t, home);
+  const launcher = writeExecutableStandIn(path.join(home, "other-tools"), "node");
+  const source = path.join(home, "guard");
+  put(path.join(source, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "guard", version: "1.0.0" }));
+  const hook = { type: "command", command: `"${launcher.replaceAll("\\", "/")}" --check`, timeout: 0 };
+  put(path.join(source, "hooks", "hooks.json"), JSON.stringify({ hooks: { Stop: [{ hooks: [hook] }] } }));
+  put(path.join(home, ".claude", "settings.json"), "{}");
+  const requests = createPanelRequests(engineFromEnv({ HOME: home, USERPROFILE: home, PACKDECK_REGISTER_CLI: "0" }));
+  const { id } = requests["packdeck.add"]({ source, folders: [] });
+  requests["packdeck.profile.create"]({ name: "Daily" });
+  requests["packdeck.profile.add"]({ name: "Daily", pack: id });
+
+  const { seen } = traced(() => {
+    const claude = requests["packdeck.loadout"]().agents.find(({ harness }) => harness === "claude")!;
+    assert.deepEqual(claude.entries.filter((entry) => entry.kind === "hook").map((entry) => entry.resolution), ["refused"]);
+    assert.equal(claude.profileImpacts.find(({ name }) => name === "Daily")?.addedItems, 0);
+  });
+  assert.deepEqual([...seen].filter((file) => inside(file, path.dirname(launcher))), []);
+});
+
+// A Windows launcher is checked by name only. Even a local-looking path can reach a disconnected share through a junction.
+test("launcher lookups stay off the watch list and Windows comparison stops at a linked folder", (t) => {
+  const home = scratchFolder(t, "packdeck-launchers-");
+  liveIn(t, home);
+  const bash = path.join(home, "Git", "bin", "bash.exe");
+  const expanded = path.join(home, "own-tools", "node"), argued = path.join(home, "other tools", "node");
+  for (const file of [bash, path.join(home, "Git", "cmd", "git.exe"), expanded, argued]) put(file, "");
+  const hooks = [{ type: "command", command: "~/own-tools/node --check" }, { type: "command", command: argued, args: ["--check"] }];
+  put(path.join(home, ".claude", "settings.json"), JSON.stringify({ hooks: { Stop: [{ hooks }] } }));
+  const list = readsForWatchEnv({ HOME: home, USERPROFILE: home, CLAUDE_CODE_GIT_BASH_PATH: bash });
+  for (const file of [expanded, argued]) {
+    const lookup = process.platform === "win32" ? file : path.dirname(file);
+    assert.ok(list.unfollowed.some((entry) => entry.itself && entry.path === lookup), lookup);
+    assert.ok(!list.scripts.includes(file));
+  }
+
+  const link = path.join(home, "linked");
+  fs.symlinkSync(path.dirname(expanded), link, "junction");
+  const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  try {
+    Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+    const { seen } = traced(() => {
+      for (const file of [expanded, path.join(link, "node")]) comparableHookIdentity("Stop", "", "command", `'${file}' --check`);
+    });
+    assert.ok(seen.has(expanded));
+    assert.ok(seen.has(link));
+    assert.ok(!seen.has(path.join(link, "node")));
+  } finally { Object.defineProperty(process, "platform", platform); }
 });
 
 const DEBOUNCE_MS = 20;

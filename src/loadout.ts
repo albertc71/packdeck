@@ -2323,6 +2323,7 @@ function execPartToHookEntry(
 ): RawLoadoutEntry {
   const isApproved = approvedNow(approvals, hookPart);
   const isRefused = hookPart.refused !== null;
+  const comparable = !isRefused && isApproved;
   const kind = hookPart.host ? "http" : "command";
   const matcher = hookMatcherForHarness(hookPart, harness);
   const display = safeHookDisplay({
@@ -2337,13 +2338,14 @@ function execPartToHookEntry(
   const target = hookPart.host ?? hookPart.command;
   return {
     id: `${profileName ? `profile:${profileName}` : `lib:${packId}`}:hook:${harness}:${hookPart.id}`,
-    identityKey: hookIdentityKey(
+    // Other hooks never compete. Comparing one could probe a program the pack reader refused before inspection.
+    identityKey: comparable ? hookIdentityKey(
       hookPart.event ?? "Hook",
       matcher,
       kind,
       target,
       kind === "command" ? packHookCommand(hookPart) : undefined,
-    ),
+    ) : hookPart.id,
     kind: "hook",
     name: display.name,
     scope: "profile",
@@ -2351,7 +2353,7 @@ function execPartToHookEntry(
     sourcePath: `${packId}/${hookPart.config}`,
     rootId: profileName ? `profile:${profileName}` : `library:${packId}`,
     precedenceRank: 40,
-    eligible: !isRefused && isApproved && harness !== "antigravity",
+    eligible: comparable && harness !== "antigravity",
     ...(isRefused
       ? { ineligibleResolution: "refused" as const, statusDetail: `Refused: ${hookPart.refused}` }
       : !isApproved

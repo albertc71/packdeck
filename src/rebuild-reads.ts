@@ -18,7 +18,7 @@ export interface RebuildReads {
   markers: string[];
   // Followed by what is directly in them. What lies deeper, such as a skill's own files, needs Refresh.
   folders: string[];
-  // Read, but never followed. Each says why. itself: only whether the file or folder is there is read, and nothing in it.
+  // Read, but never followed. Each says why. itself: only the file or folder's metadata is checked, not its contents.
   // emptiness: also whether the folder holds anything at all, and when it is gone the same of the nearest folder above it.
   unfollowed: Array<{ path: string; why: string; itself?: true; emptiness?: true }>;
   // Claude Code rewrites this file all day. Only the tool servers in it count.
@@ -32,13 +32,13 @@ const PACKDECK_FILES = [
 ];
 
 // crew says whether the crew reader is on: it reads the person's own .claude and .agents folders wherever the
-// environment points Packdeck. checked holds the hook and agent folders of agents the person added. scripts, markers,
-// programFolders and shells come from the hooks in the agents' settings, and searchPath holds the folders of PATH. slugs
-// names the plugins of the profiles that are on.
+// environment points Packdeck. checked holds the hook and agent folders of agents the person added. scripts, markers
+// and shells come from settings hooks. programLookups includes the programs pinned in published copies, even outside
+// the current searchPath. slugs names the plugins of the profiles that are on.
 export function rebuildReads(
   homes: Homes,
-  { crew = false, checked = [], scripts = [], markers = [], programFolders = [], shells = [], searchPath = [], slugs = [] }:
-    { crew?: boolean; checked?: string[]; scripts?: string[]; markers?: string[]; programFolders?: string[]; shells?: string[]; searchPath?: string[]; slugs?: string[] } = {},
+  { crew = false, checked = [], scripts = [], markers = [], programLookups = [], shells = [], searchPath = [], slugs = [] }:
+    { crew?: boolean; checked?: string[]; scripts?: string[]; markers?: string[]; programLookups?: string[]; shells?: string[]; searchPath?: string[]; slugs?: string[] } = {},
 ): RebuildReads {
   const at = resolveHarnessHomes(homes);
   const homeFolders = [at.claude, at.codex, at.gemini, at.geminiCli, at.grok, at.pi, at.copilot, at.kimi, at.kimiCode, at.opencode, at.cursor, at.agents];
@@ -98,7 +98,7 @@ export function rebuildReads(
     // The top folder of a disk is left out: it is never a link, so no refresh looks at it.
     ...[...new Set(homes.skillRoots.filter((root) => root.custom).map((root) => path.dirname(root.path)))].filter((folder) => folder !== path.dirname(folder)).map((folder) => ({ path: folder, why: "only looked at to learn whether a skills folder the person added lies in a linked folder", itself: true as const })),
     ...searchPath.map((folder) => ({ path: folder, why: "a program a hook starts by name is only located, to tell equal hooks apart" })),
-    ...programFolders.map((folder) => ({ path: folder, why: "only its links are resolved, to tell equal hooks apart", itself: true as const })),
+    ...programLookups.map((path) => ({ path, why: "only its spelling or folder links are checked, to tell equal hooks apart", itself: true as const })),
     ...shells.map((file) => ({ path: file, why: "only looked for, to tell whether Git Bash starts Claude Code's hooks", itself: true as const })),
     { path: path.join(homes.packdeck, ".plugin-write.json"), why: "the journal of a write that is still running" },
     { path: path.join(homes.packdeck, ".plugin-waiting.json"), why: "what a write still owes in an agent's folder that closed, which the next write looks at" },

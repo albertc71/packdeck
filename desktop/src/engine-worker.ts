@@ -118,6 +118,7 @@ if (port) {
       }) as unknown as Handlers,
     {
       onFsChange: (event) => port.postMessage({ fsChanged: event }),
+      watcherOptions: { reads: () => readsForWatchEnv(process.env, memory.reads.programLookups) },
     },
   );
   process.once("exit", () => handle.dispose());

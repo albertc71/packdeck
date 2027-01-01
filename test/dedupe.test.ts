@@ -13,14 +13,17 @@ import {
   harnessReads,
   normalizeHookEvent,
   readGrokCompatState,
+  sameContent,
   selectHarnessDedupe,
   verifyGrokInspect,
+  writtenHookIdentity,
   type DedupeItem,
   type DedupeWarning,
 } from "../src/dedupe.ts";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { installStandIns } from "./agent-env.ts";
+import { writeExecutableStandIn } from "./executable-stand-in.ts";
 import { plainFolder } from "./scratch-folder.ts";
 
 // Intent (shared-root deduplication requirement):
@@ -155,6 +158,50 @@ test("canonicalHookIdentity normalizes event casing across Claude and Grok and d
   const argTwo = canonicalHookIdentity("PreToolUse", "Bash", "command", "sh /a/run.sh --two", null, script, "--two");
   assert.equal(argOne.sha256, argOneCopy.sha256);
   assert.notEqual(argOne.sha256, argTwo.sha256);
+});
+
+// README: a program's name and path count as one hook. Windows can resolve different spellings to the same file,
+// but a distinct executable or a different argument must never lose its hook. The disk, not the platform name,
+// decides which spellings actually reach this file.
+test("bounded check: letter case in a program name can match on Windows only for the same file, never in arguments (48 spellings, 3 ways to start the program, 3 systems)", (t) => {
+  const system = Object.getOwnPropertyDescriptor(process, "platform")!;
+  t.after(() => Object.defineProperty(process, "platform", system));
+  // The settings start a copy of the pack's script, so only its bytes and the program that starts it can pair the two.
+  const { root } = makeScratch(t), scripts = { pack: path.join(root, "pack.mjs"), settings: path.join(root, "own.mjs") };
+  for (const file of Object.values(scripts)) fs.writeFileSync(file, "process.exit(0);\n");
+  const bin = path.join(root, "Node Tools");
+  const program = writeExecutableStandIn(bin, process.platform === "win32" ? "Node" : "Node.EXE");
+  const other = path.join(bin, "node.EXE");
+  if (!fs.existsSync(other)) fs.copyFileSync(program, other);
+  const file = fs.statSync(program, { bigint: true });
+  const spellings = ["No", "d", "e", ".E", "XE"].reduce((names, piece) =>
+    names.flatMap((start) => [...new Set([piece, piece.toUpperCase(), piece.toLowerCase()])].map((way) => start + way)), [""]);
+  const starts: Record<string, (program: string, argument: string, script: string) => { target: string; argv: string[] | null }> = {
+    "a command line": (program, argument) => ({ target: `'${program}' ${argument}`, argv: null }),
+    "a command with a list of arguments": (program, argument) => ({ target: program, argv: [program, argument] }),
+    "a script it runs": (program, argument, script) => ({ target: `'${program}' '${script}' ${argument}`, argv: null }),
+  };
+  let checked = 0;
+  for (const platform of ["win32", "darwin", "linux"]) {
+    Object.defineProperty(process, "platform", { ...system, value: platform });
+    for (const [way, start] of Object.entries(starts)) {
+      const compared = (side: keyof typeof scripts, program: string, argument = "--strict") => writtenHookIdentity(
+        { event: "PreToolUse", matcher: "Bash", hookType: "command", ...start(program, argument, scripts[side]) },
+        null,
+        side === "pack" ? { within: root } : undefined,
+      );
+      const pack = compared("pack", program);
+      for (const name of spellings) {
+        const spelled = path.join(bin, name);
+        const found = fs.statSync(spelled, { bigint: true, throwIfNoEntry: false });
+        const same = platform === "win32" ? found?.dev === file.dev && found.ino === file.ino : spelled === program;
+        assert.equal(sameContent(pack, compared("settings", spelled)), same, `${platform}, ${way}: ${spelled}`);
+        assert.equal(sameContent(pack, compared("settings", spelled, "--Strict")), false, `${platform}, ${way}, another argument: ${spelled}`);
+        checked++;
+      }
+    }
+  }
+  assert.equal(checked, 48 * 3 * 3);
 });
 
 // Packdeck writes a program path it found with forward slashes on Windows, and a person may spell the same path with

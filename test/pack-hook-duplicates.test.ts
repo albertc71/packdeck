@@ -2671,6 +2671,29 @@ test("bounded check: an unusable PreToolUse spelling does not displace the appro
   }
 });
 
+// A guard must not disappear from a profile because Git Bash expands a settings path to a different program.
+// NTFS can hold both U+0130 and i followed by a combining dot even though JavaScript lowercases them alike.
+test("a guard stays unmarked and in the plugin after --fix when a home path names a distinct program", (t) => {
+  const { bin, home, homes, add, allowAll, profileOn, panel, list, held } = open(t, ".", (home) => ({ USERPROFILE: home, PATH: path.join(home, "Git", "cmd") }));
+  for (const file of ["cmd/git.exe", "bin/bash.exe"]) write(path.join(home, "Git", file), "");
+  const guard = writeExecutableStandIn(bin, "guardİ");
+  const other = path.join(bin, path.basename(guard).toLowerCase());
+  // On a volume that treats these as one name, use a different program in the same folder.
+  const own = fs.existsSync(other) ? installed(bin, "true") : writeExecutableStandIn(bin, "guardi\u0307");
+  add("checks", [{ matcher: "Bash", command: "guardİ --strict" }]);
+  allowAll();
+  profileOn();
+  const set = settingsOf({ homes }, "claude");
+  const settings = (file: string) => set([{ matcher: "Bash", command: `~/bin/'${path.basename(file)}' --strict` }]);
+  const marks = () => list("library").map((hook) => hook.duplicateStatus.status);
+  settings(guard);
+  assert.deepEqual(marks(), ["active-duplicate"]);
+  settings(own);
+  assert.deepEqual(marks(), ["unique"]);
+  panel["packdeck.dedupe"]({ fix: true });
+  assert.equal(held("claude", "guardİ"), 1);
+});
+
 test("packdeck dedupe --fix leaves a pack's hook out of the plugin whichever way the settings name its program or every tool, and nothing is listed after it", (t) => {
   for (const word of ["bare name", "full path", ...(process.platform === "win32" ? [] : ["linked folder", "~", "$HOME"])]) {
     const { root, home, bin, homes, panel, add, allowAll, profileOn, held, list, reported } = open(t);

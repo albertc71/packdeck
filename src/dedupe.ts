@@ -14,7 +14,7 @@ import { antigravityExcludes, antigravityRefusedEntries, buildInstalledInventory
 import { normalizeHookEvent } from "./hook-blocking.ts";
 import { plainlyQuoted, readHookHome, unknownHome, withoutComments, type HomeReading, type HookHome } from "./hook-home.ts";
 import { readAntigravityPluginLoads, resolveManifestSubpath, resolveWithinPlugin } from "./native-plugins.ts";
-import { insideRoot, insideSource, isPluginSlug, linkedTargets, lstatOrAbsent, packFilesRoot, pluginSlug, resolveHarnessHomes, skillLinkName, skillNameKey } from "./paths.ts";
+import { insideRoot, insideSource, isPluginSlug, linkedTargets, lstatOrAbsent, packFilesRoot, pluginSlug, resolveHarnessHomes, routeLeaf, skillLinkName, skillNameKey } from "./paths.ts";
 import { ANTIGRAVITY_EVENTS, askedProgram, CODEX_EVENTS, COMMAND_SKILL_FILE_RE, COMMANDS_RECORD, firstLineProgram, gateFrontMatter, installedAt, isSafeRelativeCommandPath, packParts, PARTS_RECORD, PLAIN_WORD, readCommandRecord, ROOT_WORD, targetEntry, withoutQuestion, type Inventory } from "./plugin-parts.ts";
 import { parkedNames } from "./plugin-writes.ts";
 import { profileOwnFile } from "./quarantine.ts";
@@ -268,7 +268,7 @@ function sameRealPath(left: string | null, right: string | null): boolean {
 
 type RootScan = { items: DedupeItem[]; warnings: DedupeWarning[]; grokCompat: GrokCompatState };
 type FolderHash = { files: string; sha256: string };
-type SharedReads = { scans: Map<string, RootScan>; last: Map<string, FolderHash>; next: Map<string, FolderHash> };
+type SharedReads = { scans: Map<string, RootScan>; last: Map<string, FolderHash>; next: Map<string, FolderHash>; programLookups: Set<string> };
 let sharedReads: SharedReads | null = null;
 
 // For showing the library only. One rebuild asks for the same scan for hooks, tool servers and the duplicate check, so
@@ -277,12 +277,15 @@ let sharedReads: SharedReads | null = null;
 // write has createSwitchReads.
 export function createSharedReads() {
   let hashes = new Map<string, FolderHash>();
+  const programLookups = new Set<string>();
   return {
+    programLookups,
     // work is synchronous, so nothing else in this process runs while the reads are shared.
     // partial is for work that does not meet every folder: what it did not meet stays for the next whole rebuild.
     during<T>(work: () => T, { partial = false }: { partial?: boolean } = {}): T {
       const outer = sharedReads;
-      const reads: SharedReads = { scans: new Map(), last: hashes, next: new Map() };
+      if (!partial) programLookups.clear();
+      const reads: SharedReads = { scans: new Map(), last: hashes, next: new Map(), programLookups };
       sharedReads = reads;
       try {
         const result = whileShowing(work);
@@ -294,6 +297,7 @@ export function createSharedReads() {
       }
     },
     forget(): void {
+      programLookups.clear();
       hashes = new Map();
     },
   };
@@ -622,16 +626,40 @@ function posixWrittenWords(target: string): string {
   return JSON.stringify([normalizeProgramPath(first), ...rest]);
 }
 
-// The links of a program's folder are followed, since /bin and /usr/bin are one folder on many systems, but not the
-// program's own link, since one file can be many programs told apart by the name that starts it. Windows paths are only
-// respelled: looking up a share that is away can take minutes there.
+// The refresh inventory needs the same path the comparison probes. On POSIX only the folder's links are followed:
+// /bin and /usr/bin are often one folder, but one file can be many programs told apart by the name that starts it.
+export function programLookup(program: string): string | null {
+  if (!path.isAbsolute(program)) return null;
+  if (process.platform !== "win32") return path.dirname(program);
+  const file = path.resolve(program);
+  return /^[\\/]{2}/.test(program) || file.startsWith("\\\\") ? null : file;
+}
+
 function normalizeProgramPath(token: string): string {
   const resolved = !token.includes("/") && !token.includes("\\") ? installedAt(token) : null;
   const program = resolved ?? token;
-  if (process.platform === "win32") return program.replaceAll("\\", "/");
-  if (!path.isAbsolute(program)) return program;
+  const lookup = programLookup(program);
+  // A published hook can pin a program no longer on PATH. Record the lookup while comparing the copy, so the
+  // watcher need not open every plugin and skill again just to account for metadata it never follows.
+  if (lookup) sharedReads?.programLookups.add(lookup);
+  if (process.platform === "win32") {
+    const spelled = program.replaceAll("\\", "/");
+    if (!lookup) return spelled;
+    // A link anywhere below the drive can lead to an unavailable share and stall the list for minutes.
+    const root = path.parse(lookup).root;
+    const first = lookup.slice(root.length).split(path.sep, 1)[0];
+    if (!first || !routeLeaf(lookup, path.join(root, first))?.isFile()) return spelled;
+    try {
+      // Use the disk's spelling, not PATHEXT's echo.EXE or a case fold that can merge two distinct NTFS names.
+      const disk = fs.realpathSync.native(lookup).replaceAll("\\", "/");
+      return disk.toLowerCase() === spelled.toLowerCase() ? disk : spelled;
+    } catch {
+      return spelled;
+    }
+  }
+  if (!lookup) return program;
   try {
-    return path.join(resolveLinks(path.dirname(program)), path.basename(program));
+    return path.join(resolveLinks(lookup), path.basename(program));
   } catch {
     return program;
   }
