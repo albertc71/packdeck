@@ -600,7 +600,7 @@ const enabledInGrok = (home: string) => tomlStringArrayItems(fs.readFileSync(pat
 const custody = (home: string) => (JSON.parse(fs.readFileSync(path.join(home, ".packdeck/state.json"), "utf8")) as { grokPlugins?: Record<string, unknown> }).grokPlugins?.[path.join(home, GROK)];
 const NOT_PACKDECKS = /did not publish|no longer exactly|is not one Packdeck published|is not a plain folder Packdeck made/;
 const leftClosed = (place: string, retry: "switch" | "run Restore", slug = "pd-daily") => `Packdeck could not open ${place} (EACCES), so it left ${slug} in Grok Build terminal as it is. Once you can open it, ${retry} again.`;
-const unchecked = (place: string) => `Packdeck could not check ${place}, since it cannot open it; it may still hold hooks or tool servers`;
+const unchecked = (place: string) => `Packdeck could not check ${place}, since it cannot open it; it may still hold hooks or MCP servers`;
 const ADVICE = /remove that copy|reinstall the plugin/;
 // The folders of a plugin whose files the check for hooks and tool servers opens by name, so it needs no listing of them.
 const READ_BY_NAME = [GROK, `${GROK}/.claude-plugin`, `${GROK}/.codex-plugin`, `${GROK}/hooks`];
@@ -703,7 +703,7 @@ test("beside a closed folder in Grok Build's copy of a plugin, a broken file in 
   closed([at(`${GROK}/skills`)], () => {
     const { effects } = engine.off("Daily");
     assert.deepEqual(effects.filter((line) => line.includes("could not check") || ADVICE.test(line)), [
-      ...[broken, at(`${GROK}/${missing}`)].map((file) => `hooks or tool servers Packdeck cannot read is still in ${file}; remove that copy or reinstall the plugin there to take it out`),
+      ...[broken, at(`${GROK}/${missing}`)].map((file) => `hooks or MCP servers Packdeck cannot read is still in ${file}; remove that copy or reinstall the plugin there to take it out`),
       unchecked(at(`${GROK}/skills`)),
       `a plugin manifest that points an agent elsewhere than Packdeck writes is still in ${manifest}; remove that copy or reinstall the plugin there to take it out`,
     ]);
@@ -724,7 +724,7 @@ test("in Grok Build's copy of a plugin, a hooks folder that is a link is named t
     closed([...shut], () => {
       const { effects } = engine.off("Daily");
       assert.deepEqual(effects.filter((line) => line.includes("could not check") || ADVICE.test(line)), ["hooks.json", "codex-hooks.json"].map((file) =>
-        `hooks or tool servers Packdeck cannot read is still in ${path.join(hooks, file)}; remove that copy or reinstall the plugin there to take it out`), what);
+        `hooks or MCP servers Packdeck cannot read is still in ${path.join(hooks, file)}; remove that copy or reinstall the plugin there to take it out`), what);
     });
     fs.unlinkSync(hooks);
   }

@@ -43,7 +43,7 @@ function prepared(t: TestContext, laidOut: (home: string) => void = () => {}, mo
   return { ...world, original };
 }
 
-const restored = (at: string, found: "missing" | "empty") => `Packdeck found ${at} ${found}, so it restored nothing there and kept its record of what it wrote there; hooks and tool servers there may still run. ${found === "missing"
+const restored = (at: string, found: "missing" | "empty") => `Packdeck found ${at} ${found}, so it restored nothing there and kept its record of what it wrote there; hooks and MCP servers there may still run. ${found === "missing"
   ? "Once that folder is back, run Restore again. If you removed it yourself, make it again with any file in it first."
   : "Once its files are back, run Restore again. If you emptied it yourself, put any file in it first."}`;
 const switched = (at: string, found: "missing" | "empty" = "empty", preview = false) => `Packdeck found ${at} ${found}, so ${preview ? "this changes nothing there and keeps" : "it changed nothing there and kept"} its record of what it wrote there. ${found === "missing"

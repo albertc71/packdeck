@@ -3051,7 +3051,7 @@ function showRestorePlan(plan: RestorePlan, nameOf?: (id: string) => string): vo
   if (asJson) return emit(plan);
   console.log(visible(restorePlanLines(plan, nameOf).join("\n")));
   if (!plan.scope || plan.scope.kind !== "switched-off") {
-    console.log("Agent copies that still hold a hook or tool server are named after Restore runs.");
+    console.log("Agent copies that still hold a hook or MCP server are named after Restore runs.");
   }
   const scopeFlags = restoreScopeCliArgs(plan.scope);
   const runCmd = ["packdeck", "restore", ...scopeFlags, "--hash", plan.sha256].join(" ");

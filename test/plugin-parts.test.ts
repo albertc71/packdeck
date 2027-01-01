@@ -4775,7 +4775,7 @@ test("restore takes every yes back when a settings file sits behind a link that 
   const notices = engine.restore();
   assert.deepEqual(loadApprovals(homes.packdeck), []);
   assert.ok(Object.values(loadState(homes.packdeck).files).some((book) => book.path === path.join(homes.gemini, "config.json")));
-  assert.ok(notices.some((line) => line === `Packdeck found ${homes.gemini} missing, so it restored nothing there and kept its record of what it wrote there; hooks and tool servers there may still run. Once that folder is back, run Restore again. If you removed it yourself, make it again with any file in it first.`), notices.join("\n"));
+  assert.ok(notices.some((line) => line === `Packdeck found ${homes.gemini} missing, so it restored nothing there and kept its record of what it wrote there; hooks and MCP servers there may still run. Once that folder is back, run Restore again. If you removed it yourself, make it again with any file in it first.`), notices.join("\n"));
 });
 
 // Undoing a write checks the Antigravity copy beside the settings file undone, not the copy the home's spelling leads to

@@ -406,7 +406,7 @@ export function restoreMcpTranslations(options: Options, run?: RestoreRun): { no
   for (const item of initial.entries.toReversed()) {
     const target = known.find((entry) => entry.key === item.target);
     if (scopedAgent !== null && target?.harness !== scopedAgent) continue;
-    const name = `tool server ${item.name}`;
+    const name = `MCP server ${item.name}`;
     try {
       // An agent whose folder is left out reads as absent, so its settings location would seem to have changed.
       refuseLeftOut(item.file);

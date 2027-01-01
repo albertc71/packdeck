@@ -163,8 +163,8 @@ test("Restore does what its list named: profiles, folders, settings entries, hoo
   assert.deepEqual(named(plan, "profile"), ["Daily"]);
   assert.deepEqual(plan.changes.filter((change) => change.group === "folder").map((change) => change.file), [made.skill]);
   assert.ok(named(plan, "removed").includes("enabledPlugins.pd-daily@packdeck"), JSON.stringify(plan.changes));
-  assert.deepEqual(named(plan, "returned").filter((name) => /^(hook|tool server) /.test(name)).length, 3, JSON.stringify(plan.changes));
-  assert.ok(named(plan, "part").some((name) => name.startsWith("tool server ") && name.endsWith(" from toolkit")), JSON.stringify(plan.changes));
+  assert.deepEqual(named(plan, "returned").filter((name) => /^(hook|MCP server) /.test(name)).length, 3, JSON.stringify(plan.changes));
+  assert.ok(named(plan, "part").some((name) => name.startsWith("MCP server ") && name.endsWith(" from toolkit")), JSON.stringify(plan.changes));
   assert.ok(named(plan, "part").some((name) => name.startsWith("hook on ") && name.endsWith(" from toolkit")), JSON.stringify(plan.changes));
   assert.deepEqual(named(plan, "kept"), []);
   assert.deepEqual(JSON.parse(fs.readFileSync(made.settings, "utf8")), OWN_HOOKS);
@@ -223,7 +223,7 @@ test("an agent's emptied folder is listed as left, and one emptied after the lis
     left("its settings", made.config, empty(made.homes.codex)),
     left("hook PostToolUse:Edit:echo own-two", made.settings, empty(made.homes.claude)),
     left("hook PreToolUse:Bash:echo own-one", made.settings, empty(made.homes.claude)),
-    left("tool server notes", made.config, empty(made.homes.codex)),
+    left("MCP server notes", made.config, empty(made.homes.codex)),
   ]);
   let done: RestorePlan | undefined;
   made.open().restore(false, { expect: plan.sha256, done: (told) => { done = told; } });
@@ -262,7 +262,7 @@ test("a plugin left from a renamed profile is listed, removed or left with why",
     made.open().restore(false, { expect: plan.sha256 });
     const orphan = plan.changes.filter((change) => change.file === folder);
     assert.deepEqual(orphan.map(({ group, name }) => ({ group, name })), [{ group: edited ? "kept" : "removed", name: "Packdeck's plugin pd-daily, left from a deleted or renamed profile" }]);
-    if (edited) assert.match(orphan[0].reason!, /, so it may still hold hooks or tool servers$/);
+    if (edited) assert.match(orphan[0].reason!, /, so it may still hold hooks or MCP servers$/);
     assert.equal(fs.existsSync(folder), edited);
   }
 });
@@ -273,7 +273,7 @@ test("an approvals record Packdeck cannot name from is still withdrawn, and Rest
   fs.writeFileSync(record, JSON.stringify({ version: 1, approvals: [null] }) + "\n");
   const plan = made.open().restorePlan();
   made.open().restore(false, { expect: plan.sha256 });
-  assert.deepEqual(named(plan, "part"), ["every hook and tool server you allowed"]);
+  assert.deepEqual(named(plan, "part"), ["every hook and MCP server you allowed"]);
   assert.deepEqual(JSON.parse(fs.readFileSync(record, "utf8")).approvals, []);
   assert.deepEqual(made.open().status().profiles.map((profile) => profile.on), [false]);
 });
@@ -573,7 +573,7 @@ test("packdeck restore --dry-run prints what Restore would do and changes nothin
   assert.match(words.stdout, /^Profiles turned off:\n  Daily$/m);
   assert.ok(words.stdout.includes(`packdeck restore --hash ${plan.sha256}`), words.stdout);
   // An agent can keep its copy of a part the list says is removed, so the command warns of it as the window does.
-  assert.match(words.stdout, /^Agent copies that still hold a hook or tool server are named after Restore runs\.$/m);
+  assert.match(words.stdout, /^Agent copies that still hold a hook or MCP server are named after Restore runs\.$/m);
   assert.deepEqual(differences(start, tree(made.root)), [], "listing changed files");
 
   const stale = run(made.root, "restore", "--hash", "0".repeat(64));

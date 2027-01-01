@@ -1375,7 +1375,7 @@ function antigravityCopies(
         serverFile,
         serverDisplay,
         warnings,
-        "Antigravity plugin tool servers",
+        "Antigravity plugin MCP servers",
         () => limitHit,
         (text) => parseAntigravityJsonText(text, !portableMcpSchema),
       );

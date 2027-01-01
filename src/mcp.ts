@@ -2455,7 +2455,7 @@ export function restoreAllStashedMcpServers(
   const effects: string[] = [];
 
   for (const entry of entries) {
-    const name = `tool server ${entry.serverKey}`;
+    const name = `MCP server ${entry.serverKey}`;
     const leave = (notice: string) => {
       notices.push(notice);
       run?.note("kept", name, entry.sourceFile, notice);

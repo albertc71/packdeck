@@ -695,7 +695,7 @@ const alreadyNamed = (item: { where: string; closed?: ClosedPluginNotice; unopen
 
 function closedAntigravityPluginsNotice(where: string, code?: string): string {
   const tag = code ? ` (${code})` : "";
-  return `Packdeck could not open ${where}${tag}, so it changed nothing there and left Antigravity's settings for unchecked profile plugins as they are; any copy there may still run hooks or tool servers`;
+  return `Packdeck could not open ${where}${tag}, so it changed nothing there and left Antigravity's settings for unchecked profile plugins as they are; any copy there may still run hooks or MCP servers`;
 }
 
 // The command that repeats this Restore. Without its scope it would restore every agent and take back every yes.
@@ -703,7 +703,7 @@ const restoreCommand = (run?: RestoreRun): string => ["packdeck restore", ...res
 
 function closedCodexRestoreNotice(folder: ClosedFolder, run?: RestoreRun): string {
   const code = folder.error.code ? ` (${folder.error.code})` : "";
-  return `Packdeck could not open ${folder.path}${code}, so it changed nothing there and left the unchecked profile copies' Codex settings and records as they are; any copy there may still hold hooks or tool servers, and a later ${restoreCommand(run)} removes them only once Packdeck can open that folder and each copy is still the one Packdeck installed`;
+  return `Packdeck could not open ${folder.path}${code}, so it changed nothing there and left the unchecked profile copies' Codex settings and records as they are; any copy there may still hold hooks or MCP servers, and a later ${restoreCommand(run)} removes them only once Packdeck can open that folder and each copy is still the one Packdeck installed`;
 }
 
 function closedClaudeRestoreNotice(folder: ClosedFolder, run?: RestoreRun): string {
@@ -715,7 +715,7 @@ function closedActiveLine(item: { where: string; closed: ClosedPluginNotice }): 
   const code = item.closed.code ? ` (${item.closed.code})` : "";
   if (item.closed.listing) {
     if (item.closed.agent === "codex") {
-      return `Packdeck could not list ${item.where}${code}, so it could not check all of Codex's plugin copies; any copy there may still hold hooks or tool servers`;
+      return `Packdeck could not list ${item.where}${code}, so it could not check all of Codex's plugin copies; any copy there may still hold hooks or MCP servers`;
     }
     if (item.closed.agent === "claude") {
       return `Packdeck could not list ${item.where}${code}, so it could not check all of Claude Code's plugin copies`;
@@ -724,7 +724,7 @@ function closedActiveLine(item: { where: string; closed: ClosedPluginNotice }): 
   }
   if (item.closed.agent === "antigravity") return closedAntigravityPluginsNotice(item.where, item.closed.code);
   if (item.closed.agent === "codex") {
-    return `Packdeck could not open ${item.where}${code}, so it changed nothing there and could not check Codex's plugin copies; any copy there may still hold hooks or tool servers`;
+    return `Packdeck could not open ${item.where}${code}, so it changed nothing there and could not check Codex's plugin copies; any copy there may still hold hooks or MCP servers`;
   }
   return `Packdeck could not open ${item.where}${code}, so it changed nothing there and could not check Claude Code's plugin copies`;
 }
@@ -910,7 +910,7 @@ const keptLine = ({ id, where, unchecked }: { id: string; where: string; uncheck
     ? `${where} may be ${id}, which Packdeck could not check; Packdeck kept what is there as it is and did not check it, so it may still hold hooks or MCP servers`
     : `${where} is ${id}; Packdeck kept what is there as it is and did not check it, so it may still hold hooks or MCP servers`;
 
-const unopenedLine = ({ where }: { where: string }) => `Packdeck could not check ${where}, since it cannot open it; it may still hold hooks or tool servers`;
+const unopenedLine = ({ where }: { where: string }) => `Packdeck could not check ${where}, since it cannot open it; it may still hold hooks or MCP servers`;
 
 const bareLine = (item: { id: string; where: string; kept?: true; unchecked?: true }) => item.kept ? keptLine(item) : `${item.id} is still in ${item.where}; Packdeck has no verified plugin to replace that copy with, so remove it to take it out`;
 
@@ -1107,7 +1107,7 @@ function approvalsToName(home: string): Pick<Approval, "kind" | "id" | "packId" 
 
 // Every yes Restore takes back and every refusal it forgets, named as the hook or tool server it was given for.
 function noteTakenBack(home: string, run: RestoreRun, approvals: ReturnType<typeof approvalsToName>, refusals: Refusal[]): void {
-  if (approvals === null) run.note("part", "every hook and tool server you allowed");
+  if (approvals === null) run.note("part", "every hook and MCP server you allowed");
   let packs: PackRecord[] = [];
   try { packs = loadPacks(home); } catch { /* each answer is then named by its record alone */ }
   const read = new Map<string, Map<string, string>>();
@@ -1125,11 +1125,11 @@ function noteTakenBack(home: string, run: RestoreRun, approvals: ReturnType<type
   };
   for (const approval of approvals ?? []) {
     run.cover("yes", approval.id, approval.packId, approval.hash);
-    run.note("part", `${labelOf(approval.packId, approval.id) ?? `${approval.kind === "hook" ? "hook" : "tool server"} ${approval.command}`} from ${approval.packId}`);
+    run.note("part", `${labelOf(approval.packId, approval.id) ?? `${approval.kind === "hook" ? "hook" : "MCP server"} ${approval.command}`} from ${approval.packId}`);
   }
   for (const { id, packId, hash } of refusals) {
     run.cover("no", id, packId, hash);
-    run.note("removed", `your refusal of ${labelOf(packId, id) ?? "a hook or tool server"} from ${packId} (${id}, SHA-256 ${hash.slice(0, 12)})`);
+    run.note("removed", `your refusal of ${labelOf(packId, id) ?? "a hook or MCP server"} from ${packId} (${id}, SHA-256 ${hash.slice(0, 12)})`);
   }
 }
 
@@ -1235,7 +1235,7 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
     const slug = pluginSlug(profile.name);
     const leftCopy = (line: string) => {
       notices.push(line);
-      run?.note("kept", `Antigravity's copy of ${slug}`, path.join(options.homes.gemini, "plugins", slug), "it may still run hooks or tool servers");
+      run?.note("kept", `Antigravity's copy of ${slug}`, path.join(options.homes.gemini, "plugins", slug), "it may still run hooks or MCP servers");
       run?.leftover({ kind: "antigravity-copy", folder: path.join(gemini, "plugins", slug) }, line);
     };
     // Read only a copy whose route has no link; name one that cannot be checked without following it.
@@ -2824,8 +2824,8 @@ function readNestedSkillFile(
   return result;
 }
 
-const NESTED_DECLARATIONS_NOTICE = "nested skill files do not carry hooks or tool servers";
-const NESTED_MALFORMED_REASON = "its front matter is in a form Packdeck does not read, so it could declare hooks or tool servers Packdeck cannot see";
+const NESTED_DECLARATIONS_NOTICE = "nested skill files do not carry hooks or MCP servers";
+const NESTED_MALFORMED_REASON = "its front matter is in a form Packdeck does not read, so it could declare hooks or MCP servers Packdeck cannot see";
 const NESTED_OVER_BUDGET_REASON = "reading it would exceed this plugin's remaining nested skill file check limit";
 function unreadReason(failed: Map<string, unknown>, off = ""): string {
   const files = [...failed].map(([file, error]) => `${file} (${(error as NodeJS.ErrnoException).code ?? errorMessage(error)})`);
@@ -4914,11 +4914,11 @@ export function removeOrphanPlugins(home: string, profiles: Profile[] = loadProf
   if (orphans.length === 0) return [];
   const named = (slug: string) => `Packdeck's plugin ${slug}, left from a deleted or renamed profile`;
   const removing = (slug: string) => run?.note("removed", named(slug), path.join(plugins, slug));
-  const keeping = (slug: string, why: string) => run?.note("kept", named(slug), path.join(plugins, slug), `${why}, so it may still hold hooks or tool servers`);
+  const keeping = (slug: string, why: string) => run?.note("kept", named(slug), path.join(plugins, slug), `${why}, so it may still hold hooks or MCP servers`);
   const leftLine = (slug: string, cause: RouteCause) => {
     const folder = path.join(plugins, slug);
     keeping(slug, ROUTE_CAUSES[cause]);
-    const line = `Packdeck left ${folder} as it is: no profile uses it any more, but ${ROUTE_CAUSES[cause]}, so it may still hold hooks or tool servers`;
+    const line = `Packdeck left ${folder} as it is: no profile uses it any more, but ${ROUTE_CAUSES[cause]}, so it may still hold hooks or MCP servers`;
     if (!run?.dry) {
       unverified?.push(folder);
       run?.leftover({ kind: "unverified", folder }, line);
@@ -5225,7 +5225,7 @@ export function refreshUndoPlugins(home: string, output: string, managedOnly = f
     if (!profile) {
       replacePluginPath(folder, undefined, seen === undefined ? {} : { expected: seen.digest, expectedNode: seen.node });
       replacePluginPath(publishedRecord(base, slot.name));
-      effects.push(`Left out the saved plugin ${slot.name}: its profile no longer exists and its hook or tool-server content could not be verified`);
+      effects.push(`Left out the saved plugin ${slot.name}: its profile no longer exists and its hook or MCP server content could not be verified`);
     } else {
       effects.push(`Rebuilt ${profile.name}'s plugin using only current approvals`, ...writeProfilePlugin(homeBase, profile, packs, approvals, inventory, undefined, undefined, undefined, base, seen, switches, undefined, dedupe, grokOverridesOut, homes));
       verify(true);

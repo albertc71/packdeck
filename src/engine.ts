@@ -4567,7 +4567,7 @@ export function openEngine(options: EngineOptions) {
           notices.push(...stashedMcpResult.notices);
           if (includeReloads && stashedMcpResult.effects.length > 0) reloads.push(...stashedMcpResult.effects);
         } catch (err) {
-          run?.note("kept", "switched-off tool servers", undefined, (err as Error).message);
+          run?.note("kept", "switched-off MCP servers", undefined, (err as Error).message);
           notices.push(`Packdeck could not restore stashed MCP servers: ${err instanceof Error ? err.message : String(err)}`);
         }
         if (scope.kind !== "switched-off") {
@@ -4576,7 +4576,7 @@ export function openEngine(options: EngineOptions) {
             notices.push(...translated.notices);
             if (includeReloads) reloads.push(...translated.effects);
           } catch (err) {
-            run?.note("kept", "translated tool servers", undefined, (err as Error).message);
+            run?.note("kept", "translated MCP servers", undefined, (err as Error).message);
             notices.push(`Packdeck could not restore translated MCP servers: ${err instanceof Error ? err.message : String(err)}`);
           }
           try {
