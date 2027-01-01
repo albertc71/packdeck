@@ -3606,6 +3606,13 @@ function scanPublishedPluginForHarness(
     : null;
   const itemsManifest = options.itemsManifest !== undefined ? options.itemsManifest : rootManifest;
   const scanItems = options.scanItems !== false;
+  // Without a manifest an agent loads the plugin's usual folders. One that is there but cannot be read may have left some of
+  // what they hold out for this agent, so taking it as absent would report those as loaded.
+  const manifestUnread = options.itemsManifest === undefined && rootManifest === null &&
+    fs.lstatSync(manifestPath, { throwIfNoEntry: false }) !== undefined;
+  if (manifestUnread && !warnings.some((warning) => warning.path === manifestPath)) {
+    pushWarningOnce(warnings, { code: "unreadable-path", harness, path: manifestPath, message: `${manifestPath} does not hold a JSON object` });
+  }
 
   // 1. Published skills from the harness's manifest roots.
   if (scanItems) {
@@ -3635,7 +3642,8 @@ function scanPublishedPluginForHarness(
   }
 
   // 2. Published hooks keep the bounded root manifest so hooks.ts and dedupe agree on hook eligibility.
-  if (readHookMeta) {
+  // Only Codex's manifest names its hooks file: the usual one holds Claude Code's hooks.
+  if (readHookMeta && !(harness === "codex" && manifestUnread)) {
     const hooksRel = harness === "antigravity" ? "hooks.json"
       : harness === "codex" && typeof rootManifest?.hooks === "string" ? rootManifest.hooks : "hooks/hooks.json";
     const hooksFile = path.resolve(pluginDir, hooksRel);
@@ -3645,8 +3653,9 @@ function scanPublishedPluginForHarness(
     }
   }
 
-  // 3. Published agents for harnesses that read plugin agents.
-  if (scanItems && (harness === "claude" || harness === "antigravity" || harness === "grok")) {
+  // 3. Published agents for harnesses that read plugin agents. Grok Build's own copy holds only what it loads, so its
+  // manifest leaves none out.
+  if (scanItems && (harness === "grok" || (!manifestUnread && (harness === "claude" || harness === "antigravity")))) {
     const rawAgents = (harness === "claude" || harness === "antigravity") && Array.isArray(itemsManifest?.agents)
       ? itemsManifest.agents.filter((entry): entry is string => typeof entry === "string")
       : null;
