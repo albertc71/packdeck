@@ -671,6 +671,7 @@ test("real packdeck CLI lists ids usable for hooks off and mcp off beside closed
   const cursor = path.join(home, ".cursor");
   const both = (folder: string) => CLOSED_LINE(folder).replace(/\.$/, ", and this list may not show which agents load a pack's hook from there.");
   const mods = (line: string) => line.replace(/\.$/, ", and Packdeck cannot tell whether it holds a Claude Code mod.");
+  const skills = path.join(home, ".packdeck/generated/marketplace/plugins/pd-daily/skills");
   const claudePlugins = path.join(claude, "plugins");
   const review = path.join(claude, "skills/code-review");
   const manifest = path.join(claude, "skills/modded/.claude-plugin");
@@ -682,6 +683,7 @@ test("real packdeck CLI lists ids usable for hooks off and mcp off beside closed
     [`${plugins}/`, [plugins], [both(`${plugins}/`)]],
     [path.join(plugins, "pd-daily"), [path.join(plugins, "pd-daily/hooks")], [both(path.join(plugins, "pd-daily/hooks"))]],
     [plugins, [plugins, cursor], [CLOSED_LINE(cursor), both(plugins)]],
+    [skills, [skills], [CLOSED_LINE(skills).replace(/\.$/, ", and it could not check all the hooks Claude Code loads from skills there.")]],
     [claudePlugins, [claudePlugins], [mods(CLOSED_LINE(claudePlugins))]],
     [review, [review], [mods(CLOSED_LINE(review))]],
     [manifest, [manifest], [mods(CLOSED_LINE(manifest))]],
