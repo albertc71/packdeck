@@ -21,6 +21,7 @@ import { discoverSkills, frontmatter, isGone, listSkillFiles, readSkillText, ski
 import { CommandStillRunning, PackdeckError, availableMembers, collectingSettingsErrors, inventorySkills, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, packageRunnersAllowed, packStorage, presentSkills, readProfiles, readSwitches, loadSwitches, pluginSkills, recordedName, removeTree, saveState, saveSwitches, scanInstalled, settingsRead, settingsText, skillPlace, skillRealFolder, loadProfilesFile, readState, STATE_FILE, type LeaveOut, type PackdeckSettings } from "./store.ts";
 import { claudeInstalls, forgetInstall, forgetInstalls, installsDone, rememberInstall } from "./agent-installs.ts";
 import { afterPluginCommit, changeForUndo, checkWriteRoute, ensurePluginDirectory, heldFile, heldFolder, isPluginTracked, keepWithWrite, leavePluginCopy, pluginExpectedDigest, pluginWriteActive, preparePluginCopy, refuseWaiting, replacePluginPath, writeDigest, writeNode } from "./plugin-writes.ts";
+import { CODEX_KEY, readJournalSnapshot, rebindCodexJournalUpdate, type JournalSnapshot } from "./plugins.ts";
 import { ownFileText } from "./profile-previews.ts";
 import { PATH_REFUSED, profileOwnFile } from "./quarantine.ts";
 import { skillsKeptByPlugins } from "./native-plugins.ts";
@@ -347,6 +348,11 @@ export function apply(
   const switches = pending?.switches ?? loadSwitches(home);
   const storedPacks = loadPacks(home);
   const packs = publicationPacks(home, configured, storedPacks);
+  let beforeJournal: JournalSnapshot | null = null;
+  if (!pluginWriteActive()) {
+    try { beforeJournal = readJournalSnapshot(path.join(home, "state.json")); }
+    catch { beforeJournal = null; }
+  }
   const state = loadState(home);
   // Read before the switch is worked out, which reads the agents' folders too: one emptied meanwhile held something when it
   // began.
@@ -406,6 +412,7 @@ export function apply(
   if (!pluginWriteActive()) {
     assertPlainGeneratedMarketplace(home, profiles.filter((profile) => only?.has(pluginSlug(profile.name)) !== false));
   }
+  let writtenSettings = 0;
   try {
     // Inside the rollback: when one plugin or the settings cannot be written, each plugin already changed is written again
     // from the saved profiles and yeses.
@@ -449,6 +456,7 @@ export function apply(
       saveState(home, state);
       destination.check();
       if (pending?.keepSwitches) saveSwitches(home, pending.keepSwitches);
+      writtenSettings = writeOptions[writes]!.length;
       for (const line of settingsReloads(options.homes, writeOptions[writes]!.map(({ file }) => file))) reloads.add(line);
     });
   } catch (error) {
@@ -508,6 +516,9 @@ export function apply(
     }
   }
   if (grok.settle.length > 0) saveState(home, state);
+  if (beforeJournal && writtenSettings === 0 && changedPlugins.size === 0 && !grok.changed && grok.settle.length === 0) {
+    rebindCodexJournalUpdate(home, beforeJournal, state);
+  }
   if (changedPlugins.size) {
     for (const spec of profileAgents) {
       if (spec.id !== "claude" && spec.id !== "codex") continue;
@@ -8599,6 +8610,7 @@ function codexCopyProblem(book: FileJournal | undefined, codex: string, id: stri
 export function undoNativeOwnership(home: string, reverting: ReadonlySet<string>, undoneHomes: () => Homes, heldGrok: ReadonlySet<string> = new Set()) {
   const current = loadState(home);
   const files: StateFile["files"] = {};
+  const codexWrote: Record<string, Record<string, { before: string; wrote: string }>> = {};
   for (const [file, book] of Object.entries(current.files)) {
     // Undo leaves a file in a folder left out as it is, so everything on record about it still holds, and an older set
     // undone once the folder opens may not reach the file either.
@@ -8617,6 +8629,15 @@ export function undoNativeOwnership(home: string, reverting: ReadonlySet<string>
     // An older set may restore the journal without restoring the settings file. Only settings that Undo
     // explicitly held still need their Restore entries carried over in that case.
     const entries = reverting.has(path.resolve(book.path)) ? [] : book.entries.filter((entry) => entry.undoHeld === true);
+    if (!reverting.has(path.resolve(book.path)) && (book.agent === undefined || book.agent === "codex")) {
+      const recorded: Record<string, { before: string; wrote: string }> = {};
+      for (const entry of book.entries) {
+        if (CODEX_KEY.test(entry.pointer) && entry.wrote !== undefined) {
+          recorded[entry.pointer] = { before: entry.before, wrote: entry.wrote };
+        }
+      }
+      if (Object.keys(recorded).length > 0) codexWrote[file] = recorded;
+    }
     if (codexInstalls.length > 0) files[file] = { ...book, entries, codexCopies, codexInstalls };
     else if (entries.length > 0) files[file] = { ...book, entries };
   }
@@ -8659,7 +8680,7 @@ export function undoNativeOwnership(home: string, reverting: ReadonlySet<string>
   const grok = (current.agentHomes?.grok ?? []).filter((place) => isLeftOut(place) || Object.keys(grokPlugins).some((folder) => insideRoot(folder, [place])));
   // Only after the plugin list is back do we know the homes to use for the restored journal.
   const restoreCopies = (saved: StateFile) => rememberCopies(saved, copiesAfterUndo(home, undoneHomes(), saved.installedCopies, current.installedCopies));
-  return { files, antigravityCopies, grokPlugins, restoreCopies, ...(codex.length || gemini.length || claude.length || grok.length ? { agentHomes: { codex, gemini, claude, grok } } : {}) };
+  return { files, antigravityCopies, grokPlugins, restoreCopies, ...(Object.keys(codexWrote).length ? { codexWrote } : {}), ...(codex.length || gemini.length || claude.length || grok.length ? { agentHomes: { codex, gemini, claude, grok } } : {}) };
 }
 
 const CODEX_MARKETPLACE = "[marketplaces.packdeck]";
