@@ -161,7 +161,7 @@ for (const on of [true, false]) test(`with a profile ${on ? "on" : "off"} and an
         const paths = computeBlindSpots(homes, homes.packdeck).warnings.map((warning) => warning.path);
         assert.equal(paths.filter((item) => item === at(folder)).length, 1, `blind-spots names it once, ${label}`);
       }
-      assert.equal(whileShowing(() => engine.dedupeFixRefused()), refuses(folder, how), `the app's trial of the fix, ${label}`);
+      assert.equal(whileShowing(() => engine.dedupe({ forecastFix: true })).fixRefused, refuses(folder, how), `the app's trial of the fix, ${label}`);
       deduplicates(label, stop?.agent);
     }, (closing) => {
       const open = deny(closing);
@@ -468,7 +468,9 @@ for (const dir of [".antigravity-plugin", ".gemini-plugin"]) test(`a ${dir} fold
 
   fs.writeFileSync(config, JSON.stringify({ plugins: { "pd-daily": { enabled: false } } }));
   for (const [how, deny] of ways) closed([folder], () => {
-    assert.deepEqual(reports(), { ...loads, runsTwice: false, loadoutCounts: false }, `a copy Antigravity's settings switch off, ${how}`);
+    // The manifest also names the copy's other parts, so Loadout still says what it could not read.
+    const loadout = [[folder, "Could not read Antigravity plugin manifest directory"]];
+    assert.deepEqual(reports(), { ...loads, loadout, runsTwice: false, loadoutCounts: false }, `a copy Antigravity's settings switch off, ${how}`);
     engine.dedupe();
   }, deny);
   fs.rmSync(config);

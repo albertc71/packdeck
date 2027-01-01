@@ -10,10 +10,10 @@ import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter
 import { HARNESSES, agentName, harnessSpec, loadsSkillAt } from "./harness-registry.ts";
 import { closedBy, couldNotOpen, folderEntries, isLeftOut, isShowing, leavingOut, noteSkippedWhileShowing, outermostClosed, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { isOpenFolder, withPresentAgents } from "./harnesses.ts";
-import { antigravityExcludes, buildInstalledInventory, isExactExcludeMatch, normalizePath, readAntigravitySettings, readJsonSettings, skillKey, unknownSetting, type SettingsReader } from "./harness-state.ts";
+import { antigravityExcludes, antigravityRefusedEntries, buildInstalledInventory, isExactExcludeMatch, normalizePath, readAntigravitySettings, readJsonSettings, skillKey, unknownSetting, type SettingsReader } from "./harness-state.ts";
 import { normalizeHookEvent } from "./hook-blocking.ts";
 import { plainlyQuoted, readHookHome, unknownHome, withoutComments, type HomeReading, type HookHome } from "./hook-home.ts";
-import { readAntigravityPluginLoads, resolveManifestSubpath, resolveWithinPlugin } from "./native-plugins.ts";
+import { antigravityPluginStates, type AntigravityPluginInspection, type AntigravityPluginState, resolveManifestSubpath, resolveWithinPlugin } from "./native-plugins.ts";
 import { insideRoot, insideSource, isPluginSlug, linkedTargets, lstatOrAbsent, packFilesRoot, pluginSlug, readRegularText, resolveHarnessHomes, skillLinkName, skillNameKey } from "./paths.ts";
 import { ANTIGRAVITY_EVENTS, askedProgram, CODEX_EVENTS, COMMAND_SKILL_FILE_RE, COMMANDS_RECORD, firstLineProgram, gateFrontMatter, installedAt, isSafeRelativeCommandPath, packParts, PARTS_RECORD, PLAIN_WORD, readCommandRecord, ROOT_WORD, targetEntry, withoutQuestion, type Inventory } from "./plugin-parts.ts";
 import type { PlannedFile, PlannedSkills } from "./planned-skills.ts";
@@ -119,7 +119,7 @@ export interface DedupeOverlap {
 
 export interface DedupeApplyPreview {
   nextSettings: SettingsReader;
-  antigravityEnabledAfter(slug: string): boolean;
+  antigravityMayLoad(slug: string): boolean;
   folders: PlannedSkills;
   // The agents' folders this fix passes over, such as a closed one.
   leftOut: ClosedFolder[];
@@ -3195,12 +3195,15 @@ function resolveGrokPluginsDir(grokHome: string): string {
   }
 }
 
+// blocksFix is false for a folder the duplicate fix leaves alone.
+export type UnopenedGrokFolder = (folder: string, error: NodeJS.ErrnoException, blocksFix: boolean) => void;
+
 export function evaluateGrokFallbacks(
   homes: Homes,
   profiles: readonly Profile[],
   recordedSlugs: readonly string[],
   warnings?: DedupeWarning[],
-  unopened?: DiscoverOptions["unopened"],
+  unopened?: UnopenedGrokFolder,
 ): GrokFallbackStatus[] {
   const homeScope = homes.userHome ?? "";
   if (!isOpenFolder(homes.grok) || homes.inactiveAgents?.includes("grok")) return [];
@@ -3242,13 +3245,13 @@ export function evaluateGrokFallbacks(
   // Whether something lies under a plugin's name. While only showing, or for a caller that hears of it through unopened, a
   // folder that keeps Packdeck from telling is named and the answer is undefined; anywhere else the work stops, because a
   // write has to know whose plugin it would touch.
-  const lookUp = (slug: string): boolean | undefined => {
+  const lookUp = (slug: string, blocksFix: boolean): boolean | undefined => {
     try {
       return fs.lstatSync(path.join(grokPluginsDir, slug), { throwIfNoEntry: false }) !== undefined;
     } catch (error) {
       const folder = { path: path.join(homes.grok, "plugins"), error: error as NodeJS.ErrnoException };
       if (!isShowing() && !unopened) throw cannotCheckPlugins("grok", folder);
-      unopened?.(folder.path, folder.error);
+      unopened?.(folder.path, folder.error, blocksFix);
       return undefined;
     }
   };
@@ -3260,7 +3263,8 @@ export function evaluateGrokFallbacks(
     // A recorded plugin is Packdeck's own, so it is looked for only to name a folder that hides it: while showing, and for
     // a caller that hears of such a folder and whose answer the plugin of a profile that is on is part of.
     const recorded = recordedSet.has(slug);
-    const found = recorded && !isShowing() && !(unopened && desired === "enabled") ? true : lookUp(slug);
+    const checkOnFix = !recorded || desired === "enabled";
+    const found = recorded && !isShowing() && !(unopened && checkOnFix) ? true : lookUp(slug, checkOnFix);
     const foreign = !recorded && found === true;
     // An unmanaged folder remains a confirmed finding, independent of the fallback lists.
     if (settingsUnknown && !foreign) continue;
@@ -3535,6 +3539,11 @@ export function codexCopy(codexHome: string, slug: string, warnings?: DedupeWarn
   }
 }
 
+export function antigravityPluginEnabled(plugins: unknown, slug: string): boolean {
+  if (antigravityRefusedEntries(plugins).length > 0) return true;
+  return (plugins as Record<string, { enabled?: unknown }> | null | undefined)?.[slug]?.enabled !== false;
+}
+
 interface LoadedPlugin {
   harness: CopyHarness;
   // Missing for a copy Antigravity keeps under the name of a profile since renamed or deleted.
@@ -3725,7 +3734,7 @@ export function loadedPlugins(
   homes: Homes,
   profiles: readonly Profile[],
   warnings?: DedupeWarning[],
-  unopened?: DiscoverOptions["unopened"],
+  unopened?: UnopenedGrokFolder,
   unopenedPlugin?: UnopenedPlugin,
   formerParts: "hooks" | "all" = "all",
   afterApply?: (inspection: AntigravityPluginInspection) => Map<string, AntigravityPluginState>,
@@ -3978,13 +3987,13 @@ function scanPublishedPluginForHarness(
     }
   }
 
-  // 2. Published hooks keep the bounded root manifest so hooks.ts and dedupe agree on hook eligibility.
-  if (readHookMeta) {
-    const hooksFile = pluginHooksFile(pluginDir, harness, rootManifest, manifestUnread);
-    const hooksInside = !boundary || resolveWithinPlugin(hooksFile, boundary.root, boundary.realRoot).status === "inside";
-    if (hooksInside) {
-      items.push(...publishedHooks(hooksFile, manifest, pluginDir, harness, slug, warnings, profile));
-    }
+  // 2. A portable hooks file needs the selected manifest's schema, even when a different manifest is at the root.
+  const hooksFile = pluginHooksFile(pluginDir, harness, rootManifest, manifestUnread);
+  // A current copy's hooks.json may link out of the copy, since Antigravity follows it. A folder under a former name need not
+  // be Packdeck's, so nothing outside it is read.
+  const hooksBoundary = profile ? undefined : boundary;
+  if (!hooksBoundary || pathInsidePlugin(hooksFile, resolveWithinPlugin(hooksFile, hooksBoundary.root, hooksBoundary.realRoot), warnings, harness)) {
+    items.push(...publishedHooks(hooksFile, rootManifest, pluginDir, harness, slug, warnings, profile));
   }
 
   // 3. Published agents for harnesses that read plugin agents. Grok Build's own copy holds only what it loads, so its
@@ -4143,11 +4152,11 @@ function closedAt(at: string, boundary?: { root: string; realRoot: string }): Cl
 }
 
 // For the duplicate fix, before it writes anything: the check after it stops at a closed folder in a plugin an agent loads,
-// and by then the agents' files would have changed. The fix changes no setting of a copy it cannot read, so that check
-// meets the same copies. It writes Packdeck's own generated folders again, which opens a closed one, and the check passes
-// over the copy installed in Codex and one kept for a former profile, so none of these stops it here. Any other error is
-// that check's, since the fix may mend it.
-export function assertPluginsOpen(home: string, registered: Homes): void {
+// and by then the agents' files would have changed. The fix can make Antigravity's settings too large to read, which can
+// bring in a closed copy they switch off now. It writes Packdeck's own generated folders again, which opens a closed one,
+// and the check passes over the copy installed in Codex and one kept for a former profile, so none of these stops it here.
+// Any other error is that check's, since the fix may mend it.
+export function assertPluginsOpen(home: string, registered: Homes, preview: typeof import("./apply.ts").antigravitySwitchPreview): void {
   const homes = whileShowing(() => withPresentAgents(registered));
   const profiles = loadProfiles(home);
   const afterApply = (agy: AntigravityPluginInspection) => {
@@ -4155,7 +4164,9 @@ export function assertPluginsOpen(home: string, registered: Homes): void {
     return mayReveal && !agy.configUnread ? preview(home, homes.gemini, loadPacks(home), agy)(profiles) : agy.states;
   };
   const outcome = " and changed nothing";
-  for (const { harness, folder, profile, slug } of loadedPlugins(home, homes, loadProfiles(home), undefined, stopAt("grok", outcome)).plugins) {
+  const { plugins, unopenedCopies } = loadedPlugins(home, homes, profiles, undefined, stopAt("grok", outcome), undefined, "all", afterApply);
+  if (unopenedCopies.length) throw cannotCheckPlugins("antigravity", unopenedCopies[0], outcome);
+  for (const { harness, folder, profile, slug, manifest } of plugins) {
     if (!profile || (harness !== "grok" && harness !== "antigravity")) continue;
     try {
       scanPublishedPluginForHarness(folder, profile, slug, harness, [], { manifest });
@@ -4243,7 +4254,7 @@ function markRemovableSkillOverlaps(
     for (const plugin of plugins) {
       const { harness: copyHarness, slug } = plugin;
       if (copyHarness !== selection.harness || (!profilePairs.has(slug) && !installedTwins.has(slug))) continue;
-      if (copyHarness === "antigravity" && !preview.antigravityEnabledAfter(slug)) continue;
+      if (copyHarness === "antigravity" && !preview.antigravityMayLoad(slug)) continue;
       const folder = plugin.installedInCodex ? codexCopy(homes.codex, slug, warnings, undefined, preview.folders) : plugin.folder;
       if (!folder) continue;
       // The fix writes no file in Antigravity's copies, and nothing outside a copy was read for its skills.
@@ -4307,7 +4318,7 @@ export function runDedupeCheck(
   // one above it, that could not be looked inside. A check that does not only show stops there instead, except at the copy
   // installed in Codex, one kept for a former profile, a folder above Codex's or Antigravity's copy, or a folder of skills
   // or subagents in any copy. It warns about those and goes on.
-  options?: { verifyGrok?: boolean; grokBin?: string; unopened?: DiscoverOptions["unopened"]; unopenedPlugin?: UnopenedPlugin; copyChange?: DedupeCopyChange; previewFix?: () => DedupeApplyPreview | null },
+  options?: { verifyGrok?: boolean; grokBin?: string; unopened?: UnopenedGrokFolder; unopenedPlugin?: UnopenedPlugin; copyChange?: DedupeCopyChange; previewFix?: () => DedupeApplyPreview | null },
 ): DedupeReport {
   // A skill folder that cannot be opened must not stop a report that writes nothing. Only this look passes over it: the
   // scan below names it, and still stops at an agent's own closed folder unless the caller is showing.
@@ -4331,7 +4342,8 @@ export function runDedupeCheck(
   const profileItems = buildProfileItems(home, profiles, packs, approvals, switches, inventory, warnings, false, homes, pluginSkills, skillHooks);
 
   const loaded = loadedPlugins(home, homes, profiles, warnings, isShowing() ? options?.unopened : stopAt("grok"), isShowing() ? options?.unopenedPlugin : undefined);
-  const { plugins } = loaded;
+  const { plugins, unopenedCopies } = loaded;
+  if (unopenedCopies.length && !isShowing()) throw cannotCheckPlugins("antigravity", unopenedCopies[0]);
   // The profiles say which Grok Build folders should be on and state.json which are Packdeck's. Without either, a folder of
   // Packdeck's would be called someone else's, or one that should be on a leak.
   const grokFallbacks = profilesError || stateError ? [] : loaded.grokFallbacks;

@@ -14,7 +14,7 @@ import { blockedByPlainFile, configHarnessesForRoot, entityAllowRoots, insideRoo
 import { HARNESSES, reloadLine, type HarnessSpec } from "./harness-registry.ts";
 import { closedBy, couldNotOpen, emptiedAgentFolders, foldersToLeaveOut, isLeftOut, leavingOut, leftOutAt, placesBesideJournals, refuseLeftOut, unopenedParent, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { absentAgents, blockedSettingsAgents, isFolder, readersOfRoot, withPresentAgents } from "./harnesses.ts";
-import { antigravityConfigFaults, antigravityRepeatedKeyLabels, normalizePath, readAntigravitySettings, readGrokDisabled, type SettingsReader } from "./harness-state.ts";
+import { antigravityConfigFaults, antigravityRepeatedKeyLabels, normalizePath, parseAntigravityConfig, readAntigravitySettings, readGrokDisabled, type SettingsReader } from "./harness-state.ts";
 import { modLeftOut, modsBesideParts } from "./mods.ts";
 import { antigravityHookGrouped, byName, COMMANDS_RECORD, commandSkill, literal, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, lostWith, packParts, PART_WORDS, PARTS_RECORD, readPayload, targetEntry, toolsAsList, unexpectedPayload, unreadMayBe, unreadMayHold, unsearchedFolders, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
 import { discoverSkills, frontmatter, isGone, listSkillFiles, readSkillText, skillTextFile } from "./skills.ts";
@@ -23,7 +23,7 @@ import { claudeInstalls, forgetInstall, forgetInstalls, installsDone, rememberIn
 import { afterPluginCommit, changeForUndo, checkWriteRoute, ensurePluginDirectory, heldFile, heldFolder, isPluginTracked, keepWithWrite, leavePluginCopy, pluginExpectedDigest, pluginWriteActive, preparePluginCopy, refuseWaiting, replacePluginPath, writeDigest, writeNode } from "./plugin-writes.ts";
 import { ownFileText } from "./profile-previews.ts";
 import { PATH_REFUSED, profileOwnFile } from "./quarantine.ts";
-import { MAX_JSON_BYTES, skillsKeptByPlugins, type AntigravityPluginInspection } from "./native-plugins.ts";
+import { antigravityPluginStates, MAX_JSON_BYTES, skillsKeptByPlugins, type AntigravityPluginInspection } from "./native-plugins.ts";
 import { assertPlainWritableSettingsTarget, type SettingsAccess } from "./settings-access.ts";
 import { whileLinksSettle } from "./settings-staging.ts";
 import { atomicRemoveSettings, atomicWrite, atomicWriteSettings } from "./transaction.ts";
@@ -1896,7 +1896,7 @@ export function draftDedupeFix(configured: string, base: ApplyOptions) {
   const singleSkillSwitch = settings.singleSkillSwitch === "on";
   const before = loadState(home);
   const state = structuredClone(before);
-  assertPluginsOpen(configured, base.homes);
+  assertPluginsOpen(configured, base.homes, antigravitySwitchPreview);
   assertCommandsStopped(home, { readOnly: true });
   checkProfileOwnership(home, options, profiles, state);
   assertPlainGeneratedMarketplace(home, profiles);
@@ -2145,10 +2145,15 @@ export function previewDedupeApply(configured: string, base: ApplyOptions, fix: 
     };
 
     const agyConfigPath = path.join(options.homes.gemini, "config.json");
-    let agySettingsAfter: ReturnType<typeof readAntigravitySettings> | undefined;
-    const antigravityEnabledAfter = (slug: string): boolean => {
-      agySettingsAfter ??= readAntigravitySettings(agyConfigPath, read);
-      return antigravityPluginEnabled(agySettingsAfter.plugins, slug);
+    let agyAfter: AntigravityPluginInspection["states"] | undefined;
+    // A copy that cannot be checked under the new settings may still load, so only one known to be off counts as gone.
+    const antigravityMayLoad = (slug: string): boolean => {
+      if (!agyAfter) {
+        const agy = antigravityPluginStates(options.homes.gemini, resolveHarnessHomes(options.homes).userHome);
+        const text = read(agyConfigPath);
+        agyAfter = text === (agy.configText ?? "") ? agy.states : antigravityStatesWith(agy, text);
+      }
+      return agyAfter.get(slug)?.state !== "off";
     };
 
     const grokPhysicalFiles = (slug: string): ReadonlyMap<string, PlannedFile> => {
@@ -2195,7 +2200,7 @@ export function previewDedupeApply(configured: string, base: ApplyOptions, fix: 
         });
       }
     }
-    return { nextSettings: read, antigravityEnabledAfter, folders: withPlannedPlugins(plans), leftOut: closed };
+    return { nextSettings: read, antigravityMayLoad, folders: withPlannedPlugins(plans), leftOut: closed };
   }));
 }
 
@@ -7675,6 +7680,11 @@ function antigravitySettings(text: string, place: string, state: StateFile, desi
   return next;
 }
 
+function antigravityStatesWith(agy: AntigravityPluginInspection, text: string): AntigravityPluginInspection["states"] {
+  if (Buffer.byteLength(text) > MAX_JSON_BYTES) return agy.catalog.resolve(null, true).states;
+  return agy.catalog.resolve(parseAntigravityConfig(text), false).states;
+}
+
 // A sibling edit can move the whole file across the native size limit. Draft every write against the original text:
 // replacing a key leaves surrounding whitespace and any later occurrence of that key intact.
 export function antigravitySwitchPreview(home: string, gemini: string, packs: PackRecord[], agy: AntigravityPluginInspection) {
@@ -7708,8 +7718,7 @@ export function antigravitySwitchPreview(home: string, gemini: string, packs: Pa
       // A repeated plugins key can parse as an object but refuse the edit at its first occurrence. Apply then rolls back.
       return agy.states;
     }
-    if (Buffer.byteLength(next) > MAX_JSON_BYTES) return agy.catalog.resolve(null, true).states;
-    return agy.catalog.resolve(parseAntigravityConfig(next), false).states;
+    return antigravityStatesWith(agy, next);
   };
 }
 

@@ -208,6 +208,8 @@ test("Home marks owned switched-off Antigravity copies fixable, names the qualif
   fs.rmSync(path.join(homes.gemini, "hooks.json"));
   const former = path.join(homes.gemini, "plugins", "pd-beta");
   fs.cpSync(copy, former, { recursive: true });
+  // Antigravity loads one copy for each manifest name.
+  write(path.join(former, "plugin.json"), JSON.stringify({ name: "pd-beta" }));
   const paired = homeDedupe().activeDuplicates.filter((item) => item.harness === "antigravity");
   assert.equal(paired.length, 1);
   assert.equal(paired[0].fixable, true);

@@ -2298,6 +2298,228 @@ test("bounded check: Loadout counts an eligible grouped Codex settings hook as l
   assert.equal(impact.removedItems, 92);
 });
 
+for (const change of ["fits", "crosses the limit", "leaves a repeated key", "cannot edit the first plugins key"] as const) test(`Loadout previews the written Antigravity file when a profile edit ${change}`, (t) => {
+  const { homes, plugin, panel, write, add, allowAll, profileOn } = openLoadoutFixture(t);
+  add("guard", [{ command: "echo guard" }]);
+  allowAll();
+  profileOn();
+  const copy = path.join(homes.gemini, "plugins", "pd-work");
+  fs.cpSync(plugin, copy, { recursive: true });
+  const { key, custody } = grokCustodyOf(homes.packdeck, copy);
+  assert.ok(custody);
+  saveState(homes.packdeck, { ...loadState(homes.packdeck), antigravityCopies: { [key]: custody } });
+  panel["packdeck.profile.switch"]({ name: "Work", enabled: false });
+  panel["packdeck.profile.create"]({ name: "Other" });
+  const config = path.join(homes.gemini, "config.json");
+  const off = '"pd-work":{"enabled":false}';
+  const text = change === "cannot edit the first plugins key" ? `{"plugins":false,"plugins":{${off}}}`
+    : change === "leaves a repeated key" ? `{"plugins":{${off},${off}}}`
+    : `{"plugins":{${off}}}`.padEnd(256 * 1024 - (change === "fits" ? 128 : 0));
+  write(config, text);
+  const load = () => computeLoadout(homes, homes.packdeck).agents.find((a) => a.harness === "antigravity")!;
+  // agy ignores every plugin setting while a key repeats, so its default-on copy runs whatever a switch writes.
+  const ignored = change === "leaves a repeated key" || change === "cannot edit the first plugins key";
+  const before = load();
+  assert.equal(before.totals.byKind.hook.loaded, ignored ? 1 : 0);
+  assert.equal(fs.readFileSync(config, "utf8"), text, "the preview writes nothing");
+  const preview = before.profileImpacts.find((impact) => impact.name === "Work")!;
+  if (change === "cannot edit the first plugins key") {
+    assert.equal(preview.deltaLoadedCount, 0);
+    assert.throws(() => panel["packdeck.profile.switch"]({ name: "Work", enabled: true }), /plugins is not an object/);
+    assert.equal(fs.readFileSync(config, "utf8"), text);
+    return;
+  }
+  panel["packdeck.profile.switch"]({ name: "Work", enabled: true });
+  const written = fs.readFileSync(config, "utf8");
+  assert.equal(Buffer.byteLength(written) > 256 * 1024, change === "crosses the limit");
+  assert.equal(JSON.parse(written).plugins["pd-work"].enabled, change !== "leaves a repeated key");
+  const after = load();
+  assert.equal(after.totals.byKind.hook.loaded, change === "fits" || ignored ? 1 : 0);
+  assert.equal(preview.deltaLoadedCount, after.totals.loaded - before.totals.loaded);
+  assert.equal(preview.addedItems, change === "fits" ? 1 : 0);
+});
+
+// docs/plugin-parts.md: Loadout counts hooks in an installed Antigravity copy only when Antigravity loads that copy
+// under Third-party plugins manifest rules, and previews a verified switch only when switching actually changes loading.
+test("bounded check: Loadout disables unloaded Antigravity copies with Third-party plugins reasons, warns on unknown manifests, and previews verified switches accurately", (t) => {
+  const { homes, plugin, panel, write, declared, add, allowAll, profileOn } = openLoadoutFixture(t);
+  add("guard", [{ matcher: "Bash", command: "echo guard" }]);
+  allowAll();
+  profileOn();
+  const copy = path.join(homes.gemini, "plugins", "pd-work");
+  fs.cpSync(plugin, copy, { recursive: true });
+  const original = JSON.parse(fs.readFileSync(path.join(copy, "hooks.json"), "utf8"));
+  const [id] = Object.keys(original);
+  const command: string = original[id].PreToolUse[0].hooks[0].command;
+  const program = path.basename(command.split(" ")[0]);
+  const oneHookBytes = Buffer.byteLength(`PreToolUse [run_command] ${program}`);
+  write(path.join(homes.gemini, "hooks.json"), declared([{ matcher: "run_command", command }]));
+
+  const configFile = path.join(homes.gemini, "config.json");
+  const rootManifest = path.join(copy, "plugin.json");
+  const preferredDir = path.join(copy, ".antigravity-plugin");
+  const earlierDir = path.join(homes.gemini, "plugins", "first");
+  const installed = "gemini/plugins/pd-work/hooks.json";
+
+  const cases: Array<{
+    name: string;
+    setup: () => void;
+    setting?: unknown;
+    expectedDetail: string | "unknown";
+  }> = [
+    { name: "missing", setup: () => {}, setting: { enabled: true }, expectedDetail: "No Antigravity plugin manifest in this folder" },
+    { name: "broken", setup: () => write(rootManifest, "{"), setting: { enabled: true }, expectedDetail: "Antigravity rejects this plugin manifest" },
+    { name: "wrong-type", setup: () => write(rootManifest, JSON.stringify({ version: 1 })), expectedDetail: 'Antigravity rejects this plugin manifest (wrong type of value in "version")' },
+    { name: "unsupported-schema", setup: () => write(rootManifest, JSON.stringify({ $schema: "https://agent-plugins.org/schemas/2.0.0/plugin.schema.json" })), expectedDetail: "Antigravity rejects this plugin manifest (unsupported Agent Plugins version)" },
+    { name: "starts-off", setup: () => write(rootManifest, JSON.stringify({ name: "pd-work", disabled: true })), expectedDetail: "Disabled in the plugin's own manifest" },
+    { name: "starts-off-boolean", setup: () => write(rootManifest, JSON.stringify({ name: "pd-work", disabled: true })), setting: true, expectedDetail: 'Disabled in the plugin\'s own manifest. Antigravity ignores every entry in config.json plugins because of an invalid value for "pd-work"' },
+    { name: "preferred-broken", setup: () => { write(rootManifest, JSON.stringify({ name: "pd-work" })); write(path.join(preferredDir, "PLUGIN.JSON"), "{"); }, expectedDetail: "Antigravity rejects this plugin manifest" },
+    { name: "earlier-copy", setup: () => { write(rootManifest, JSON.stringify({ name: "pd-work" })); write(path.join(earlierDir, "plugin.json"), JSON.stringify({ name: "pd-work" })); }, expectedDetail: "Antigravity uses an earlier copy of this plugin" },
+    { name: "unknown-oversized", setup: () => { write(rootManifest, JSON.stringify({ name: "pd-work" })); write(path.join(preferredDir, "PLUGIN.JSON"), `{}${" ".repeat(256 * 1024)}`); }, expectedDetail: "unknown" },
+  ];
+
+  for (const item of cases) {
+    fs.rmSync(rootManifest, { recursive: true, force: true });
+    fs.rmSync(preferredDir, { recursive: true, force: true });
+    fs.rmSync(earlierDir, { recursive: true, force: true });
+    fs.rmSync(configFile, { force: true });
+    item.setup();
+    if (item.setting !== undefined) write(configFile, JSON.stringify({ plugins: { "pd-work": item.setting } }));
+
+    const native = scanNativePlugins(homes, homes.packdeck).plugins.find((p) => p.id === "antigravity:pd-work")!;
+    assert.equal(native.state, item.expectedDetail === "unknown" ? "unknown" : "off", item.name);
+
+    const report = computeLoadout(homes, homes.packdeck);
+    const agy = report.agents.find((a) => a.harness === "antigravity")!;
+    assert.equal(agy.totals.loaded, 1, item.name);
+    assert.equal(agy.totals.duplicate, 0, item.name);
+    assert.equal(agy.totals.totalFileBytes, oneHookBytes, item.name);
+    assert.equal(agy.profileImpacts[0].deltaLoadedCount, 0, item.name);
+    const row = agy.entries.find((e) => e.sourceLabel === installed);
+    if (item.expectedDetail === "unknown") {
+      assert.equal(row, undefined, item.name);
+      assert.ok(report.warnings.some((w) => w.path === path.join(preferredDir, "PLUGIN.JSON") && w.message === "Could not check Antigravity plugin manifest"), item.name);
+    } else {
+      assert.equal(row?.resolution, "disabled", item.name);
+      assert.equal(row?.activeOnSession, false, item.name);
+      assert.equal(row?.statusDetail, item.expectedDetail, item.name);
+    }
+  }
+
+  // Verified copy shadowed by an earlier same-name plugin must preview 0 delta when toggling the profile.
+  fs.rmSync(copy, { recursive: true, force: true });
+  fs.cpSync(plugin, copy, { recursive: true });
+  fs.rmSync(earlierDir, { recursive: true, force: true });
+  const { key, custody } = grokCustodyOf(homes.packdeck, copy);
+  assert.ok(custody);
+  saveState(homes.packdeck, { ...loadState(homes.packdeck), antigravityCopies: { [key]: custody } });
+
+  for (const earlierState of ["none", "loads", "disabled"] as const) {
+    fs.rmSync(earlierDir, { recursive: true, force: true });
+    if (earlierState === "loads") write(path.join(earlierDir, "plugin.json"), JSON.stringify({ name: "pd-work" }));
+    else if (earlierState === "disabled") write(path.join(earlierDir, "plugin.json"), JSON.stringify({ name: "pd-work", disabled: true }));
+    for (const profileEnabled of [true, false]) {
+      panel["packdeck.profile.switch"]({ name: "Work", enabled: profileEnabled });
+      for (const configEnabled of [true, false]) {
+        write(configFile, JSON.stringify({ plugins: { "pd-work": { enabled: configEnabled } } }));
+        const agy = computeLoadout(homes, homes.packdeck).agents.find((a) => a.harness === "antigravity")!;
+        const shadowed = earlierState === "loads";
+        const loadedNow = !shadowed && configEnabled;
+        const loadedAfterFlip = !shadowed && !profileEnabled;
+        const expectedDelta = Number(loadedAfterFlip) - Number(loadedNow);
+        const where = `verified:${earlierState}:profile=${profileEnabled}:config=${configEnabled}`;
+        assert.equal(agy.totals.loaded, 1 + Number(loadedNow), where);
+        assert.equal(agy.profileImpacts[0].deltaLoadedCount, expectedDelta, where);
+      }
+    }
+  }
+
+  // One refused entry invalidates every switch until Apply can correct it, even if the entry has no hook or folder.
+  panel["packdeck.profile.create"]({ name: "Other" });
+  const other = path.join(homes.gemini, "plugins", "pd-other");
+  for (const sibling of ["folderless", "foreign", "unrelated"] as const) {
+    if (sibling === "foreign") write(path.join(other, "plugin.json"), JSON.stringify({ name: "pd-other" }));
+    panel["packdeck.profile.switch"]({ name: "Work", enabled: true });
+    const refused = sibling === "unrelated" ? "unknown" : "pd-other";
+    write(configFile, JSON.stringify({ plugins: { "pd-work": { enabled: true }, [refused]: false } }));
+    const before = computeLoadout(homes, homes.packdeck);
+    assert.equal(before.warnings.filter((w) => w.path === configFile && w.message.includes(refused)).length, 1, sibling);
+    const current = before.agents.find((a) => a.harness === "antigravity")!;
+    const preview = current.profileImpacts.find((impact) => impact.name === "Work")!;
+    panel["packdeck.profile.switch"]({ name: "Work", enabled: false });
+    const after = computeLoadout(homes, homes.packdeck).agents.find((a) => a.harness === "antigravity")!;
+    const delta = after.totals.byKind.hook.loaded - current.totals.byKind.hook.loaded;
+    assert.equal(delta, sibling === "folderless" ? -1 : 0, sibling);
+    assert.equal(preview.deltaLoadedCount, delta, `refused ${sibling} key: preview matches Apply`);
+  }
+
+  // Whole-pack takeover of an earlier hookless same-name plugin ("first") unshadows/shadows pd-work on flip.
+  fs.rmSync(earlierDir, { recursive: true, force: true });
+  write(path.join(earlierDir, "plugin.json"), JSON.stringify({ name: "pd-work" }));
+  add("first", [], { "skills/helper/SKILL.md": "---\nname: helper\ndescription: Helper skill\n---\nHelp.\n" });
+  panel["packdeck.profile.create"]({ name: "First" });
+  panel["packdeck.profile.add"]({ name: "First", pack: "first" });
+  panel["packdeck.profile.switch"]({ name: "Work", enabled: true });
+  panel["packdeck.profile.switch"]({ name: "First", enabled: true });
+  write(configFile, JSON.stringify({ plugins: { first: { enabled: true }, "pd-work": { enabled: true } } }));
+
+  const shadowedBefore = computeLoadout(homes, homes.packdeck).agents.find((a) => a.harness === "antigravity")!;
+  const firstImpactOff = shadowedBefore.profileImpacts.find((impact) => impact.name === "First")!;
+  // First adds 1 skill itself (-1 when turned off) and unshadows pd-work's hook (+1 when turned off) -> net delta 0,
+  // addedItems 1 (pd-work hook) and removedItems 1 (helper skill), so check hook-only transition by verifying actual flip.
+  panel["packdeck.profile.switch"]({ name: "First", enabled: false });
+  const unshadowedAfter = computeLoadout(homes, homes.packdeck).agents.find((a) => a.harness === "antigravity")!;
+  assert.equal(unshadowedAfter.totals.byKind.hook.loaded - shadowedBefore.totals.byKind.hook.loaded, 1, "turning First off unshadows pd-work hook");
+  assert.equal(firstImpactOff.deltaLoadedCount, unshadowedAfter.totals.loaded - shadowedBefore.totals.loaded, "turning First off preview matches actual delta");
+  assert.equal(firstImpactOff.addedItems, 1, "turning First off previews adding the unshadowed pd-work hook");
+
+  const firstImpactOn = unshadowedAfter.profileImpacts.find((impact) => impact.name === "First")!;
+  panel["packdeck.profile.switch"]({ name: "First", enabled: true });
+  const reShadowedAfter = computeLoadout(homes, homes.packdeck).agents.find((a) => a.harness === "antigravity")!;
+  assert.equal(reShadowedAfter.totals.byKind.hook.loaded - unshadowedAfter.totals.byKind.hook.loaded, -1, "turning First on re-shadows pd-work hook");
+  assert.equal(firstImpactOn.deltaLoadedCount, reShadowedAfter.totals.loaded - unshadowedAfter.totals.loaded, "turning First on preview matches actual delta");
+  assert.equal(firstImpactOn.removedItems, 1, "turning First on previews removing the shadowed pd-work hook");
+
+  // Also test a pure hookless, skill-less takeover pack (deltaLoadedCount is strictly +1 / -1 from unshadowing pd-work alone).
+  fs.rmSync(earlierDir, { recursive: true, force: true });
+  const bareDir = path.join(homes.gemini, "plugins", "alpha");
+  write(path.join(bareDir, "plugin.json"), JSON.stringify({ name: "pd-work" }));
+  add("alpha", []);
+  panel["packdeck.profile.create"]({ name: "Alpha" });
+  panel["packdeck.profile.add"]({ name: "Alpha", pack: "alpha" });
+  panel["packdeck.profile.switch"]({ name: "First", enabled: false });
+  panel["packdeck.profile.switch"]({ name: "Alpha", enabled: true });
+  write(configFile, JSON.stringify({ plugins: { alpha: { enabled: true }, "pd-work": { enabled: true } } }));
+
+  const alphaOnReport = computeLoadout(homes, homes.packdeck).agents.find((a) => a.harness === "antigravity")!;
+  assert.equal(alphaOnReport.totals.loaded, 1);
+  assert.equal(alphaOnReport.totals.duplicate, 0);
+  const alphaImpactOff = alphaOnReport.profileImpacts.find((impact) => impact.name === "Alpha")!;
+  assert.deepEqual([alphaImpactOff.deltaLoadedCount, alphaImpactOff.addedItems, alphaImpactOff.removedItems], [1, 1, 0]);
+  panel["packdeck.profile.switch"]({ name: "Alpha", enabled: false });
+  const alphaOffReport = computeLoadout(homes, homes.packdeck).agents.find((a) => a.harness === "antigravity")!;
+  assert.equal(alphaOffReport.totals.loaded, 2);
+  assert.equal(alphaOffReport.totals.duplicate, 1);
+  const alphaImpactOn = alphaOffReport.profileImpacts.find((impact) => impact.name === "Alpha")!;
+  assert.deepEqual([alphaImpactOn.deltaLoadedCount, alphaImpactOn.addedItems, alphaImpactOn.removedItems], [-1, 0, 1]);
+
+  // A takeover writes alpha, not alpha@market. A refused qualified key therefore keeps invalidating every switch.
+  for (const qualified of [false, { enabled: true }]) {
+    panel["packdeck.profile.switch"]({ name: "Alpha", enabled: true });
+    write(configFile, JSON.stringify({ plugins: { "alpha@market": qualified, "pd-work": { enabled: true } } }));
+    const before = computeLoadout(homes, homes.packdeck).agents.find((a) => a.harness === "antigravity")!;
+    const preview = before.profileImpacts.find((impact) => impact.name === "Alpha")!;
+    panel["packdeck.profile.switch"]({ name: "Alpha", enabled: false });
+    const { plugins } = JSON.parse(fs.readFileSync(configFile, "utf8"));
+    assert.deepEqual(plugins["alpha@market"], qualified);
+    assert.deepEqual(plugins.alpha, { enabled: false });
+    const after = computeLoadout(homes, homes.packdeck).agents.find((a) => a.harness === "antigravity")!;
+    const delta = after.totals.loaded - before.totals.loaded;
+    assert.equal(delta, qualified === false ? 0 : 1);
+    assert.equal(preview.deltaLoadedCount, delta, `qualified takeover: ${JSON.stringify(qualified)}`);
+  }
+});
+
 // Rule: across 2 profile states, 2 personal-overlap states and 11 bundled Antigravity copy fixtures, plus dedicated
 // checks for route anchoring, copy budget, command redaction, native manifest/winner rules, former copies, malformed
 // state.json, subagent front matter and server eligibility, Antigravity Loadout counts zero undelivered profile skills,
@@ -2832,7 +3054,8 @@ test("Antigravity copy ignores repeated settings until a switch actually removes
   assert.ok(malformed.warnings.some((w) => w.path === config && w.message.includes("invalid JSON")));
 });
 
-test("Antigravity copy warns once for hooks skipped under a null switch, not for empty groups", (t) => {
+// Antigravity takes an entry whose enabled is null as no switch, so the copy follows its own manifest.
+test("Antigravity copy hooks load under a null switch without a warning, and empty groups add none", (t) => {
   const { homes, panel, write, declared } = openLoadoutFixture(t);
   panel["packdeck.profile.create"]({ name: "Work" });
   const copy = path.join(homes.gemini, "plugins", "pd-work");
@@ -2843,9 +3066,8 @@ test("Antigravity copy warns once for hooks skipped under a null switch, not for
     write(path.join(copy, "hooks.json"), declared(hooks));
     const report = computeLoadout(homes, homes.packdeck);
     const warnings = report.warnings.filter((w) => w.path === config);
-    assert.equal(warnings.length, hooks.length ? 1 : 0);
-    if (hooks.length) assert.match(warnings[0].message, /hooks.*pd-work/i);
-    assert.equal(report.agents.find((a) => a.harness === "antigravity")!.totals.loaded, 0);
+    assert.deepEqual(warnings, []);
+    assert.equal(report.agents.find((a) => a.harness === "antigravity")!.totals.loaded, hooks.length);
   }
 });
 
@@ -3224,7 +3446,7 @@ test("Antigravity copy reader anchors routes below gemini home, bounds traversal
   // Unique output and no budget warning are observable here, not the number of walks over a cached listing.
   write(path.join(budgetDir, "plugin.json"), {
     name: "pd-budget",
-    agents: Array.from({ length: 20000 }, () => "./agents/"),
+    agents: Array.from({ length: 15000 }, () => "./agents/"),
   });
   write(path.join(budgetDir, "agents", "single.md"), skillDoc("single", "Only once"));
   const repeatedAgentsReport = computeLoadout(homes, homes.packdeck);

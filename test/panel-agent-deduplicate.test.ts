@@ -95,7 +95,7 @@ test("bounded check: a subagent's panel offers Deduplicate only for a warning th
 });
 
 // One refusal stops the whole fix, so what Home and every panel offer is checked against the real fix in the same state.
-function refusalBox(t: TestContext) {
+function refusalBox(t: TestContext, profilesOff = false) {
   const root = scratchFolder(t, "pd-fix-refused-");
   const homes = defaultHomes(root);
   for (const folder of [homes.claude, homes.grok, homes.cursor!, homes.codex, homes.gemini]) fs.mkdirSync(path.join(folder, "agents"), { recursive: true });
@@ -204,7 +204,8 @@ test("bounded check: neither Home nor any panel offers Deduplicate where a check
         home: [...dedupe.activeDuplicates, ...dedupe.grokFallbacks, ...dedupe.warnings].some(({ fixable }) => fixable),
         skills: [...dedupe.activeDuplicates, ...dedupe.shadowed].filter(({ harness, kind }) => harness === "grok" && kind === "skill").map(({ removable }) => Boolean(removable)),
       };
-      assert.deepEqual(offered, { subagents: withoutGrok ? [] : [!refusal, !refusal], hooks: !refusal, home: !refusal, skills: withoutGrok ? [] : [!refusal] }, name);
+      // A skill's offer also plans Grok Build's copies, which a closed folder hides even when the fix passes it over.
+      assert.deepEqual(offered, { subagents: withoutGrok ? [] : [!refusal, !refusal], hooks: !refusal && !profilesOff, home: !refusal && !profilesOff, skills: withoutGrok ? [] : [!refusal && !profilesOff] }, name);
       const config = path.join(box.homes.grok, "config.toml");
       const text = () => fs.existsSync(config) ? fs.readFileSync(config, "utf8") : "";
       const waiting = text();

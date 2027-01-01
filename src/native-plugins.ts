@@ -309,7 +309,9 @@ function discoveryFolders(agent: NativePluginAgent, home: string, scan: PluginDi
     if (blocked.has(folder) || isGone(error) || error.code === "ELOOP") return;
     if (blocksLookup) blocked.add(folder);
     scan.incomplete = true;
-    const warning = `${label}: Could not open plugins folder ${folder} (${errorReason(error)})`;
+    const detail = `Could not open plugins folder ${folder} (${errorReason(error)})`;
+    if (!folderWarnings.has(folder)) folderWarnings.set(folder, detail);
+    const warning = `${label}: ${detail}`;
     scan.warnings.push(warning);
     closedFolder?.({ path: folder, error }, warning);
   };
@@ -652,7 +654,7 @@ const GROK_MANIFEST_ORDER = ["plugin.json", ".grok-plugin/plugin.json", ".claude
 // Checked with agy 1.6.4 (plugin validate and the skills a new session offers): Antigravity uses these three in order and
 // ignores .claude-plugin, .codex-plugin, .grok-plugin and .cursor-plugin. The first entry with the file's name decides:
 // when it is a folder or a link to nothing, agy loads nothing from the plugin, although plugin list still shows it.
-export const ANTIGRAVITY_MANIFEST_ORDER = [".antigravity-plugin/plugin.json", ".gemini-plugin/plugin.json", "plugin.json"] as const;
+const ANTIGRAVITY_MANIFEST_ORDER = [".antigravity-plugin/plugin.json", ".gemini-plugin/plugin.json", "plugin.json"] as const;
 // DISCOVERABLE_PLUGIN_MANIFEST_PATHS in codex-rs/exec-server-protocol/src/protocol.rs (openai/codex) and
 // find_plugin_manifest_path in codex-rs/utils/plugins/src/plugin_namespace.rs, checked with codex-cli 0.180.0.
 const CODEX_LEGACY_MANIFEST_ORDER = [".codex-plugin/plugin.json", ".claude-plugin/plugin.json", ".cursor-plugin/plugin.json"];
@@ -680,7 +682,7 @@ function validGrokFields(text: string, fields = GROK_FIELDS): boolean {
 // The JSON agy 1.6.4 takes beyond the standard (checked on 1.6.6 for mcp_config.json and mcp.json): closed comments
 // (a line comment by a newline), one trailing comma after a value, null for an empty file, and a leading byte order
 // mark except in mcp.json. Text it refuses stays invalid here.
-export function antigravityJson(text: string, allowBom = true): string {
+function antigravityJson(text: string, allowBom = true): string {
   const out: string[] = [];
   let before = "";
   let last = "";
@@ -719,7 +721,7 @@ export function parseAntigravityJsonText(text: string, allowBom = true): Record<
 }
 
 // The fields whose wrong type makes agy 1.6.4 skip the whole plugin. It takes any value in every other field.
-export function antigravityManifestFault(manifest: Record<string, unknown>): string | null {
+function antigravityManifestFault(manifest: Record<string, unknown>): string | null {
   const isText = (value: unknown) => value === null || typeof value === "string";
   const isTexts = (value: unknown) => value === null || (Array.isArray(value) && value.every(isText));
   const accepts: Record<string, (value: unknown) => boolean> = {
@@ -736,18 +738,23 @@ export function antigravityManifestFault(manifest: Record<string, unknown>): str
 }
 
 // agy 1.6.4 goes through plugin folders by their URL-escaped path, so review-1.0/ comes before review/.
-export function antigravityLoadKey(folder: string): string {
+function antigravityLoadKey(folder: string): string {
   return `${encodeURI(folder.toWellFormed()).replace(/[!#'()*?]/g, (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`)}/`;
 }
 
-export type AntigravityManifestStatus = ManifestStatus;
+function antigravityOrder<T>(entries: T[], name: (entry: T) => string): T[] {
+  return entries.map((entry) => ({ entry, key: antigravityLoadKey(name(entry)) }))
+    .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
+    .map(({ entry }) => entry);
+}
+
 type ManifestStatus = "checked" | "rejected" | "unknown";
 
 type ManifestReading = {
   manifest: Record<string, unknown> | null;
   status?: ManifestStatus;
   relativePath?: string;
-  // The manifest that settles the status, which a later one can follow with display metadata.
+  // The manifest that settles the status, which a later one can follow with display metadata, or its linked folder.
   decidingFile?: string;
   codexHooks?: unknown;
 };
@@ -875,7 +882,7 @@ function isValidCodexHooksFile(value: unknown): boolean {
   return true;
 }
 
-export function antigravityPluginsRefusalMessage(
+function antigravityPluginsRefusalMessage(
   refused: readonly string[],
   repeated?: NonNullable<ReturnType<typeof parseAntigravityConfig>>["repeated"],
 ): string {
@@ -892,7 +899,7 @@ export function antigravityPluginsRefusalMessage(
   return `Antigravity ignores every entry in config.json plugins because of ${ignoredParts.join(" and ")}`;
 }
 
-export function antigravityPluginState(opts: {
+function antigravityPluginState(opts: {
   pluginId: string;
   hasFolder: boolean;
   manifest: Record<string, unknown> | null;
@@ -904,7 +911,7 @@ export function antigravityPluginState(opts: {
   pluginsDirUnchecked?: boolean;
   installationUnknown?: boolean;
   loadedNames: Set<string>;
-}): { state: NativePluginState; detail: string } {
+}): { state: NativePluginState; detail: string; accepted: boolean } {
   const {
     pluginId, hasFolder, manifest, manifestStatus, entry, ignored, configUnread, configHasJson,
     pluginsDirUnchecked, installationUnknown, loadedNames,
@@ -953,7 +960,7 @@ export function antigravityPluginState(opts: {
       loadedNames.add(loadedName);
     }
   }
-  return { state: stateKind, detail: stateDetail };
+  return { state: stateKind, detail: stateDetail, accepted: manifestStatus === "checked" && manifest !== null && !fault };
 }
 
 function inspectCodexManifest(
@@ -1079,6 +1086,7 @@ function inspectManifestAt(
         continue;
       }
       if (dirResolved.status === "outside") {
+        if (!settled) decidingFile = dirPath;
         settled ??= "unknown";
         warnings.push(`Skipped ${candidate.dir}/ symlink outside plugin root`);
         continue;
@@ -2440,10 +2448,13 @@ type AntigravityConfig = NonNullable<ReturnType<typeof parseAntigravityConfig>>;
 
 export interface AntigravityPluginState {
   pluginId: string;
-  loadedName: string;
   folder: string | null;
   manifest: Record<string, unknown> | null;
   manifestStatus?: ManifestStatus;
+  // Antigravity takes the manifest's fields, whether or not it then loads the copy.
+  accepted: boolean;
+  // The manifest that settled manifestStatus, or its linked folder.
+  manifestFile?: string;
   // The manifest that keeps this copy from loading, unless config.json switches the copy off anyway.
   unusableManifest?: string;
   installationUnknown: boolean;
@@ -2471,6 +2482,7 @@ export interface AntigravityPluginInspection extends AntigravityResolution {
   configText?: string;
   config: AntigravityConfig | null;
   configUnread: boolean;
+  configInvalid: boolean;
   configWarnings: string[];
 }
 
@@ -2499,16 +2511,11 @@ function readAntigravityConfig(geminiHome: string, userHome: string | undefined,
     configWarnings.push(...warnings);
     return parsed;
   });
-  const repeated = configJson?.repeated;
-  const mapRepeated = repeated?.fields.has("plugins") ?? false;
-  const entries = configJson?.settings.plugins;
-  const configPlugins = !mapRepeated && isRecord(entries) ? entries : {};
-  const refused = antigravityRefusedEntries(configPlugins);
-  const hasIgnored = refused.length > 0 || !!repeated;
-  for (const key of repeated?.fields ?? []) {
+  for (const key of config?.repeated?.fields ?? []) {
     scan.warnings.push(`Antigravity: config.json repeats "${key}". Antigravity ignores every entry in config.json plugins until it is corrected`);
   }
-  const ignored = antigravityPluginsRefusalMessage(refused, repeated);
+  return { config, unread, invalid, configWarnings, configText };
+}
 
 function inspectAntigravityPluginFolders(
   geminiHome: string,
@@ -2526,7 +2533,6 @@ function inspectAntigravityPluginFolders(
     manifest: Record<string, unknown> | null;
     manifestStatus?: ManifestStatus;
     manifestFile?: string;
-    fault: string | null;
     parts: NativePluginParts;
     warnings: string[];
     unopenedFolders: NativePluginUnopenedFolder[];
@@ -2534,51 +2540,14 @@ function inspectAntigravityPluginFolders(
   for (const pluginId of orderedFolders) {
     const folder = folderMap.get(pluginId)!;
     const warnings: string[] = [];
-    const folder = folderMap.get(pluginId) ?? null;
-    const installationUnknown = pluginsDirUnchecked || skippedPlugins.has(pluginId);
-    const entry = Object.hasOwn(configPlugins, pluginId) ? configPlugins[pluginId] : undefined;
-    const entryIgnored = hasIgnored && (entry !== undefined || mapRepeated);
-    let manifest: Record<string, unknown> | null = null;
-    let parts = EMPTY_PARTS();
-    let unopenedFolders: NativePluginUnopenedFolder[] = [];
-    let manifestStatus: ManifestStatus | undefined;
-    if (folder) {
-      const inspected = inspectPluginDirectory("antigravity", folder, warnings, options);
-      manifest = inspected.manifest;
-      manifestStatus = inspected.manifestStatus;
-      parts = inspected.parts;
-      unopenedFolders = inspected.unopenedFolders;
-    } else if (entry !== undefined && !installationUnknown) {
-      warnings.push("Listed in config.json plugins without a folder in plugins/");
-    }
-    if (refused.includes(pluginId)) warnings.push("Invalid value in config.json plugins. Antigravity ignores every entry there until it is corrected");
-    if (repeated?.pluginIds.has(pluginId)) {
-      warnings.push("Repeated key in config.json plugins. Antigravity ignores every entry there until it is corrected");
-    } else if (repeated?.enabledIn.has(pluginId)) {
-      warnings.push('Repeated "enabled" key in config.json plugins. Antigravity ignores every entry there until it is corrected');
-    }
-
-    const { state: stateKind, detail: stateDetail } = antigravityPluginState({
-      pluginId,
-      hasFolder: Boolean(folder),
-      manifest,
-      manifestStatus,
-      entry,
-      ignored: entryIgnored ? ignored : undefined,
-      configUnread,
-      configHasJson: Boolean(configJson),
-      pluginsDirUnchecked,
-      installationUnknown,
-      loadedNames,
+    const inspected = inspectPluginDirectory("antigravity", folder, warnings, {
+      stateOnly: !options.includeParts,
     });
-
-    evaluated.push({
-      pluginId,
+    scanned.set(pluginId, {
       folder,
       manifest: inspected.manifest,
       manifestStatus: inspected.manifestStatus,
       manifestFile: inspected.manifestFile,
-      fault,
       parts: inspected.parts,
       warnings,
       unopenedFolders: inspected.unopenedFolders,
@@ -2595,7 +2564,7 @@ function inspectAntigravityPluginFolders(
       const entries = config?.settings.plugins;
       const configPlugins = !configUnread && !mapRepeated && isRecord(entries) ? entries : {};
       const refused = antigravityRefusedEntries(configPlugins);
-      const ignored = antigravityIgnoredEntries(refused, repeated);
+      const ignored = refused.length > 0 || repeated ? antigravityPluginsRefusalMessage(refused, repeated) : undefined;
       const loadOrder = includeConfigOnly
         ? antigravityOrder([...new Set([...Object.keys(configPlugins), ...orderedFolders])], (id) => id)
         : orderedFolders;
@@ -2622,59 +2591,30 @@ function inspectAntigravityPluginFolders(
         }
         const manifest = entry?.manifest ?? null;
         const manifestStatus = entry?.manifestStatus;
-        const fault = entry?.fault ?? null;
-        const loadedName = typeof manifest?.name === "string" && manifest.name ? manifest.name : pluginId;
-        let stateKind: NativePluginState = "unknown";
-        let stateDetail: string;
-        if (manifestStatus === "checked" && !manifest) {
-          stateKind = "off";
-          stateDetail = "No Antigravity plugin manifest in this folder";
-        } else if (manifestStatus === "rejected" || fault) {
-          stateKind = "off";
-          stateDetail = `Antigravity rejects this plugin manifest${fault ? ` (${fault})` : ""}`;
-        } else if (configUnread) {
-          stateDetail = config ? "Could not read config.json plugins" : "Could not read config.json";
-        } else if (enabled === false) {
-          stateKind = "off";
-          stateDetail = "Disabled in config.json plugins";
-        } else if (!folder) {
-          if (installationUnknown) {
-            stateDetail = entryIgnored ? ignored : blockedPluginsDir ? "Could not check plugins folder" : "Could not check this plugin folder";
-          } else {
-            stateKind = "off";
-            stateDetail = "No matching folder in plugins/";
-          }
-        } else if (enabled === true) {
-          stateKind = "on";
-          stateDetail = "Enabled in config.json plugins";
-        } else {
-          stateKind = "on";
-          stateDetail = entryIgnored ? `On by default. ${ignored}` : "Present in plugins folder (no explicit disable in config.json)";
-        }
-        if (folder && stateKind === "on") {
-          if (manifestStatus !== "checked") {
-            stateKind = "unknown";
-            stateDetail = "Could not verify the plugin manifest or folder";
-          } else if (manifest?.disabled === true && enabled !== true) {
-            stateKind = "off";
-            stateDetail = `Disabled in the plugin's own manifest${entryIgnored ? `. ${ignored}` : ""}`;
-          } else if (loadedNames.has(loadedName)) {
-            stateKind = "off";
-            stateDetail = "Antigravity uses an earlier copy of this plugin";
-          } else {
-            loadedNames.add(loadedName);
-          }
-        }
+        const { state, detail, accepted } = antigravityPluginState({
+          pluginId,
+          hasFolder: Boolean(folder),
+          manifest,
+          manifestStatus,
+          entry: rawEntry,
+          ignored: entryIgnored ? ignored : undefined,
+          configUnread,
+          configHasJson: Boolean(config),
+          pluginsDirUnchecked: blockedPluginsDir,
+          installationUnknown,
+          loadedNames,
+        });
         resolved.set(pluginId, {
           pluginId,
-          loadedName,
           folder,
           manifest,
           manifestStatus,
+          accepted,
+          manifestFile: entry?.manifestFile,
           unusableManifest: manifestStatus !== "checked" && enabled !== false ? entry?.manifestFile : undefined,
           installationUnknown,
-          state: stateKind,
-          stateDetail,
+          state,
+          stateDetail: detail,
           warnings,
           unopenedFolders: entry?.unopenedFolders ?? [],
           parts: entry?.parts ?? EMPTY_PARTS(),
@@ -2704,6 +2644,7 @@ export function antigravityPluginStates(
       states: new Map(),
       config: null,
       configUnread: Boolean(options?.extraConfigUnread),
+      configInvalid: false,
       configWarnings: [],
     };
   }
@@ -2717,6 +2658,7 @@ export function antigravityPluginStates(
     configText,
     config,
     configUnread,
+    configInvalid: invalid,
     configWarnings,
   };
 }

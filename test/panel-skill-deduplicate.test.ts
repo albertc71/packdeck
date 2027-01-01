@@ -512,11 +512,11 @@ function antigravityTwins(t: TestContext) {
       writeJson(profilesFile, profiles);
     },
     // Records the copy as an earlier Packdeck install does, so apply() may turn it off in config.json.
-    own() {
-      const { custody } = grokCustodyOf(homes.packdeck, agyPlugin);
+    own(copy = agyPlugin) {
+      const { custody } = grokCustodyOf(homes.packdeck, copy);
       assert.ok(custody);
       const state = loadState(homes.packdeck);
-      state.antigravityCopies = { [fs.realpathSync.native(agyPlugin)]: custody };
+      state.antigravityCopies = { [fs.realpathSync.native(copy)]: custody };
       saveState(homes.packdeck, state);
     },
   };
@@ -549,6 +549,32 @@ test("Deduplicate distinguishes active, owned-off, and foreign Antigravity plugi
 
   engine.dedupe({ fix: true });
   assert.equal(skillWarnings(panel).get("installed:gemini:helper"), undefined);
+});
+
+// Antigravity follows its preferred manifest, and Packdeck reads nothing a link leads to outside a copy. The offer must take
+// both as the warning does: no button for a skill that stays loaded, and still one for a copy the fix turns off.
+test("Deduplicate follows the manifest Antigravity prefers in a copy that stays on, past a skill link leading out of it", (t) => {
+  const { homes, engine, panel, own } = antigravityTwins(t);
+  const away = path.join(homes.packdeck, "..", "away");
+  writeSkill(away, "away", "Kept elsewhere.");
+  const work = path.join(homes.gemini, "plugins", "pd-work");
+  writeJson(path.join(work, ".antigravity-plugin", "plugin.json"), { name: "pd-work", skills: "./own/" });
+  fs.renameSync(path.join(work, "skills"), path.join(work, "own"));
+  const link = path.join(work, "own", "away");
+  fs.symlinkSync(away, link, "junction");
+  engine.createProfile("Old");
+  const old = path.join(homes.gemini, "plugins", "pd-old");
+  writeJson(path.join(old, "plugin.json"), { name: "pd-old", skills: "./skills/" });
+  fs.writeFileSync(path.join(old, PARTS_RECORD), '{"parts":[]}');
+  for (const folder of [old, homes.gemini]) writeSkill(path.join(folder, "skills", "spare"), "spare", "Spare notes.");
+  writeJson(path.join(homes.gemini, "config.json"), { plugins: { "pd-work": { enabled: true }, "pd-old": { enabled: true } } });
+  own(old);
+
+  const offers = () => ["helper", "spare"].map((name) => skillWarnings(panel).get(`installed:gemini:${name}`)?.canDeduplicate);
+  assert.deepEqual(offers(), [false, true]);
+  assert.ok(engine.dedupe({ fix: false }).warnings.some(({ path: place, message }) => place === link && /links outside/.test(message)));
+  engine.dedupe({ fix: true });
+  assert.deepEqual(offers(), [false, undefined]);
 });
 
 // The README offers Deduplicate only where the fix removes a load. A folder that closes during the scan only hides one.
@@ -1400,12 +1426,19 @@ test("Deduplicate handles nested published skills, physical link destinations, f
     const panel = () => createPanelRequests(open());
     const key = `installed:${agent}:plain-file-link`;
     const before = skillWarnings(panel()).get(key);
-    assert.equal(before?.status, "active-duplicate", key);
     const file = path.join(generatedSkill, "SKILL.md");
     const stripped = fs.readFileSync(file, "utf8");
-    open().dedupe({ fix: true });
+    const report = open().dedupe({ fix: true });
     assert.notEqual(fs.readFileSync(file, "utf8"), stripped, key);
     const after = skillWarnings(panel()).get(key);
+    if (agent === "gemini") {
+      // Packdeck follows no skill link out of an Antigravity copy, so it names the link and counts no load from it.
+      const link = path.join(homes.gemini, "plugins/pd-work/skills/guarded-file/SKILL.md");
+      assert.ok(report.warnings.some(({ path: place, message }) => place === link && /links outside/.test(message)), `${key} via ${route}`);
+      assert.deepEqual([before, after], [undefined, undefined], `${key} via ${route}`);
+      continue;
+    }
+    assert.equal(before?.status, "active-duplicate", key);
     if (route === "bypass") assert.equal(after, undefined, `${key} stays on old bytes`);
     else {
       assert.equal(after?.status, "active-duplicate", key);
