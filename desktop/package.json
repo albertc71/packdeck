@@ -17,6 +17,7 @@
     "build:node": "node scripts/build-node.mjs",
     "dist:runner:validation": "node build.mjs && node scripts/build-runner.mjs --validation && electron-builder --dir --publish never --config release-runner-validation.json",
     "dist": "node build.mjs && npm run build:runner && npm run build:node && electron-builder --publish never",
+    "dist:store": "npm run build && npm run build:runner && npm run build:node && node scripts/build-store.mjs",
     "test:e2e": "node build.mjs && node --test test/desktop.e2e.test.ts",
     "test:e2e:xvfb": "sh scripts/with-xvfb.sh npm run test:e2e",
     "measure": "node scripts/measure/measure.mjs",

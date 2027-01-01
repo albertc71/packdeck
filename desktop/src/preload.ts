@@ -1,4 +1,5 @@
 import { contextBridge, ipcRenderer } from "electron";
+import { STORE_PACKAGE_ARGUMENT } from "./store-argument.ts";
 import { TRAY_COMMAND_CHANNEL, TRAY_KEEP_GET_CHANNEL, TRAY_KEEP_SET_CHANNEL, TRAY_TAKE_PENDING_CHANNEL } from "./tray-channels.ts";
 
 type Answer = { ok: true; value: unknown; notes?: string[] } | { ok: false; message: string; notes?: string[]; detail?: unknown };
@@ -44,11 +45,14 @@ const invokeAnswer = async (channel: string, input?: unknown): Promise<unknown> 
   return answer.value;
 };
 
-contextBridge.exposeInMainWorld("packdeckCliShim", {
-  status: (): Promise<unknown> => invokeAnswer("packdeck:cli-shim-status"),
-  install: (): Promise<unknown> => invokeAnswer("packdeck:cli-shim-install"),
-  remove: (): Promise<unknown> => invokeAnswer("packdeck:cli-shim-remove"),
-});
+// The Store package brings the packdeck command itself, so it offers no command setup.
+if (!process.argv.includes(STORE_PACKAGE_ARGUMENT)) {
+  contextBridge.exposeInMainWorld("packdeckCliShim", {
+    status: (): Promise<unknown> => invokeAnswer("packdeck:cli-shim-status"),
+    install: (): Promise<unknown> => invokeAnswer("packdeck:cli-shim-install"),
+    remove: (): Promise<unknown> => invokeAnswer("packdeck:cli-shim-remove"),
+  });
+}
 
 contextBridge.exposeInMainWorld("packdeckZoom", {
   get: (): Promise<number> => ipcRenderer.invoke("packdeck:zoom-get"),

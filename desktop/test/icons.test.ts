@@ -85,6 +85,33 @@ test("generateIcons deterministically produces all required PNG, ICO, and ICNS a
   }
 });
 
+// The size Windows expects of a Store tile, from its name: the plain size, doubled for .scale-200, or N by N for
+// .targetsize-N.
+function storeTileSize(name: string): [number, number] {
+  const target = /\.targetsize-(\d+)/.exec(name);
+  if (target) return [Number(target[1]), Number(target[1])];
+  const [width, height] = { StoreLogo: [50, 50], Square44x44Logo: [44, 44], Square150x150Logo: [150, 150], Wide310x150Logo: [310, 150] }[name.split(".")[0]]!;
+  const scale = name.includes(".scale-200.") ? 2 : 1;
+  return [width * scale, height * scale];
+}
+
+// Intent: the Store package's tiles are made from icon.svg.
+test("the committed Store tiles are the ones generateIcons makes from icon.svg, at the sizes their names say", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-tile-test-"));
+  try {
+    generateIcons(path.join(assets, "icon.svg"), tmp);
+    const made = fs.readdirSync(path.join(tmp, "appx")).sort();
+    assert.deepEqual(fs.readdirSync(path.join(assets, "appx")).sort(), made);
+    for (const base of ["StoreLogo", "Square44x44Logo", "Square150x150Logo", "Wide310x150Logo"]) assert.ok(made.includes(`${base}.png`), base);
+    for (const name of made) {
+      assert.equal(sha256(path.join(tmp, "appx", name)), sha256(path.join(assets, "appx", name)), `committed ${name} should match generator`);
+      assert.deepEqual(readPngSize(fs.readFileSync(path.join(assets, "appx", name))), storeTileSize(name), name);
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test("generateIcons rejects missing or invalid SVG input", () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-icon-err-"));
   try {
