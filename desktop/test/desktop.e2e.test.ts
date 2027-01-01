@@ -4960,6 +4960,10 @@ journey("a set your coding agent stages shows on Home and waits on the change ca
   const app = await launch(root, env);
   const { page } = app;
   await idle(page);
+  // The look for problems answers after the library settles, and here it lists a skill that some agents cannot see. Its
+  // rows are counted beside Home too, so they come first and the staged row adds one.
+  await page.locator('[data-need="unseen"]').first().waitFor();
+  const otherNeeds = Number(await page.getByTestId("needs-count").textContent());
   const row = page.locator('[data-need="staged"]');
   assert.equal(await row.count(), 0);
   const before = reached();
@@ -4969,7 +4973,7 @@ journey("a set your coding agent stages shows on Home and waits on the change ca
   // The agent stages from outside the app, which reads its staged sets again when its window is focused.
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
   await row.getByText(`Your coding agent staged “${daily.title}”`).waitFor();
-  assert.equal(await page.getByTestId("needs-count").textContent(), "1");
+  assert.equal(await page.getByTestId("needs-count").textContent(), String(otherNeeds + 1));
   assert.deepEqual(await row.getByRole("button").allTextContents(), ["Review"], "Home offers no Apply");
   await settled(page);
   await shot(page, "home-staged");
