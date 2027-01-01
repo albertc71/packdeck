@@ -6312,7 +6312,7 @@ export function switchNamedHooks(
     const hook = hooks.find((item) => item.id === id);
     if (!hook) {
       const missing = noSuchHook(home, id, hooks);
-      reasons.push(missing.message);
+      if (!reasons.includes(missing.message)) reasons.push(missing.message);
       codes.push(missing.cliCode);
       continue;
     }

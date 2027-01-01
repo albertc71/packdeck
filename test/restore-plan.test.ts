@@ -267,14 +267,19 @@ test("a plugin left from a renamed profile is listed, removed or left with why",
   }
 });
 
-test("an approvals record Packdeck cannot name from is still withdrawn, and Restore runs", (t) => {
+// The ask that no change overwrites an approvals.json holding JSON of the wrong kind: Restore takes every hook and tool
+// server out of the plugins, and lists the record of the yeses as left.
+test("an approvals record Packdeck cannot name from is listed as left with why, and Restore goes on", (t) => {
   const made = library(t, new Set<Feature>(["profile"]));
-  const record = path.join(made.homes.packdeck, "approvals.json");
-  fs.writeFileSync(record, JSON.stringify({ version: 1, approvals: [null] }) + "\n");
+  const record = path.join(made.homes.packdeck, "approvals.json"), damaged = JSON.stringify({ version: 1, approvals: [null] }) + "\n";
+  fs.writeFileSync(record, damaged);
   const plan = made.open().restorePlan();
   made.open().restore(false, { expect: plan.sha256 });
   assert.deepEqual(named(plan, "part"), ["every hook and tool server you allowed"]);
-  assert.deepEqual(JSON.parse(fs.readFileSync(record, "utf8")).approvals, []);
+  assert.deepEqual(plan.changes.filter((change) => change.file === record), [{
+    group: "kept", name: "your yeses for hooks and tool servers", file: record, reason: "approvals.json is not a list of approvals; fix it or put back a working copy in the Packdeck folder",
+  }]);
+  assert.equal(fs.readFileSync(record, "utf8"), damaged);
   assert.deepEqual(made.open().status().profiles.map((profile) => profile.on), [false]);
 });
 

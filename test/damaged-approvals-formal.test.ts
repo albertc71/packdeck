@@ -1,15 +1,18 @@
 // Intent: the ask that an approvals.json or disabled-hooks.json that is valid JSON of the wrong kind shows an error naming
-// the file, that the rest of the window stays usable and that no change overwrites the file. VISION.md: "When a file cannot
-// be read or matched to Packdeck's record, Packdeck leaves it alone and says so."
+// the file, that the rest of the window stays usable and that no change overwrites the file; and the same for a
+// disabled-hooks.json that is no JSON, for one hook or a list of them, also when a write of the list fails. VISION.md: "When
+// a file cannot be read or matched to Packdeck's record, Packdeck leaves it alone and says so."
 // Rule 1 (bounded check): whatever the two files hold, the window gets the rest of the library with an error naming each
 //   file that is not what Packdeck saves there, and none for a file that is. A hook or tool server whose yes cannot be read
 //   is said to be unread, never unapproved, and what the written plugins hold of it still shows as loaded. Drawing it
 //   writes nothing.
 // Rule 2 (bounded check): no change replaces a damaged file. Each change that needs it stops naming it with every file as
-//   it was, a change that does not need it goes through, and Restore does the rest and says what it left.
+//   it was, a change that does not need it goes through, one that is under way when the file is damaged stops and names it,
+//   and Restore does the rest, as its list said it would, and says what it left.
 // Bound: a file with every field Packdeck saves, with each value swapped for every other kind of JSON value and each field
 //   left out, and texts that are no JSON. The error and one refused change are checked on every damage. A damaged file
 //   reads the same whatever is wrong inside it, so every view and change is checked on each damage of the file as a whole.
+//   A list under way is two hooks in two settings files, the file damaged before the second is written.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
@@ -18,6 +21,7 @@ import { text as readAll } from "node:stream/consumers";
 import test, { type TestContext } from "node:test";
 import { resolveMcpConfigScope } from "../desktop/src/panel/mcp-guidance.ts";
 import { saveApprovals, type Approval } from "../src/approvals.ts";
+import { openEngine } from "../src/engine.ts";
 import { formatLoadoutText } from "../src/loadout.ts";
 import { claudeJsonPath } from "../src/mcp.ts";
 import type { StashedHookEntry } from "../src/types.ts";
@@ -32,25 +36,34 @@ const yeses: { version: number; approvals: Approval[] } = { version: 1, approval
 const switchedOff: StashedHookEntry[] = [{
   id: "claude:settings.json:PostToolUse:b810c445", harness: "claude", harnesses: ["claude", "grok"], rootId: "claude", sourceFile: "/home/dev/.claude/settings.json",
   format: "json", event: "PostToolUse", matcher: "Write", entryJson: { type: "command", command: "npm run lint", timeout: 30 },
-  groupIndex: 0, hookIndex: 0, removedGroup: true, removedEvent: true, removedHooksContainer: true, flatEntry: true,
+  groupIndex: 0, hookIndex: 0, removedGroup: true, removedEvent: true, removedHooksContainer: true, flatEntry: true, expectedOccurrenceCount: 1,
+  grokHookName: "global/settings:post_tool_use[0].hooks[0]", grokDisabledLine: "global/settings:post_tool_use[0].hooks[0]", grokDisabledLines: ["global/settings:post_tool_use[0].hooks[0]"],
   beforeFileSha256: digest, afterFileSha256: digest, beforeFileText: '{"hooks":{}}', stashedAt: "2026-08-14T09:21:07.512Z",
-  hookSnapshot: { name: "npm run lint", kind: "command", command: "npm run lint", argv: ["npm", "run", "lint"], explicitArgv: true, timeout: 30, failClosed: false, env: { CI: "1" }, groupConditions: ["Write"] },
+  hookSnapshot: { name: "npm run lint", kind: "command", command: "npm run lint", argv: ["npm", "run", "lint"], explicitArgv: true, timeout: 30, failClosed: false, onFailure: "continue", async: true, asyncRewake: true, env: { CI: "1" }, groupConditions: ["Write"] },
 }, {
   id: "kimi:config.toml:Stop:5f0c11d2", harness: "kimi", harnesses: ["kimi"], rootId: "kimi", sourceFile: "/home/dev/.kimi/config.toml",
-  format: "toml", event: "Stop", matcher: "", groupIndex: 0, hookIndex: 0, tomlBlock: '[[hooks]]\nevent = "Stop"\nurl = "https://hooks.example.com/done"\n',
+  format: "toml", event: "Stop", matcher: "", groupIndex: 0, hookIndex: 0, tomlBlock: '[[hooks]]\nevent = "Stop"\nurl = "https://hooks.example.com/done"\n', tomlSplice: "block",
   beforeFileSha256: digest, afterFileSha256: digest, beforeFileText: "", stashedAt: "2026-08-14T09:21:07.512Z",
   hookSnapshot: { name: "hooks.example.com", kind: "http", url: "https://hooks.example.com/done" },
+}, {
+  id: "codex:config.toml:Stop:91c2e7aa", harness: "codex", harnesses: ["codex"], rootId: "codex", sourceFile: "/home/dev/.codex/config.toml",
+  format: "toml", event: "Stop", matcher: "", groupIndex: 0, hookIndex: 1, tomlInlineItem: '{ type = "command", command = "npm run notify" }', tomlGroupHeader: "[[hooks.Stop]]\n", tomlItemIndex: 1,
+  tomlSplice: "inline-array", beforeFileSha256: digest, afterFileSha256: digest, beforeFileText: "", stashedAt: "2026-08-14T09:21:07.512Z",
+  hookSnapshot: { name: "npm run notify", kind: "command", command: "npm run notify" },
 }];
 
 type Name = "approvals.json" | "disabled-hooks.json";
 const APPROVALS = "approvals.json", STASH = "disabled-hooks.json";
 const never = () => false;
+const optional = (...names: string[]) => (at: string[]) => names.includes(at.at(-1)!);
 const both = [
   // The hash, the hook or tool server and its pack are what a yes is; the rest only describes it.
-  { name: APPROVALS as Name, field: "approvalsError" as const, ...damageCases(APPROVALS, yeses, "a list of approvals", { later: ["kind", "config", "key", "command", "at"], records: [], also: never }) },
+  { name: APPROVALS as Name, field: "approvalsError" as const, ...damageCases(APPROVALS, yeses, "a list of approvals", { later: optional("kind", "config", "key", "command", "at"), records: [], also: never }) },
   { name: STASH as Name, field: "stashedHooksError" as const, ...damageCases(STASH, switchedOff, "a list of switched-off hooks", {
     // Saved only for a hook that has it, as the types in src/types.ts say.
-    later: ["harnesses", "entryJson", "groupIndex", "hookIndex", "removedGroup", "removedEvent", "removedHooksContainer", "flatEntry", "tomlBlock", "beforeFileText", "command", "argv", "explicitArgv", "url", "timeout", "failClosed", "env", "groupConditions"],
+    later: optional("harnesses", "entryJson", "groupIndex", "hookIndex", "removedGroup", "removedEvent", "removedHooksContainer", "flatEntry", "grokHookName", "grokDisabledLine", "grokDisabledLines",
+      "expectedOccurrenceCount", "tomlBlock", "tomlInlineItem", "tomlGroupHeader", "tomlItemIndex", "tomlSplice", "beforeFileText", "command", "argv", "explicitArgv", "url", "timeout", "failClosed", "onFailure",
+      "async", "asyncRewake", "env", "groupConditions"),
     records: ["entryJson", "env"],
     // The hook as the agent's own settings held it, which Packdeck puts back as it is.
     also: (at) => at.length === 3 && at[1] === "entryJson",
@@ -114,7 +127,7 @@ for (const { name, field, damaged, readable } of both) {
     };
     const saved = read(), loads = gated(engine.loadout());
     assert.deepEqual([saved.approvalsError, saved.stashedHooksError, saved.states, saved.said], [undefined, undefined, ["allowed", "needs-yes"], []]);
-    assert.deepEqual([loads.resolutions, loads.needs > 0, loads.unread, loads.tags], [["active", "needs-approval"], true, 0, ["[NEEDS-APPROVAL]"]]);
+    assert.deepEqual([loads.resolutions, loads.needs > 0, loads.unread, loads.tags], [["active", "comparison", "needs-approval"], true, 0, ["[NEEDS-APPROVAL]"]]);
     assert.ok(saved.hooks.includes(lint) && saved.servers.includes(tickets) && saved.rest.installed.length === 2 && saved.rest.packs.length > 1);
 
     for (const [what, text] of readable) {
@@ -180,11 +193,14 @@ for (const { name, field, damaged, readable } of both) {
       "the current setup looked at for a profile": () => engine.previewCurrentStateProfile(),
       "profiles imported": () => requests["packdeck.profile.import.preview"]({ json: JSON.stringify(setup.bundle) }),
       // Its first switch needs no yes, so it would be made before the second one stops.
+      "hooks by their ids, one of them the pack's": () => engine.switchNamedHooks([remind, allowed.id], false),
       "several hooks at once, one of them the pack's": () => engine.toggleHooksMany([{ id: remind, enabled: false }, { id: allowed.id, enabled: false }]),
     };
     const needStash: Record<string, () => unknown> = {
       "an agent's hook off": () => engine.toggleHook(remind, false),
       "the switched-off hook on": () => engine.toggleHook(lint, true),
+      "hooks off by their ids": () => engine.switchNamedHooks([remind, allowed.id], false),
+      "hooks on by their ids, one of them switched off": () => engine.switchNamedHooks([remind, lint], true),
       "the switched-off hook's page": () => engine.readHook(lint),
       "several hooks at once, one of them the agent's": () => engine.toggleHooksMany([{ id: allowed.id, enabled: false }, { id: remind, enabled: false }]),
       "several hooks at once, one of them switched off": () => engine.toggleHooksMany([{ id: allowed.id, enabled: false }, { id: lint, enabled: true }]),
@@ -234,6 +250,7 @@ for (const { name, field, damaged, readable } of both) {
         engine.toggleCommand(command.id, true);
       },
       "several of an agent's hooks at once": () => { engine.toggleHooksMany([{ id: remind, enabled: true }, { id: lint, enabled: true }]); assert.ok(inSettings("npm run remind") && inSettings("npm run lint")); },
+      "an agent's hooks by their ids": () => { engine.switchNamedHooks([remind, lint], false); assert.ok(!inSettings("npm run remind") && !inSettings("npm run lint")); },
     } : {
       ...needNeither,
       "a yes for a hook": () => { engine.allowPart(asked.id, asked.hash); assert.ok(holds("PreToolUse")); },
@@ -263,19 +280,24 @@ for (const { name, field, damaged, readable } of both) {
 
   // docs/plugin-parts.md, Restore: what cannot be put back is named and left as it is.
   test(`bounded check: Restore leaves a damaged ${name}, says what it did not undo, and undoes it once the file is back`, (t) => {
-    const { engine, homes, at, runs, lint, inSettings } = library(t);
+    const { engine, homes, at, files, runs, lint, inSettings } = library(t);
     const file = at(name), grok = path.join(homes.grok, "plugins", "pd-daily"), approvals = () => (JSON.parse(fs.readFileSync(at(APPROVALS), "utf8")) as typeof yeses).approvals.length;
     const about = (notices: string[]) => notices.filter((line) => line.includes(name));
     for (const [what, text, error] of damaged.filter(whole)) {
       assert.deepEqual([runs("pd-daily"), fs.existsSync(grok), inSettings("npm run lint"), approvals()], [["Stop"], true, false, 2], what);
       const saved = fs.readFileSync(file, "utf8"), given = fs.readFileSync(at(APPROVALS), "utf8");
       fs.writeFileSync(file, text);
-      const notices = engine.restore();
+      const before = files();
+      const plan = engine.restorePlan();
+      assert.deepEqual(files(), before, `${what}: the list changes nothing`);
+      assert.deepEqual(plan.changes.filter((change) => change.file === file).map(({ group, reason }) => [group, reason]), [["kept", error]], what);
+      // The person agreed to that list, so Restore refuses if it would do anything else.
+      const notices = engine.restore(false, { expect: plan.sha256 });
       assert.equal(fs.readFileSync(file, "utf8"), text, `${what}: the file is as it was`);
       assert.deepEqual([runs("pd-daily"), fs.existsSync(grok), inSettings("npm run lint"), engine.status().profiles.filter((profile) => profile.on)], [[], false, ledger, []], what);
       assert.deepEqual(about(notices), [ledger
         ? `Packdeck took back no yes for hooks and tool servers: ${error}. Once the file reads again, a hook or tool server with a yes in it comes back with the next switch of a profile that holds it`
-        : `Packdeck did not put back the hooks it switched off: ${error}`], what);
+        : `Packdeck could not restore stashed hooks: ${error}`], what);
       assert.ok(!notices.some((line) => /every yes/.test(line)), what);
 
       fs.writeFileSync(file, saved);
@@ -300,24 +322,65 @@ for (const { name, field, damaged, readable } of both) {
     const run = async (...command: string[]) => {
       const child = spawn(process.execPath, [path.join(import.meta.dirname, "..", "src", "cli.ts"), ...command, "--json"], { env, stdio: ["ignore", "pipe", "pipe"] });
       const [stdout, stderr, code] = await Promise.all([readAll(child.stdout), readAll(child.stderr), new Promise((resolve) => child.on("close", resolve))]);
-      return { code, json: stdout.trim() === "" ? "nothing" : typeof JSON.parse(stdout), said: stderr.split("\n").filter((line) => line.startsWith(name)) };
+      return { code, json: stdout.trim() === "" ? "nothing" : typeof JSON.parse(stdout), said: stderr.split("\n").filter((line) => line.includes(name)) };
     };
     const prints = [["hooks", "list"], ["hooks", "read", remind], ...(ledger ? [["parts"], ["mcp", "list"], ["mcp", "read", tickets]] : [])];
     for (const [content, said] of [[saved, []], [text, [error]]] as const) {
       fs.writeFileSync(at(name), content);
       await Promise.all(prints.map(async (command) => assert.deepEqual(await run(...command), { code: 0, json: "object", said }, `${command.join(" ")} on ${content.slice(0, 40)}`)));
     }
-    const before = files();
-    const refused = ledger ? [["parts", "deny", tickets], ["hooks", "off", part("Stop").id], ["off", "Daily"]] : [["hooks", "off", remind], ["hooks", "on", lint], ["hooks", "read", lint]];
-    for (const command of refused) {
-      assert.deepEqual(await run(...command), { code: 1, json: "nothing", said: [error] }, command.join(" "));
-      assert.deepEqual(files(), before, `${command.join(" ")} leaves every file as it was`);
+    const pack = part("Stop").id;
+    const refused = ledger ? [["parts", "deny", tickets], ["hooks", "off", pack], ["hooks", "off", remind, pack], ["off", "Daily"]]
+      : [["hooks", "off", remind], ["hooks", "on", lint], ["hooks", "off", remind, pack], ["hooks", "on", lint, remind], ["hooks", "read", lint]];
+    // Half a file, then the wrong kind, which the switches below find still there.
+    for (const [what, content, why] of [damaged.find(([, half]) => half === "{")!, damaged.at(-1)!]) {
+      fs.writeFileSync(at(name), content);
+      const before = files();
+      for (const command of refused) {
+        const { said, ...ended } = await run(...command);
+        assert.deepEqual([ended, said.map((line) => line.includes(why))], [{ code: 1, json: "nothing" }, [true]], `${what}: ${command.join(" ")} says ${said.join("\n")}`);
+        assert.deepEqual(files(), before, `${what}: ${command.join(" ")} leaves every file as it was`);
+      }
     }
-    // A switch that does not need the file is made, and still says what the lists around it lack.
-    const goes = ledger ? [["hooks", "off", remind], ["mcp", "off", server]] : [["hooks", "off", part("Stop").id]];
-    for (const command of goes) assert.deepEqual(await run(...command), { code: 0, json: "object", said: [error] }, command.join(" "));
+    // A switch that does not need the file is made, and still says what the lists around it lack. A profile's plugins follow
+    // an agent's own hook, so that switch also says they were not written.
+    const goes: [string[], string[]][] = ledger
+      ? [[["hooks", "off", remind], [error, `The switch went through, but Packdeck could not write the saved profiles again: ${error}`]], [["mcp", "off", server], [error]]]
+      : [[["hooks", "off", part("Stop").id], [error]]];
+    for (const [command, said] of goes) assert.deepEqual(await run(...command), { code: 0, json: "object", said }, command.join(" "));
   });
 }
+
+// The ask, for a switch of several hooks that is under way when the file is damaged, as an editor or a sync can do: what is
+// left of the switch stops there, and putting the first hook back does not write the file either.
+test("bounded check: a list of hooks that fails partway leaves a disabled-hooks.json damaged meanwhile as it is and names it", (t) => {
+  const { root, homes, at, claudeSettings } = hookedLibrary(t);
+  const notify = path.join(homes.codex, "hooks.json"), stash = at(STASH);
+  fs.writeFileSync(notify, JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: "npm run notify" }] }] } }));
+  let damage: string | undefined, writes: string[] = [];
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false, beforeWrite: (file) => {
+    if (writes.push(file) === 2 && damage !== undefined) fs.writeFileSync(stash, damage);
+  } });
+  const ids = ["npm run lint", "npm run notify"].map((command) => engine.hooks().find((item) => item.command === command)!.id);
+  for (const enabled of [false, true]) {
+    damage = undefined;
+    if (enabled) engine.switchNamedHooks(ids, false);
+    const before = [claudeSettings, notify, stash].map((file) => [file, fs.existsSync(file) ? fs.readFileSync(file) : undefined] as const);
+    for (const [what, text, error] of both[1].damaged.filter(whole)) {
+      const label = `hooks ${enabled ? "on" : "off"}, ${what}`;
+      damage = undefined;
+      fs.writeFileSync(stash, text);
+      // Damaged from the start, the file is named once however many hooks wait for it.
+      if (enabled) assert.throws(() => engine.switchNamedHooks(ids, true), { message: `${error}; nothing was switched` }, label);
+      for (const [file, content] of before) content ? fs.writeFileSync(file, content) : fs.rmSync(file);
+      damage = text;
+      writes = [];
+      assert.throws(() => engine.switchNamedHooks(ids, enabled), (thrown: Error) => thrown.message.startsWith(`${ids[1]} cannot be switched: ${error}`) && thrown.message.endsWith(`; ${ids[0]} could not be put back: ${error}`), label);
+      assert.deepEqual([writes, fs.readFileSync(stash, "utf8")], [[claudeSettings, notify], text], label);
+      for (const [file, content] of before) content ? fs.writeFileSync(file, content) : fs.rmSync(file);
+    }
+  }
+});
 
 // VISION.md: "Failures are named, never guessed". What the agents load is told by the plugins Packdeck wrote, which hold no
 // hook or tool server without a yes.

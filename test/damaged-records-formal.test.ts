@@ -425,7 +425,7 @@ for (const { name, field, damaged, readable } of both) {
   });
 
   test(`bounded check: a switch of an agent's own skills and the library's together moves no folder while ${name} is damaged`, (t) => {
-    const { engine, pack, at, files, onlyCursorSkills } = library(t);
+    const { engine, pack, homes, at, files, onlyCursorSkills } = library(t);
     const there = onlyCursorSkills(), both = ["incident-report", "test-first"], file = at(name), saved = fs.readFileSync(file, "utf8");
     const refused = (change: string, run: () => unknown) => {
       for (const [what, text, error] of damaged.filter(whole)) {
