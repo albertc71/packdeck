@@ -43,7 +43,7 @@ export function EntryFacts({ entry, labels }: { entry: LibraryEntry; labels: Rec
       {entry.tags.map((tag) => <Badge key={tag} variant="outline" className={`max-w-40 shrink-0 ${tagBadgeClass(tag)}`}><span className="truncate">{tag}</span></Badge>)}
       {status ? <span className="shrink-0">{status}</span> : null}
       {moved ? <Fact {...MOVED} warn /> : null}
-      {duplicate && duplicate.status !== "unique" && duplicate.status !== "active-duplicate" ? <Fact text={entityStateLabel(entry.kind === "commands" ? commandDuplicateState(entry.record) : duplicate.status)} why={duplicate.detail} warn={duplicate.status !== "symlink-alias"} /> : null}
+      {duplicate && duplicate.status !== "unique" && duplicate.status !== "active-duplicate" && duplicate.status !== "check-incomplete" ? <Fact text={entityStateLabel(entry.kind === "commands" ? commandDuplicateState(entry.record) : duplicate.status)} why={duplicate.detail} warn={duplicate.status !== "symlink-alias"} /> : null}
       {entry.kind === "hooks" ? <Fact text={[entry.record.event, entry.record.matcher].filter(Boolean).join(" · ")} /> : null}
       {entry.kind === "mcp" ? <Fact text={entry.record.transport} /> : null}
       {entry.kind === "skills" ? <SkillFacts entry={entry} labels={labels} /> : null}

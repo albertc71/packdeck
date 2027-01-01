@@ -103,7 +103,7 @@ const HookCode = React.memo(function HookCode({ source, path }: { source: string
 })
 
 export function HookInspector({ hookId }: { hookId: string }) {
-  const { state, hooks, profiles, labels, actions, dedupe } = usePanel()
+  const { state, hooks, profiles, labels, actions } = usePanel()
   const hook = state.data ? findOpenHook(hooks, hookId, state.openHook) : state.openHook
   if (!hook) return <Missing name="Hook not found" what="hook" />
 
@@ -113,16 +113,6 @@ export function HookInspector({ hookId }: { hookId: string }) {
   const library = hook.sourceKind === "library"
   const shared = hook.states.some((s) => sharedHookAgents(hook, s.harness).length > 0)
   const holds = (profile: Profile) => holdsMember(profile, hook.packId, (m) => m.kind === "hook" && (m.memberId === hook.id || (m.packId === hook.packId && m.memberName === hook.name)))
-  // Deduplicate leaves a pack's hook out of the plugins Packdeck delivers, drops unapproved still-active copies from
-  // them on rebuild, or has it stand by there. It leaves alone two starts of one script by different programs, which
-  // this list still counts as one hook, and any copy installed in Antigravity.
-  const same = [hook.id, ...(hook.duplicateStatus.hookIds ?? [])]
-  const packCopies = hooks.filter((item) => item.storage === "library-part" && same.includes(item.id) && item.duplicateStatus.status === "active-duplicate")
-  const antigravityOnly = hook.duplicateStatus.status === "active-duplicate" && hook.duplicateStatus.harnesses?.every((id) => id === "antigravity")
-  const fixable = !antigravityOnly && (packCopies.length === 0 || packCopies.some(({ id, approvalStatus, duplicateStatus }) =>
-    (approvalStatus === "still-active" && duplicateStatus.harnesses?.some((harness) => harness !== "antigravity" && (!hook.duplicateStatus.harnesses || hook.duplicateStatus.harnesses.includes(harness)))) ||
-    dedupe?.omissions.some((left) => left.partId === id && left.harness !== "antigravity" && duplicateStatus.harnesses?.includes(left.harness)) ||
-    dedupe?.activeDuplicates.some((pair) => pair.standbyPartId === id && duplicateStatus.harnesses?.includes(pair.harness))))
   const runs = hook.url ? <RunsExactly what="It sends to exactly this address" text={hook.url} />
     : hook.command ? <RunsExactly what="It runs exactly this" text={hook.command} />
     : <Said>Packdeck found no command in this hook. Read the file below to see all of it.</Said>
@@ -138,7 +128,7 @@ export function HookInspector({ hookId }: { hookId: string }) {
           {hook.enforced || notLoaded ? null : <PanelSwitch size="md" checked={isOn} focusKey="panel-switch" label={`Switch hook ${title}`} disabled={state.busy || !hookCanDirectToggle(hook)} onChange={() => actions.toggleHook(hook.id, !isOn, firstToggleableHookHarness(hook))} />}
         </StateBox>
       )}
-      <DuplicateBox duplicate={hook.duplicateStatus} fixable={fixable} />
+      <DuplicateBox duplicate={hook.duplicateStatus} fixable={hook.canDeduplicate ?? false} />
       {library ? null : runs}
       <AgentsPart note={shared ? `These agents ${hook.stashed || hook.quarantined ? "read this hook from one file when it was switched off" : "read this hook from one file"}. Before a switch here changes another agent, Packdeck checks who reads it now and asks.` : undefined} lines={hook.states.map((s) => {
         const on = s.status === "on" || s.status === "allowed" || s.status === "enforced"

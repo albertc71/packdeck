@@ -79,8 +79,8 @@ const leftOut = (item: CatalogSkill) => item.omissions?.length
   ? { text: item.omissions.map(omissionLabel).join(" · "), why: [...new Set(item.omissions.map(omissionReason))].join(" ") }
   : null
 
-const loadsTwice = (duplicate: DuplicateStatus | undefined) =>
-  duplicate?.status === "active-duplicate" ? { text: duplicateLabel(duplicate), why: duplicate.detail } : null
+const mayLoadTwice = (duplicate: DuplicateStatus | undefined) =>
+  duplicate?.status === "active-duplicate" || duplicate?.status === "check-incomplete" ? { text: duplicateLabel(duplicate), why: duplicate.detail } : null
 
 const searchText = (words: Array<string | null | undefined>, harnesses: HarnessId[], labels: Record<string, string>, tags: string[]) =>
   [...words, ...harnesses, ...oldAgentNames(harnesses), ...harnesses.map((id) => labels[id] ?? id), ...tags].filter(Boolean).join(" ").toLowerCase()
@@ -142,7 +142,7 @@ export function skillEntry(item: CatalogSkill, duplicate: DuplicateStatus | unde
     agents: shownAgents, on,
     control: { type: "switch", on: item.isOn, locked: !item.canToggle, asks: Boolean(kept), idle, ...(why ? { why } : {}) },
     waits: false,
-    trouble: item.installed?.unreadable ? { text: "Can't be read" } : stillOn(item) ?? keptOn(item) ?? leftOut(item) ?? loadsTwice(duplicate), duplicate,
+    trouble: item.installed?.unreadable ? { text: "Can't be read" } : stillOn(item) ?? keptOn(item) ?? leftOut(item) ?? mayLoadTwice(duplicate), duplicate,
     tags: item.tags, tagKey: item.key, source: item.sourceKind, event: "", transport: "",
     search: item.searchText,
     signature: `${item.signature}|${duplicate?.status ?? ""}|${duplicate?.detail ?? ""}`,
@@ -159,7 +159,7 @@ export function hookEntry(hook: HookRecord, tags: string[], labels: Record<strin
       : notLoaded ? { type: "fixed", text: entityStateLabel("not-loaded"), warn: true, ...(notLoaded.detail ? { why: notLoaded.detail } : {}) }
       : hook.sourceKind === "library" ? approvalControl(hook)
       : { type: "switch", on, locked: !hookCanDirectToggle(hook), idle: false, ...(hookCanDirectToggle(hook) ? {} : { why: hook.states.find((s) => s.detail)?.detail }) },
-    waits: waitsForYes(hook), trouble: loadsTwice(hook.duplicateStatus), duplicate: hook.duplicateStatus,
+    waits: waitsForYes(hook), trouble: mayLoadTwice(hook.duplicateStatus), duplicate: hook.duplicateStatus,
     tags, tagKey: hookTagKey(hook), source: hook.sourceKind, event: hook.event, transport: "",
     search: searchText([hook.name, hook.event, hook.matcher, hook.kind, hook.command, hook.url, hook.packId, hook.relativePath], hook.harnesses, labels, tags),
     signature: JSON.stringify([hook, tags]),
@@ -174,7 +174,7 @@ export function agentEntry(agent: AgentRecord, tags: string[], labels: Record<st
     agents: agentsShown(agent.harnesses, agent.states, on), on,
     control: library ? followsProfiles(inUse)
       : { type: "switch", on, locked: !agentCanDirectToggle(agent), idle: false, ...(agentCanDirectToggle(agent) ? {} : { why: agent.states.find((s) => s.detail)?.detail }) },
-    waits: false, trouble: loadsTwice(agent.duplicateStatus), duplicate: agent.duplicateStatus,
+    waits: false, trouble: mayLoadTwice(agent.duplicateStatus), duplicate: agent.duplicateStatus,
     tags, tagKey: agentTagKey(agent.id), source: agent.sourceKind, event: "", transport: "",
     search: searchText([agent.name, agent.agentKind, agent.description, agent.model, ...(agent.tools ?? []), agent.packId, agent.relativePath], agent.harnesses, labels, tags),
     signature: JSON.stringify([agent, tags, inUse]),
@@ -189,7 +189,7 @@ export function serverEntry(mcp: McpServerRecord, tags: string[], labels: Record
     agents: agentsShown(mcp.harnesses, mcp.states, on), on,
     control: mcp.sourceKind === "library" ? approvalControl(mcp)
       : { type: "switch", on, locked, idle: false, ...(locked && mcp.readOnlyReason ? { why: mcp.readOnlyReason } : {}) },
-    waits: waitsForYes(mcp), trouble: loadsTwice(mcp.duplicateStatus), duplicate: mcp.duplicateStatus,
+    waits: waitsForYes(mcp), trouble: mayLoadTwice(mcp.duplicateStatus), duplicate: mcp.duplicateStatus,
     tags, tagKey: mcpTagKey(mcp.id), source: mcp.sourceKind, event: "", transport: mcp.transport,
     search: searchText([mcp.name, mcp.transport, mcp.command, mcp.url, mcp.host, mcp.packId, mcp.relativePath, mcp.approvalStatus, mcp.refused, ...(mcp.envKeys ?? []), ...(mcp.headerKeys ?? [])], mcp.harnesses, labels, tags),
     signature: JSON.stringify([mcp, tags, unwritable]),
@@ -207,7 +207,7 @@ export function commandEntry(cmd: SlashCommandRecord, tags: string[], labels: Re
       : commandCanDirectToggle(cmd) ? { type: "switch", on, locked: false, idle: false }
       : { type: "fixed", text: commandReadOnlyLabel(cmd), ...(why ? { why } : {}) },
     waits: false,
-    trouble: loadsTwice(cmd.duplicateStatus) ?? (cmd.skillCollision ? { text: entityStateLabel("collision"), why: `The skill ${cmd.skillCollision.skillName} has the same name.` } : null),
+    trouble: mayLoadTwice(cmd.duplicateStatus) ?? (cmd.skillCollision ? { text: entityStateLabel("collision"), why: `The skill ${cmd.skillCollision.skillName} has the same name.` } : null),
     duplicate: cmd.duplicateStatus,
     tags, tagKey: commandTagKey(cmd.id), source: cmd.sourceKind, event: "", transport: "",
     search: searchText([cmd.name, cmd.slashName, cmd.description, cmd.packId, cmd.relativePath, cmd.skillCollision?.skillName, cmd.skillCollision ? "collision collides" : "", cmd.duplicateStatus.status !== "unique" ? "duplicate" : ""], cmd.harnesses, labels, tags),
@@ -238,7 +238,7 @@ export function hasStatus(entry: LibraryEntry, agent: string, status: string): b
   if (status === "duplicate" && entry.kind === "commands" && agent !== "all" && entry.duplicate?.status === "active-duplicate") {
     return Boolean(entry.duplicate.harnesses?.includes(agent))
   }
-  if (status === "duplicate") return entry.kind === "skills" ? entry.duplicate?.status === "active-duplicate" : Boolean(entry.duplicate && entry.duplicate.status !== "unique")
+  if (status === "duplicate") return entry.kind === "skills" ? entry.duplicate?.status === "active-duplicate" : Boolean(entry.duplicate && entry.duplicate.status !== "unique" && entry.duplicate.status !== "check-incomplete")
   if (entry.kind === "skills") {
     const { quarantined, kept } = entry.record
     // A moved folder is itself off, including when no agent Packdeck found reads it. One agent may still load the skill

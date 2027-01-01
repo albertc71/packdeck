@@ -320,12 +320,12 @@ export function SourcePart({ packId, skills = false, title = "Where it came from
   return <Part id="files" title={title} note={note}><div className="border-b pb-3"><PackCare packId={packId} skills={skills} /></div>{children}</Part>
 }
 
-export function DuplicateBox({ duplicate, fixable = true }: { duplicate: DuplicateStatus | undefined; fixable?: boolean }) {
+export function DuplicateBox({ duplicate, fixable = duplicate?.status === "active-duplicate" }: { duplicate: DuplicateStatus | undefined; fixable?: boolean }) {
   const { state, actions } = usePanel()
   if (!duplicate || duplicate.status === "unique") return null
   return (
     <StateBox tone={duplicate.status === "symlink-alias" ? "plain" : "warn"} testId="duplicate-status" title={duplicateLabel(duplicate)} detail={duplicate.detail}>
-      {duplicate.status === "active-duplicate" && fixable ? <Button variant="outline" className={`${SMALL} shrink-0 text-foreground`} data-focus-key="panel-deduplicate" disabled={state.busy} onClick={actions.runDeduplicate}><GitCompareIcon data-icon="inline-start" />Deduplicate</Button> : null}
+      {fixable ? <Button variant="outline" className={`${SMALL} shrink-0 text-foreground`} data-focus-key="panel-deduplicate" disabled={state.busy} onClick={actions.runDeduplicate}><GitCompareIcon data-icon="inline-start" />Deduplicate</Button> : null}
     </StateBox>
   )
 }

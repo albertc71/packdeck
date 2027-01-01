@@ -407,7 +407,7 @@ test('First-run Save my current setup turns on open items beside a closed agent 
 
   const reopen = denyRead(closedCodex);
   try {
-    refresh();
+    await refresh();
     await until('First-run screen shows Save my current setup beside closed codex', () =>
       doc.querySelector('#app[aria-busy=false]') && [...doc.querySelectorAll('button')].some(b => b.textContent?.trim() === 'Save my current setup'),
     );
@@ -472,7 +472,7 @@ test('Home Save what is on now saves off beside a closed folder, deduplicates it
   requests['packdeck.pack.remove']({ pack: 'matt' });
   requests['packdeck.pack.remove']({ pack: 'pstack' });
   requests['packdeck.profile.create']({ name: 'Empty' });
-  refresh();
+  await refresh();
   await until('Home is drawn with seeded codex inventory', () =>
     doc.querySelector('[data-focus-key="home-new"]') && doc.querySelector('#app[aria-busy=false]') && fs.existsSync(codexPackFile),
   );

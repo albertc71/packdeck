@@ -35,7 +35,7 @@ export function AgentInspector({ agentId }: { agentId: string }) {
           <PanelSwitch size="md" checked={on} focusKey="panel-switch" label={`Switch agent ${agent.name}`} disabled={state.busy || !agentCanDirectToggle(agent)} onChange={() => actions.toggleAgentEntity(agent.id, !on, firstToggleableAgentHarness(agent))} />
         </StateBox>
       )}
-      <DuplicateBox duplicate={agent.duplicateStatus} />
+      <DuplicateBox duplicate={agent.duplicateStatus} fixable={agent.canDeduplicate ?? false} />
       <Doings>
         <Button variant="outline" className={MEDIUM} data-focus-key="inspector-test-terminal" data-testid="inspector-test-terminal" onClick={() => actions.openTerminalTest({ kind: "agent", id: agent.id })}><TerminalIcon data-icon="inline-start" />Test in terminal</Button>
       </Doings>
