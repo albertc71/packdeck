@@ -61,6 +61,7 @@ const CELL_STYLES: Record<Exclude<MatrixCellState, "not-applicable">, string> = 
   quarantined: "border-warning-border bg-warning-soft text-warning-foreground",
   "on-elsewhere": "border-warning-border bg-success-soft text-success-foreground",
   stashed: "border-warning-border bg-warning-soft text-warning-foreground",
+  "check-incomplete": "border-warning-border bg-warning-soft text-warning-foreground",
   shadowed: "border-warning-border bg-warning-soft text-warning-foreground",
   drifted: "border-destructive/40 bg-destructive/10 text-destructive-foreground",
   "needs-approval": "border-warning-border bg-warning-soft text-warning-foreground",
@@ -90,6 +91,7 @@ const STATUS_OPTIONS: Array<[MatrixStatusFilter, string]> = [
   ["quarantined", "Quarantined"],
   ["on-elsewhere", "Still on from another folder"],
   ["stashed", "Stashed"],
+  ["check-incomplete", MATRIX_STATE_META["check-incomplete"].label],
   ["shadowed", "Shadowed / Duplicate"],
   ["drifted", "Drifted"],
   ["needs-approval", "Needs approval"],
@@ -108,7 +110,7 @@ function defaultKindForTab(hubTab: HubTab): MatrixKindFilter {
 }
 
 function CellGlyph({ state }: { state: Exclude<MatrixCellState, "not-applicable"> }) {
-  if (state === "drifted" || state === "shadowed" || state === "off-external" || state === "quarantined" || state === "on-elsewhere" || state === "not-loaded") {
+  if (state === "drifted" || state === "shadowed" || state === "check-incomplete" || state === "off-external" || state === "quarantined" || state === "on-elsewhere" || state === "not-loaded") {
     return <TriangleAlertIcon className="size-3 shrink-0" />
   }
   if (state === "needs-approval") return <ShieldAlertIcon className="size-3 shrink-0" />
@@ -166,7 +168,7 @@ function MatrixCellView({
       type="button"
       disabled={busy}
       aria-label={ariaLabel}
-      aria-pressed={cell.state === "on" || cell.state === "drifted" || cell.state === "shadowed"}
+      aria-pressed={cell.state === "on" || cell.state === "drifted" || cell.state === "shadowed" || cell.state === "check-incomplete"}
       onClick={onToggle}
       className={`${pillClass} cursor-pointer hover:opacity-85 focus-visible:outline-2 focus-visible:outline-brand disabled:cursor-not-allowed disabled:opacity-60`}
     >

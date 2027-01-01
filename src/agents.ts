@@ -1,13 +1,14 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { applyAfterMove, checkGrokSubagentToggle, editGrokSubagentToggles, grokConfigFile, settingsPlace, type ApplyOptions } from "./apply.ts";
+import { applyAfterMove, checkGrokSubagentToggle, editGrokSubagentToggles, grokConfigFile, journalHasPointer, settingsPlace, type ApplyOptions } from "./apply.ts";
 import { folderEntries, isLeftOut, reportClosedEntry } from "./closed-folders.ts";
 import {
   AGENT_ROOTS,
   readGrokCompatState,
   readGrokSubagentTogglesFromFile,
   SKIP_DIRS,
+  tomlScalarParts,
   type DedupeOverlap,
   type DedupeWarning,
 } from "./dedupe.ts";
@@ -174,15 +175,6 @@ function harnessReloadLine(harness: HarnessId): string | null {
   return spec ? reloadLine(spec) : null;
 }
 
-function journalHasPointer(state: StateFile, filePath: string, pointer: string): boolean {
-  const target = normalizePath(filePath);
-  for (const book of Object.values(state.files)) {
-    if (normalizePath(book.path) !== target) continue;
-    if (book.entries.some((entry) => entry.pointer === pointer)) return true;
-  }
-  return false;
-}
-
 function stripFrontMatterBody(text: string): string {
   const match = /^\uFEFF?---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/.exec(text);
   return match ? text.slice(match[0].length) : text;
@@ -318,6 +310,7 @@ function scanAgentDir(
           opts.state,
           opts.grokConfigFile,
           `toml-keyu:[subagents.toggle]/${encodeURIComponent(meta.name)}`,
+          (wrote) => wrote !== undefined && tomlScalarParts(wrote).value === "false",
         );
         const status: EntityStateStatus = disabled
           ? byPackdeck

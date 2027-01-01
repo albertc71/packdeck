@@ -156,6 +156,7 @@ export function entityStateLabel(status: string): string {
 
 const DUPLICATE_RANK: Record<DuplicateStatus["status"], number> = {
   unique: 0,
+  "check-incomplete": 0,
   "symlink-alias": 1,
   "inactive-duplicate": 2,
   "standby-duplicate": 3,

@@ -55,7 +55,7 @@ function matchesHookStatus(hook: HookRecord, harness: string, status: HookStatus
   const approval = harness === "all" ? hook.approvalStatus : relevant[0]?.status
   if (status === "needs-approval") return hook.sourceKind === "library" && (approval === "needs-yes" || approval === "changed")
   if (status === "quarantined-or-stashed") return Boolean(hook.quarantined || hook.stashed)
-  if (status === "duplicate") return hook.duplicateStatus.status !== "unique"
+  if (status === "duplicate") return hook.duplicateStatus.status !== "unique" && hook.duplicateStatus.status !== "check-incomplete"
   if (hook.sourceKind === "library") return (status === "on") === (approval === "allowed" || approval === "still-active")
   if (status === "on") return hookIsOn(hook) && (harness === "all" || relevant.some((s) => s.status === "on" || s.status === "allowed" || s.status === "enforced"))
   return relevant.some((s) => s.status === "off-packdeck" || s.status === "off-external" || s.status === "quarantined" || s.status === "stashed")
@@ -63,6 +63,9 @@ function matchesHookStatus(hook: HookRecord, harness: string, status: HookStatus
 
 function DuplicateBadge({ hook }: { hook: HookRecord }) {
   if (hook.duplicateStatus.status === "unique") return null
+  if (hook.duplicateStatus.status === "check-incomplete") {
+    return <Badge variant="warning" title={hook.duplicateStatus.detail}>Skill hooks unchecked</Badge>
+  }
   if (hook.duplicateStatus.status === "active-duplicate") {
     return <Badge variant="destructive" title={hook.duplicateStatus.detail}>{activeHookDuplicateLabel(hook.duplicateStatus)}</Badge>
   }
