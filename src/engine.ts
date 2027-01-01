@@ -948,10 +948,10 @@ export function openEngine(options: EngineOptions) {
       return null;
     },
     // Undo has taken effect by now, so a folder that closed meanwhile is left out of these lines instead of failing it.
-    notices: (files) => leavingOut(foldersToLeaveOut(options.home, options.homes), () => [
+    notices: (files, coveredClosed) => leavingOut(foldersToLeaveOut(options.home, options.homes), () => [
       ...settingsReloads(options.homes, files),
       "Agent commands the set ran are not run backwards; reload or reinstall in an agent that still shows the change",
-      ...stillActive(options.home, undoneHomes(), loadApprovals(options.home)),
+      ...stillActive(options.home, undoneHomes(), loadApprovals(options.home), undefined, undefined, false, [], [], undefined, coveredClosed),
     ]),
   });
   const crewEnv = options.crewEnv ?? process.env;
@@ -3853,7 +3853,7 @@ export function openEngine(options: EngineOptions) {
       });
       // A copy can still hold a part whose pack or entry is gone, or one Packdeck cannot name; each is listed too, so
       // nothing an agent may run is missing from the list. A profile's list names only copies of that profile's plugin, and
-      // a closed plugins folder, which may hold one.
+      // a closed folder of copies, which may hold one.
       const slug = profileName === undefined ? null : pluginSlug(profileName);
       const unknown = unlistedParts(active.filter(({ id, where, copy, unopened, closed }) => !listed.has(id) && (slug === null || ((unopened || closed) && copy === undefined) || where.split(/[\\/]/).includes(slug))));
       // What is at a generated plugin's staging name is no copy agents load: it is listed as kept, with the
