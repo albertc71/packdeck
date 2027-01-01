@@ -2641,6 +2641,246 @@ test("bounded check: the Codex plugin leaves out a pack's hook only when Codex's
   assert.equal(claudeHome.list("library")[0].duplicateStatus.status, "inactive-duplicate");
 });
 
+// Intent: Codex 0.180.0 parses ~/.codex/hooks.json in one piece (load_hooks_json); any parse or schema error
+// rejects the entire file and loads no hook from it, even beside valid grouped entries. Packdeck read each entry
+// independently, so valid sibling groups in a refused file still triggered duplicate warnings and hid pack hooks.
+// Rule: Packdeck counts hooks in Codex's hooks.json as loaded in Codex only when Codex 0.180.0 accepts the whole
+// file; any whole-file refusal drops duplicate marks for every hook in that file while accepted Codex files,
+// ~/.codex/hooks/*.json, and other agents keep their duplicate marks.
+test("bounded check: dedupe and the Hooks list count hooks in Codex's hooks.json only when Codex accepts the whole file (14 events, 31 refused shapes, 11 accepted shapes, and other-file/agent controls)", (t) => {
+  const { homes, panel, list } = open(t);
+  const events = [...codexSupported];
+  assert.equal(events.length, 14);
+  const codex = path.join(homes.codex, "hooks.json");
+  const codexExtra = path.join(homes.codex, "hooks", "extra.json");
+  const claude = path.join(homes.claude, "settings.json");
+  const group = (command: string, extra: Record<string, unknown> = {}) => ({ hooks: [{ type: "command", command, ...extra }] });
+  const all14Pairs = () => Object.fromEntries(events.map((event, idx) => [event, [group(`echo ref-${idx}.`), group(`echo ref-${idx}.`)]]));
+  const writeRaw = (file: string, content: string | Buffer) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, content);
+  };
+
+  const refusedCases: Array<{ name: string; content: string | Buffer }> = [
+    { name: "top-level $schema", content: JSON.stringify({ $schema: "https://example.com/hooks.json", hooks: all14Pairs() }) },
+    { name: "top-level non-string description", content: JSON.stringify({ description: 123, hooks: all14Pairs() }) },
+    { name: "known event null", content: JSON.stringify({ hooks: { ...all14Pairs(), Stop: null } }) },
+    { name: "known event object", content: JSON.stringify({ hooks: { ...all14Pairs(), SessionStart: {} } }) },
+    { name: "group hooks null", content: JSON.stringify({ hooks: { ...all14Pairs(), PreToolUse: [...all14Pairs().PreToolUse, { hooks: null }] } }) },
+    { name: "group hooks object", content: JSON.stringify({ hooks: { ...all14Pairs(), PreToolUse: [...all14Pairs().PreToolUse, { hooks: {} }] } }) },
+    { name: "non-object group null", content: JSON.stringify({ hooks: { ...all14Pairs(), PreToolUse: [...all14Pairs().PreToolUse, null] } }) },
+    { name: "bad group tuple", content: JSON.stringify({ hooks: { ...all14Pairs(), PreToolUse: [...all14Pairs().PreToolUse, [123, []]] } }) },
+    { name: "non-string matcher", content: JSON.stringify({ hooks: { ...all14Pairs(), PreToolUse: [...all14Pairs().PreToolUse, { matcher: 123, hooks: [] }] } }) },
+    { name: "handler missing type", content: JSON.stringify({ hooks: { ...all14Pairs(), PreToolUse: [...all14Pairs().PreToolUse, { hooks: [{ command: "echo nt" }] }] } }) },
+    { name: "handler type http", content: JSON.stringify({ hooks: { ...all14Pairs(), PreToolUse: [...all14Pairs().PreToolUse, { hooks: [{ type: "http", url: "https://example.com" }] }] } }) },
+    { name: "handler type wrong case", content: JSON.stringify({ hooks: { ...all14Pairs(), PreToolUse: [...all14Pairs().PreToolUse, { hooks: [{ type: "Command", command: "echo c" }] }] } }) },
+    { name: "command handler missing command", content: JSON.stringify({ hooks: { ...all14Pairs(), PreToolUse: [...all14Pairs().PreToolUse, { hooks: [{ type: "command" }] }] } }) },
+    { name: "timeout string", content: JSON.stringify({ hooks: { ...all14Pairs(), PreToolUse: [...all14Pairs().PreToolUse, group("echo t", { timeout: "10" })] } }) },
+    { name: "timeout float literal", content: JSON.stringify({ hooks: { ...all14Pairs(), PreToolUse: [...all14Pairs().PreToolUse, group("echo t", { timeout: "FLOAT" })] } }).replace('"FLOAT"', "1.0") },
+    { name: "timeout exponent literal", content: JSON.stringify({ hooks: { ...all14Pairs(), PreToolUse: [...all14Pairs().PreToolUse, group("echo t", { timeout: "EXP" })] } }).replace('"EXP"', "1e2") },
+    { name: "timeout over u64", content: JSON.stringify({ hooks: { ...all14Pairs(), PreToolUse: [...all14Pairs().PreToolUse, group("echo t", { timeout: "BIG" })] } }).replace('"BIG"', "18446744073709551616") },
+    { name: "async null", content: JSON.stringify({ hooks: { ...all14Pairs(), PreToolUse: [...all14Pairs().PreToolUse, group("echo a", { async: null })] } }) },
+    { name: "includeWorkspaceRoots null", content: JSON.stringify({ hooks: { ...all14Pairs(), PreToolUse: [...all14Pairs().PreToolUse, group("echo w", { includeWorkspaceRoots: null })] } }) },
+    { name: "invalid onFailure string", content: JSON.stringify({ hooks: { ...all14Pairs(), PreToolUse: [...all14Pairs().PreToolUse, group("echo f", { onFailure: "fail" })] } }) },
+    { name: "both commandWindows aliases", content: JSON.stringify({ hooks: { ...all14Pairs(), PreToolUse: [...all14Pairs().PreToolUse, group("echo w", { commandWindows: "a", command_windows: "b" })] } }) },
+    { name: "mcp_tool null input value", content: JSON.stringify({ hooks: { ...all14Pairs(), PreToolUse: [...all14Pairs().PreToolUse, { hooks: [{ type: "mcp_tool", server: "s", tool: "t", input: { k: null } }] }] } }) },
+    { name: "mcp_tool input u64 over i64", content: JSON.stringify({ hooks: { ...all14Pairs(), PreToolUse: [...all14Pairs().PreToolUse, { hooks: [{ type: "mcp_tool", server: "s", tool: "t", input: { n: "I64OVER" } }] }] } }).replace('"I64OVER"', "9223372036854775808") },
+    { name: "duplicate known event key", content: `{"hooks":{"PreToolUse":[],"PreToolUse":${JSON.stringify(all14Pairs().PreToolUse)}}}` },
+    { name: "escaped duplicate top key", content: `{"hooks":{},"\\u0068ooks":${JSON.stringify(all14Pairs())}}` },
+    { name: "jsonc comment", content: `// note\n${JSON.stringify({ hooks: all14Pairs() })}` },
+    { name: "trailing comma", content: `${JSON.stringify({ hooks: all14Pairs() }).slice(0, -2)},}}` },
+    { name: "invalid UTF-8 byte", content: Buffer.concat([Buffer.from(`${JSON.stringify({ hooks: all14Pairs() }).slice(0, -2)},"Other":"`), Buffer.from([0xff]), Buffer.from('"}}')]) },
+    { name: "unpaired surrogate in handler", content: JSON.stringify({ hooks: { ...all14Pairs(), PreToolUse: [...all14Pairs().PreToolUse, group("SURR")] } }).replace('"SURR"', '"\\uD800"') },
+    { name: "unpaired surrogate in unknown event key", content: JSON.stringify({ hooks: { ...all14Pairs(), BADKEY: 1 } }).replace('"BADKEY"', '"\\uD800"') },
+    { name: "handler nesting depth 128", content: JSON.stringify({ hooks: { ...all14Pairs(), PreToolUse: [...all14Pairs().PreToolUse, group("echo d", { extra: "DEEP" })] } }).replace('"DEEP"', `${"[".repeat(122)}true${"]".repeat(122)}`) },
+  ];
+
+  assert.equal(refusedCases.length, 31);
+  for (const { name, content } of refusedCases) {
+    writeRaw(codex, content);
+    assert.deepEqual(
+      panel["packdeck.dedupe"]({}).activeDuplicates.filter(({ kind }) => kind === "hook"),
+      [],
+      `dedupe must report 0 active duplicates for refused file: ${name}`,
+    );
+    const rows = list("installed");
+    assert.ok(rows.length >= 2, `readable sibling groups remain listed: ${name}`);
+    assert.deepEqual(
+      rows.filter(({ duplicateStatus }) => duplicateStatus.status !== "unique"),
+      [],
+      `Hooks list must mark every row unique for refused file: ${name}`,
+    );
+  }
+
+  // Per-event refusal check: a single invalid entry on each of Codex's 14 events rejects sibling pairs across the file.
+  for (const event of events) {
+    writeRaw(codex, JSON.stringify({ hooks: { ...all14Pairs(), [event]: [...all14Pairs()[event], { hooks: null }] } }));
+    assert.deepEqual(panel["packdeck.dedupe"]({}).activeDuplicates.filter(({ kind }) => kind === "hook"), [], `dedupe per-event refusal: ${event}`);
+    assert.deepEqual(list("installed").filter(({ duplicateStatus }) => duplicateStatus.status !== "unique"), [], `Hooks list per-event refusal: ${event}`);
+  }
+
+  const acceptedCases: Array<{ name: string; content: string }> = [
+    { name: "plain grouped", content: JSON.stringify({ hooks: all14Pairs() }) },
+    { name: "string description", content: JSON.stringify({ description: "Personal hooks", hooks: all14Pairs() }) },
+    { name: "null description", content: JSON.stringify({ description: null, hooks: all14Pairs() }) },
+    { name: "unknown events with arbitrary values", content: JSON.stringify({ hooks: { ...all14Pairs(), Notification: "ignored", pre_tool_use: [{ hooks: null }] } }) },
+    { name: "unpaired surrogate inside unknown event value", content: JSON.stringify({ hooks: { ...all14Pairs(), Notification: "SURR" } }).replace('"SURR"', '"\\uD800"') },
+    { name: "flat sibling entry", content: JSON.stringify({ hooks: { ...all14Pairs(), PreToolUse: [...all14Pairs().PreToolUse, { type: "command", command: "echo flat" }] } }) },
+    { name: "empty hooks array and empty tuple", content: JSON.stringify({ hooks: { ...all14Pairs(), PreToolUse: [...all14Pairs().PreToolUse, { matcher: null, hooks: [] }, []] } }) },
+    { name: "prompt and agent siblings", content: JSON.stringify({ hooks: { ...all14Pairs(), PreToolUse: [...all14Pairs().PreToolUse, { hooks: [{ type: "prompt", prompt: 123 }, { type: "agent" }] }] } }) },
+    { name: "valid mcp_tool sibling", content: JSON.stringify({ hooks: { ...all14Pairs(), PreToolUse: [...all14Pairs().PreToolUse, { hooks: [{ type: "mcp_tool", server: "s", tool: "t", input: { a: 1, b: true, c: "I64MAX" }, timeout: 15, onFailure: "continue" }] }] } }).replace('"I64MAX"', "9223372036854775807") },
+    { name: "valid command optional fields and unit-map onFailure", content: JSON.stringify({ hooks: { ...all14Pairs(), PreToolUse: [...all14Pairs().PreToolUse, group("echo opt", { command_windows: "echo win", timeout: 10, additionalContextLimit: 500, async: false, includeWorkspaceRoots: true, statusMessage: "Checking", onFailure: { block: {} } })] } }) },
+    { name: "handler nesting depth 127", content: JSON.stringify({ hooks: { ...all14Pairs(), PreToolUse: [...all14Pairs().PreToolUse, group("echo d", { extra: "DEEP" })] } }).replace('"DEEP"', `${"[".repeat(121)}true${"]".repeat(121)}`) },
+  ];
+
+  assert.equal(acceptedCases.length, 11);
+  for (const { name, content } of acceptedCases) {
+    writeRaw(codex, content);
+    const dedupeDups = panel["packdeck.dedupe"]({}).activeDuplicates.filter(({ kind }) => kind === "hook");
+    assert.deepEqual(
+      dedupeDups.map(({ harness, name: dupName }) => `${harness}:${dupName.slice(dupName.indexOf("echo "))}`).sort(),
+      events.map((_, idx) => `codex:echo ref-${idx}.`).sort(),
+      `dedupe must keep all 14 active duplicates for accepted file: ${name}`,
+    );
+    const dupRows = list("installed").filter(({ duplicateStatus }) => duplicateStatus.status === "active-duplicate" && duplicateStatus.harnesses?.includes("codex"));
+    assert.equal(dupRows.length, 28, `Hooks list must mark all 28 grouped rows active-duplicate for accepted file: ${name}`);
+  }
+
+  // Controls: ~/.codex/hooks/extra.json and ~/.claude/settings.json keep their duplicate marks beside a refused ~/.codex/hooks.json.
+  writeRaw(codex, JSON.stringify({ $schema: "https://example.com/hooks.json", hooks: { PreToolUse: [group("echo refused-codex"), group("echo refused-codex")] } }));
+  writeRaw(codexExtra, JSON.stringify({ hooks: { PreToolUse: [group("echo extra-codex"), group("echo extra-codex")] } }));
+  writeRaw(claude, JSON.stringify({
+    $schema: "https://example.com/claude.json",
+    env: { FOO: "bar" },
+    hooks: { PreToolUse: [group("echo claude-ctrl"), group("echo claude-ctrl"), { hooks: null }, { hooks: [{ type: "http", url: "https://example.com" }] }] },
+  }));
+  const ctrlDedupe = panel["packdeck.dedupe"]({}).activeDuplicates.filter(({ kind }) => kind === "hook").map(({ harness }) => harness).sort();
+  assert.deepEqual(ctrlDedupe, ["claude", "grok"], "dedupe keeps Claude Code and Grok Build marks while dropping refused ~/.codex/hooks.json");
+  const ctrlRows = list("installed");
+  assert.deepEqual(
+    ctrlRows.filter(({ sourceFile }) => sourceFile === codex).map(({ duplicateStatus: { status } }) => status),
+    ["unique", "unique"],
+    "refused ~/.codex/hooks.json stays unique",
+  );
+  assert.deepEqual(
+    ctrlRows.filter(({ sourceFile }) => sourceFile === codexExtra).map(({ duplicateStatus: { status, harnesses } }) => [status, harnesses]),
+    [["active-duplicate", ["codex"]], ["active-duplicate", ["codex"]]],
+    "~/.codex/hooks/extra.json keeps its duplicate marks",
+  );
+  assert.deepEqual(
+    ctrlRows.filter(({ sourceFile, command }) => sourceFile === claude && command === "echo claude-ctrl").map(({ duplicateStatus: { status, harnesses } }) => [status, harnesses]),
+    [["active-duplicate", ["claude", "grok"]], ["active-duplicate", ["claude", "grok"]]],
+    "~/.claude/settings.json keeps Claude Code and Grok Build marks",
+  );
+});
+
+// Intent: an approved pack hook beside a ~/.codex/hooks.json that Codex refuses as a whole must still reach the
+// generated Codex plugin plainly (neither omitted nor placed on standby), and neither hook may be marked duplicate.
+// Rule: a profile's Codex plugin leaves out an approved pack hook only when Codex accepts its hooks.json as a whole
+// and that file holds the same hook in a group on a Codex event.
+test("bounded check: an approved pack hook reaches the Codex plugin plainly beside any refused Codex hooks.json and is omitted beside an accepted one (14 events, 8 refused shapes, accepted control, after-switch, direct script, and Claude Code control)", (t) => {
+  const events = [...codexSupported];
+  assert.equal(events.length, 14);
+  const group = (command: string, extra: Record<string, unknown> = {}) => ({ hooks: [{ type: "command", command, ...extra }] });
+  const packItems = events.map((event, idx) => ({ event, word: `pk-${idx}.`, command: `echo pk-${idx}.` }));
+  const all14 = Object.fromEntries(packItems.map(({ event, command }) => [event, [group(command)]]));
+
+  const cases: Array<{ name: string; content: string | Buffer; keptInPlugin: boolean }> = [
+    { name: "top-level $schema", content: JSON.stringify({ $schema: "https://example.com/hooks.json", hooks: all14 }), keptInPlugin: true },
+    { name: "sibling group hooks null", content: JSON.stringify({ hooks: { ...all14, PreToolUse: [...all14.PreToolUse, { hooks: null }] } }), keptInPlugin: true },
+    { name: "sibling known event null", content: JSON.stringify({ hooks: { ...all14, Stop: null } }), keptInPlugin: true },
+    { name: "sibling http handler", content: JSON.stringify({ hooks: { ...all14, Stop: [...all14.Stop, { hooks: [{ type: "http", url: "https://example.com" }] }] } }), keptInPlugin: true },
+    { name: "sibling bad timeout", content: JSON.stringify({ hooks: { ...all14, PreToolUse: [...all14.PreToolUse, group("echo bad", { timeout: "10" })] } }), keptInPlugin: true },
+    { name: "duplicate known event key", content: `{"hooks":{"PreModelRequest":${JSON.stringify(all14.PreModelRequest)},"PreModelRequest":[],${Object.entries(all14).slice(1).map(([k, v]) => `${JSON.stringify(k)}:${JSON.stringify(v)}`).join(",")}}}`, keptInPlugin: true },
+    { name: "jsonc comment", content: `// comment\n${JSON.stringify({ hooks: all14 })}`, keptInPlugin: true },
+    { name: "invalid UTF-8 byte", content: Buffer.concat([Buffer.from(`${JSON.stringify({ hooks: all14 }).slice(0, -2)},"Other":"`), Buffer.from([0xff]), Buffer.from('"}}')]), keptInPlugin: true },
+    { name: "accepted valid control", content: JSON.stringify({ description: "valid", hooks: all14 }), keptInPlugin: false },
+  ];
+
+  for (const { name, content, keptInPlugin } of cases) {
+    const box = open(t);
+    fs.writeFileSync(path.join(box.homes.codex, "hooks.json"), content);
+    box.add("guard", packItems.map(({ event, command }) => ({ event, command })));
+    box.allowAll();
+    box.profileOn();
+    const codexFile = path.join(box.plugin, "hooks", "codex-hooks.json");
+    const codexText = fs.existsSync(codexFile) ? fs.readFileSync(codexFile, "utf8") : "";
+    const packs = box.list("library");
+    const installed = box.list("installed");
+    for (const { event, word } of packItems) {
+      assert.equal(codexText.includes(` ${word}`), keptInPlugin, `codex-hooks.json (${name}, ${event})`);
+      const packHook = packs.find((row) => row.command!.endsWith(` ${word}`))!;
+      assert.deepEqual(
+        [packHook.duplicateStatus.status, packHook.duplicateStatus.harnesses],
+        keptInPlugin ? ["unique", undefined] : ["inactive-duplicate", ["codex"]],
+        `library row (${name}, ${event})`,
+      );
+    }
+    assert.deepEqual(
+      installed.filter(({ duplicateStatus }) => duplicateStatus.status !== "unique"),
+      [],
+      `installed rows stay unique (${name})`,
+    );
+    assert.deepEqual(box.reported(), [], `dedupe stays clean (${name})`);
+  }
+
+  const afterBox = open(t);
+  afterBox.add("guard", [{ event: "PreToolUse", command: "echo after-refused" }]);
+  afterBox.allowAll();
+  afterBox.profileOn();
+  assert.equal(afterBox.held("codex", "after-refused"), 1);
+  write(path.join(afterBox.homes.codex, "hooks.json"), JSON.stringify({
+    $schema: "https://example.com/hooks.json",
+    hooks: { PreToolUse: [group("echo after-refused")] },
+  }));
+  assert.deepEqual(afterBox.reported(), [], "dedupe stays clean when refused Codex hooks.json is added after switch-on");
+  assert.deepEqual(
+    [...afterBox.list("library"), ...afterBox.list("installed")].map((row) => row.duplicateStatus.status),
+    ["unique", "unique"],
+    "Hooks list stays unique when refused Codex hooks.json is added after switch-on",
+  );
+
+  if (process.platform !== "win32") {
+    const directBox = open(t);
+    const script = "#!/usr/bin/env sh\nexit 0\n";
+    const ownScript = path.join(directBox.home, "check.sh");
+    write(ownScript, script);
+    write(path.join(directBox.homes.codex, "hooks.json"), JSON.stringify({
+      $schema: "https://example.com/hooks.json",
+      hooks: { PreToolUse: [group(`"${ownScript}" --strict`)] },
+    }));
+    directBox.add("guard", [{ event: "PreToolUse", command: `"${ROOT}/check.sh" --strict` }], { "check.sh": script });
+    directBox.allowAll();
+    directBox.profileOn();
+    const codexText = fs.readFileSync(path.join(directBox.plugin, "hooks", "codex-hooks.json"), "utf8");
+    assert.ok(codexText.includes("check.sh"), "pack script hook reaches codex-hooks.json beside refused direct start");
+    assert.ok(!codexText.includes('p="${PATH}:'), "pack script hook runs plainly (not standby) beside refused direct start");
+    assert.deepEqual(directBox.reported(), [], "no duplicate beside refused direct start");
+    assert.deepEqual(
+      [...directBox.list("library"), ...directBox.list("installed")].map((row) => row.duplicateStatus.status),
+      ["unique", "unique"],
+      "Hooks list stays unique beside refused direct start",
+    );
+  }
+
+  const claudeCtrl = open(t);
+  write(path.join(claudeCtrl.homes.claude, "settings.json"), JSON.stringify({
+    $schema: "https://example.com/claude.json",
+    env: { FOO: "bar" },
+    hooks: { PreToolUse: [group("echo claude-ref-ctrl"), { hooks: null }] },
+  }));
+  claudeCtrl.add("guard", [{ event: "PreToolUse", command: "echo claude-ref-ctrl" }]);
+  claudeCtrl.allowAll();
+  claudeCtrl.profileOn();
+  assert.deepEqual(
+    [claudeCtrl.held("claude", "claude-ref-ctrl"), claudeCtrl.held("codex", "claude-ref-ctrl"), claudeCtrl.held("grok", "claude-ref-ctrl")],
+    [0, 1, 0],
+    "extra top-level keys and hooks: null in ~/.claude/settings.json still omit pack hook for Claude Code and Grok Build",
+  );
+  assert.deepEqual(claudeCtrl.list("library")[0].duplicateStatus.harnesses, ["claude", "grok"]);
+  assert.equal(claudeCtrl.list("library")[0].duplicateStatus.status, "inactive-duplicate");
+});
+
 // Intent: packdeck dedupe and a profile switch must not say Codex already loads a hook on an event it lacks.
 // Even with a matching settings entry, the switch must give the same missing-event reason.
 test("bounded check: Codex profile omissions and switch reasons follow the pack's exact event with and without matching settings", (t) => {
