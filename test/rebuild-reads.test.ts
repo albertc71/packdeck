@@ -206,7 +206,8 @@ function traced(run: () => void): { seen: Set<string>; listed: Set<string>; glan
   return { seen, listed, glanced, opened };
 }
 
-const inside = (file: string, folder: string) => file === folder || file.startsWith(folder + path.sep);
+// A folder of PATH is on the list as PATH spells it, which may end in a slash.
+const inside = (file: string, folder: string) => path.join(file, path.sep).startsWith(path.join(folder, path.sep));
 
 const lockFolder = (file: string, packdeck: string) =>
   path.dirname(file) === packdeck && /^\.(?:lock-[A-Za-z0-9]{6}|retired-lock-[0-9a-f-]{36}|write-lock)$/.test(path.basename(file));
