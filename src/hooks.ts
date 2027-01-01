@@ -1765,12 +1765,14 @@ function writeStashSwitch(home: string, { sourceFile, place, text, entries, enab
       return;
     }
 
-    if (isRollback) assertSourceUnchanged(fromText, true);
+    assertSourceUnchanged(fromText, isRollback);
     const { guard } = prepareGuard(direction);
-    const expectedBackup = direction === "inverse" ? entries : undefined;
+    // Checked again as the settings are published: while the record cannot be read, a hook put back could neither leave it
+    // nor be taken out of the settings again.
+    const expectedBackup = baselineStashEntries();
     commitSettingsWrite(fromText, toText, guard, isRollback, expectedBackup);
     try {
-      dropOwnEntries(expectedBackup);
+      dropOwnEntries(direction === "inverse" ? expectedBackup : undefined);
     } catch (error) {
       const rollbackDirection: "inverse" | "reapply" = direction === "forward" ? "inverse" : "reapply";
       let rollbackFailed = false;
@@ -6078,11 +6080,12 @@ export function toggleHooksMany(
   // the items before it already switched.
   if (readApprovals(home).error !== undefined || readStashedHooks(home).error !== undefined) {
     const found = new Map(scanHooks(options.homes, home).map((hook) => [hook.id, hook]));
-    for (const { id, harness } of items) {
+    for (const { id, harness, enabled } of items) {
       const hook = found.get(id);
       if (!hook) throw noSuchHook(home, id);
       if (hook.sourceKind === "library") loadApprovals(home);
-      else if ((harness ? hook.states.find((state) => state.harness === harness) : hook.states[0])?.mode === "stash") loadStashedHooks(home);
+      // A hook already as asked is passed over below, so it needs no record.
+      else if (enabled === Boolean(hook.stashed) && (harness ? hook.states.find((state) => state.harness === harness) : hook.states[0])?.mode === "stash") loadStashedHooks(home);
     }
   }
   const done: HookToggleResult[] = [];

@@ -12,13 +12,14 @@
 // Bound: a file with every field Packdeck saves, with each value swapped for every other kind of JSON value and each field
 //   left out, and texts that are no JSON. The error and one refused change are checked on every damage. A damaged file
 //   reads the same whatever is wrong inside it, so every view and change is checked on each damage of the file as a whole.
-//   A list under way is two hooks in two settings files, the file damaged before the second is written.
+//   A switch under way is one hook, or two in two settings files, the file damaged before the first or the second is written.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { text as readAll } from "node:stream/consumers";
 import test, { type TestContext } from "node:test";
+import { selectBatchHookTargets } from "../desktop/src/panel/hub-shared.ts";
 import { resolveMcpConfigScope } from "../desktop/src/panel/mcp-guidance.ts";
 import { saveApprovals, type Approval } from "../src/approvals.ts";
 import { openEngine } from "../src/engine.ts";
@@ -351,35 +352,80 @@ for (const { name, field, damaged, readable } of both) {
   });
 }
 
-// The ask, for a switch of several hooks that is under way when the file is damaged, as an editor or a sync can do: what is
-// left of the switch stops there, and putting the first hook back does not write the file either.
-test("bounded check: a list of hooks that fails partway leaves a disabled-hooks.json damaged meanwhile as it is and names it", (t) => {
+// The ask, for a switch that is under way when the file is damaged, as an editor or a sync can do. What is left of the switch
+// stops there: a hook whose settings are not written yet stays as it was there, and no undo writes the file.
+test("bounded check: a hook switch that finds disabled-hooks.json damaged on its way names it, leaves it as it is and switches no further hook", (t) => {
   const { root, homes, at, claudeSettings } = hookedLibrary(t);
   const notify = path.join(homes.codex, "hooks.json"), stash = at(STASH);
   fs.writeFileSync(notify, JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: "npm run notify" }] }] } }));
-  let damage: string | undefined, writes: string[] = [];
+  let damage: string | undefined, damageAt: number | string = 1, writes: string[] = [];
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false, beforeWrite: (file) => {
-    if (writes.push(file) === 2 && damage !== undefined) fs.writeFileSync(stash, damage);
+    if ([writes.push(file), file].includes(damageAt) && damage !== undefined) fs.writeFileSync(stash, damage);
   } });
   const ids = ["npm run lint", "npm run notify"].map((command) => engine.hooks().find((item) => item.command === command)!.id);
+  const bytes = () => [claudeSettings, notify].map((file) => fs.readFileSync(file, "utf8"));
   for (const enabled of [false, true]) {
     damage = undefined;
     if (enabled) engine.switchNamedHooks(ids, false);
     const before = [claudeSettings, notify, stash].map((file) => [file, fs.existsSync(file) ? fs.readFileSync(file) : undefined] as const);
-    for (const [what, text, error] of both[1].damaged.filter(whole)) {
-      const label = `hooks ${enabled ? "on" : "off"}, ${what}`;
+    const reset = () => {
       damage = undefined;
-      fs.writeFileSync(stash, text);
-      // Damaged from the start, the file is named once however many hooks wait for it.
-      if (enabled) assert.throws(() => engine.switchNamedHooks(ids, true), { message: `${error}; nothing was switched` }, label);
-      for (const [file, content] of before) content ? fs.writeFileSync(file, content) : fs.rmSync(file);
-      damage = text;
       writes = [];
+      for (const [file, content] of before) content ? fs.writeFileSync(file, content) : fs.rmSync(file, { force: true });
+    };
+    const asked = bytes();
+    engine.switchNamedHooks([ids[0]], enabled);
+    // Once a switch went through, the profiles are written too, which lays the same settings out anew.
+    const held = () => bytes().map((text) => JSON.parse(text) as unknown), firstOnly = held();
+    assert.notDeepEqual(firstOnly[0], JSON.parse(asked[0]));
+    reset();
+    const switches: Record<string, () => unknown> = {
+      "one hook": () => engine.toggleHook(ids[1], enabled),
+      "a list of hooks": () => engine.switchNamedHooks(ids, enabled),
+      "the window's selection": () => engine.toggleHooksMany(ids.map((id) => ({ id, enabled }))),
+    };
+    for (const [what, text, error] of both[1].damaged.filter(whole)) {
+      for (const [change, run] of Object.entries(switches)) {
+        const label = `${change} ${enabled ? "on" : "off"}, ${what}`;
+        [damage, damageAt] = [text, 1];
+        assert.throws(run, (thrown: Error) => thrown.message.includes(error), label);
+        assert.deepEqual([writes.length, bytes(), fs.readFileSync(stash, "utf8")], [1, asked, text], label);
+        reset();
+      }
+      const label = `hooks ${enabled ? "on" : "off"}, the second one under way, ${what}`;
+      if (enabled) {
+        // Damaged from the start, the file is named once however many hooks wait for it.
+        fs.writeFileSync(stash, text);
+        assert.throws(() => engine.switchNamedHooks(ids, true), { message: `${error}; nothing was switched` }, label);
+        reset();
+      }
+      [damage, damageAt] = [text, 2];
       assert.throws(() => engine.switchNamedHooks(ids, enabled), (thrown: Error) => thrown.message.startsWith(`${ids[1]} cannot be switched: ${error}`) && thrown.message.endsWith(`; ${ids[0]} could not be put back: ${error}`), label);
-      assert.deepEqual([writes, fs.readFileSync(stash, "utf8")], [[claudeSettings, notify], text], label);
-      for (const [file, content] of before) content ? fs.writeFileSync(file, content) : fs.rmSync(file);
+      assert.deepEqual([writes, held(), bytes()[1], fs.readFileSync(stash, "utf8")], [[claudeSettings, notify], firstOnly, asked[1], text], label);
+      reset();
     }
   }
+  // Restore takes its own entries out of Claude Code's settings first, then puts the hooks back, starting with this one.
+  const [, text, error] = both[1].damaged.at(-1)!, off = bytes();
+  [damage, damageAt] = [text, notify];
+  const notices = engine.restore().filter((line) => line.includes(error)), [claude, codex] = bytes();
+  assert.deepEqual([notices.length, claude.includes("npm run lint"), codex, fs.readFileSync(stash, "utf8")], [2, false, off[1], text], notices.join("\n"));
+});
+
+// The window's Enable takes every hook ticked, those already on too, which a switch of each alone passes over.
+test("a selection in the window goes through beside a damaged disabled-hooks.json when no hook in it needs the file", (t) => {
+  const { engine, requests, homes, at, remind, inSettings } = library(t);
+  const own = path.join(homes.gemini, "hooks.json"), on = () => (JSON.parse(fs.readFileSync(own, "utf8")) as { guard: { enabled: boolean } }).guard.enabled;
+  fs.mkdirSync(homes.gemini, { recursive: true });
+  fs.writeFileSync(own, JSON.stringify({ guard: { enabled: false, PreToolUse: [{ matcher: "run_command", hooks: [{ type: "command", command: "npm run guard" }] }] } }));
+  const select = (enabled: boolean) => selectBatchHookTargets(engine.hooks().filter((hook) => hook.id === remind || hook.command === "npm run guard"), enabled).targets;
+  const [, text, error] = both[1].damaged.at(-1)!;
+  fs.writeFileSync(at(STASH), text);
+  assert.equal(select(true).length, 2);
+  requests["packdeck.hooks.toggleMany"]({ items: select(true) });
+  assert.deepEqual([on(), inSettings("npm run remind"), fs.readFileSync(at(STASH), "utf8")], [true, true, text]);
+  assert.throws(() => requests["packdeck.hooks.toggleMany"]({ items: select(false) }), { message: error });
+  assert.deepEqual([on(), inSettings("npm run remind"), fs.readFileSync(at(STASH), "utf8")], [true, true, text], "one hook that needs the file stops the selection before its first switch");
 });
 
 // VISION.md: "Failures are named, never guessed". What the agents load is told by the plugins Packdeck wrote, which hold no
