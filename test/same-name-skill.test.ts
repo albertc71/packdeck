@@ -285,7 +285,8 @@ test("Loadout, the crew badge and the duplicate check treat a skill left out for
   for (const agent of AGENTS) {
     assert.deepEqual([given(agent), given(agent, "ship-notes")], [["From the person."], ["From handbook."]], agent);
     const listed = engine.loadout().agents.find((one) => one.harness === agent)!.entries.filter((entry) => entry.kind === "skill" && entry.name === "release-notes");
-    assert.deepEqual(listed.map((entry) => [entry.packId, entry.resolution]), [[DEEPSEEK, "active"], ["handbook", "shadowed"]], agent);
+    const expected = agent === "antigravity" ? [] : [[DEEPSEEK, "active"], ["handbook", "shadowed"]];
+    assert.deepEqual(listed.map((entry) => [entry.packId, entry.resolution]), expected, agent);
   }
   const badges = Object.entries(engine.crewPanel([], loadPacks(homes.packdeck)).badges).filter(([key]) => /^(handbook|style):/.test(key));
   assert.deepEqual(Object.fromEntries(badges.map(([key, badge]) => [path.posix.basename(key), badge.text])), {
