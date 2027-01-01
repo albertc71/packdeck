@@ -172,19 +172,22 @@ test("a switch shows on, allowed but not active, and off apart in both themes, l
   await off.click();
 });
 
+// What a high contrast theme makes of the system's own colours.
+const systemColours = (...names: string[]) => page.evaluate((names) => names.map((name) => {
+  const swatch = document.body.appendChild(document.createElement("i"));
+  swatch.style.color = name;
+  const { color } = getComputedStyle(swatch);
+  swatch.remove();
+  return color;
+}), names);
+
 // The calm look plan keeps the three switch states apart, and its review found them one empty outline with a high contrast
 // theme, which draws every colour but the system's own as the page's.
 test("a switch shows on, allowed but not active, and off apart with a high contrast theme, also disabled", async () => {
   try {
     for (const colorScheme of ["light", "dark"] as const) {
       await page.emulateMedia({ colorScheme, forcedColors: "active" });
-      const [on, onKnob, line, gray, behind] = await page.evaluate(() => ["Highlight", "HighlightText", "ButtonText", "GrayText", "Canvas"].map((name) => {
-        const swatch = document.body.appendChild(document.createElement("i"));
-        swatch.style.color = name;
-        const { color } = getComputedStyle(swatch);
-        swatch.remove();
-        return color;
-      }));
+      const [on, onKnob, line, gray, behind] = await systemColours("Highlight", "HighlightText", "ButtonText", "GrayText", "Canvas");
       const looks = {
         "On": { knob: "right", gaps: [3, 3, 3], fill: on, edge: line, thumb: onKnob },
         "Allowed, not active": { knob: "right", gaps: [5, 5, 5], fill: "none", edge: line, thumb: line },
@@ -243,7 +246,7 @@ test("with a high contrast theme what is chosen stands out with its words readab
   try {
     for (const colorScheme of ["light", "dark"] as const) {
       await page.emulateMedia({ colorScheme, forcedColors: "active" });
-      const ground = colorScheme === "light" ? "rgb(255, 255, 255)" : "rgb(0, 0, 0)";
+      const [ground] = await systemColours("Canvas");
       for (const [what, [chosen, other]] of Object.entries(pairs)) {
         const [fill, ...rest] = await drawnWords(chosen);
         const [plain] = await drawnWords(other);
@@ -311,6 +314,8 @@ test("a list's scroll bar is thinner than the system's own, has no arrows and ta
     const own = box.offsetWidth - box.clientWidth;
     box.remove();
     const pane = document.querySelector<HTMLElement>("[data-slot=sidebar-inset] > div")!;
+    // A test before this one can leave the list scrolled, and then a press that does nothing would pass.
+    pane.scrollTo({ top: 0, behavior: "instant" });
     const { right, bottom } = pane.getBoundingClientRect();
     return {
       own,

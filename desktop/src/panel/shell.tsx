@@ -121,7 +121,7 @@ export function PanelSidebar() {
               >
                 <span className="relative">
                   <HarnessIcon harness={leftOut[0].those[0].id} className="size-[18px]" />
-                  <i aria-hidden="true" className="absolute -top-1 -right-1.5 size-2 rounded-full bg-warning ring-2 ring-sidebar mark-dot" />
+                  <i aria-hidden="true" className="absolute -top-1 -right-1.5 size-2 rounded-full bg-warning ring-2 ring-sidebar mark-dot forced-colors:outline-2 forced-colors:outline-[Canvas]" />
                 </span>
                 {leftOut.map(({ says }, index) => <SidebarMenuName key={says} className={`text-center whitespace-normal ${index ? "mt-1" : ""}`}>{says}</SidebarMenuName>)}
               </SidebarMenuButton>

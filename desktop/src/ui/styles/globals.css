@@ -302,6 +302,7 @@
     forced-color-adjust: none;
     background-color: currentcolor;
     border-color: currentcolor;
+    box-shadow: none;
     color: CanvasText;
   }
   [aria-pressed="true"],
@@ -318,6 +319,7 @@
     outline-color: Highlight;
     outline-offset: 2px;
     & * {
+      border-color: currentcolor;
       color: inherit;
     }
     & :not(:empty) {
