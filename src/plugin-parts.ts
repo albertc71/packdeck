@@ -1983,7 +1983,7 @@ const samePath = (relative: string) => path.posix.normalize(relative).replace(/(
 
 // A copy is read the way a pack is: never through a link, only plain files and folders, and no more of it than the
 // limits a pack's own files are read under; anything else is unreadable, so it is named rather than trusted.
-export function folderSource(folder: string): PayloadSource {
+export function folderSource(folder: string, onLimit?: (kind: "files" | "bytes", relative: string) => void): PayloadSource {
   const budget = { files: SOURCE_LIMITS.files, bytes: SOURCE_LIMITS.bytes };
   // Each path counts once against the file limit, and each file's bytes once, whether it is met in a listing, a read
   // or both, and however often a manifest names it again.
@@ -1992,7 +1992,10 @@ export function folderSource(folder: string): PayloadSource {
   const count = (relative: string) => {
     const key = samePath(relative);
     if (counted.has(key)) return true;
-    if (budget.files === 0) return false;
+    if (budget.files === 0) {
+      onLimit?.("files", relative);
+      return false;
+    }
     counted.add(key);
     budget.files -= 1;
     return true;
@@ -2023,7 +2026,10 @@ export function folderSource(folder: string): PayloadSource {
     let spelled = plain;
     // A path past the lookup limit keeps its own spelling unasked and is not remembered, so a reader that asks
     // `unchecked` does not take it for a place of its own and the names it skips cost no state.
-    if (probes <= 0) return plain;
+    if (probes <= 0) {
+      onLimit?.("files", plain);
+      return plain;
+    }
     probes -= 1;
     const stats = look(plain);
     if (stats !== null && stats !== "unreadable") {
@@ -2057,7 +2063,11 @@ export function folderSource(folder: string): PayloadSource {
       const stats = look(relative);
       if (stats === null || stats === "unreadable") return stats;
       const key = samePath(relative);
-      if (!stats.isFile() || (!weighed.has(key) && stats.size > budget.bytes)) return "unreadable";
+      if (!stats.isFile()) return "unreadable";
+      if (!weighed.has(key) && stats.size > budget.bytes) {
+        onLimit?.("bytes", relative);
+        return "unreadable";
+      }
       if (!weighed.has(key)) {
         weighed.add(key);
         budget.bytes -= stats.size;
