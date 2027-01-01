@@ -7,17 +7,17 @@ import { antigravitySwitchPreview, profileFilePreview } from "./apply.ts";
 import { approvedNow, loadApprovals, type Approval } from "./approvals.ts";
 import { commandPublications, projectedCommands, type ProfileCommand } from "./command-publication.ts";
 import { givenHarnesses } from "./copy-switches.ts";
-import { AGENT_ROOTS, antigravityCopyHooks, antigravityPluginSetting, antigravityRuns, buildApplyDedupePlan, codexRuns, comparableHookIdentity, formerAntigravityCopies, homeWrittenOut, HOOK_ROOTS, isInterpreterName, normalizeLauncher, qualifyPackHookWords, type DedupeWarning } from "./dedupe.ts";
+import { AGENT_ROOTS, antigravityCopyHooks, antigravityRuns, buildApplyDedupePlan, codexRuns, comparableHookIdentity, formerAntigravityCopies, homeWrittenOut, HOOK_ROOTS, isInterpreterName, normalizeLauncher, qualifyPackHookWords, type DedupeWarning } from "./dedupe.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { agentName, HARNESSES, harnessSpec, isAgentNamed, loadsSkillAt, reloadLine } from "./harness-registry.ts";
-import { antigravityExcludes, antigravityRefusedEntries, auditSettingsReader, buildInstalledInventory, CODEX_DESCRIPTION_CHARS, CODEX_OMITS_DESCRIPTIONS, codexPluginSkillFile, codexPluginSkillName, isExactExcludeMatch, parseAntigravityConfig, profileCopiesHeldOff, readCodexSkillDescriptions } from "./harness-state.ts";
+import { antigravityExcludes, auditSettingsReader, buildInstalledInventory, CODEX_DESCRIPTION_CHARS, CODEX_OMITS_DESCRIPTIONS, codexPluginSkillFile, codexPluginSkillName, isExactExcludeMatch, profileCopiesHeldOff, readCodexSkillDescriptions } from "./harness-state.ts";
 import { readHookHome, type HomeReading, type HookHome } from "./hook-home.ts";
 import { installedCommandFiles } from "./commands.ts";
 import { closedAgentFolders, closedBy, emptiedAgentFolders, insideClosed, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { harnessReports } from "./harnesses.ts";
 import { antigravityGroupHooks, isCodexConfigTomlHook, parseJsonOrJsonc, scanLoadoutHooks } from "./hooks.ts";
-import { ANTIGRAVITY_MANIFEST_ORDER, antigravityLoadKey, antigravityManifestFault, antigravityPluginsRefusalMessage, antigravityPluginState, parseAntigravityJsonText, type AntigravityManifestStatus } from "./native-plugins.ts";
-import { insideSource, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, routeLeaf } from "./paths.ts";
+import { antigravityPluginStates, parseAntigravityJsonText } from "./native-plugins.ts";
+import { insideSource, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, resolveHarnessHomes, routeLeaf } from "./paths.ts";
 import { antigravityHookGrouped, antigravityMatcher, askedProgram, folderSource, gateFrontMatter, isPackInterpreter, packParts, targetEntry, type ExecPart, type Inventory, type PayloadSource, type PluginParts, type Target } from "./plugin-parts.ts";
 import { resolveLinks } from "./resolve-links.ts";
 import { isSkillMember, isWholePackMember, loadPacks, loadQuarantine, loadSettings, profileSkills, readSwitches, recordedName, rootSkills, SWITCHES_FILE, PROFILES_FILE, readProfiles, readState, STATE_FILE } from "./store.ts";
@@ -948,31 +948,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-type AntigravityConfig = NonNullable<ReturnType<typeof parseAntigravityConfig>>;
-
-// Only a missing settings file establishes the default. The hook reader also accepts JSONC, which cannot establish
-// the native plugin state for skills, subagents and servers.
-function readAntigravityCopyConfig(file: string, warnings: LoadoutWarning[]): (AntigravityConfig & { hooksOnly?: boolean }) | null {
-  let missing = false;
-  const read = safeReadUtf8(file, MAX_READ_BYTES, undefined, "user", () => { missing = true; });
-  if (missing) return { settings: {} };
-  if (read && read.size <= MAX_READ_BYTES) {
-    try {
-      const parsed = parseAntigravityConfig(read.text);
-      if (parsed) return parsed;
-    } catch (error) {
-      if (!(error instanceof SyntaxError)) throw error;
-      const settings = parseJsonOrJsonc(read.text)?.value;
-      if (isRecord(settings)) {
-        warnings.push({ scope: "user", path: file, message: "Could not verify installed skills, subagents or tool servers: invalid JSON in config.json" });
-        return { settings, hooksOnly: true };
-      }
-    }
-  }
-  warnings.push({ scope: "user", path: file, message: "Could not check Antigravity plugin settings" });
-  return null;
-}
-
 function normalizeCopySubpath(rel: string): string | null {
   const normalized = path.posix.normalize(rel.replaceAll("\\", "/")).replace(/(.)\/+$/, "$1");
   if (!normalized || normalized === ".." || normalized.startsWith("../") || path.isAbsolute(normalized) || /^[A-Za-z]:/.test(normalized)) {
@@ -1037,49 +1012,6 @@ function antigravityServerUsable(entry: Record<string, unknown>): boolean {
   }
 }
 
-interface InspectedAntigravityManifest {
-  manifest: Record<string, unknown> | null;
-  status: AntigravityManifestStatus;
-  fault: string | null;
-  relFile: string | null;
-  unreadableDirs: string[];
-  parseError?: boolean;
-  unreadable?: boolean;
-}
-
-// Uses the same manifest order, case-insensitive lookup, JSONC/null parser and field fault rules as native-plugins.ts,
-// bounded through the copy's shared folderSource.
-function inspectAntigravityManifestSource(source: PayloadSource): InspectedAntigravityManifest {
-  let settled: AntigravityManifestStatus | undefined;
-  const unreadableDirs: string[] = [];
-  for (const rel of ANTIGRAVITY_MANIFEST_ORDER) {
-    const slash = rel.indexOf("/");
-    const dir = slash >= 0 ? rel.slice(0, slash) : ".";
-    const entries = source.list(dir);
-    if (entries === null) continue;
-    if (entries === "unreadable") {
-      settled ??= "unknown";
-      unreadableDirs.push(dir);
-      continue;
-    }
-    const matches = entries.filter((entry) => entry.name.toLowerCase() === "plugin.json").sort((a, b) => cmpCode(a.name, b.name));
-    const chosen = matches[0];
-    if (!chosen) continue;
-    const relFile = dir === "." ? chosen.name : `${dir}/${chosen.name}`;
-    if (chosen.folder) return { manifest: null, status: settled ?? "rejected", fault: null, relFile, unreadableDirs };
-    const bytes = source.read(relFile);
-    if (bytes === null) continue;
-    if (bytes === "unreadable" || bytes.length > MAX_READ_BYTES) {
-      return { manifest: null, status: "unknown", fault: null, relFile, unreadableDirs, unreadable: true };
-    }
-    const manifest = parseAntigravityJsonText(bytes.toString("utf8"), true);
-    if (!manifest) return { manifest: null, status: settled ?? "rejected", fault: null, relFile, unreadableDirs, parseError: true };
-    const fault = antigravityManifestFault(manifest);
-    return { manifest, status: settled ?? (fault ? "rejected" : "checked"), fault, relFile, unreadableDirs };
-  }
-  return { manifest: null, status: settled ?? "checked", fault: null, relFile: null, unreadableDirs };
-}
-
 function readSourceJson(
   source: PayloadSource,
   rel: string,
@@ -1107,6 +1039,7 @@ function readSourceJson(
 function antigravityCopies(
   home: string,
   gemini: string,
+  userHome: string | undefined,
   packs: PackRecord[],
   profiles: Profile[],
   reloadStatus: string,
@@ -1114,7 +1047,7 @@ function antigravityCopies(
   hookHome: HookHome,
   excludedSkills: readonly string[],
 ) {
-  const { state, error: stateError } = readState(home);
+  const { state } = readState(home);
   const pushWarningOnce = (warning: LoadoutWarning) => {
     if (warning.path && warnings.some((existing) => existing.path === warning.path)) return;
     warnings.push(warning);
@@ -1173,41 +1106,29 @@ function antigravityCopies(
     warnings.push({ ...(warning.path ? { path: warning.path } : {}), scope, message });
   }
   const profileSlugs = new Set([...current, ...former.map(({ slug }) => slug)]);
-  if (!dirNames.some((slug) => profileSlugs.has(slug))) return () => [];
+  const copySlugs = dirNames.filter((slug) => profileSlugs.has(slug));
+  if (!copySlugs.length) return () => [];
 
-  interface Contender {
-    slug: string;
-    manifest: Record<string, unknown> | null;
-    manifestStatus: AntigravityManifestStatus;
-  }
-  const contenders: Contender[] = [];
-  const items: { slug: string; isHook: boolean; hookEnabled?: boolean; entry: RawLoadoutEntry }[] = [];
+  const agy = antigravityPluginStates(gemini, userHome);
   const configFile = path.join(gemini, "config.json");
-  let plugins: Record<string, unknown> | undefined;
-  let repeated: AntigravityConfig["repeated"];
-  let hooksOnly = false;
-  let refusal: string | undefined;
+  const { pluginsDirWarning } = agy.catalog;
+  if (pluginsDirWarning) {
+    pushWarningOnce({ scope: "user", path: displayPluginsDir, message: pluginsDirWarning[0].toUpperCase() + pluginsDirWarning.slice(1) });
+  }
+  let configChecked = false;
+  const items: { slug: string; entry: RawLoadoutEntry }[] = [];
 
-  // Evaluate every folder in Antigravity's URL-escaped load order so earlier non-profile plugins claiming the same
-  // manifest name block later profile copies, and switch projections can recompute the winner.
-  const orderedFolders = [...dirNames]
-    .map((slug) => ({ slug, key: antigravityLoadKey(slug) }))
-    .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
-
-  for (const { slug } of orderedFolders) {
-    const isProfileCopy = profileSlugs.has(slug);
+  for (const slug of copySlugs) {
     const copyDir = path.join(pluginsDir, slug);
     const displayCopyDir = path.join(gemini, "plugins", slug);
     let copyErr: unknown;
     const copyStat = routeLeaf(copyDir, pluginsDir, undefined, (error) => { copyErr = error; });
     if (!copyStat) {
-      if (isProfileCopy) {
-        const code = (copyErr as NodeJS.ErrnoException | undefined)?.code;
-        if (!copyErr) {
-          pushWarningOnce({ scope: "user", path: displayCopyDir, message: "Skipped Antigravity plugin reached through a link" });
-        } else if (code !== "ENOENT" && code !== "ENOTDIR") {
-          pushWarningOnce({ scope: "user", path: displayCopyDir, message: `Could not inspect Antigravity plugin ${slug}: ${code ?? String(copyErr)}` });
-        }
+      const code = (copyErr as NodeJS.ErrnoException | undefined)?.code;
+      if (!copyErr) {
+        pushWarningOnce({ scope: "user", path: displayCopyDir, message: "Skipped Antigravity plugin reached through a link" });
+      } else if (code !== "ENOENT" && code !== "ENOTDIR") {
+        pushWarningOnce({ scope: "user", path: displayCopyDir, message: `Could not inspect Antigravity plugin ${slug}: ${code ?? String(copyErr)}` });
       }
       continue;
     }
@@ -1215,73 +1136,50 @@ function antigravityCopies(
 
     const copyClosed = closedBy(copyDir);
     if (copyClosed && copyClosed.code !== "ELOOP") {
-      if (isProfileCopy) {
-        pushWarningOnce({ scope: "user", path: displayCopyDir, message: `Could not be read (${copyClosed.code ?? "error"})` });
-      }
+      pushWarningOnce({ scope: "user", path: displayCopyDir, message: `Could not be read (${copyClosed.code ?? "error"})` });
       continue;
     }
 
-    if (!plugins) {
-      const config = readAntigravityCopyConfig(configFile, warnings);
-      if (!config) break;
-      repeated = config.repeated;
-      hooksOnly = !!config.hooksOnly;
-      const entries = config.settings.plugins;
-      if (!repeated?.fields.has("plugins") && entries !== undefined && !isRecord(entries)) {
-        warnings.push({ scope: "user", path: configFile, message: "Could not read Antigravity plugin settings" });
-        break;
-      }
-      plugins = isRecord(entries) ? entries : {};
-      const refused = repeated?.fields.has("plugins") ? [] : antigravityRefusedEntries(plugins);
-      if (refused.length || repeated) refusal = antigravityPluginsRefusalMessage(refused, repeated);
+    if (!configChecked) {
+      configChecked = true;
+      const why = agy.configInvalid ? "Could not verify installed skills, subagents or tool servers: invalid JSON in config.json"
+        : agy.configUnread ? agy.configWarnings[0] ?? "Could not check Antigravity plugin settings" : agy.ignoredConfigWarning;
+      if (why) warnings.push({ scope: "user", path: configFile, message: why });
     }
-    const rawSetting = Object.hasOwn(plugins, slug) ? plugins[slug] : undefined;
-    if (isProfileCopy && refusal) pushWarningOnce({ scope: "user", path: configFile, message: refusal });
+    const copyState = agy.states.get(slug);
+    if (!copyState) {
+      const skipped = agy.catalog.skippedPlugins.get(slug) ?? (pluginsDirWarning ? undefined : "Could not verify the plugin manifest or folder");
+      if (skipped) pushWarningOnce({ scope: "user", path: displayCopyDir, message: skipped[0].toUpperCase() + skipped.slice(1) });
+      continue;
+    }
+    for (const unopened of copyState.unopenedFolders) {
+      pushWarningOnce({ scope: "user", path: unopened.path, message: "Could not read Antigravity plugin manifest directory" });
+    }
+    if (copyState.manifestStatus !== "checked" && !copyState.unopenedFolders.length) {
+      pushWarningOnce({ scope: "user", path: copyState.manifestFile ?? displayCopyDir, message: "Could not check Antigravity plugin manifest" });
+    }
     let limitHit = false;
     const source = folderSource(copyDir, () => {
       if (limitHit) return;
       limitHit = true;
-      if (isProfileCopy) {
-        warnings.push({ scope: "user", path: displayCopyDir, message: "Stopped reading Antigravity plugin copy at the 10,000-file or 100 MB limit" });
-      }
+      warnings.push({ scope: "user", path: displayCopyDir, message: "Stopped reading Antigravity plugin copy at the 10,000-file or 100 MB limit" });
     });
-    const manifestInfo = inspectAntigravityManifestSource(source);
-    if (isProfileCopy && !limitHit) {
-      for (const relDir of manifestInfo.unreadableDirs) {
-        const target = relDir === "." ? displayCopyDir : path.join(displayCopyDir, relDir);
-        pushWarningOnce({ scope: "user", path: target, message: "Could not read Antigravity plugin manifest directory" });
-      }
-      if (manifestInfo.relFile && (manifestInfo.parseError || manifestInfo.unreadable)) {
-        pushWarningOnce({ scope: "user", path: path.join(displayCopyDir, manifestInfo.relFile), message: "Could not check Antigravity plugin manifest" });
-      }
-    }
-    contenders.push({
-      slug,
-      manifest: manifestInfo.manifest,
-      manifestStatus: manifestInfo.status,
-    });
-    if (!isProfileCopy) continue;
 
     const labelFor = (relPath: string): string => (relPath === "." ? `gemini/plugins/${slug}` : `gemini/plugins/${slug}/${relPath}`);
     const copyRootId = `gemini:plugin:${slug}`;
 
-    // Hook rows keep their existing manifest-independent and per-entry setting behavior while skills, subagents and
-    // servers below follow Antigravity's manifest and whole-map config.json rules.
+    const manifest = copyState.manifestStatus === "checked" ? copyState.manifest : null;
     const hooksDisplay = path.join(displayCopyDir, "hooks.json");
-    const groups = readSourceJson(source, "hooks.json", hooksDisplay, warnings, "Antigravity plugin hooks", () => limitHit);
+    const groups = copyState.state === "unknown" ? null
+      : readSourceJson(source, "hooks.json", hooksDisplay, warnings, "Antigravity plugin hooks", () => limitHit);
     if (groups && groups !== "missing") {
-      const hookEnabled = antigravityPluginSetting(rawSetting);
-      const hookGroups = antigravityCopyHooks(groups, manifestInfo.manifest);
-      if (hookEnabled === undefined) {
-        if (hookGroups.some(({ events }) => !antigravityGroupHooks(events).next().done)) {
-          warnings.push({ scope: "user", path: configFile, message: `Skipped hooks for ${slug}: unknown Antigravity plugin setting` });
-        }
-      } else {
-        let index = 0;
-        for (const group of hookGroups) {
-          const reason = group.enabled ? undefined : "Hook group disabled in hooks.json";
-          for (const { normEvent, matcher, details } of antigravityGroupHooks(group.events)) {
-            const entry: RawLoadoutEntry = {
+      let index = 0;
+      for (const group of antigravityCopyHooks(groups, manifest)) {
+        const reason = group.enabled ? undefined : "Hook group disabled in hooks.json";
+        for (const { normEvent, matcher, details } of antigravityGroupHooks(group.events)) {
+          items.push({
+            slug,
+            entry: {
               ...installedHookFields({ ...details, event: normEvent, matcher }, hooksDisplay, hookHome({ ...details, sourceFile: hooksDisplay }).everywhere),
               id: `hook:antigravity:plugin:${slug}:${index++}`,
               scope: "installed",
@@ -1292,16 +1190,14 @@ function antigravityCopies(
               eligible: !reason,
               ...(reason ? { ineligibleResolution: "disabled" as const, statusDetail: reason } : {}),
               reloadStatus,
-            };
-            items.push({ slug, isHook: true, hookEnabled, entry });
-          }
+            },
+          });
         }
       }
     }
 
     // Antigravity only loads skills, subagents and tool servers from a folder with an accepted manifest.
-    if (hooksOnly || manifestInfo.status !== "checked" || !manifestInfo.manifest || manifestInfo.fault || limitHit) continue;
-    const manifest = manifestInfo.manifest;
+    if (agy.configUnread || !manifest || !copyState.accepted || limitHit) continue;
 
     // Antigravity loads both skills and translated command skills from manifest.skills (default ./skills/), never commands/.
     const rawSkillRoots = manifest.skills;
@@ -1342,7 +1238,6 @@ function antigravityCopies(
         const reason = costs.unreadable ? "SKILL.md could not be read" : excluded ? "Excluded in Antigravity skills.json" : undefined;
         items.push({
           slug,
-          isHook: false,
           entry: {
             id: `installed:antigravity:plugin:${slug}:skill:${spelledDir}`,
             identityKey: `skill:${costs.name.toLowerCase()}`,
@@ -1405,7 +1300,6 @@ function antigravityCopies(
       const costs = markdownPartCosts(text, bytes.length, fallbackName);
       items.push({
         slug,
-        isHook: false,
         entry: {
           id: `installed:antigravity:plugin:${slug}:agent:${spelled}`,
           identityKey: `agent:${costs.name.toLowerCase()}`,
@@ -1500,7 +1394,6 @@ function antigravityCopies(
             const meta = redactMcpMetadata(serverName, rawVal);
             items.push({
               slug,
-              isHook: false,
               entry: {
                 id: `installed:antigravity:plugin:${slug}:mcp:${serverFile}:${serverName}`,
                 identityKey: `mcp:${key}`,
@@ -1531,54 +1424,19 @@ function antigravityCopies(
     }
   }
 
-  if (!plugins || !items.length) return () => [];
-  const previewSlugs = new Set([...contenders.map((contender) => contender.slug), ...Object.keys(plugins)]);
-  const preview = !stateError && previewSlugs.size ? antigravitySwitchPreview(home, gemini, packs, plugins, previewSlugs) : null;
+  if (!items.length) return () => [];
+  const preview = agy.configUnread ? null : antigravitySwitchPreview(home, gemini, packs, agy);
   return (flipped?: Profile[]): RawLoadoutEntry[] => {
-    const desired = flipped && preview?.(flipped);
-    const effectivePlugins: Record<string, unknown> = desired ? { ...plugins } : plugins;
-    if (desired) {
-      for (const [slug, projected] of desired) {
-        if (projected !== undefined) effectivePlugins[slug] = { enabled: projected };
-      }
-    }
-    // A switch replaces an entire plugin entry. That can remove a repeated enabled key, but not a repeated
-    // plugin id, settings field or key in an entry that Packdeck leaves untouched.
-    const mapRepeated = repeated?.fields.has("plugins");
-    const stillRepeated = repeated && (repeated.fields.size || repeated.pluginIds.size
-      || [...repeated.enabledIn].some((id) => desired?.get(id) === undefined)) ? repeated : undefined;
-    const effectiveRefused = mapRepeated ? [] : antigravityRefusedEntries(effectivePlugins);
-    const ignored = effectiveRefused.length || stillRepeated ? antigravityPluginsRefusalMessage(effectiveRefused, stillRepeated) : undefined;
-    const loadedNames = new Set<string>();
-    const states = new Map<string, { state: "on" | "off" | "unknown"; detail: string }>();
-    for (const contender of contenders) {
-      const entry = Object.hasOwn(effectivePlugins, contender.slug) ? effectivePlugins[contender.slug] : undefined;
-      const evaluated = antigravityPluginState({
-        pluginId: contender.slug,
-        hasFolder: true,
-        manifest: contender.manifest,
-        manifestStatus: contender.manifestStatus,
-        entry,
-        ignored: entry !== undefined || mapRepeated ? ignored : undefined,
-        loadedNames,
-      });
-      states.set(contender.slug, {
-        state: evaluated.state,
-        detail: evaluated.detail === "Disabled in config.json plugins" ? "Plugin disabled in config.json" : evaluated.detail,
-      });
-    }
-    return items.map(({ slug, isHook, hookEnabled, entry }) => {
-      if (isHook) {
-        return (desired?.get(slug) ?? hookEnabled) ? entry : {
-          ...entry, eligible: false, ineligibleResolution: "disabled", statusDetail: "Plugin disabled in config.json",
-        };
-      }
-      const evaluated = states.get(slug);
-      return evaluated?.state === "on" ? entry : {
+    const states = flipped && preview ? preview(flipped) : agy.states;
+    return items.map(({ slug, entry }) => {
+      const copyState = states.get(slug);
+      if (copyState?.state === "on") return entry;
+      const detail = copyState?.stateDetail ?? "Disabled in config.json plugins";
+      return {
         ...entry,
         eligible: false,
         ineligibleResolution: "disabled",
-        statusDetail: evaluated?.detail ?? "Plugin disabled in config.json",
+        statusDetail: detail === "Disabled in config.json plugins" ? "Plugin disabled in config.json" : detail,
       };
     });
   };
@@ -2634,7 +2492,7 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions,
       });
     }
     const copyEntries = harness === "antigravity" && !report.folderClosed && !isPaused
-      ? antigravityCopies(home, homes.gemini, packs, profiles, reloadDetail, warnings, hookHome, antigravityExcludes(homes, readSettings))
+      ? antigravityCopies(home, homes.gemini, resolveHarnessHomes(homes).userHome, packs, profiles, reloadDetail, warnings, hookHome, antigravityExcludes(homes, readSettings))
       : () => [];
 
     // Installed subagents / personas

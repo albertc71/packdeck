@@ -11,6 +11,7 @@ import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { grokCustodyOf, stillActive } from "../src/apply.ts";
 import { computeBlindSpots } from "../src/blind-spots.ts";
+import { whileShowing } from "../src/closed-folders.ts";
 import { agentName } from "../src/harness-registry.ts";
 import { computeLoadout } from "../src/loadout.ts";
 import { openEngine } from "../src/engine.ts";
@@ -41,8 +42,9 @@ const ABOVE_CODEX = [".codex/plugins", ".codex/plugins/cache", ".codex/plugins/c
 // earlier version installed for it whether or not the profile is on. The fix writes the plugin in Packdeck's own folder again,
 // which opens it, so there only the check has to stop. Codex's copy stops neither, and nor does a folder above that copy or
 // Antigravity's: the check warns and goes on. Only listing the plugin's folder in Codex tells which version Codex runs, so one
-// that can only be entered counts as closed too. A skills or subagents folder stops neither check and must be listed,
-// except inside agents, where the check looks up agent.md by name. Codex reads no subagents from a plugin.
+// that can only be entered counts as closed too, as does Antigravity's copy: Antigravity takes the manifest's name in any
+// letter case, so only a listing tells which manifest it follows. A skills or subagents folder stops neither check and must
+// be listed, except inside agents, where the check looks up agent.md by name. Codex reads no subagents from a plugin.
 type Stop = { agent: string; off?: true; mends?: true; warns?: string; lists?: true };
 const readsIn = (copy: string, agent: string, subagents: boolean, off?: true) => Object.fromEntries(["skills", "skills/sprint-notes", "skills/meeting-notes", "skills/meeting-notes/templates", ...subagents ? ["agents", "agents/review"] : []]
   .map((folder): [string, Stop] => [`${copy}/${folder}`, { agent, warns: `${copy}/${folder}`, ...folder === "agents/review" ? {} : { lists: true }, off }]));
@@ -50,7 +52,7 @@ const STOPS: Record<string, Stop> = {
   ".grok/plugins": { agent: "Grok Build terminal", off: true },
   [GROK]: { agent: "Grok Build terminal" },
   [`${GROK}/hooks`]: { agent: "Grok Build terminal" },
-  [ANTIGRAVITY]: { agent: "Antigravity", off: true },
+  [ANTIGRAVITY]: { agent: "Antigravity", off: true, lists: true },
   [OWN]: { agent: "Claude Code", mends: true },
   [`${OWN}/.claude-plugin`]: { agent: "Claude Code", mends: true },
   [`${OWN}/.codex-plugin`]: { agent: "Codex", mends: true },
@@ -146,7 +148,8 @@ for (const on of [true, false]) test(`with a profile ${on ? "on" : "off"} and an
         assert.deepEqual(unread, copyWarning ? [copyWarning] : [], `the check, ${label}`);
         // Every agent that reads from there is warned of it once, or, for a folder that only lists, once for the file and once
         // for the folder in it. A warning of a part of a skill the check did find names no agent, so it is given once.
-        const parts = how === "listable only" && /\/(meeting-notes|agents)$/.test(folder) ? 2 : 1;
+        // Antigravity's copy leaves such a skill out of the check at its file.
+        const parts = how === "listable only" && /\/(meeting-notes|agents)$/.test(folder) && folder !== `${ANTIGRAVITY}/skills/meeting-notes` ? 2 : 1;
         const shared = folder.endsWith("/templates") || (how === "listable only" && folder.includes("/skills/"));
         const warned = warnings.filter(({ code }) => code === "unreadable-path");
         const readers = stop?.warns ? [stop.agent, ...folder.startsWith(`${OWN}/skills`) && !fs.existsSync(at(ABOVE_CODEX[0])) ? ["Codex"] : []] : [];
@@ -158,6 +161,7 @@ for (const on of [true, false]) test(`with a profile ${on ? "on" : "off"} and an
         const paths = computeBlindSpots(homes, homes.packdeck).warnings.map((warning) => warning.path);
         assert.equal(paths.filter((item) => item === at(folder)).length, 1, `blind-spots names it once, ${label}`);
       }
+      assert.equal(whileShowing(() => engine.dedupe({ forecastFix: true })).fixRefused, refuses(folder, how), `the app's trial of the fix, ${label}`);
       deduplicates(label, stop?.agent);
     }, (closing) => {
       const open = deny(closing);
@@ -171,7 +175,7 @@ for (const on of [true, false]) test(`with a profile ${on ? "on" : "off"} and an
   // something unwritten, and that folder has to be tried too.
   const before = files();
   const refused = cases.filter(({ folder, how }) => refuses(folder, how));
-  assert.equal(refused.length, on ? 8 : 4);
+  assert.equal(refused.length, on ? 9 : 5);
   for (const item of refused) {
     tryOne(item, (label, agent) => {
       const warned = computeBlindSpots(homes, homes.packdeck).warnings.filter((warning) => warning.path === at(item.folder));
@@ -399,6 +403,136 @@ test("a hook switch beside the closed manifest folder of a profile's plugin is r
   assert.deepEqual(files(), before);
   engine.toggleHook(lint.id, false);
   assert.notDeepEqual(files(), before, "it goes through once the folder opens");
+});
+
+for (const explicit of [true, false]) test(`a closed subagent folder ${explicit ? "named by" : "implicit in"} Antigravity's preferred manifest is warned of, and Deduplicate goes on`, { skip }, (t) => {
+  const { at, engine, files } = daily(t, true, release);
+  const manifest = at(`${ANTIGRAVITY}/.antigravity-plugin/plugin.json`);
+  const folder = at(`${ANTIGRAVITY}/${explicit ? "review" : "agents/review"}`);
+  fs.mkdirSync(path.dirname(manifest), { recursive: true });
+  fs.mkdirSync(folder, { recursive: true });
+  fs.writeFileSync(path.join(folder, "agent.md"), "Review the changes.\n");
+  fs.writeFileSync(manifest, JSON.stringify({ name: "pd-daily", ...(explicit ? { agents: ["review/agent.md"] } : {}) }));
+  const before = files();
+  closed([folder], () => {
+    for (const fix of [false, true]) {
+      const warned = engine.dedupe({ fix }).warnings.filter(({ path: place }) => place !== undefined && insideRoot(place, [folder]));
+      assert.equal(warned.length, 1, `fix: ${fix}`);
+      assert.match(warned[0].message, /EACCES/);
+    }
+  });
+  assert.notDeepEqual(files(), before, "the fix writes beside the closed folder");
+});
+
+// Antigravity follows the manifest in .antigravity-plugin before the one in .gemini-plugin and the copy's own plugin.json, so a
+// folder that hides one of these leaves unknown whether it loads the copy and which of its parts.
+for (const dir of [".antigravity-plugin", ".gemini-plugin"]) test(`a ${dir} folder that hides which manifest Antigravity follows is named everywhere, counts no hook and stops Deduplicate only for a current profile's copy`, { skip }, (t) => {
+  const { homes, engine, at, snapshot, files } = daily(t, true, release);
+  const folder = at(`${ANTIGRAVITY}/${dir}`);
+  const config = path.join(homes.gemini, "config.json");
+  const nightly = JSON.stringify({ nightly: { Stop: [{ type: "command", command: "npm run nightly" }] } });
+  fs.mkdirSync(folder);
+  fs.writeFileSync(path.join(folder, "plugin.json"), JSON.stringify({ name: "pd-daily" }));
+  for (const place of [homes.gemini, at(ANTIGRAVITY)]) fs.writeFileSync(path.join(place, "hooks.json"), nightly);
+  const reports = () => {
+    const heard: string[] = [];
+    const hook = engine.hooks(undefined, undefined, undefined, (closing) => heard.push(closing)).find((item) => item.command === "npm run nightly")!;
+    const loadout = computeLoadout(homes, homes.packdeck);
+    return {
+      app: snapshot().unopenedFolders,
+      hooks: heard,
+      runsTwice: hook.duplicateStatus.status === "active-duplicate",
+      loadout: loadout.warnings.filter((item) => item.path !== undefined && insideRoot(item.path, [at(ANTIGRAVITY)])).map((item) => [item.path, item.message]),
+      loadoutCounts: loadout.agents.some(({ entries }) => entries.some((item) => item.sourceLabel === "gemini/plugins/pd-daily/hooks.json" && item.activeOnSession)),
+    };
+  };
+  const loads = { app: [], hooks: [], runsTwice: true, loadout: [], loadoutCounts: true };
+  const hidden = {
+    app: [{ path: folder, code: "EACCES", profilePlugin: true }],
+    hooks: [folder],
+    runsTwice: false,
+    loadout: [[folder, "Could not open a plugins folder: EACCES: permission denied"]],
+    loadoutCounts: false,
+  };
+  const ways = Object.entries({ closed: denyRead, "listable only": denyEntry, "enterable only": denyList });
+  assert.deepEqual(reports(), loads, "with the folder open");
+  for (const [how, deny] of ways) {
+    const before = files();
+    closed([folder], () => {
+      assert.deepEqual(reports(), hidden, how);
+      assert.throws(() => engine.dedupe(), { message: cannotCheck(folder, "Antigravity") }, how);
+      assert.throws(() => engine.dedupe({ fix: true }), { message: cannotCheck(folder, "Antigravity", " and changed nothing") }, how);
+    }, deny);
+    assert.deepEqual(files(), before, `files once Deduplicate refused, ${how}`);
+  }
+
+  fs.writeFileSync(config, JSON.stringify({ plugins: { "pd-daily": { enabled: false } } }));
+  for (const [how, deny] of ways) closed([folder], () => {
+    // The manifest also names the copy's other parts, so Loadout still says what it could not read.
+    const loadout = [[folder, "Could not read Antigravity plugin manifest directory"]];
+    assert.deepEqual(reports(), { ...loads, loadout, runsTwice: false, loadoutCounts: false }, `a copy Antigravity's settings switch off, ${how}`);
+    engine.dedupe();
+  }, deny);
+  fs.rmSync(config);
+
+  engine.off("Daily");
+  engine.deleteProfile("Daily");
+  assert.deepEqual(reports(), loads, "a deleted profile's copy with the folder open");
+  for (const [how, deny] of ways) closed([folder], () => {
+    assert.deepEqual(reports(), hidden, `a deleted profile's copy, ${how}`);
+    for (const fix of [false, true]) {
+      let warned: string[] = [];
+      assert.doesNotThrow(() => { warned = engine.dedupe({ fix }).warnings.filter((item) => item.path === at(ANTIGRAVITY)).map(({ message }) => message); }, `a deleted profile's copy, fix: ${fix}, ${how}`);
+      assert.ok(warned.some((message) => message.includes(`${dir}/`) && message.includes("EACCES")), warned.join("; "));
+    }
+  }, deny);
+});
+
+test("Deduplicate refuses before a sibling edit makes a closed Antigravity copy's disable unreadable", { skip }, (t) => {
+  const { at, engine, files } = daily(t, true, release);
+  const config = at(".gemini/config/config.json");
+  const text = JSON.stringify({ plugins: { "pd-daily": { enabled: false } } });
+  const limit = 256 * 1024;
+  fs.writeFileSync(config, text.padEnd(limit));
+  const before = files();
+  closed([at(ANTIGRAVITY)], () => {
+    assert.doesNotThrow(() => engine.dedupe(), "the disable is readable at the limit");
+    assert.throws(() => engine.dedupe({ fix: true }), { message: cannotCheck(at(ANTIGRAVITY), "Antigravity", " and changed nothing") });
+  });
+  assert.deepEqual(files(), before);
+  engine.dedupe({ fix: true });
+  assert.ok(fs.statSync(config).size > limit, "the same edit crosses the limit after reopening");
+
+  fs.writeFileSync(config, text.padEnd(limit - 128));
+  closed([at(ANTIGRAVITY)], () => engine.dedupe({ fix: true }));
+  assert.deepEqual(JSON.parse(fs.readFileSync(config, "utf8")).plugins, { "pd-daily": { enabled: false }, "pd-release": { enabled: false } });
+});
+
+test("Deduplicate names closed Antigravity skill links, keeps readable siblings and never matches a partial skill", { skip }, (t) => {
+  const { at, engine } = daily(t, true);
+  const root = at(`${ANTIGRAVITY}/published`);
+  const held = at(`${ANTIGRAVITY}/held`);
+  fs.writeFileSync(at(`${ANTIGRAVITY}/plugin.json`), JSON.stringify({ name: "pd-daily", skills: ["published"] }));
+  fs.mkdirSync(held);
+  fs.writeFileSync(path.join(held, "notes"), "Additional instructions.\n");
+  const complete = path.join(root, "complete");
+  const partial = path.join(root, "partial");
+  for (const dir of [complete, partial]) fs.cpSync(at(".gemini/config/skills/screenshots"), dir, { recursive: true });
+  const sibling = path.join(root, "unreadable");
+  const nested = path.join(partial, "extra");
+  fs.symlinkSync(path.join(held, "notes"), sibling);
+  for (const target of [path.join(held, "notes"), held]) {
+    fs.symlinkSync(target, nested);
+    closed([held], () => {
+      for (const fix of [false, true]) {
+        const { activeDuplicates, warnings } = engine.dedupe({ fix });
+        const copies = activeDuplicates.filter((item) => item.harness === "antigravity" && item.kind === "skill");
+        assert.deepEqual(copies.map((item) => item.items[1].path), [complete]);
+        for (const place of [sibling, target === held ? held : nested]) assert.ok(warnings.some((w) => w.path === place && w.code === "unreadable-path" && w.message.includes("EACCES")), place);
+      }
+    });
+    fs.unlinkSync(nested);
+  }
 });
 
 // The look before the fix cannot see a folder that closes while the fix runs. The check after it still has to stop, and must

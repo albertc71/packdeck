@@ -659,6 +659,72 @@ test("Loadout view marks ignored Codex settings events Disabled with written spe
   assert.equal(hookRows()[0].getAttribute("data-resolution"), "duplicate");
 });
 
+test("Loadout view marks an Antigravity copy without a manifest Disabled and counts it Duplicate only once a loaded manifest is present", async (t) => {
+  const { dir, doc, nav, requests } = await setup(t);
+  const bin = path.join(dir, "stand-in-bin");
+  writeExecutableStandIn(bin, "echo");
+  const restorePath = scopeExecutableSearch(bin);
+  t.after(restorePath);
+
+  const packDir = path.join(dir, "guard");
+  fs.mkdirSync(path.join(packDir, ".claude-plugin"), { recursive: true });
+  fs.mkdirSync(path.join(packDir, "hooks"), { recursive: true });
+  fs.writeFileSync(path.join(packDir, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "guard", version: "1.0.0" }), "utf8");
+  fs.writeFileSync(
+    path.join(packDir, "hooks", "hooks.json"),
+    JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "echo hi" }] }] } }),
+    "utf8",
+  );
+  const added = requests["packdeck.add"]({ source: packDir, folders: [] }) as { id: string };
+  const [hook] = requests["packdeck.hooks.list"]({ sourceKind: "library" }).filter((h) => h.packId === added.id);
+  requests["packdeck.part.allow"]({ id: hook.id, hash: hook.approvalHash! });
+  requests["packdeck.profile.create"]({ name: "Work" });
+  requests["packdeck.profile.add"]({ name: "Work", pack: added.id });
+  requests["packdeck.profile.switch"]({ name: "Work", enabled: true });
+
+  const copy = path.join(dir, "gemini", "plugins", "pd-work");
+  fs.cpSync(path.join(dir, "packdeck", "generated", "marketplace", "plugins", "pd-work"), copy, { recursive: true });
+  const original = JSON.parse(fs.readFileSync(path.join(copy, "hooks.json"), "utf8"));
+  const [hookId] = Object.keys(original);
+  const command: string = original[hookId].PreToolUse[0].hooks[0].command;
+  fs.writeFileSync(
+    path.join(dir, "gemini", "hooks.json"),
+    JSON.stringify({ hooks: { PreToolUse: [{ matcher: "run_command", hooks: [{ type: "command", command }] }] } }),
+    "utf8",
+  );
+  fs.rmSync(path.join(copy, "plugin.json"), { force: true });
+  fs.writeFileSync(path.join(dir, "gemini", "config.json"), JSON.stringify({ plugins: { "pd-work": { enabled: true } } }), "utf8");
+
+  nav("settings");
+  await waitForDom(doc, "Loadout view switch renders", () => doc.querySelector('[aria-label="Loadout view"]'));
+  doc.querySelector<HTMLElement>('[aria-label="Loadout view"]')!.click();
+  await waitForDom(doc, "Loadout nav appears", () => Boolean(doc.querySelector('[data-focus-key="nav:loadout"]')));
+  nav("loadout");
+  await waitForDom(doc, "Antigravity tab appears", () => doc.querySelector('[data-testid="loadout-agent-tab:antigravity"]'));
+  doc.querySelector<HTMLButtonElement>('[data-testid="loadout-agent-tab:antigravity"]')!.click();
+  await waitForDom(doc, "Antigravity panel renders copy row", () =>
+    Boolean(doc.querySelector('[data-testid="loadout-agent-panel:antigravity"]')) &&
+    doc.querySelectorAll('[data-testid^="loadout-entry:hook:"]').length === 3,
+  );
+
+  const hookRows = () => [...doc.querySelectorAll('[data-testid^="loadout-entry:hook:"]')];
+  const copyRow = () => hookRows().find((row) => row.textContent?.includes("gemini/plugins/pd-work/hooks.json"))!;
+  assert.ok(!doc.querySelector('[data-testid="loadout-summary-loaded"]')!.textContent?.includes("dup"));
+  assert.match(doc.querySelector('[data-testid="loadout-agent-panel:antigravity"]')!.textContent!, /All \(1\)/);
+  assert.equal(copyRow().getAttribute("data-resolution"), "disabled");
+  assert.match(copyRow().textContent!, /No Antigravity plugin manifest in this folder/);
+
+  // Object { enabled: true } in config.json overrides disabled: true in the manifest.
+  fs.writeFileSync(path.join(copy, "plugin.json"), JSON.stringify({ name: "pd-work", disabled: true }), "utf8");
+  doc.querySelector<HTMLButtonElement>('[aria-label="Reload loadout preview"]')!.click();
+  await waitForDom(doc, "Antigravity copy switches to duplicate after valid manifest", () =>
+    copyRow().getAttribute("data-resolution") === "duplicate",
+  );
+  assert.ok(doc.querySelector('[data-testid="loadout-summary-loaded"]')!.textContent?.includes("1 dup"));
+  assert.match(doc.querySelector('[data-testid="loadout-agent-panel:antigravity"]')!.textContent!, /All \(2\)/);
+  assert.match(copyRow().textContent!, /Both hooks may run/);
+});
+
 test("Loadout view Antigravity tab excludes undelivered profile parts and shows installed copy parts and verified switch delta", async (t) => {
   const { dir, doc, nav, requests } = await setup(t);
   const packDir = path.join(dir, "team");

@@ -10,13 +10,15 @@ import { activeCopies, grokCustodyOf } from "../src/apply.ts";
 import { loadApprovals } from "../src/approvals.ts";
 import { comparableHookIdentity, needsShellExecution, verifyGrokInspect } from "../src/dedupe.ts";
 import { openEngine } from "../src/engine.ts";
+import { computeLoadout } from "../src/loadout.ts";
+import { scanNativePlugins } from "../src/native-plugins.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { shellVariables } from "../src/hook-home.ts";
 import { previewHookTest, runHookTest } from "../src/hook-runner.ts";
 import { defaultHomes, entityAllowRoots, homesFromEnv } from "../src/paths.ts";
 import { antigravityMatcher, PARTS_RECORD } from "../src/plugin-parts.ts";
 import { loadState, saveState } from "../src/store.ts";
-import { closed } from "./agent-folders.ts";
+import { closed, passesThrough } from "./agent-folders.ts";
 import { readsEverything } from "./deny-read.ts";
 import { fileOnlyEnv } from "./agent-env.ts";
 import { scopeExecutableSearch, scopeHomeFolder, writeExecutableStandIn } from "./executable-stand-in.ts";
@@ -990,10 +992,47 @@ test("one held hook shared by two packs in a profile counts for one pack only af
   );
 });
 
+test("bounded check: two packs can claim each portable Antigravity hook only once across the profile and the audit", (t) => {
+  const { homes, plugin, add, allowAll, profileOn, panel, list } = open(t);
+  for (const name of ["first", "second"]) add(name, [{ matcher: "Bash", command: "echo guard" }]);
+  allowAll();
+  profileOn();
+  const copy = path.join(homes.gemini, "plugins", "pd-work");
+  fs.cpSync(plugin, copy, { recursive: true });
+  const schema = "https://agent-plugins.org/schemas/1.1.0/";
+  write(path.join(copy, "plugin.json"), JSON.stringify({ name: "pd-work", $schema: `${schema}plugin.schema.json` }));
+  const group = { matcher: "run_command", hooks: [{ type: "command", command: "echo guard" }] };
+  const profiles = path.join(homes.packdeck, "profiles.json"), saved = fs.readFileSync(profiles, "utf8");
+  const check = (folder: string, phase: string) => {
+    for (const text of [saved, "{}\n"]) for (const count of [0, 1, 2]) {
+      write(profiles, text);
+      write(path.join(folder, "hooks.json"), JSON.stringify({ $schema: `${schema}hooks.schema.json`, hooks: { PreToolUse: Array(count).fill(group) } }));
+      const rows = list("library");
+      assert.equal(rows.find((hook) => hook.packId === "second")?.approvalStatus, "still-active");
+      const twice = rows.filter(({ duplicateStatus: mark }) => mark.status === "active-duplicate" && mark.harnesses?.includes("antigravity"));
+      assert.equal(twice.length, count === 2 ? 2 : 0, `${phase}, portable occurrences: ${count}, profiles ${text === saved ? "read" : "damaged"}`);
+    }
+    write(profiles, saved);
+  };
+  for (const withdrawn of ["second", "first"]) {
+    const id = list("library").find((hook) => hook.packId === withdrawn)!.id;
+    panel["packdeck.part.deny"]({ id });
+    check(copy, `after withdrawing ${withdrawn}`);
+  }
+  // A previous home is visited by the audit alone, so it must also consume each occurrence there.
+  const old = path.join(homes.packdeck, "former-gemini");
+  fs.mkdirSync(path.join(old, "plugins"), { recursive: true });
+  const former = path.join(old, "plugins", "pd-work");
+  fs.renameSync(copy, former);
+  const state = loadState(homes.packdeck);
+  saveState(homes.packdeck, { ...state, agentHomes: { codex: [], ...state.agentHomes, gemini: [fs.realpathSync(old)] } });
+  check(former, "audit alone");
+});
+
 // Intent: a renamed or deleted profile hid a hook that ran twice, since its copy was looked for only under the names of
 // saved profiles. Antigravity's plugin setting and each hook's own switch still decide what runs (README, Hooks and duplicate loads).
 for (const change of ["renamed", "deleted"]) {
-  test(`bounded check: Antigravity reports the hook in a ${change} profile's old copy twice exactly while the copy and the matching personal hook both run (32 states)`, (t) => {
+  test(`bounded check: Antigravity reports the hook in a ${change} profile's old copy twice exactly while the copy and the matching personal hook both run (64 states)`, (t) => {
     const { home, homes, panel, plugin, add, allowAll, profileOn, list, reported } = open(t);
     const script = "process.exit(0);\n", own = path.join(home, "guard.mjs");
     write(own, script);
@@ -1018,20 +1057,21 @@ for (const change of ["renamed", "deleted"]) {
       const both = pack === "approved" ? ["installed antigravity", "library antigravity"] : ["installed antigravity"];
       for (const damagedProfiles of [false, true]) {
         write(path.join(homes.packdeck, "profiles.json"), damagedProfiles ? "{}\n" : savedProfiles);
-        for (const pluginOn of [true, false]) for (const hookOn of [true, false]) for (const personalOn of [true, false]) {
+        for (const loads of [true, false]) for (const pluginOn of [true, false]) for (const hookOn of [true, false]) for (const personalOn of [true, false]) {
+          write(path.join(copy, "plugin.json"), JSON.stringify({ name: "pd-work", disabled: !loads }));
           write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: pluginOn ? {} : { "pd-work": { enabled: false } } }));
           write(hooksFile, JSON.stringify({ [part.id]: { ...installed[part.id], enabled: hookOn } }));
           write(path.join(homes.gemini, "hooks.json"), JSON.stringify({ guard: { enabled: personalOn, PreToolUse: [{ matcher: "run_command", hooks: [{ type: "command", command: `node "${own}"` }] }] } }));
           const marks = panel["packdeck.hooks.list"]({}).filter(({ duplicateStatus }) => duplicateStatus.status === "active-duplicate")
             .map(({ sourceKind, duplicateStatus }) => `${sourceKind} ${duplicateStatus.harnesses}`).sort();
-          const twice = pluginOn && hookOn && personalOn;
-          assert.deepEqual([marks, reported()], twice ? [both, ["antigravity"]] : [[], []], JSON.stringify({ pack, damagedProfiles, pluginOn, hookOn, personalOn }));
+          const twice = loads && pluginOn && hookOn && personalOn;
+          assert.deepEqual([marks, reported()], twice ? [both, ["antigravity"]] : [[], []], JSON.stringify({ pack, damagedProfiles, loads, pluginOn, hookOn, personalOn }));
           checked++;
         }
       }
       write(path.join(homes.packdeck, "profiles.json"), savedProfiles);
     }
-    assert.equal(checked, 32);
+    assert.equal(checked, 64);
   });
 }
 
@@ -2739,6 +2779,177 @@ test("a hook a pack's skill declares is listed for Claude Code beside each alway
   assert.deepEqual(listed().sort(), [["claude", "pd-always", true], ...twice], "one plugin's hooks.json holds it too");
 });
 
+test("dedupe reads only agents inside the installed plugin from Antigravity's preferred manifest", (t) => {
+  const { root, homes, panel, add, profileOn } = open(t);
+  add("team", [{ command: "echo guard" }]);
+  profileOn();
+  const copy = path.join(homes.gemini, "plugins", "pd-work");
+  const outside = path.join(homes.gemini, "plugins", "private.md");
+  const inside = path.join(copy, "review", "reader.md");
+  write(outside, "Private.\n");
+  write(inside, "Review.\n");
+  const agents = ["review/reader.md", "../private.md", outside];
+  const link = path.join(copy, "linked.md");
+  if (canLinkFiles(t, root)) {
+    fs.symlinkSync(outside, link);
+    agents.push("linked.md");
+  }
+  write(path.join(copy, ".antigravity-plugin", "plugin.json"), JSON.stringify({ name: "pd-work", agents }));
+  const read = t.mock.method(fs, "readFileSync");
+  const openFile = t.mock.method(fs, "openSync");
+  for (const fix of [false, true]) {
+    for (const spy of [read, openFile]) spy.mock.resetCalls();
+    const report = panel["packdeck.dedupe"]({ fix });
+    const files = [read, openFile].flatMap((spy) => spy.mock.calls.map(({ arguments: [file] }) => file));
+    assert.ok(files.includes(fs.realpathSync(inside)), "an in-plugin entry is read");
+    assert.ok(!files.includes(fs.realpathSync(outside)) && !files.includes(link), "no outside agent is read or hashed");
+    assert.ok(report.warnings.some((w) => w.harness === "antigravity" && /outside.*plugin/i.test(w.message)));
+  }
+});
+
+test("dedupe keeps both walks of Antigravity skills and the default agent search inside the plugin", (t) => {
+  const { root, homes, panel, add, profileOn } = open(t);
+  if (!canLinkFiles(t, root)) return t.skip("This account cannot make file links");
+  add("team", [{ command: "echo guard" }]);
+  profileOn();
+  const copy = path.join(homes.gemini, "plugins", "pd-work");
+  const outside = path.join(root, "private");
+  const link = (source: string, dest: string, dir = false) => {
+    const at = path.join(copy, dest);
+    fs.mkdirSync(path.dirname(at), { recursive: true });
+    fs.symlinkSync(source, at, dir ? "junction" : "file");
+  };
+  write(path.join(copy, "plugin.json"), JSON.stringify({ skills: [], agents: [] }));
+  write(path.join(copy, ".antigravity-plugin", "plugin.json"), JSON.stringify({ skills: ["external", "skills"] }));
+  for (const file of ["SKILL.md", "agent.md", "notes.txt"]) write(path.join(outside, file), "Private.\n");
+  link(outside, "external", true);
+  link(outside, "skills/external", true);
+  link(path.join(outside, "SKILL.md"), "skills/hidden/SKILL.md");
+  const known = path.join(copy, "text", "SKILL.md");
+  write(known, "---\nname: known\n---\nKnown.\n");
+  link(known, "skills/known/SKILL.md");
+  write(path.join(copy, "skills/mixed/SKILL.md"), "Mixed.\n");
+  link(path.join(outside, "notes.txt"), "skills/mixed/notes.txt");
+  const agent = path.join(copy, "reviews", "reader.md");
+  write(agent, "Review.\n");
+  link(outside, "reviews/hidden", true);
+  link(path.join(outside, "agent.md"), "reviews/direct.md");
+  link(path.join(outside, "agent.md"), "reviews/nested/agent.md");
+  if (process.platform !== "win32") {
+    fs.mkdirSync(path.join(outside, "sub"));
+    write(path.join(outside, "reader.md"), "Private.\n");
+    link(path.join(outside, "sub"), "reviews/via", true);
+    link("via/../reader.md", "reviews/alias.md");
+  }
+  const read = t.mock.method(fs, "readFileSync");
+  const openFile = t.mock.method(fs, "openSync");
+  const list = t.mock.method(fs, "readdirSync");
+  for (const target of [outside, path.dirname(agent)]) {
+    link(target, "agents", true);
+    for (const fix of [false, true]) {
+      for (const spy of [list, read, openFile]) spy.mock.resetCalls();
+      const report = panel["packdeck.dedupe"]({ fix });
+      const accessed = [list, read, openFile].flatMap((spy) => spy.mock.calls.flatMap(({ arguments: [file] }) =>
+        typeof file === "string" && (file.startsWith(copy) || file.startsWith(outside)) && fs.existsSync(file) ? [fs.realpathSync.native(file)] : []));
+      assert.deepEqual(accessed.filter((file) => file.startsWith(fs.realpathSync(outside))), [], "no outside tree listed or file opened");
+      assert.ok(accessed.includes(fs.realpathSync(known)), "in-plugin skill link");
+      assert.equal(accessed.includes(fs.realpathSync(agent)), target !== outside, "in-plugin agent folder link");
+      assert.ok(report.warnings.some((w) => w.harness === "antigravity" && /outside.*plugin/i.test(w.message)));
+    }
+    fs.unlinkSync(path.join(copy, "agents"));
+  }
+});
+
+test("dedupe warns about invalid agent paths without aborting after Apply", (t) => {
+  const { homes, panel, add, profileOn } = open(t);
+  add("team", [{ command: "echo guard" }]);
+  profileOn();
+  const copy = path.join(homes.gemini, "plugins", "pd-work");
+  write(path.join(copy, ".antigravity-plugin", "plugin.json"), JSON.stringify({ agents: ["bad\0path", "absent.md"] }));
+  for (const fix of [false, true]) {
+    const report = panel["packdeck.dedupe"]({ fix });
+    assert.equal(report.clean, false);
+    assert.ok(report.warnings.some((w) => w.path === copy && /invalid path/i.test(w.message)));
+    assert.ok(!report.warnings.some((w) => w.path?.endsWith("absent.md")));
+  }
+});
+
+for (const [owner, part] of [["current", "hooks.json"], ["former", "hooks.json"], ["current", "skill root"]]) test(`dedupe names broken ${part} links in a ${owner} Antigravity copy and opens an outside target only for a current copy's hooks.json`, (t) => {
+  const { root, homes, plugin, panel, add, profileOn } = open(t);
+  if (!canLinkFiles(t, root)) return t.skip("This account cannot make file links");
+  add("team", [{ command: "echo guard" }]);
+  profileOn();
+  const copy = path.join(homes.gemini, "plugins", "pd-work");
+  const hooks = part === "hooks.json";
+  const followed = hooks && owner === "current";
+  if (owner === "former") {
+    fs.cpSync(plugin, copy, { recursive: true });
+    fs.rmSync(path.join(copy, "hooks.json"), { force: true });
+    panel["packdeck.profile.switch"]({ name: "Work", enabled: false });
+    panel["packdeck.profile.rename"]({ name: "Work", nextName: "Daily" });
+  }
+  const link = path.join(copy, hooks ? part : "skills/declared");
+  const outside = path.join(root, "outside");
+  const inside = path.join(copy, "held", "target");
+  write(path.join(copy, "plugin.json"), JSON.stringify({ name: "pd-work", skills: hooks ? [] : ["skills\\declared"] }));
+  fs.mkdirSync(path.dirname(link), { recursive: true });
+  for (const target of [inside, outside]) write(hooks ? target : path.join(target, "SKILL.md"), "{}\n");
+  const scan = () => panel["packdeck.dedupe"]({});
+  assert.equal(scan().clean, true, "an absent optional path is not an error");
+  const read = t.mock.method(fs, "readFileSync");
+  const openFile = t.mock.method(fs, "openSync");
+  const list = t.mock.method(fs, "readdirSync");
+  const pointTo = (target: string) => fs.symlinkSync(target, link, hooks ? "file" : "dir");
+  const check = (code: string, reason: RegExp) => {
+    const report = scan();
+    assert.equal(report.zeroActiveDuplicates, true);
+    assert.equal(report.clean, false);
+    // A rejected skill root keeps the spelling of its manifest.
+    const warning = report.warnings.find((item) => [link, path.resolve(copy, "skills\\declared")].includes(item.path!) && item.harness === "antigravity");
+    assert.ok(warning, link);
+    assert.equal(warning.code, code);
+    assert.match(warning.message, reason);
+  };
+  for (const [target, code, reason] of [
+    [outside, "unreadable-path", /outside/],
+    [path.join(copy, "absent"), "broken-symlink", /broken symbolic link/],
+    [link, "unreadable-path", /could not be read/],
+  ] as const) {
+    pointTo(target);
+    if (target === outside && followed) assert.equal(scan().clean, true, "a sound outside target needs no warning");
+    else check(code, reason);
+    if (target === outside) {
+      const touched = (hooks ? [read, openFile] : [list]).flatMap((spy) => spy.mock.calls.map(({ arguments: [file] }) => file));
+      assert.equal(touched.some((file) => file === outside || file === link), followed, "outside target opened");
+    }
+    fs.unlinkSync(link);
+  }
+  pointTo(inside);
+  if (!readsEverything && !passesThrough) closed([path.dirname(inside)], () => check("unreadable-path", /EACCES/));
+  assert.equal(scan().clean, true, "the in-plugin target is readable again");
+});
+
+test("dedupe distinguishes absent agents from dangling links and loops in both plugin manifests", (t) => {
+  const { root, homes, plugin, panel, add, profileOn } = open(t);
+  if (!canLinkFiles(t, root)) return t.skip("This account cannot make file links");
+  add("team", [{ command: "echo guard" }]);
+  profileOn();
+  const copy = path.join(homes.gemini, "plugins", "pd-work");
+  for (const [folder, manifest] of [[plugin, ".claude-plugin"], [copy, ".antigravity-plugin"]]) {
+    write(path.join(folder, manifest, "plugin.json"), JSON.stringify({ agents: ["absent.md", "dangling.md", "loop.md"] }));
+    fs.symlinkSync("absent.md", path.join(folder, "dangling.md"), "file");
+    fs.symlinkSync("loop.md", path.join(folder, "loop.md"), "file");
+  }
+  const report = panel["packdeck.dedupe"]({});
+  for (const folder of [plugin, copy]) {
+    const warning = (file: string) => report.warnings.find((w) => w.path === path.join(folder, file));
+    assert.equal(warning("absent.md"), undefined);
+    assert.equal(warning("dangling.md")?.code, "broken-symlink");
+    assert.equal(warning("loop.md")?.code, "unreadable-path");
+  }
+  assert.equal(report.clean, false);
+});
+
 test("a skill and a subagent in two switched-on profiles are listed for the agents given both plugins, and for Antigravity only while it holds both copies", (t) => {
   const { homes, plugin, panel, add, profileOn } = open(t);
   add("team", [{ command: "echo hi" }], { "skills/ship/SKILL.md": "---\nname: ship\ndescription: Ships a release.\n---\nShip it.\n", "agents/reviewer.md": "---\nname: reviewer\ndescription: Reviews a change.\n---\nReview it.\n" });
@@ -3438,4 +3649,435 @@ test("bounded check: packdeck dedupe names --fix for a hook a pack's skill decla
     }
   }
   assert.equal(checked, 60);
+});
+
+// Rule: packdeck hooks, packdeck dedupe and Loadout count hooks in an installed Antigravity copy only when Antigravity
+// loads that copy under Third-party plugins manifest and config.json rules (docs/plugin-parts.md, Antigravity copies).
+test("bounded check: packdeck hooks, packdeck dedupe and Loadout count an Antigravity copy only when its manifest and config.json load it (160 combinations)", (t) => {
+  const { homes, panel, plugin, add, allowAll, profileOn, list } = open(t);
+  add("guard", [{ matcher: "Bash", command: "echo guard" }]);
+  allowAll();
+  profileOn();
+  const [part] = list("library");
+  const copy = path.join(homes.gemini, "plugins", "pd-work");
+  fs.cpSync(plugin, copy, { recursive: true });
+  const original = JSON.parse(fs.readFileSync(path.join(copy, "hooks.json"), "utf8"));
+  const [hookId] = Object.keys(original);
+  const command: string = original[hookId].PreToolUse[0].hooks[0].command;
+  const program = path.basename(command.split(" ")[0]);
+  const oneHookBytes = Buffer.byteLength(`PreToolUse [run_command] ${program}`);
+  write(path.join(homes.gemini, "hooks.json"), declared([{ matcher: "run_command", command }]));
+
+  const manifests = [
+    "missing", "broken", "folder", "wrong-type", "unsupported-schema",
+    "starts-off", "sound", "preferred-valid", "preferred-broken", "unknown-oversized",
+  ] as const;
+  const settings: Array<{ label: string; value?: unknown; plugins?: Record<string, unknown> }> = [
+    { label: "absent" },
+    { label: "empty", value: {} },
+    { label: "enabled-null", value: { enabled: null } },
+    { label: "true", value: true },
+    { label: "enabled-true", value: { enabled: true } },
+    { label: "false", value: false },
+    { label: "enabled-false", value: { enabled: false } },
+    { label: "refused-sibling", plugins: { "pd-work": { enabled: false }, "team-lint": false } },
+  ];
+  const configFile = path.join(homes.gemini, "config.json");
+  const rootManifest = path.join(copy, "plugin.json");
+  const preferredDir = path.join(copy, ".antigravity-plugin");
+  let checked = 0;
+
+  for (const approval of ["approved", "withdrawn"] as const) {
+    if (approval === "withdrawn") {
+      panel["packdeck.part.deny"]({ id: part.id });
+      panel["packdeck.profile.switch"]({ name: "Work", enabled: false });
+    }
+    for (const kind of manifests) {
+      fs.rmSync(rootManifest, { recursive: true, force: true });
+      fs.rmSync(preferredDir, { recursive: true, force: true });
+      if (kind === "broken") write(rootManifest, "{");
+      else if (kind === "folder") fs.mkdirSync(rootManifest, { recursive: true });
+      else if (kind === "wrong-type") write(rootManifest, JSON.stringify({ version: 1 }));
+      else if (kind === "unsupported-schema") write(rootManifest, JSON.stringify({ $schema: "https://agent-plugins.org/schemas/2.0.0/plugin.schema.json" }));
+      else if (kind === "starts-off") write(rootManifest, JSON.stringify({ name: "pd-work", disabled: true }));
+      else if (kind === "sound") write(rootManifest, JSON.stringify({ name: "pd-work" }));
+      else if (kind === "preferred-valid") {
+        write(rootManifest, "{");
+        write(path.join(preferredDir, "PLUGIN.JSON"), '\uFEFF{ /* valid */ "name": "pd-work", }\n');
+      } else if (kind === "preferred-broken") {
+        write(rootManifest, JSON.stringify({ name: "pd-work" }));
+        write(path.join(preferredDir, "PLUGIN.JSON"), "{");
+      } else if (kind === "unknown-oversized") {
+        write(rootManifest, JSON.stringify({ name: "pd-work" }));
+        write(path.join(preferredDir, "PLUGIN.JSON"), `{}${" ".repeat(256 * 1024)}`);
+      }
+      for (const setting of settings) {
+        if (setting.plugins !== undefined) write(configFile, JSON.stringify({ plugins: setting.plugins }));
+        else if (setting.value === undefined) fs.rmSync(configFile, { force: true });
+        else write(configFile, JSON.stringify({ plugins: { "pd-work": setting.value } }));
+        const where = `${approval}:${kind}:${setting.label}`;
+        // Antigravity accepts only an object setting; a refused entry anywhere makes it ignore all config.json plugins.
+        const configOff = setting.plugins === undefined && typeof setting.value === "object" && setting.value !== null && (setting.value as { enabled?: unknown }).enabled === false;
+        const configObjectOn = setting.plugins === undefined && typeof setting.value === "object" && setting.value !== null && (setting.value as { enabled?: unknown }).enabled === true;
+        const loads = !configOff && ((kind === "sound" || kind === "preferred-valid") || (kind === "starts-off" && configObjectOn));
+        const unknown = !configOff && kind === "unknown-oversized";
+
+        const native = scanNativePlugins(homes, homes.packdeck).plugins.find((p) => p.id === "antigravity:pd-work")!;
+        assert.equal(native.state, unknown ? "unknown" : loads ? "on" : "off", `native-plugins ${where}`);
+
+        const listed = panel["packdeck.hooks.list"]({});
+        const dupKinds = listed.filter((h) => h.duplicateStatus.status === "active-duplicate").map((h) => h.sourceKind).sort();
+        assert.deepEqual(dupKinds, loads ? ["installed", "library"] : [], `hooks ${where}`);
+        if (approval === "withdrawn") {
+          const lib = listed.find((h) => h.sourceKind === "library")!;
+          assert.equal(lib.states.find((s) => s.harness === "antigravity")?.status, "still-active", `still-active ${where}`);
+        }
+
+        const dedupe = panel["packdeck.dedupe"]({});
+        const dedupeHarnesses = dedupe.activeDuplicates.filter((d) => d.kind === "hook").map((d) => d.harness);
+        assert.deepEqual(dedupeHarnesses, loads ? ["antigravity"] : [], `dedupe ${where}`);
+        const unusable = configOff ? undefined : kind === "broken" || kind === "folder" ? rootManifest
+          : kind === "preferred-broken" || unknown ? path.join(preferredDir, "PLUGIN.JSON") : undefined;
+        assert.deepEqual(dedupe.warnings.filter((w) => w.path?.startsWith(copy)).map((w) => w.path), unusable ? [unusable] : [], `dedupe warning ${where}`);
+
+        const loadout = computeLoadout(homes, homes.packdeck);
+        const agy = loadout.agents.find((a) => a.harness === "antigravity")!;
+        const expectedCount = loads ? 2 : 1;
+        assert.equal(agy.totals.loaded, expectedCount, `loadout loaded ${where}`);
+        assert.equal(agy.totals.duplicate, Number(loads), `loadout duplicate ${where}`);
+        assert.equal(agy.totals.configOnlyBytes, expectedCount * oneHookBytes, `loadout configOnlyBytes ${where}`);
+        assert.equal(agy.totals.totalFileBytes, expectedCount * oneHookBytes, `loadout totalFileBytes ${where}`);
+        if (unknown) assert.ok(loadout.warnings.some((w) => w.path === path.join(preferredDir, "PLUGIN.JSON")), `loadout warning ${where}`);
+        checked++;
+      }
+    }
+  }
+  assert.equal(checked, 160);
+});
+
+// Rule: an earlier Antigravity plugin folder that loads under the same name suppresses pd-work across hooks, dedupe and
+// Loadout, including after profile rename or deletion, while a preferred manifest supplies Agent Plugins 1.1.0 schema
+// and unreadable manifests do not count as loaded.
+test("bounded check: earlier same-name Antigravity folders, renamed/deleted profiles, preferred portable schemas and unreadable manifests agree across hooks, dedupe and Loadout", (t) => {
+  const competitors = [
+    "none",
+    "loads-same-name",
+    "starts-off-same-name",
+    "config-off-same-name",
+    "broken-same-name",
+    "loads-other-name",
+    "unknown-oversized-same-name",
+  ] as const;
+  let checked = 0;
+
+  for (const profileState of ["current", "renamed", "deleted"] as const) {
+    const { homes, panel, plugin, add, allowAll, profileOn } = open(t);
+    add("guard", [{ matcher: "Bash", command: "echo guard" }]);
+    allowAll();
+    profileOn();
+    const copy = path.join(homes.gemini, "plugins", "pd-work");
+    fs.cpSync(plugin, copy, { recursive: true });
+    const original = JSON.parse(fs.readFileSync(path.join(copy, "hooks.json"), "utf8"));
+    const [hookId] = Object.keys(original);
+    const command: string = original[hookId].PreToolUse[0].hooks[0].command;
+    write(path.join(homes.gemini, "hooks.json"), declared([{ matcher: "run_command", command }]));
+    if (profileState !== "current") {
+      panel["packdeck.profile.switch"]({ name: "Work", enabled: false });
+      if (profileState === "renamed") panel["packdeck.profile.rename"]({ name: "Work", nextName: "Daily" });
+      else panel["packdeck.profile.delete"]({ name: "Work" });
+    }
+    // In Antigravity's URL-escaped load order, "pd-work-1.0/" sorts before "pd-work/".
+    const earlier = path.join(homes.gemini, "plugins", "pd-work-1.0");
+    const configFile = path.join(homes.gemini, "config.json");
+    for (const competitor of competitors) {
+      fs.rmSync(earlier, { recursive: true, force: true });
+      fs.rmSync(configFile, { force: true });
+      if (competitor === "loads-same-name") write(path.join(earlier, "plugin.json"), JSON.stringify({ name: "pd-work" }));
+      else if (competitor === "starts-off-same-name") write(path.join(earlier, "plugin.json"), JSON.stringify({ name: "pd-work", disabled: true }));
+      else if (competitor === "config-off-same-name") {
+        write(path.join(earlier, "plugin.json"), JSON.stringify({ name: "pd-work" }));
+        write(configFile, JSON.stringify({ plugins: { "pd-work-1.0": { enabled: false } } }));
+      } else if (competitor === "broken-same-name") write(path.join(earlier, "plugin.json"), "{");
+      else if (competitor === "loads-other-name") write(path.join(earlier, "plugin.json"), JSON.stringify({ name: "other" }));
+      else if (competitor === "unknown-oversized-same-name") {
+        write(path.join(earlier, "plugin.json"), JSON.stringify({ name: "pd-work" }));
+        write(path.join(earlier, ".antigravity-plugin", "plugin.json"), `{}${" ".repeat(256 * 1024)}`);
+      }
+
+      const loads = competitor !== "loads-same-name";
+      const where = `${profileState}:${competitor}`;
+      const native = scanNativePlugins(homes, homes.packdeck).plugins.find((p) => p.id === "antigravity:pd-work")!;
+      assert.equal(native.state, loads ? "on" : "off", `native-plugins ${where}`);
+      const dupKinds = panel["packdeck.hooks.list"]({}).filter((h) => h.duplicateStatus.status === "active-duplicate").map((h) => h.sourceKind).sort();
+      assert.deepEqual(dupKinds, loads ? ["installed", "library"] : [], `hooks ${where}`);
+      const dedupeHarnesses = panel["packdeck.dedupe"]({}).activeDuplicates.filter((d) => d.kind === "hook").map((d) => d.harness);
+      assert.deepEqual(dedupeHarnesses, loads ? ["antigravity"] : [], `dedupe ${where}`);
+      const agy = computeLoadout(homes, homes.packdeck).agents.find((a) => a.harness === "antigravity")!;
+      assert.equal(agy.totals.loaded, loads ? 2 : 1, `loadout loaded ${where}`);
+      assert.equal(agy.totals.duplicate, Number(loads), `loadout duplicate ${where}`);
+      checked++;
+    }
+  }
+  assert.equal(checked, 21);
+
+  const { root, homes, panel, plugin, add, allowAll, profileOn } = open(t);
+  add("guard", [{ matcher: "Bash", command: "echo guard" }]);
+  allowAll();
+  profileOn();
+  const copy = path.join(homes.gemini, "plugins", "pd-work");
+  fs.cpSync(plugin, copy, { recursive: true });
+  const original = JSON.parse(fs.readFileSync(path.join(copy, "hooks.json"), "utf8"));
+  const [hookId] = Object.keys(original);
+  const command: string = original[hookId].PreToolUse[0].hooks[0].command;
+  write(path.join(homes.gemini, "hooks.json"), declared([{ matcher: "run_command", command }]));
+
+  const schema = "https://agent-plugins.org/schemas/1.1.0/";
+  write(path.join(copy, "plugin.json"), "{");
+  write(path.join(copy, ".antigravity-plugin", "PLUGIN.JSON"), `\uFEFF{ /* 1.1.0 */ "name": "pd-work", "$schema": "${schema}plugin.schema.json", }\n`);
+  write(path.join(copy, "hooks.json"), JSON.stringify({
+    $schema: `${schema}hooks.schema.json`,
+    hooks: {
+      PreToolUse: [{ matcher: "run_command", hooks: [{ type: "command", command }] }],
+      UserPromptSubmit: [{ hooks: [{ type: "command", command }] }],
+    },
+  }));
+  const dedupePortable = panel["packdeck.dedupe"]({});
+  assert.deepEqual(dedupePortable.activeDuplicates.filter((d) => d.kind === "hook").map((d) => d.harness), ["antigravity"]);
+  assert.equal(dedupePortable.warnings.some((w) => w.path === path.join(copy, "plugin.json")), false, "ignored root plugin.json must not emit a warning");
+  assert.deepEqual(
+    panel["packdeck.hooks.list"]({ sourceKind: "installed" }).filter((h) => h.duplicateStatus.status === "active-duplicate").map((h) => h.sourceKind),
+    ["installed"],
+  );
+  const agyPortable = computeLoadout(homes, homes.packdeck).agents.find((a) => a.harness === "antigravity")!;
+  assert.deepEqual(
+    agyPortable.entries.filter((e) => e.sourceLabel === "gemini/plugins/pd-work/hooks.json" && e.activeOnSession).map((e) => e.event).sort(),
+    ["PreToolUse", "UserPromptSubmit"],
+  );
+
+  write(path.join(copy, "hooks.json"), JSON.stringify(original));
+  write(path.join(copy, "plugin.json"), JSON.stringify({ name: "pd-work" }));
+  fs.rmSync(path.join(copy, ".antigravity-plugin"), { recursive: true, force: true });
+
+  if (!readsEverything && !passesThrough) {
+    const preferred = path.join(copy, ".antigravity-plugin");
+    fs.mkdirSync(preferred, { recursive: true });
+    closed([preferred], () => {
+      assert.equal(scanNativePlugins(homes, homes.packdeck).plugins.find((p) => p.id === "antigravity:pd-work")?.state, "unknown");
+      assert.deepEqual(panel["packdeck.hooks.list"]({}).filter((h) => h.duplicateStatus.status === "active-duplicate"), []);
+      assert.throws(() => panel["packdeck.dedupe"]({}), (error: Error) => error.message.startsWith(`Packdeck could not open ${preferred} (EACCES), so it cannot check what Antigravity loads from there.`));
+      const loadoutClosed = computeLoadout(homes, homes.packdeck);
+      assert.equal(loadoutClosed.agents.find((a) => a.harness === "antigravity")!.totals.loaded, 1);
+      assert.deepEqual(loadoutClosed.warnings.filter((w) => w.path?.startsWith(copy)).map((w) => w.path), [preferred]);
+    });
+    fs.rmSync(preferred, { recursive: true, force: true });
+  }
+
+  if (canLinkFiles(t, root)) {
+    const outside = path.join(root, "outside-manifest.json");
+    write(outside, JSON.stringify({ name: "pd-work" }));
+    const linked = path.join(copy, ".antigravity-plugin", "plugin.json");
+    fs.mkdirSync(path.dirname(linked), { recursive: true });
+    fs.symlinkSync(outside, linked);
+    assert.equal(scanNativePlugins(homes, homes.packdeck).plugins.find((p) => p.id === "antigravity:pd-work")?.state, "unknown");
+    assert.deepEqual(panel["packdeck.hooks.list"]({}).filter((h) => h.duplicateStatus.status === "active-duplicate"), []);
+    const dedupeLinked = panel["packdeck.dedupe"]({});
+    assert.deepEqual(dedupeLinked.activeDuplicates.filter((d) => d.kind === "hook"), []);
+    assert.ok(dedupeLinked.warnings.some((w) => w.path === linked));
+    const loadoutLinked = computeLoadout(homes, homes.packdeck);
+    assert.equal(loadoutLinked.agents.find((a) => a.harness === "antigravity")!.totals.loaded, 1);
+    assert.ok(loadoutLinked.warnings.some((w) => w.path === linked));
+  }
+});
+
+test("Antigravity discovery counts plugin candidates, not ordinary files, and reports a cutoff for current and former copies", (t) => {
+  const { homes, panel, plugin, add, allowAll, profileOn, reported } = open(t);
+  add("guard", [{ matcher: "Bash", command: "echo guard" }]);
+  allowAll();
+  profileOn();
+  const plugins = path.join(homes.gemini, "plugins");
+  const copy = path.join(plugins, "pd-work");
+  fs.cpSync(plugin, copy, { recursive: true });
+  write(path.join(homes.gemini, "hooks.json"), declared([{ matcher: "run_command", command: "echo guard" }]));
+  for (let i = 0; i < 500; i++) write(path.join(plugins, `a${i}.txt`), "");
+  assert.deepEqual(reported(), ["antigravity"], "ordinary files do not hide a loaded duplicate");
+  for (let i = 0; i < 499; i++) fs.mkdirSync(path.join(plugins, `b${i}`));
+  assert.deepEqual(reported(), ["antigravity"], "the 500th folder is inspected");
+  assert.ok(!scanNativePlugins(homes, homes.packdeck).incomplete);
+  fs.mkdirSync(path.join(plugins, "b499"));
+  for (const former of [false, true]) {
+    if (former) {
+      panel["packdeck.profile.switch"]({ name: "Work", enabled: false });
+      panel["packdeck.profile.rename"]({ name: "Work", nextName: "Daily" });
+    }
+    const native = scanNativePlugins(homes, homes.packdeck);
+    assert.ok(native.incomplete && native.warnings.some((w) => w.includes("500")));
+    const report = panel["packdeck.dedupe"]({});
+    assert.equal(report.clean, false);
+    assert.ok(report.warnings.some((w) => w.path === plugins && w.message.includes("500")));
+    assert.ok(computeLoadout(homes, homes.packdeck).warnings.some((w) => w.path === plugins && w.message.includes("500")));
+  }
+});
+
+// Rule: Antigravity config.json enforces the same native size, JSON and boundary checks across CLI, Loadout and snapshot;
+// hooks.json with $schema never falls back to ID-keyed groups; skipped outside-symlink copies warn instead of returning clean.
+test("shared Antigravity config.json rules, hooks.json schema checks and skipped-copy warnings agree across hooks, dedupe, Loadout and snapshot", (t) => {
+  // 1. Shared native config.json decision (300 KiB file, JSONC and outside symlink) in CLI, Loadout and desktop snapshot.
+  {
+    const { root, homes, panel, plugin, add, allowAll, profileOn } = open(t);
+    add("guard", [{ matcher: "Bash", command: "echo guard" }]);
+    allowAll();
+    profileOn();
+    const copy = path.join(homes.gemini, "plugins", "pd-work");
+    fs.cpSync(plugin, copy, { recursive: true });
+    const original = JSON.parse(fs.readFileSync(path.join(copy, "hooks.json"), "utf8"));
+    const [hookId] = Object.keys(original);
+    const command: string = original[hookId].PreToolUse[0].hooks[0].command;
+    write(path.join(homes.gemini, "hooks.json"), declared([{ matcher: "run_command", command }]));
+    const configFile = path.join(homes.gemini, "config.json");
+    const bigConfig = `${JSON.stringify({ plugins: { "pd-work": { enabled: true } } })}${" ".repeat(300 * 1024)}`;
+    const jsoncConfig = '// comment\n{"plugins":{"pd-work":{"enabled":true}}}\n';
+
+    // agy 1.6.6 starts with default settings when the file is not valid JSON, so the copy follows its own manifest there.
+    const configCases: Array<{ name: string; setup: () => void; defaults?: true }> = [
+      { name: "oversized-300kib", setup: () => write(configFile, bigConfig) },
+      { name: "jsonc", setup: () => write(configFile, jsoncConfig), defaults: true },
+    ];
+    if (canLinkFiles(t, root)) {
+      const outsideConfig = path.join(root, "outside-config.json");
+      write(outsideConfig, JSON.stringify({ plugins: { "pd-work": { enabled: true } } }));
+      configCases.push({ name: "outside-symlink", setup: () => fs.symlinkSync(outsideConfig, configFile) });
+    }
+
+    for (const manifestMode of ["disabled", "sound"] as const) {
+      write(path.join(copy, "plugin.json"), JSON.stringify(manifestMode === "disabled" ? { name: "pd-work", disabled: true } : { name: "pd-work" }));
+      for (const cfg of configCases) {
+        const where = `${manifestMode}:${cfg.name}`;
+        const runs = Boolean(cfg.defaults) && manifestMode === "sound";
+        const active = runs ? 1 : 0;
+        fs.rmSync(configFile, { force: true });
+        cfg.setup();
+        const native = scanNativePlugins(homes, homes.packdeck).plugins.find((p) => p.id === "antigravity:pd-work")!;
+        assert.equal(native.state, "unknown", `native ${where}`);
+        assert.equal(panel["packdeck.hooks.list"]({}).some((h) => h.duplicateStatus.status === "active-duplicate"), runs, `hooks ${where}`);
+        const dedupe = panel["packdeck.dedupe"]({});
+        assert.equal(dedupe.activeDuplicates.filter((d) => d.kind === "hook").length, active, `dedupe dups ${where}`);
+        assert.equal(dedupe.clean, Boolean(cfg.defaults) && !runs, `dedupe clean ${where}`);
+        assert.equal(dedupe.warnings.some((w) => w.path === copy), !cfg.defaults, `dedupe warning ${where}`);
+        const loadout = computeLoadout(homes, homes.packdeck);
+        const agy = loadout.agents.find((a) => a.harness === "antigravity")!;
+        assert.equal(agy.totals.loaded, 1 + active, `loadout loaded ${where}`);
+        assert.equal(agy.totals.duplicate, active, `loadout dup ${where}`);
+        assert.ok(loadout.warnings.some((w) => w.path === configFile), `loadout warning ${where}`);
+        const snap = panel["packdeck.snapshot"]();
+        assert.equal(snap.hooks.some((h) => h.duplicateStatus.status === "active-duplicate"), runs, `snapshot hooks ${where}`);
+        assert.equal(snap.dedupe.activeDuplicates.filter((d) => d.kind === "hook").length, active, `snapshot dedupe dups ${where}`);
+        assert.equal(snap.dedupe.clean, dedupe.clean, `snapshot dedupe clean ${where}`);
+      }
+    }
+  }
+
+  // 2. Adding $schema to hooks.json disables ID-keyed matching in approved, still-active and audited-copy paths.
+  for (const mode of ["approved", "withdrawn-current", "withdrawn-renamed"] as const) {
+    const { homes, panel, plugin, add, allowAll, profileOn, list } = open(t);
+    add("guard", [{ matcher: "Bash", command: "echo guard" }]);
+    allowAll();
+    profileOn();
+    const [part] = list("library");
+    const copy = path.join(homes.gemini, "plugins", "pd-work");
+    fs.cpSync(plugin, copy, { recursive: true });
+    const original = JSON.parse(fs.readFileSync(path.join(copy, "hooks.json"), "utf8"));
+    const [hookId] = Object.keys(original);
+    const command: string = original[hookId].PreToolUse[0].hooks[0].command;
+    write(path.join(homes.gemini, "hooks.json"), declared([{ matcher: "run_command", command }]));
+
+    if (mode !== "approved") {
+      panel["packdeck.part.deny"]({ id: part.id });
+      panel["packdeck.profile.switch"]({ name: "Work", enabled: false });
+      if (mode === "withdrawn-renamed") panel["packdeck.profile.rename"]({ name: "Work", nextName: "Daily" });
+    }
+
+    const schema = "https://agent-plugins.org/schemas/1.1.0/";
+    const portableEntry = { PreToolUse: [{ matcher: "run_command", hooks: [{ type: "command", command }] }] };
+    const subcases = [
+      {
+        name: "schema-without-manifest-schema",
+        manifest: { name: "pd-work" },
+        hooksFile: { $schema: `${schema}hooks.schema.json`, ...original },
+        active: false,
+      },
+      {
+        name: "schema-with-manifest-schema-only-id-group",
+        manifest: { name: "pd-work", $schema: `${schema}plugin.schema.json` },
+        hooksFile: { $schema: `${schema}hooks.schema.json`, ...original, hooks: {} },
+        active: false,
+      },
+      {
+        name: "schema-with-manifest-schema-portable-hooks",
+        manifest: { name: "pd-work", $schema: `${schema}plugin.schema.json` },
+        hooksFile: { $schema: `${schema}hooks.schema.json`, hooks: portableEntry },
+        active: true,
+      },
+    ];
+    for (const sc of subcases) {
+      const where = `${mode}:${sc.name}`;
+      write(path.join(copy, "plugin.json"), JSON.stringify(sc.manifest));
+      write(path.join(copy, "hooks.json"), JSON.stringify(sc.hooksFile));
+      const dupKinds = panel["packdeck.hooks.list"]({}).filter((h) => h.duplicateStatus.status === "active-duplicate").map((h) => h.sourceKind).sort();
+      assert.deepEqual(dupKinds, sc.active ? ["installed", "library"] : [], `hooks ${where}`);
+      const dedupeHarnesses = panel["packdeck.dedupe"]({}).activeDuplicates.filter((d) => d.kind === "hook").map((d) => d.harness);
+      assert.deepEqual(dedupeHarnesses, sc.active ? ["antigravity"] : [], `dedupe ${where}`);
+      const agy = computeLoadout(homes, homes.packdeck).agents.find((a) => a.harness === "antigravity")!;
+      assert.equal(agy.totals.loaded, sc.active ? 2 : 1, `loadout loaded ${where}`);
+      assert.equal(agy.totals.duplicate, Number(sc.active), `loadout dup ${where}`);
+    }
+  }
+
+  // 3. Outside symlink for plugins/pd-work (current and tied former) or plugins/ itself warns and keeps dedupe non-clean.
+  const probe = open(t);
+  if (canLinkFiles(t, probe.root)) {
+    for (const profileState of ["current", "renamed"] as const) {
+      const { root, homes, panel, plugin, add, allowAll, profileOn } = open(t);
+      add("guard", [{ matcher: "Bash", command: "echo guard" }]);
+      allowAll();
+      profileOn();
+      const outsideCopy = path.join(root, `outside-copy-${profileState}`);
+      fs.cpSync(plugin, outsideCopy, { recursive: true });
+      const original = JSON.parse(fs.readFileSync(path.join(outsideCopy, "hooks.json"), "utf8"));
+      const [hookId] = Object.keys(original);
+      const command: string = original[hookId].PreToolUse[0].hooks[0].command;
+      write(path.join(homes.gemini, "hooks.json"), declared([{ matcher: "run_command", command }]));
+
+      const copy = path.join(homes.gemini, "plugins", "pd-work");
+      fs.mkdirSync(path.dirname(copy), { recursive: true });
+      fs.symlinkSync(outsideCopy, copy, "dir");
+      if (profileState === "renamed") {
+        panel["packdeck.profile.switch"]({ name: "Work", enabled: false });
+        panel["packdeck.profile.rename"]({ name: "Work", nextName: "Daily" });
+      }
+
+      assert.deepEqual(panel["packdeck.hooks.list"]({}).filter((h) => h.duplicateStatus.status === "active-duplicate"), [], `hooks ${profileState}`);
+      const dedupe = panel["packdeck.dedupe"]({});
+      assert.deepEqual(dedupe.activeDuplicates.filter((d) => d.kind === "hook"), [], `dedupe dups ${profileState}`);
+      assert.equal(dedupe.clean, false, `dedupe not clean ${profileState}`);
+      assert.ok(dedupe.warnings.some((w) => w.path === copy && /symlink outside plugins/i.test(w.message)), `dedupe warning ${profileState}`);
+      const loadout = computeLoadout(homes, homes.packdeck);
+      assert.equal(loadout.agents.find((a) => a.harness === "antigravity")!.totals.loaded, 1, `loadout loaded ${profileState}`);
+      assert.ok(loadout.warnings.some((w) => w.path === copy && /reached through a link/.test(w.message)), `loadout warning ${profileState}`);
+    }
+
+    const { root, homes, panel, plugin, add, allowAll, profileOn } = open(t);
+    add("guard", [{ matcher: "Bash", command: "echo guard" }]);
+    allowAll();
+    profileOn();
+    const outsidePlugins = path.join(root, "outside-plugins");
+    fs.cpSync(plugin, path.join(outsidePlugins, "pd-work"), { recursive: true });
+    const pluginsDir = path.join(homes.gemini, "plugins");
+    fs.symlinkSync(outsidePlugins, pluginsDir, "dir");
+    const dedupeDir = panel["packdeck.dedupe"]({});
+    assert.equal(dedupeDir.clean, false, "outside plugins/ symlink keeps dedupe non-clean");
+    assert.ok(dedupeDir.warnings.some((w) => w.path === pluginsDir && /symlink outside/i.test(w.message)), "dedupe warns on outside plugins/ symlink");
+    const loadoutDir = computeLoadout(homes, homes.packdeck);
+    assert.equal(loadoutDir.agents.find((a) => a.harness === "antigravity")!.totals.loaded, 0);
+    assert.ok(loadoutDir.warnings.some((w) => w.path === pluginsDir && /reached through a link/.test(w.message)), "loadout warns on outside plugins/ symlink");
+  }
 });

@@ -111,9 +111,10 @@ const UNREAD: Record<string, (file: string) => () => void> = {
 
 // Bounded check of one rule on the real engine: while the plugin.json that tells an agent what a profile's plugin holds cannot
 // be used, the check and the app name that file once, report nothing the file left out, and report the same other duplicates
-// as before, with two exceptions. Real duplicates go unlisted among the plugin's subagents for Claude Code and Antigravity, and
-// among its commands written as skills for the Grok Build terminal, because the plugin does not show whether the file listed
-// them. Every agent's copy is tried with every way a manifest can be unusable, with and without real duplicates of other kinds.
+// as before, with two exceptions. Real duplicates go unlisted among the plugin's subagents for Claude Code, and among its
+// commands written as skills for the Grok Build terminal, because the plugin does not show whether the file listed them.
+// Antigravity loads nothing from a copy whose plugin.json it cannot use, so nothing in that copy is a duplicate there. Every
+// agent's copy is tried with every way a manifest can be unusable, with and without real duplicates of other kinds.
 for (const [what, file, codexInstalled] of [
   ["Claude Code's", `${OWN}/.claude-plugin/plugin.json`, false],
   ["Codex's", `${OWN}/.codex-plugin/plugin.json`, false],
@@ -130,12 +131,15 @@ for (const [what, file, codexInstalled] of [
       }
     };
     healthy("before");
+    const real = file.startsWith(ANTIGRAVITY) ? expected.filter((item) => !item.startsWith("antigravity ")) : expected;
     for (const [how, spoil] of Object.entries(UNREAD)) {
+      // Antigravity reads null as an empty manifest, so it still loads that copy.
+      if (how === "null" && file.startsWith(ANTIGRAVITY)) continue;
       const undo = spoil(at(file));
       try {
         for (const [who, report] of Object.entries(reports())) {
           assert.deepEqual({ duplicates: duplicatesIn(report), named: report.warnings.map((warning) => warning.path), clean: report.clean },
-            { duplicates: expected, named: [at(file)], clean: false }, `${who}, ${how}`);
+            { duplicates: real, named: [at(file)], clean: false }, `${who}, ${how}`);
           assert.ok(report.warnings[0].message.startsWith(at(file)), report.warnings[0].message);
         }
       } finally {
@@ -154,6 +158,29 @@ test("a plugin with no folder of skills for only some agents gets no other warni
   const files = [`${OWN}/.claude-plugin/plugin.json`, `${OWN}/.codex-plugin/plugin.json`, `${ANTIGRAVITY}/plugin.json`, `${GROK}/plugin.json`].map(at);
   for (const file of files) fs.writeFileSync(file, '{ "name": "pd-daily",');
   for (const [who, report] of Object.entries(reports())) assert.deepEqual([duplicatesIn(report), report.warnings.map((warning) => warning.path).sort()], [[], [...files].sort()], who);
+});
+
+test("the check counts what Antigravity loads from the plugin's usual folders while its plugin.json lists nothing", (t) => {
+  const { at, reports } = daily(t, false);
+  for (const text of ["{}", "null"]) {
+    fs.writeFileSync(at(`${ANTIGRAVITY}/plugin.json`), text);
+    for (const [who, report] of Object.entries(reports())) assert.deepEqual([duplicatesIn(report), report.warnings], [["antigravity agent tester"], []], `${who}, ${text}`);
+  }
+});
+
+test("the check names the manifest that stops Antigravity from loading the plugin, and none while settings it follows switch the plugin off", (t) => {
+  const { at, reports } = daily(t, false);
+  const preferred = at(`${ANTIGRAVITY}/.antigravity-plugin/plugin.json`);
+  fs.mkdirSync(path.dirname(preferred));
+  fs.writeFileSync(preferred, '{ "name": "pd-daily",');
+  const named = () => Object.values(reports()).map((report) => [duplicatesIn(report), report.warnings.map((warning) => warning.path)]);
+  assert.deepEqual(named(), [[[], [preferred]], [[], [preferred]]]);
+  const settings = (others: object) => fs.writeFileSync(at(".gemini/config/config.json"), JSON.stringify({ plugins: { "pd-daily": { enabled: false }, ...others } }));
+  settings({});
+  assert.deepEqual(named(), [[[], []], [[], []]]);
+  // Antigravity ignores every plugin setting while one entry is invalid.
+  settings({ other: true });
+  assert.deepEqual(named(), [[[], [preferred]], [[], [preferred]]]);
 });
 
 test("without a plugin.json, or with one that lists nothing, the check counts what Claude Code loads from the plugin's usual folders", (t) => {

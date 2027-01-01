@@ -6,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { loadedPlugins } from "../src/dedupe.ts";
 import { openEngine } from "../src/engine.ts";
+import { computeLoadout } from "../src/loadout.ts";
 import { scanNativePlugins } from "../src/native-plugins.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes, entityAllowRoots } from "../src/paths.ts";
@@ -128,6 +129,7 @@ test("repeated plugins key at the root ignores every entry and warns without mar
     `{"plugins":{${switched}},"plugins":false}`,
     `{"\\u0070lugins":{},"plugins":{${switched}}}`,
     `\uFEFF{"plugins":{},"plugins":{${switched}}}`,
+    `{"plugins":{},"plugins":{"ghost":{"enabled":false},"refused":false,${switched}}}`,
   ];
   for (const text of files) {
     fs.writeFileSync(path.join(homes.gemini, "config.json"), text);
@@ -135,6 +137,7 @@ test("repeated plugins key at the root ignores every entry and warns without mar
     const plugins = new Map(report.plugins.map((found) => [found.pluginId, found]));
     assert.equal(report.incomplete, undefined, text);
     assert.ok(report.warnings.some((w) => w.includes('repeats "plugins"')), text);
+    assert.deepEqual([...plugins.keys()].sort(), ["pd-daily", "pd-weekly"], `an ignored entry lists no plugin: ${text}`);
     assert.equal(plugins.get("pd-daily")!.state, "on", text);
     assert.ok(plugins.get("pd-daily")!.stateDetail.endsWith('Antigravity ignores every entry in config.json plugins because of a repeated key ("plugins")'), text);
     assert.equal(plugins.get("pd-weekly")!.state, "off", text);
@@ -281,6 +284,11 @@ test("the Hooks audit for an unapproved Antigravity copy follows repeated keys i
     assert.equal(direct.length > 0, runs, `direct hooks: ${text}`);
     assert.equal(snap.length > 0, runs, `snapshot hooks: ${text}`);
     assert.equal(dedupe, runs, `dedupe: ${text}`);
+    const loadout = computeLoadout(homes, homes.packdeck);
+    const installed = loadout.agents.find(({ harness }) => harness === "antigravity")!.entries
+      .filter(({ sourceLabel }) => sourceLabel === "gemini/plugins/pd-work/hooks.json");
+    assert.deepEqual(installed.map(({ activeOnSession }) => activeOnSession), [runs], `Loadout: ${text}`);
+    assert.equal(loadout.warnings.some((w) => w.path === path.join(homes.gemini, "config.json") && w.message.includes("ignores every entry")), runs, `Loadout warning: ${text}`);
   }
 
   const repeated = '"plugins":{"pd-work":{"enabled":true,"enabled":false}}';
