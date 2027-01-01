@@ -1,0 +1,652 @@
+// Change-set writes (packdeck.plugins.apply, such as the desktop ProfileImpact preview dialog), their Undo,
+// and interrupted-write recovery succeed when Packdeck's own home folder (~/.packdeck) is a symlink or beneath
+// a linked parent, while still refusing symlinks below the resolved Packdeck home, dangling home links, linked
+// agent settings files on Apply, post-Apply linked agent homes on Undo, and mid-write home redirects.
+//
+// Rule (bounded check):
+// - Layout parity: across all 3 layouts (plain, linked home, linked parent), previewed profile switches, multi-op
+//   library/agent change sets, and Undo produce the same active state, publishing record, History, custom logos,
+//   and exact-byte agent settings reversal; a History set written before ~/.packdeck became a link also undoes cleanly.
+// - Below-home & boundary refusal: in a linked home, every tested symlink below the resolved Packdeck home (9 directory
+//   positions + 4 file positions on Apply, 2 directory + 3 file positions on Undo), a dangling home link, a linked
+//   or dangling agent settings file on Apply, and a post-Apply linked agent home (~/.codex) on Undo are refused
+//   without modifying the linked target or agent settings.
+// - Redirect isolation & recovery: redirecting ~/.packdeck to another library mid-Apply (settings or library-only) or
+//   mid-Undo refuses the write, rolls back the original library, and leaves the second library's whole-tree digest
+//   untouched; withdrawing an approval through the linked home during an interrupted change set rebuilds generated and
+//   Grok Build plugins without restoring the withdrawn part.
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test, { type TestContext } from "node:test";
+import { loadApprovals, saveApprovals } from "../src/approvals.ts";
+import { readLogo } from "../src/agent-logo.ts";
+import { openEngine } from "../src/engine.ts";
+import { validateImport } from "../src/import-draft.ts";
+import { defaultHomes, entityAllowRoots } from "../src/paths.ts";
+import { applyChangeSet, undoNewest } from "../src/plugins.ts";
+import { recoverPluginWrites, writeDigest } from "../src/plugin-writes.ts";
+import { quarantineSkill } from "../src/quarantine.ts";
+import { removeTree } from "../src/remove-tree.ts";
+import { loadPacks, loadProfiles, loadQuarantine, PackdeckError } from "../src/store.ts";
+import { installStandIns } from "./agent-env.ts";
+import { canLinkFiles } from "./link-swap.ts";
+import { scratchFolder } from "./scratch-folder.ts";
+
+installStandIns("echo");
+
+const LAYOUTS = ["plain", "linked home", "linked parent"] as const;
+type Layout = typeof LAYOUTS[number];
+
+const COMMAND_TEXT = "---\ndescription: Draft release notes\n---\nSummarize changes since the last release.\n";
+const SKILL_TEXT = "---\nname: summarize\ndescription: Summarize a release\n---\nUse the original notes.\n";
+const SVG_LOGO = `data:image/svg+xml;base64,${Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect width="16" height="16" fill="#3366ff"/></svg>').toString("base64")}`;
+
+function makeFixture(t: TestContext, layout: Layout, options: { withGrok?: boolean; withServer?: boolean } = {}) {
+  const root = scratchFolder(t, "packdeck-linked-changeset-");
+  const homes = defaultHomes(root);
+  const target = layout === "plain" ? homes.packdeck : path.join(root, "packdeck-data");
+  fs.mkdirSync(target, { recursive: true });
+  if (layout === "linked home") {
+    fs.symlinkSync(target, homes.packdeck, "junction");
+  } else if (layout === "linked parent") {
+    const parent = path.join(root, "linked");
+    fs.symlinkSync(root, parent, "junction");
+    homes.packdeck = path.join(parent, path.basename(target));
+  }
+  const agentDirs = [homes.claude, homes.codex, ...(options.withGrok ? [homes.grok] : [])];
+  for (const dir of agentDirs) fs.mkdirSync(dir, { recursive: true });
+  const claudeSettings = path.join(homes.claude, "settings.json");
+  const codexSettings = path.join(homes.codex, "config.toml");
+  const grokSettings = path.join(homes.grok, "config.toml");
+  const claudeOriginal = '{"model":"fixture"}\n';
+  const codexOriginal = 'model = "fixture"\n';
+  const grokOriginal = 'model = "fixture"\n';
+  fs.writeFileSync(claudeSettings, claudeOriginal);
+  fs.writeFileSync(codexSettings, codexOriginal);
+  if (options.withGrok) fs.writeFileSync(grokSettings, grokOriginal);
+
+  const pack = path.join(root, "notes");
+  fs.mkdirSync(path.join(pack, "commands"), { recursive: true });
+  fs.mkdirSync(path.join(pack, "skills", "summarize"), { recursive: true });
+  fs.mkdirSync(path.join(pack, ".claude-plugin"), { recursive: true });
+  fs.writeFileSync(path.join(pack, ".claude-plugin", "plugin.json"), '{"name":"notes"}\n');
+  fs.writeFileSync(path.join(pack, "commands", "draft-notes.md"), COMMAND_TEXT);
+  fs.writeFileSync(path.join(pack, "skills", "summarize", "SKILL.md"), SKILL_TEXT);
+  if (options.withServer) {
+    fs.writeFileSync(path.join(pack, ".mcp.json"), '{"mcpServers":{"docs":{"type":"http","url":"https://docs.example.com/mcp"}}}\n');
+  }
+
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: entityAllowRoots(homes), registerWithCli: false });
+  const { id: packId } = engine.add(pack);
+  engine.createProfile("Notes");
+  engine.addToProfile("Notes", packId);
+  return { root, homes, target, engine, packId, pack, claudeSettings, codexSettings, grokSettings, claudeOriginal, codexOriginal, grokOriginal };
+}
+
+for (const layout of LAYOUTS) {
+  test(`previewed profile switch and Undo match across a ${layout} Packdeck home`, (t) => {
+    const { homes, target, engine, claudeSettings, codexSettings, grokSettings, claudeOriginal, codexOriginal, grokOriginal } = makeFixture(t, layout, { withGrok: true });
+    const set = {
+      title: "Turn on Notes",
+      operations: [
+        { op: "switch" as const, id: "profile:Notes", enabled: true },
+        { op: "add" as const, id: "profile:Scratch" },
+        { op: "switch" as const, id: "view:studio", enabled: false },
+      ],
+    };
+
+    const checked = engine.plugins.check(set);
+    assert.equal(checked.ok, true, JSON.stringify(checked.refusals));
+    assert.equal(checked.touchesSettings, true);
+
+    const applied = engine.plugins.apply(set, checked.digest);
+    assert.equal(applied.steps.length, 3);
+    assert.equal(loadProfiles(target).find((p) => p.name === "Notes")?.on, true);
+    assert.ok(loadProfiles(target).some((p) => p.name === "Scratch"));
+    assert.ok(engine.plugins.off().includes("view:studio"));
+
+    const pubRecord = path.join(target, "generated", "published", "pd-notes.json");
+    assert.ok(fs.lstatSync(pubRecord).isFile(), `${layout}: publishing record written`);
+    const cmd = engine.commands().find((c) => c.sourceKind === "library");
+    assert.deepEqual(cmd?.activeHarnesses ?? [], ["claude", "codex", "grok"]);
+
+    // Agent settings still reference the configured marketplace spelling.
+    const claudeAfter = fs.readFileSync(claudeSettings, "utf8");
+    const codexAfter = fs.readFileSync(codexSettings, "utf8");
+    const grokAfter = fs.readFileSync(grokSettings, "utf8");
+    assert.notEqual(claudeAfter, claudeOriginal);
+    assert.notEqual(codexAfter, codexOriginal);
+    assert.notEqual(grokAfter, grokOriginal);
+    assert.ok(claudeAfter.includes(path.join(homes.packdeck, "generated", "marketplace")));
+    assert.ok(fs.lstatSync(path.join(homes.grok, "plugins", "pd-notes")).isDirectory());
+
+    const hist = engine.plugins.history();
+    assert.equal(hist.sets.length, 1);
+    assert.equal(hist.sets[0].id, applied.id);
+
+    const undone = engine.plugins.undo(applied.id);
+    assert.equal(undone.id, applied.id);
+    assert.equal(engine.plugins.history().sets.length, 0);
+    assert.equal(fs.existsSync(path.join(target, "plugin-history")), false);
+    assert.equal(loadProfiles(target).find((p) => p.name === "Notes")?.on, false);
+    assert.equal(loadProfiles(target).some((p) => p.name === "Scratch"), false);
+    assert.equal(engine.plugins.off().includes("view:studio"), false);
+    assert.equal(fs.readFileSync(claudeSettings, "utf8"), claudeOriginal);
+    assert.equal(fs.readFileSync(codexSettings, "utf8"), codexOriginal);
+    assert.equal(fs.readFileSync(grokSettings, "utf8"), grokOriginal);
+    assert.equal(fs.existsSync(path.join(homes.grok, "plugins", "pd-notes")), false);
+  });
+
+  test(`library, draft, logo, binding, and quarantine change sets succeed and undo in a ${layout} Packdeck home`, (t) => {
+    const { root, homes, target, engine, packId } = makeFixture(t, layout);
+
+    // 1. Add pack from staged import draft in a change set, then turn a profile holding it on and undo cleanly.
+    const extraSource = path.join(root, "extra-pack");
+    fs.mkdirSync(path.join(extraSource, "skills", "lint"), { recursive: true });
+    fs.writeFileSync(path.join(extraSource, "skills", "lint", "SKILL.md"), "---\nname: lint\ndescription: Lint helper\n---\nCheck lint.\n");
+    const staged = engine.stageFolder(extraSource);
+    validateImport(homes.packdeck, staged.id, { selection: staged.choices.map((c) => c.code) });
+    const addSet = {
+      operations: [
+        { op: "add" as const, id: `pack:${staged.packId}`, draft: staged.id },
+        { op: "add" as const, id: "profile:Extra" },
+        { op: "add-member" as const, profile: "profile:Extra", pack: `pack:${staged.packId}` },
+        { op: "switch" as const, id: "profile:Extra", enabled: true },
+      ],
+    };
+    const checkedAdd = engine.plugins.check(addSet);
+    assert.equal(checkedAdd.ok, true, JSON.stringify(checkedAdd.refusals));
+    const appliedAdd = engine.plugins.apply(addSet, checkedAdd.digest);
+    assert.ok(loadPacks(target).some((p) => p.id === staged.packId));
+    assert.equal(fs.existsSync(path.join(target, "drafts", staged.id)), false);
+    assert.ok(fs.lstatSync(path.join(target, "generated", "published", "pd-extra.json")).isFile());
+    engine.plugins.undo(appliedAdd.id);
+    assert.equal(loadPacks(target).some((p) => p.id === staged.packId), false);
+    assert.ok(fs.existsSync(path.join(target, "drafts", staged.id)));
+
+    // 2. Custom agent with SVG logo: add, readLogo through linked home, clear logo, remove agent, then Undo.
+    const customSkills = path.join(root, "custom-agent", "skills");
+    fs.mkdirSync(customSkills, { recursive: true });
+    const manifest = {
+      id: "acme",
+      name: "Acme Agent",
+      logo: SVG_LOGO,
+      skills: [{ path: "~/custom-agent/skills", switch: "quarantine" as const }],
+      hooks: [],
+      agents: [],
+      reload: "Restart Acme Agent.",
+    };
+    const agentSet = { operations: [{ op: "add" as const, id: "agent:acme", manifest }] };
+    const checkedAgent = engine.plugins.check(agentSet);
+    assert.equal(checkedAgent.ok, true, JSON.stringify(checkedAgent.refusals));
+    const appliedAgent = engine.plugins.apply(agentSet, checkedAgent.digest);
+    const listed = engine.plugins.list().find((p) => p.id === "agent:acme");
+    assert.ok(listed?.logo?.startsWith("data:image/svg+xml;base64,"), `${layout}: logo read back`);
+    assert.ok(readLogo(homes.packdeck, "acme", listed!.settings.logo!), `${layout}: readLogo resolves linked home`);
+    const clearLogoSet = { operations: [{ op: "set" as const, id: "agent:acme", key: "logo", value: null }] };
+    engine.plugins.apply(clearLogoSet, engine.plugins.check(clearLogoSet).digest);
+    assert.equal(engine.plugins.list().find((p) => p.id === "agent:acme")?.logo, undefined);
+    engine.plugins.undo();
+    assert.ok(engine.plugins.list().find((p) => p.id === "agent:acme")?.logo);
+    engine.plugins.undo(appliedAgent.id);
+    assert.equal(engine.plugins.list().some((p) => p.id === "agent:acme"), false);
+
+    // 3. Remove member from off profile, remove profile with folder binding, and remove library pack, then Undo.
+    const boundDir = path.join(root, "project-dir");
+    fs.mkdirSync(boundDir);
+    engine.bindFolder(boundDir, "Notes");
+    const removeSet = {
+      operations: [
+        { op: "remove-member" as const, profile: "profile:Notes", pack: `pack:${packId}` },
+        { op: "remove" as const, id: "profile:Notes" },
+        { op: "remove" as const, id: `pack:${packId}` },
+      ],
+    };
+    const checkedRemove = engine.plugins.check(removeSet);
+    assert.equal(checkedRemove.ok, true, JSON.stringify(checkedRemove.refusals));
+    engine.plugins.apply(removeSet, checkedRemove.digest);
+    assert.equal(loadProfiles(target).some((p) => p.name === "Notes"), false);
+    assert.equal(loadPacks(target).some((p) => p.id === packId), false);
+    engine.plugins.undo();
+    assert.ok(loadProfiles(target).some((p) => p.name === "Notes"));
+    assert.ok(loadPacks(target).some((p) => p.id === packId));
+
+    // 4. Removing an installed pack with a quarantined skill stored under the configured home spelling restores it and undoes cleanly.
+    const piSkills = path.join(root, ".pi", "agent", "skills");
+    const piSkillDir = path.join(piSkills, "local-skill");
+    fs.mkdirSync(piSkillDir, { recursive: true });
+    fs.writeFileSync(path.join(piSkillDir, "SKILL.md"), "---\nname: local-skill\ndescription: Local\n---\nBody.\n");
+    engine.scan();
+    const installedPack = loadPacks(target).find((p) => p.id === "installed:pi");
+    assert.ok(installedPack);
+    // Quarantine under target so quarantinePath is created cleanly, then rewrite manifest entry to configured spelling
+    // to verify legacy manifests with linked-home quarantinePath are also handled.
+    const entry = quarantineSkill(target, installedPack.skills[0], installedPack.skills, entityAllowRoots(homes), "pi");
+    assert.equal(fs.existsSync(piSkillDir), false);
+    const manifestPath = path.join(target, "disabled", "manifest.json");
+    const legacyManifest = loadQuarantine(target).map((item) => ({
+      ...item,
+      quarantinePath: path.join(homes.packdeck, path.relative(target, item.quarantinePath)),
+    }));
+    fs.writeFileSync(manifestPath, JSON.stringify(legacyManifest, null, 2) + "\n");
+    const removeInstalled = { operations: [{ op: "remove" as const, id: "pack:installed:pi" }] };
+    const checkedQ = engine.plugins.check(removeInstalled);
+    assert.equal(checkedQ.ok, true, JSON.stringify(checkedQ.refusals));
+    engine.plugins.apply(removeInstalled, checkedQ.digest);
+    assert.ok(fs.existsSync(piSkillDir), `${layout}: quarantined skill restored`);
+    assert.equal(fs.existsSync(entry.quarantinePath), false);
+    engine.plugins.undo();
+    assert.equal(fs.existsSync(piSkillDir), false, `${layout}: Undo re-quarantines skill`);
+  });
+}
+
+test("Undo succeeds on a History entry recorded before ~/.packdeck became a symlink", (t) => {
+  const { root, homes, engine, claudeSettings, codexSettings, claudeOriginal, codexOriginal } = makeFixture(t, "plain");
+  const set = { operations: [{ op: "switch" as const, id: "profile:Notes", enabled: true }] };
+  const applied = engine.plugins.apply(set, engine.plugins.check(set).digest);
+  assert.notEqual(fs.readFileSync(claudeSettings, "utf8"), claudeOriginal);
+
+  // Relocate ~/.packdeck to another folder and replace ~/.packdeck with a symlink to it.
+  const moved = path.join(root, "relocated-packdeck");
+  fs.renameSync(homes.packdeck, moved);
+  fs.symlinkSync(moved, homes.packdeck, "junction");
+
+  const linkedEngine = openEngine({ home: homes.packdeck, homes, allowRoots: entityAllowRoots(homes), registerWithCli: false });
+  const undone = linkedEngine.plugins.undo(applied.id);
+  assert.equal(undone.id, applied.id);
+  assert.equal(linkedEngine.plugins.history().sets.length, 0);
+  assert.equal(loadProfiles(moved).find((p) => p.name === "Notes")?.on, false);
+  assert.equal(fs.readFileSync(claudeSettings, "utf8"), claudeOriginal);
+  assert.equal(fs.readFileSync(codexSettings, "utf8"), codexOriginal);
+});
+
+test("linked Packdeck home still refuses every symlink below resolved home, dangling home, and linked agent files", (t) => {
+  const probeRoot = scratchFolder(t, "packdeck-link-probe-");
+  const allowFileLinks = canLinkFiles(t, probeRoot);
+
+  // 1. Below-home directory and file symlinks during profile-switch Apply.
+  const switchCases: Array<{ rel: string; kind: "dir" | "file" }> = [
+    { rel: "plugin-history", kind: "dir" },
+    { rel: "generated", kind: "dir" },
+    { rel: "generated/marketplace", kind: "dir" },
+    { rel: "generated/marketplace/plugins/pd-notes", kind: "dir" },
+    { rel: "generated/published", kind: "dir" },
+    { rel: "backups", kind: "dir" },
+    ...(allowFileLinks
+      ? [
+        { rel: "plugin-history.json", kind: "file" as const },
+        { rel: "plugins.json", kind: "file" as const },
+        { rel: "profiles.json", kind: "file" as const },
+        { rel: "state.json", kind: "file" as const },
+      ]
+      : []),
+  ];
+
+  for (const { rel, kind } of switchCases) {
+    const { root, target, engine, claudeSettings, codexSettings, claudeOriginal, codexOriginal } = makeFixture(t, "linked home");
+    const outside = path.join(root, "outside-target");
+    if (kind === "dir") {
+      fs.mkdirSync(outside, { recursive: true });
+      fs.writeFileSync(path.join(outside, "sentinel.txt"), "untouched\n");
+    } else {
+      const placeholder = rel === "profiles.json"
+        ? fs.readFileSync(path.join(target, "profiles.json"), "utf8")
+        : rel === "plugin-history.json"
+          ? '{"version":1,"keep":20,"sets":[]}\n'
+          : rel === "plugins.json"
+            ? '{"version":1,"plugins":[]}\n'
+            : '{"version":1,"files":{},"takeovers":[]}\n';
+      fs.writeFileSync(outside, placeholder);
+    }
+    const beforeOutside = writeDigest(outside);
+    const place = path.join(target, ...rel.split("/"));
+    fs.mkdirSync(path.dirname(place), { recursive: true });
+    if (fs.lstatSync(place, { throwIfNoEntry: false })) removeTree(place, true);
+    fs.symlinkSync(outside, place, kind === "dir" ? "junction" : "file");
+
+    const set = { operations: [{ op: "switch" as const, id: "profile:Notes", enabled: true }] };
+    assert.throws(() => engine.plugins.apply(set), /link|plain/i, `expected refusal for ${rel}`);
+    assert.equal(writeDigest(outside), beforeOutside, `outside target untouched for ${rel}`);
+    assert.equal(fs.readFileSync(claudeSettings, "utf8"), claudeOriginal, `claude settings untouched for ${rel}`);
+    assert.equal(fs.readFileSync(codexSettings, "utf8"), codexOriginal, `codex settings untouched for ${rel}`);
+    if (rel !== "plugin-history.json") assert.equal(engine.plugins.history().sets.length, 0, `no history for ${rel}`);
+  }
+
+  // 2. Linked library folder refused when removing pack via change set.
+  {
+    const { root, target, engine, packId } = makeFixture(t, "linked home");
+    const movedLib = path.join(root, "moved-library");
+    fs.renameSync(path.join(target, "library"), movedLib);
+    fs.symlinkSync(movedLib, path.join(target, "library"), "junction");
+    const beforeLib = writeDigest(movedLib);
+    const set = {
+      operations: [
+        { op: "remove-member" as const, profile: "profile:Notes", pack: `pack:${packId}` },
+        { op: "remove" as const, id: `pack:${packId}` },
+      ],
+    };
+    assert.throws(() => engine.plugins.apply(set), /no pack|link|plain/i);
+    assert.equal(writeDigest(movedLib), beforeLib);
+  }
+
+  // 3. Linked agents folder refused for saveLogo and readLogo.
+  {
+    const { root, homes, target, engine } = makeFixture(t, "linked home");
+    const customSkills = path.join(root, "custom-agent", "skills");
+    fs.mkdirSync(customSkills, { recursive: true });
+    const outsideAgents = path.join(root, "outside-agents");
+    fs.mkdirSync(outsideAgents);
+    fs.writeFileSync(path.join(outsideAgents, "sentinel.txt"), "keep\n");
+    const beforeAgents = writeDigest(outsideAgents);
+    fs.symlinkSync(outsideAgents, path.join(target, "agents"), "junction");
+    const set = {
+      operations: [{
+        op: "add" as const,
+        id: "agent:acme",
+        manifest: {
+          id: "acme",
+          name: "Acme",
+          logo: SVG_LOGO,
+          skills: [{ path: "~/custom-agent/skills", switch: "quarantine" as const }],
+          hooks: [],
+          agents: [],
+          reload: "Restart Acme.",
+        },
+      }],
+    };
+    assert.throws(() => engine.plugins.apply(set), /not reached through a plain directory/);
+    assert.equal(writeDigest(outsideAgents), beforeAgents);
+    fs.mkdirSync(path.join(outsideAgents, "acme"), { recursive: true });
+    fs.writeFileSync(path.join(outsideAgents, "acme", "logo"), Buffer.from(SVG_LOGO.split(",")[1], "base64"));
+    assert.equal(readLogo(homes.packdeck, "acme", "ignored"), undefined);
+  }
+
+  // 4. Linked drafts folder refused when adding a pack from a draft.
+  {
+    const { root, homes, target, engine } = makeFixture(t, "linked home");
+    const extraSource = path.join(root, "extra-pack");
+    fs.mkdirSync(path.join(extraSource, "skills", "lint"), { recursive: true });
+    fs.writeFileSync(path.join(extraSource, "skills", "lint", "SKILL.md"), "---\nname: lint\ndescription: Lint\n---\nLint.\n");
+    const staged = engine.stageFolder(extraSource);
+    validateImport(homes.packdeck, staged.id, { selection: staged.choices.map((c) => c.code) });
+    const movedDrafts = path.join(root, "moved-drafts");
+    fs.renameSync(path.join(target, "drafts"), movedDrafts);
+    fs.symlinkSync(movedDrafts, path.join(target, "drafts"), "junction");
+    const beforeDrafts = writeDigest(movedDrafts);
+    const set = { operations: [{ op: "add" as const, id: `pack:${staged.packId}`, draft: staged.id }] };
+    assert.throws(() => engine.plugins.apply(set), /link|plain/i);
+    assert.equal(writeDigest(movedDrafts), beforeDrafts);
+  }
+
+  // 5. Dangling ~/.packdeck symlink refused by applyChangeSet and undoNewest.
+  {
+    const root = scratchFolder(t, "packdeck-dangling-");
+    const dangling = path.join(root, ".packdeck");
+    fs.symlinkSync(path.join(root, "missing"), dangling, "junction");
+    assert.throws(
+      () => applyChangeSet(dangling, {} as never, { operations: [{ op: "add", id: "profile:X" }] }, {} as never),
+      (error: unknown) => error instanceof PackdeckError && /reached through a link/.test(error.message),
+    );
+    assert.throws(
+      () => undoNewest(dangling, {} as never),
+      (error: unknown) => error instanceof PackdeckError && /reached through a link/.test(error.message),
+    );
+  }
+
+  // 6. Agent link refusals: symlinked or dangling ~/.codex/config.toml refused on Apply;
+  // replacing plain ~/.codex with a symlink after Apply refused on Undo.
+  if (allowFileLinks) {
+    {
+      const { root, homes, engine } = makeFixture(t, "linked home");
+      const outsideToml = path.join(root, "outside-config.toml");
+      fs.writeFileSync(outsideToml, 'model = "outside"\n');
+      const beforeOutside = writeDigest(outsideToml);
+      fs.unlinkSync(path.join(homes.codex, "config.toml"));
+      fs.symlinkSync(outsideToml, path.join(homes.codex, "config.toml"), "file");
+      const set = { operations: [{ op: "switch" as const, id: "profile:Notes", enabled: true }] };
+      assert.throws(() => engine.plugins.apply(set), /link/i);
+      assert.equal(writeDigest(outsideToml), beforeOutside);
+    }
+    {
+      const { root, homes, engine } = makeFixture(t, "linked home");
+      fs.unlinkSync(path.join(homes.codex, "config.toml"));
+      fs.symlinkSync(path.join(root, "missing-config.toml"), path.join(homes.codex, "config.toml"), "file");
+      const set = { operations: [{ op: "switch" as const, id: "profile:Notes", enabled: true }] };
+      assert.throws(() => engine.plugins.apply(set), /link/i);
+    }
+  }
+  {
+    const { root, homes, engine } = makeFixture(t, "linked home");
+    const set = { operations: [{ op: "switch" as const, id: "profile:Notes", enabled: true }] };
+    engine.plugins.apply(set, engine.plugins.check(set).digest);
+    const movedCodex = path.join(root, "moved-codex");
+    fs.renameSync(homes.codex, movedCodex);
+    fs.symlinkSync(movedCodex, homes.codex, "junction");
+    const beforeCodex = writeDigest(movedCodex);
+    assert.throws(() => engine.plugins.undo(), /not reached through a plain directory/);
+    assert.equal(writeDigest(movedCodex), beforeCodex);
+  }
+
+  // 7. Post-Apply symlink replacements below resolved home refused on Undo.
+  for (const rel of ["plugin-history", "generated"] as const) {
+    const { root, target, engine } = makeFixture(t, "linked home");
+    const set = { operations: [{ op: "switch" as const, id: "profile:Notes", enabled: true }] };
+    engine.plugins.apply(set, engine.plugins.check(set).digest);
+    const place = path.join(target, rel);
+    const moved = path.join(root, `moved-${rel}`);
+    fs.renameSync(place, moved);
+    fs.symlinkSync(moved, place, "junction");
+    const beforeMoved = writeDigest(moved);
+    assert.throws(() => engine.plugins.undo(), /link|plain|changed after this set/i, `Undo refuses linked ${rel}`);
+    assert.equal(writeDigest(moved), beforeMoved, `Undo leaves moved ${rel} untouched`);
+  }
+
+  if (allowFileLinks) {
+    // Symlinked plugin-history.json on Undo when only 1 set exists (earlier === null must NOT unlink symlink!).
+    {
+      const { root, target, engine } = makeFixture(t, "linked home");
+      const set = { operations: [{ op: "switch" as const, id: "profile:Notes", enabled: true }] };
+      engine.plugins.apply(set, engine.plugins.check(set).digest);
+      const histFile = path.join(target, "plugin-history.json");
+      const movedHist = path.join(root, "moved-history.json");
+      fs.renameSync(histFile, movedHist);
+      fs.symlinkSync(movedHist, histFile, "file");
+      const beforeMoved = writeDigest(movedHist);
+      assert.throws(() => engine.plugins.undo(), /not a plain file/);
+      assert.ok(fs.lstatSync(histFile).isSymbolicLink());
+      assert.equal(writeDigest(movedHist), beforeMoved);
+    }
+
+    // Symlinked plugin-history/<id>/history.json on Undo when 2 sets exist.
+    {
+      const { root, target, engine } = makeFixture(t, "linked home");
+      const set1 = { operations: [{ op: "add" as const, id: "profile:First" }] };
+      const set2 = { operations: [{ op: "add" as const, id: "profile:Second" }] };
+      engine.plugins.apply(set1, engine.plugins.check(set1).digest);
+      const applied2 = engine.plugins.apply(set2, engine.plugins.check(set2).digest);
+      const earlierFile = path.join(target, "plugin-history", applied2.id, "history.json");
+      const movedEarlier = path.join(root, "moved-earlier.json");
+      fs.renameSync(earlierFile, movedEarlier);
+      fs.symlinkSync(movedEarlier, earlierFile, "file");
+      const beforeMoved = writeDigest(movedEarlier);
+      assert.throws(() => engine.plugins.undo(), /not a plain file/);
+      assert.equal(writeDigest(movedEarlier), beforeMoved);
+    }
+
+    // Symlinked profiles.json on Undo.
+    {
+      const { root, target, engine } = makeFixture(t, "linked home");
+      const set = { operations: [{ op: "switch" as const, id: "profile:Notes", enabled: true }] };
+      engine.plugins.apply(set, engine.plugins.check(set).digest);
+      const profilesFile = path.join(target, "profiles.json");
+      const movedProfiles = path.join(root, "moved-profiles.json");
+      fs.renameSync(profilesFile, movedProfiles);
+      fs.symlinkSync(movedProfiles, profilesFile, "file");
+      const beforeMoved = writeDigest(movedProfiles);
+      assert.throws(() => engine.plugins.undo(), /changed after this set|link|plain/i);
+      assert.equal(writeDigest(movedProfiles), beforeMoved);
+    }
+  }
+});
+
+test("redirecting ~/.packdeck mid-Apply or mid-Undo refuses, rolls back libA, and leaves libB untouched", (t) => {
+  // 1. Mid-Apply redirect during a profile switch (settings + generated plugins).
+  {
+    const libA = makeFixture(t, "linked home");
+    const libB = makeFixture(t, "plain");
+    fs.writeFileSync(path.join(libB.target, "sentinel.txt"), "libB-untouched\n");
+    const beforeB = writeDigest(libB.target);
+
+    const set = { operations: [{ op: "switch" as const, id: "profile:Notes", enabled: true }] };
+    const checked = libA.engine.plugins.check(set);
+
+    const realMkdir = fs.mkdirSync;
+    let redirected = false;
+    const mock = t.mock.method(fs, "mkdirSync", ((file: fs.PathLike, options?: fs.MakeDirectoryOptions) => {
+      const made = realMkdir(file, options);
+      if (!redirected && String(file).endsWith(path.join("skills")) && String(file).includes(".publish-")) {
+        redirected = true;
+        fs.unlinkSync(libA.homes.packdeck);
+        fs.symlinkSync(libB.target, libA.homes.packdeck, "junction");
+      }
+      return made;
+    }) as typeof fs.mkdirSync);
+
+    assert.throws(() => libA.engine.plugins.apply(set, checked.digest), /moved while Packdeck was writing it/);
+    mock.mock.restore();
+    assert.equal(redirected, true);
+    assert.equal(writeDigest(libB.target), beforeB, "libB completely untouched");
+    assert.equal(loadProfiles(libA.target).find((p) => p.name === "Notes")?.on, false);
+    assert.equal(fs.existsSync(path.join(libA.target, "plugin-history.json")), false);
+    assert.equal(fs.readFileSync(libA.claudeSettings, "utf8"), libA.claudeOriginal);
+    assert.equal(fs.readFileSync(libA.codexSettings, "utf8"), libA.codexOriginal);
+  }
+
+  // 2. Mid-Apply redirect during a library-only multi-op change set (before HISTORY_FILE commit).
+  {
+    const libA = makeFixture(t, "linked home");
+    const libB = makeFixture(t, "plain");
+    fs.writeFileSync(path.join(libB.target, "sentinel.txt"), "libB-untouched\n");
+    const beforeB = writeDigest(libB.target);
+
+    const set = {
+      operations: [
+        { op: "add" as const, id: "profile:Scratch" },
+        { op: "switch" as const, id: "view:studio", enabled: false },
+      ],
+    };
+    const checked = libA.engine.plugins.check(set);
+
+    const realRename = fs.renameSync;
+    let redirected = false;
+    const mock = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+      realRename(from, to);
+      if (!redirected && String(to) === path.join(libA.target, "profiles.json")) {
+        redirected = true;
+        fs.unlinkSync(libA.homes.packdeck);
+        fs.symlinkSync(libB.target, libA.homes.packdeck, "junction");
+      }
+    });
+
+    assert.throws(() => libA.engine.plugins.apply(set, checked.digest), /moved while Packdeck was writing it/);
+    mock.mock.restore();
+    assert.equal(redirected, true);
+    assert.equal(writeDigest(libB.target), beforeB, "libB completely untouched");
+    assert.equal(loadProfiles(libA.target).some((p) => p.name === "Scratch"), false);
+    assert.equal(fs.existsSync(path.join(libA.target, "plugin-history.json")), false);
+  }
+
+  // 3. Mid-Undo redirect (before plugin-history.json is removed/committed).
+  {
+    const libA = makeFixture(t, "linked home");
+    const libB = makeFixture(t, "plain");
+    fs.writeFileSync(path.join(libB.target, "sentinel.txt"), "libB-untouched\n");
+    const beforeB = writeDigest(libB.target);
+
+    const set = { operations: [{ op: "switch" as const, id: "profile:Notes", enabled: true }] };
+    const applied = libA.engine.plugins.apply(set, libA.engine.plugins.check(set).digest);
+    const claudeApplied = fs.readFileSync(libA.claudeSettings, "utf8");
+    const codexApplied = fs.readFileSync(libA.codexSettings, "utf8");
+
+    const realRename = fs.renameSync;
+    let redirected = false;
+    const mock = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+      realRename(from, to);
+      if (!redirected && String(to) === path.join(libA.target, "profiles.json")) {
+        redirected = true;
+        fs.unlinkSync(libA.homes.packdeck);
+        fs.symlinkSync(libB.target, libA.homes.packdeck, "junction");
+      }
+    });
+
+    assert.throws(() => libA.engine.plugins.undo(applied.id), /moved while Packdeck was writing it/);
+    mock.mock.restore();
+    assert.equal(redirected, true);
+    assert.equal(writeDigest(libB.target), beforeB, "libB completely untouched");
+    assert.equal(loadProfiles(libA.target).find((p) => p.name === "Notes")?.on, true);
+    assert.equal(fs.readFileSync(libA.claudeSettings, "utf8"), claudeApplied);
+    assert.equal(fs.readFileSync(libA.codexSettings, "utf8"), codexApplied);
+    assert.ok(fs.existsSync(path.join(libA.target, "plugin-history.json")));
+  }
+});
+
+test("approval withdrawal through a linked home during an interrupted change set rebuilds plugins without restoring the withdrawn part", (t) => {
+  const { homes, target, engine } = makeFixture(t, "linked home", { withGrok: true, withServer: true });
+  const part = engine.parts().find((item) => item.kind === "server");
+  assert.ok(part && "id" in part && "hash" in part);
+  engine.allowPart(part.id, part.hash);
+
+  const onSet = { operations: [{ op: "switch" as const, id: "profile:Notes", enabled: true }] };
+  engine.plugins.apply(onSet, engine.plugins.check(onSet).digest);
+  const pluginDir = path.join(target, "generated", "marketplace", "plugins", "pd-notes");
+  const grokPluginDir = path.join(homes.grok, "plugins", "pd-notes");
+  assert.ok(fs.existsSync(path.join(pluginDir, ".mcp.json")), "approved server present before interruption");
+  assert.ok(fs.existsSync(path.join(grokPluginDir, ".mcp.json")), "approved server present in Grok copy");
+
+  // Simulate an interrupted change set right after parking generated into plugin-history/<id>/before/generated
+  // (keeping the original published folder's inode in the backup, exactly as applyChangeSet does).
+  const generatedDir = path.join(target, "generated");
+  const beforeGen = writeDigest(generatedDir);
+  const stagedBackup = path.join(target, "plugin-history", "set-interrupted-000001", "before", "generated");
+  fs.mkdirSync(path.dirname(stagedBackup), { recursive: true });
+  fs.renameSync(generatedDir, stagedBackup);
+  fs.cpSync(stagedBackup, generatedDir, { recursive: true, verbatimSymlinks: true });
+  const statGen = fs.lstatSync(generatedDir, { bigint: true });
+  const statBackup = fs.lstatSync(stagedBackup, { bigint: true });
+  const genNode = `${statGen.dev}:${statGen.ino}:${statGen.birthtimeNs}`;
+  const backupNode = `${statBackup.dev}:${statBackup.ino}:${statBackup.birthtimeNs}`;
+  fs.writeFileSync(
+    path.join(target, ".plugin-write.json"),
+    JSON.stringify({
+      version: 1,
+      id: "hard-kill-set",
+      phase: "writing",
+      tracked: { [generatedDir]: beforeGen },
+      seen: { [generatedDir]: [beforeGen] },
+      steps: [{
+        file: generatedDir,
+        old: beforeGen,
+        next: beforeGen,
+        backup: stagedBackup,
+        parked: true,
+        oldNode: backupNode,
+        nextNode: genNode,
+        phase: "applied",
+        retain: true,
+      }],
+    }),
+  );
+
+  // Withdraw the approval through the LINKED home path (exercising releasePluginRecovery + applyRevoked).
+  saveApprovals(homes.packdeck, []);
+  assert.deepEqual(loadApprovals(target), []);
+
+  // Run recovery through the linked home path (exercising onWithdrawnRecovery + pluginOutput + refreshAfterWithdrawal).
+  const rebuilt = recoverPluginWrites(homes.packdeck);
+  assert.equal(rebuilt, true);
+  assert.equal(fs.existsSync(path.join(target, ".plugin-write.json")), false);
+  assert.deepEqual(loadApprovals(target), []);
+  assert.equal(fs.existsSync(path.join(pluginDir, ".mcp.json")), false, "withdrawn server stripped from generated plugin");
+  assert.equal(fs.existsSync(path.join(grokPluginDir, ".mcp.json")), false, "withdrawn server stripped from Grok copy");
+});

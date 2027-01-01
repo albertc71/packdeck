@@ -36,7 +36,7 @@ import { computeTriggerTest } from "./trigger-test.ts";
 import { computeBlindSpots, type BlindSpotOptions } from "./blind-spots.ts";
 import { closedAgentFolders, closedFolderCliCode, closedSkillFolders, closedWhileShowing, couldNotOpen, emptiedAgentFolders, foldersToLeaveOut, insideClosed, isLeftOut, isShowing, leavingOut, leftOutAt, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { computeLoadout, type LoadoutReport } from "./loadout.ts";
-import { configHarnessesForRoot, defaultHomes, entityAllowRoots, envValue, harnessRootForInstalledPack, harnessesForRoot, homesFromEnv, libraryRoot, linkPlaces, packDir, packFilesRoot, pathsOverlap, pluginSlug, readPlain, resolveHarnessHomes, resolveInstalledAgentFile, resolveInstalledCommandFile, routeLeaf, sameEntry, skillLinkName, skillNameKey, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
+import { configHarnessesForRoot, defaultHomes, entityAllowRoots, envValue, harnessRootForInstalledPack, harnessesForRoot, homesFromEnv, libraryRoot, linkPlaces, packDir, packFilesRoot, pathsOverlap, pluginSlug, readPlain, resolvedPlace, resolveHarnessHomes, resolveInstalledAgentFile, resolveInstalledCommandFile, routeLeaf, sameEntry, skillLinkName, skillNameKey, skillRootMeta, underResolved, withCustomSkillRoots } from "./paths.ts";
 import { antigravityExcludes, buildInstalledInventory, normalizePath, type InstalledSkillView } from "./harness-state.ts";
 import { agentRegistry, prepareLogos } from "./agent-plugins.ts";
 import { HARNESSES, agentName, reloadLine } from "./harness-registry.ts";
@@ -554,13 +554,14 @@ export function openEngine(options: EngineOptions) {
     });
     return run.plan({ agents, untouched: untouchedSummary(normalized, views, agents) });
   };
-  onWithdrawnRecovery(options.home, (withheld) => {
+  const resolvedHome = fs.realpathSync.native(options.home);
+  onWithdrawnRecovery(resolvedHome, (withheld) => {
     const { agents, subagents, skills, geminiCliFiles } = closedFolders(options.homes);
-    return leavingOut([...agents, ...subagents, ...skills, ...geminiCliFiles], () => refreshAfterWithdrawal(options.home, options, withheld));
-  }, (file) => pluginOutput(options.home, options, file), path.join(options.home, "generated", "marketplace", "plugins"), (folder, name, saved) => savedPluginPublished(options.home, saved, name, folder), (folder, name, saved, withdrawn) => savedPluginUnsafe(options.home, saved, name, folder, withdrawn));
-  onChangedWhileWaiting(options.home, (book) => {
-    const agents = foldersToLeaveOut(options.home, options.homes);
-    return leavingOut([...agents, ...closedSkillFolders(options.homes, agents)], () => keepStoppedWrite(options.home, options, book));
+    return leavingOut([...agents, ...subagents, ...skills, ...geminiCliFiles], () => refreshAfterWithdrawal(resolvedHome, options, withheld, options.home));
+  }, (file) => pluginOutput(resolvedHome, options, file), path.join(resolvedHome, "generated", "marketplace", "plugins"), (folder, name, saved) => savedPluginPublished(resolvedHome, saved, name, folder), (folder, name, saved, withdrawn) => savedPluginUnsafe(resolvedHome, saved, name, folder, withdrawn));
+  onChangedWhileWaiting(resolvedHome, (book) => {
+    const agents = foldersToLeaveOut(resolvedHome, options.homes);
+    return leavingOut([...agents, ...closedSkillFolders(options.homes, agents)], () => keepStoppedWrite(resolvedHome, options, book));
   });
   const promptCopies = () => pluginEffects(options.home).prompts;
   // The person's own copies of the texts a Send adds to a request are shown with it, and its sha256 covers them, so a
@@ -898,25 +899,38 @@ export function openEngine(options: EngineOptions) {
     const value = raw !== undefined ? parseReplyText(raw, PASTED_DRAFT_BYTES) : draft;
     return kind === "import" ? validateImport(options.home, id, value) : validateMix(options.home, options.homes.skillRoots, id, value, send);
   };
+  const quarantineEntryAt = (base: string, entry: QuarantineEntry): QuarantineEntry => {
+    const mapped = underResolved(options.home, base, entry.quarantinePath);
+    return mapped === null ? entry : { ...entry, quarantinePath: mapped };
+  };
   // What a change set may name besides the built-in parts, read fresh for every check.
-  const pluginLibrary = (saved: ReturnType<typeof readSwitches> = { switches: loadSwitches(options.home) }, profiles = loadProfiles(options.home)): Library => {
-    const quarantine = loadQuarantine(options.home);
-    const { switches } = saved;
-    const packs = loadPacks(options.home);
-    const approvals = loadApprovals(options.home);
+  const pluginLibrary = (
+    saved?: ReturnType<typeof readSwitches>,
+    savedProfiles?: Profile[],
+    destination?: ReturnType<typeof publicationHome>,
+  ): Library => {
+    const base = destination?.base ?? resolvedPlace(options.home);
+    const home = destination?.base ?? options.home;
+    const switchState = saved ?? { switches: loadSwitches(home) };
+    const rawQuarantine = loadQuarantine(home);
+    const quarantine = base === null ? rawQuarantine : rawQuarantine.map((entry) => quarantineEntryAt(base, entry));
+    const { switches } = switchState;
+    const packs = loadPacks(home);
+    const profiles = savedProfiles ?? loadProfiles(home);
+    const approvals = loadApprovals(home);
     const byId = new Map(packs.map((pack) => [pack.id, pack]));
     return {
       homes: baseHomes, held: quarantine,
       packs,
       profiles,
-      heldNames: loadHeldNames(options.home, profiles),
+      heldNames: loadHeldNames(home, profiles),
       quarantined: new Set(quarantine.map((entry) => entry.packId)),
       switched: new Set(switches.filter((item) => !isSavedCopy(byId.get(item.packId), item.name)).map((item) => item.packId)),
       approved: approvals.reduce((map, approval) => map.set(approval.packId, [...(map.get(approval.packId) ?? []), approval.id]), new Map<string, string[]>()),
-      withdrawFirst: loadSettings(options.home).withdrawBeforeRemoval !== "off",
+      withdrawFirst: loadSettings(home).withdrawBeforeRemoval !== "off",
       off: new Set([...switches.filter((item) => !item.enabled && !item.harness), ...quarantine].map((item) => `${item.packId}\0${item.name}`)),
-      offKnown: saved.error === undefined,
-      draft: (id) => (findDraftKind(options.home, id) === "import" ? previewImport(options.home, id) : "there is no such import draft; stage the link in AI Studio or with packdeck stage import first"),
+      offKnown: switchState.error === undefined,
+      draft: (id) => (findDraftKind(home, id) === "import" ? previewImport(home, id, options.home) : "there is no such import draft; stage the link in AI Studio or with packdeck stage import first"),
       checkProfileSettings: profileSettingsChecker(options.home, options, switches),
       profileOutcome: (homes, profiles, worldPacks) => profileOutcome(options.home, options, homes, profiles, worldPacks, approvals, switches),
       profileClashes: (profiles, packs) => clashes(options.home, profiles, switches, packs),
@@ -932,7 +946,8 @@ export function openEngine(options: EngineOptions) {
       },
       // Removing a pack first copies each of its files for Undo, so there one that cannot be read refuses the set.
       packStamp: (id, removed) => {
-        const folder = packDir(options.home, id);
+        const stampHome = base ?? options.home;
+        const folder = packDir(stampHome, id);
         if (removed) return digest(folder);
         const pack = byId.get(id);
         const skills = pack?.skills ?? [];
@@ -940,31 +955,36 @@ export function openEngine(options: EngineOptions) {
         // skills of it that a profile holds.
         if (pack?.origin === "installed") return sha256(JSON.stringify({ ...pack, skills: [] }));
         // The places a profile's writer opens by name, so below a folder that refuses its listing the stamp still covers them.
-        return readDigest(folder, [path.join(folder, "pack.json"), packFilesRoot(options.home, id), ...skills.map((skill) => path.join(skill.directory, "SKILL.md"))]);
+        return readDigest(folder, [
+          path.join(folder, "pack.json"),
+          packFilesRoot(stampHome, id),
+          ...skills.map((skill) => path.join(base === null ? skill.directory : underResolved(options.home, base, skill.directory) ?? skill.directory, "SKILL.md")),
+        ]);
       },
     };
   };
-  const pluginTargets = (operations: Operation[], touchesSettings: boolean, checkedTargets: { files: Map<string, "codex" | "antigravity" | undefined>; grokCopies: Set<string> }): Target[] => {
+  const pluginTargets = (base: string, operations: Operation[], touchesSettings: boolean, checkedTargets: { files: Map<string, "codex" | "antigravity" | undefined>; grokCopies: Set<string> }): Target[] => {
     const targets = new Map<string, Target>();
     const add = (file: string, extra: Omit<Target, "path"> = {}) => targets.set(file, { path: file, ...extra });
-    const quarantine = loadQuarantine(options.home);
+    const quarantine = loadQuarantine(base).map((entry) => quarantineEntryAt(base, entry));
     for (const op of operations) {
       if (op.op === "add-member" || op.op === "remove-member" || ((op.op === "add" || op.op === "remove" || op.op === "switch") && op.id.startsWith("profile:"))) {
-        add(path.join(options.home, "profiles.json"));
-        add(path.join(options.home, "held-names.json"));
+        add(path.join(base, "profiles.json"));
+        add(path.join(base, "held-names.json"));
       }
       else if ((op.op === "add" || op.op === "remove") && op.id.startsWith("pack:")) {
         const packId = op.id.slice("pack:".length);
-        const existing = op.op === "remove" && loadPack(options.home, packId);
-        const slot = packDir(options.home, packId);
-        add(existing && packStorage(options.home, existing) !== "copy" ? path.join(slot, "pack.json") : slot, { pack: packId });
-        if (op.op === "add") add(path.join(options.home, "drafts", op.draft!));
+        const existing = op.op === "remove" && loadPack(base, packId);
+        const slot = packDir(base, packId);
+        const storage = existing ? packStorage(base, publicationPacks(base, options.home, [existing])[0]) : undefined;
+        add(existing && storage !== "copy" ? path.join(slot, "pack.json") : slot, { pack: packId });
+        if (op.op === "add") add(path.join(base, "drafts", op.draft!));
         else {
-          add(path.join(options.home, "approvals.json"), { undo: false });
-          if (loadSwitches(options.home).some((item) => item.packId === packId)) add(path.join(options.home, "switches.json"));
+          add(path.join(base, "approvals.json"), { undo: false });
+          if (loadSwitches(base).some((item) => item.packId === packId)) add(path.join(base, "switches.json"));
           const packHeld = quarantine.filter((item) => item.packId === packId);
           for (const entry of packHeld) {
-            add(path.join(options.home, "disabled", "manifest.json"));
+            add(path.join(base, "disabled", "manifest.json"));
             // Tracking an outer folder already tracks every nested skill restored inside it, avoiding overlapping Undo targets.
             if (!packHeld.some((other) => other.id !== entry.id && !other.isSymlink && isStrictDescendant(entry.originalPath, other.originalPath))) {
               add(entry.originalPath, { allowsLink: entry.isSymlink });
@@ -975,9 +995,9 @@ export function openEngine(options: EngineOptions) {
       }
     }
     if (touchesSettings) {
-      add(path.join(options.home, "state.json"), { journal: true });
-      add(path.join(options.home, "generated"), { consent: true });
-      add(path.join(options.home, "backups"), { backups: true });
+      add(path.join(base, "state.json"), { journal: true });
+      add(path.join(base, "generated"), { consent: true });
+      add(path.join(base, "backups"), { backups: true });
       // Bind target capture directly to the exact resolved paths checked under the lock so a transient home disappearance
       // or redirect between Check and Apply cannot drop Undo targets or let an uncaptured destination be written.
       for (const [file, agentSettings] of checkedTargets.files) add(file, agentSettings ? { agentSettings, settingsFile: true } : { settingsFile: true });
@@ -985,8 +1005,64 @@ export function openEngine(options: EngineOptions) {
     }
     return [...targets.values()];
   };
-  const addProfileMembers = (name: string, items: ProfileMember[], checkedHomes?: Homes): { profile: Profile; report: ApplyReport | null } => {
-    const { base } = publicationHome(options.home);
+  const createProfileAt = (home: string, name: string): Profile => {
+    const profiles = loadProfiles(home);
+    if (profiles.some((profile) => profile.name === name)) throw new PackdeckError(`${name} already exists`, "CONFLICT");
+    const taken = profiles.find((profile) => pluginSlug(profile.name) === pluginSlug(name));
+    if (taken) throw new PackdeckError(`${name} uses the same plugin as ${taken.name}`, "CONFLICT");
+    const profile = { name, members: [], on: false };
+    profiles.push(profile);
+    saveProfiles(home, profiles);
+    return profile;
+  };
+  const deleteProfileAt = (home: string, name: string): void => {
+    const { profiles, version: beforeProfiles } = loadProfilesFile(home);
+    const profile = profiles.find((item) => item.name === name);
+    if (!profile) throw new PackdeckError(`no profile ${name}`, "NOT_FOUND");
+    if (profile.on) throw new PackdeckError(`turn off ${name} before deleting it`, "REFUSED");
+    const bindingPlan = prepareBindingProfileDelete(home, name);
+    const remaining = profiles.filter((item) => item !== profile);
+    writeProfiles(home, remaining);
+    if (bindingPlan.changed) {
+      try {
+        saveBindings(home, bindingPlan.next);
+      } catch (error) {
+        if (beforeProfiles !== null) atomicWrite(path.join(home, "profiles.json"), beforeProfiles);
+        throw error;
+      }
+    }
+    settleHeldNames(home, remaining);
+  };
+  const removePackAt = (home: string, packId: string): string[] => {
+    const pack = loadPacks(home).find((item) => item.id === packId);
+    if (!pack) throw new PackdeckError(`unknown pack ${packId}`, "NOT_FOUND");
+    const used = loadProfiles(home).find((profile) => profile.members.some((member) => member.packId === packId));
+    if (used) throw new PackdeckError(`remove ${packId} from profile ${used.name} first`, "REFUSED");
+    const switches = loadSwitches(home);
+    const ownSwitches = switches.filter((item) => item.packId === packId);
+    if (ownSwitches.some((item) => !isSavedCopy(pack, item.name))) throw new PackdeckError(`restore settings before removing ${packId}`, "REFUSED");
+    const inventory = packStorage(home, publicationPacks(home, options.home, [pack])[0]) === "inventory";
+    checkPackSlot(home, packId, inventory);
+    const target = path.resolve(packDir(home, packId));
+    if (path.dirname(target) !== path.resolve(home, "library")) throw new PackdeckError("invalid library pack path", "INVALID_USAGE");
+    if (ownSwitches.length) saveSwitches(home, switches.filter((item) => item.packId !== packId));
+    const standing = loadApprovals(home);
+    const approvals = standing.filter((approval) => approval.packId !== packId);
+    dropRefusals(home, (refusal) => refusal.packId === packId);
+    const effects: string[] = [];
+    if (approvals.length !== standing.length) {
+      saveApprovals(home, approvals);
+      effects.push(...removeOrphanPlugins(home));
+    }
+    if (inventory) retireInventory(home, packId);
+    else removeCopy(home, packId);
+    const removedNames = [...new Set(pack.skills.map((skill) => skill.name))];
+    const staleCopies = desktopSavedCopies(home, options.homes, loadProfiles(home)).flatMap((copy) =>
+      renewSavedCopyEffects(copy, removedNames.filter((name) => copyHoldsFolders(copy.behind, copy.names, name))));
+    return [...effects, ...stillActive(home, options.homes, approvals), ...staleCopies];
+  };
+  const addProfileMembers = (name: string, items: ProfileMember[], checkedHomes?: Homes, destination = publicationHome(options.home)): { profile: Profile; report: ApplyReport | null } => {
+    const { base } = destination;
     const profiles = loadProfiles(base);
     const profile = profiles.find((item) => item.name === name);
     if (!profile) throw new PackdeckError(`no profile ${name}`, "NOT_FOUND");
@@ -995,8 +1071,8 @@ export function openEngine(options: EngineOptions) {
       const resolved = resolveProfileMemberInput(options, item);
       if (!hasProfileMember(profile, resolved)) appendProfileMember(profile, resolved);
     }
-    const packs = loadPacks(options.home);
-    assertCanAdd({ ...profile, members: held }, profile.members.slice(held.length), packs, loadHeldNames(options.home), options.homes);
+    const packs = loadPacks(base);
+    assertCanAdd({ ...profile, members: held }, profile.members.slice(held.length), packs, loadHeldNames(base), options.homes);
     let report: ApplyReport | null = null;
     if (profile.on) report = apply(options.home, options, { profiles, plugins: { base }, ...(checkedHomes ? { checkedHomes } : {}) });
     else {
@@ -1012,8 +1088,9 @@ export function openEngine(options: EngineOptions) {
     skillName?: string,
     member?: { kind?: ProfileMemberKind; memberId?: string; memberName?: string },
     checkedHomes?: Homes,
+    destination = publicationHome(options.home),
   ): { profile: Profile; report: ApplyReport | null } => {
-    const { base } = publicationHome(options.home);
+    const { base } = destination;
     const profiles = loadProfiles(base);
     const profile = profiles.find((item) => item.name === name);
     if (!profile) throw new PackdeckError(`no profile ${name}`, "NOT_FOUND");
@@ -1046,9 +1123,9 @@ export function openEngine(options: EngineOptions) {
       index = profile.members.findIndex(matchMember);
     }
     // A skill gone from a folder the profile holds whole has no member of its own, only its kept name.
-    if (index < 0 && skillName !== undefined && (member?.kind ?? "skill") === "skill" && keepsName(options.home, name, packId, skillName)) {
-      const held = loadHeldNames(options.home);
-      const packs = loadPacks(options.home);
+    if (index < 0 && skillName !== undefined && (member?.kind ?? "skill") === "skill" && keepsName(base, name, packId, skillName)) {
+      const held = loadHeldNames(base);
+      const packs = loadPacks(base);
       const blocked = unopenedFolderForHeldName(profile, packs, held, skillName, options.homes);
       if (blocked) {
         throw new PackdeckError(`${couldNotOpen(blocked)}, so ${name} cannot give up the name ${skillName} until the folder opens`, closedFolderCliCode(blocked));
@@ -1057,16 +1134,16 @@ export function openEngine(options: EngineOptions) {
       const key = skillNameKey(skillName);
       const heldForProfile = held.filter((entry) => entry.profile === name && entry.names.some((item) => skillNameKey(item) === key));
       const referenced = new Set(profiles.flatMap((item) => item.members.map((itemMember) => itemMember.packId)));
-      const quarantine = loadQuarantine(options.home);
+      const quarantine = loadQuarantine(base);
       let metUnopened: ClosedFolder | undefined;
       for (const entry of heldForProfile) {
         const root = options.homes.skillRoots.find((item) => `installed:${item.id}` === entry.packId);
-        if (root) scanRoot(options.home, root, referenced, quarantine, { unopened: (folder, error) => { if (!isGone(error)) metUnopened ??= { path: folder, error }; } });
+        if (root) scanRoot(base, root, referenced, quarantine, { unopened: (folder, error) => { if (!isGone(error)) metUnopened ??= { path: folder, error }; } });
       }
       if (metUnopened) {
         throw new PackdeckError(`${couldNotOpen(metUnopened)}, so ${name} cannot give up the name ${skillName} until the folder opens`, closedFolderCliCode(metUnopened));
       }
-      const folder = releaseHeldName(options.home, profile, packId, skillName, options.homes);
+      const folder = releaseHeldName(base, profile, packId, skillName, options.homes);
       if (folder !== null) {
         const effects = [`${name} no longer keeps the name ${skillName}. A skill of that name put back in ${folder} is part of the profile again`];
         return { profile, report: { clashes: [], effects, commands: [] } };
@@ -1086,85 +1163,88 @@ export function openEngine(options: EngineOptions) {
   // Undo asks only after it has put the plugin list back, so its plugins suit the agents that list names and, as in a switch,
   // only those found on this computer.
   const undoneHomes = () => withPresentAgents(effectiveHomes().homes);
-  const pluginHost = (): Host => ({
-    targets: pluginTargets,
-    profiles: () => loadProfiles(options.home),
-    useAgents: (homes) => { options.homes = homes; },
-    createProfile: (name) => void engine.createProfile(name),
-    removeProfile: (name) => engine.deleteProfile(name),
-    addMember: (name, member, checkedHomes) => addProfileMembers(name, [member], checkedHomes).report,
-    // removeFromProfile applies the profiles even for one that is off, which regenerates plugin files and journals nothing
-    // an off profile needs. A set removes a member of an off profile with the profiles file alone, as adding one does.
-    removeMember: (name, packId, skillName, checkedHomes) => {
-      const profiles = loadProfiles(options.home);
-      const profile = profiles.find((item) => item.name === name);
-      if (profile && !profile.on) {
-        const index = profile.members.findIndex((member) => isSkillMember(member) && member.packId === packId && member.skillName === skillName);
-        if (index < 0) throw new PackdeckError(`profile ${name} does not contain that member`, "NOT_FOUND");
-        profile.members.splice(index, 1);
-        saveProfiles(options.home, profiles);
-        return null;
-      }
-      return removeProfileMember(name, packId, skillName, undefined, checkedHomes).report;
-    },
-    switchProfile: (name, on, checkedHomes) => setProfile(options, name, on, checkedHomes),
-    restoreQuarantined: (packId, reviewed, only) => {
-      const all = loadQuarantine(options.home);
-      const held = orderQuarantineRestores(all.filter((entry) => entry.packId === packId && (!only || only.includes(entry.id))));
-      if (held.length !== reviewed.length || held.some((entry, i) => checkQuarantineRestore(entry, options.allowRoots, true, all).stamp !== reviewed[i])) {
-        throw new PackdeckError("the checked quarantine restores changed; review the set again", "CONFLICT");
-      }
-      for (const [i, entry] of held.entries()) restoreQuarantinedSkill(options.home, entry, options.allowRoots, reviewed[i])?.clear();
-    },
-    removePack: (packId) => engine.removePack(packId),
-    confirmDraft: (draftId) => {
-      const saved = engine.confirmDraft(draftId) as { cleanupWarning?: string };
-      return saved.cleanupWarning ? [saved.cleanupWarning] : [];
-    },
-    refreshUndoPlugins: (output, grokHooks) => refreshUndoPlugins(options.home, output, false, undefined, undoneHomes(), undefined, grokHooks),
-    grokCopies: () => grokCopies(options.home, undoneHomes()),
-    grokCustody: (dest) => grokCustodyOf(options.home, dest),
-    grokRecord: (dest) => grokRecordOf(options.home, dest),
-    grokUndoUnopened: (dest, afterAbsent) => grokUndoUnopened(options.home, dest, afterAbsent),
-    grokClosedRecorded: () => grokClosedRecorded(options.home),
-    isGrokSettings: (file) => isGrokSettingsFile(options.home, undoneHomes(), file),
-    undoOwnership: (reverting, heldGrok) => undoNativeOwnership(options.home, reverting, undoneHomes, heldGrok),
-    safeUndoAgentSettings: (agent, file, text) => safeUndoAgentSettings(options.home, undoneHomes(), agent, file, text),
-    safeUndoGrokSettings: (file, text, heldGrokPaths) => safeUndoGrokSettings(options.home, file, text, heldGrokPaths),
-    confirmUndoAntigravitySettings: (file, text) => confirmUndoAntigravitySettings(options.home, file, text),
-    undoTrouble: (removed, restored, profiles, existingQuarantine, existingSwitches) => {
-      // A legacy copy can have an installed: ID. Its whole folder comes back, not just
-      // inventory metadata, so check the encoded name against today's reservations.
-      for (const [packId, target] of restored) {
-        if (path.resolve(target) === path.resolve(packDir(options.home, packId))) {
-          checkImportSlot(options.home, path.basename(target), reservedRoots, "locked");
+  const pluginHost = (destination: ReturnType<typeof publicationHome>): Host => {
+    const { base } = destination;
+    return {
+      targets: (operations, touchesSettings, checkedTargets) => pluginTargets(base, operations, touchesSettings, checkedTargets),
+      profiles: () => loadProfiles(base),
+      useAgents: (homes) => { options.homes = homes; },
+      createProfile: (name) => void createProfileAt(base, name),
+      removeProfile: (name) => deleteProfileAt(base, name),
+      addMember: (name, member, checkedHomes) => addProfileMembers(name, [member], checkedHomes, destination).report,
+      // removeFromProfile applies the profiles even for one that is off, which regenerates plugin files and journals nothing
+      // an off profile needs. A set removes a member of an off profile with the profiles file alone, as adding one does.
+      removeMember: (name, packId, skillName, checkedHomes) => {
+        const profiles = loadProfiles(base);
+        const profile = profiles.find((item) => item.name === name);
+        if (profile && !profile.on) {
+          const index = profile.members.findIndex((member) => isSkillMember(member) && member.packId === packId && member.skillName === skillName);
+          if (index < 0) throw new PackdeckError(`profile ${name} does not contain that member`, "NOT_FOUND");
+          profile.members.splice(index, 1);
+          saveProfiles(base, profiles);
+          return null;
         }
-      }
-      for (const packId of removed) {
-        if (loadSwitches(options.home).some((item) => item.packId === packId && !existingSwitches.has(JSON.stringify(item)))) return `${packId} has switches in agent settings made since; use Restore settings first`;
-        if (loadQuarantine(options.home).some((item) => item.packId === packId && !existingQuarantine.has(item.id))) return `${packId} has a quarantined skill; put it back first`;
-        if (loadApprovals(options.home).some((item) => item.packId === packId)) return `${packId} has a yes for hooks or tool servers given since; take it back first`;
-      }
-      const going = new Set(removed);
-      // When the set left profiles.json alone, today's profiles are the ones that stay.
-      const staying = profiles === undefined ? loadProfiles(options.home) : profiles === null ? [] : ((JSON.parse(profiles) as Profile[] | null) ?? []);
-      const present = new Set([...loadPacks(options.home).map((pack) => pack.id).filter((id) => !going.has(id)), ...restored.keys()]);
-      for (const profile of staying) {
-        const missing = profile.members.find((member) => !((member.kind === "agent" || member.kind === "command") && member.packId.startsWith("installed:")) && !present.has(member.packId));
-        if (missing) return going.has(missing.packId) ? `profile ${profile.name} now holds ${missing.packId}; remove it from the profile first` : `profile ${profile.name} would hold ${missing.packId}, which is no longer in the library`;
-      }
-      return null;
-    },
-    // Undo has taken effect by now, so a folder that closed meanwhile is left out of these lines instead of failing it.
-    notices: (files, coveredClosed) => {
-      const agents = foldersToLeaveOut(options.home, options.homes);
-      return leavingOut([...agents, ...closedSkillFolders(options.homes, agents)], () => [
-        ...settingsReloads(options.homes, files),
-        "Agent commands the set ran are not run backwards; reload or reinstall in an agent that still shows the change",
-        ...stillActive(options.home, undoneHomes(), loadApprovals(options.home), undefined, undefined, false, [], [], undefined, coveredClosed),
-      ]);
-    },
-  });
+        return removeProfileMember(name, packId, skillName, undefined, checkedHomes, destination).report;
+      },
+      switchProfile: (name, on, checkedHomes) => setProfile(options, name, on, checkedHomes, destination),
+      restoreQuarantined: (packId, reviewed, only) => {
+        const all = loadQuarantine(base).map((entry) => quarantineEntryAt(base, entry));
+        const held = orderQuarantineRestores(all.filter((entry) => entry.packId === packId && (!only || only.includes(entry.id))));
+        if (held.length !== reviewed.length || held.some((entry, i) => checkQuarantineRestore(entry, options.allowRoots, true, all).stamp !== reviewed[i])) {
+          throw new PackdeckError("the checked quarantine restores changed; review the set again", "CONFLICT");
+        }
+        for (const [i, entry] of held.entries()) restoreQuarantinedSkill(base, entry, options.allowRoots, reviewed[i])?.clear();
+      },
+      removePack: (packId) => removePackAt(base, packId),
+      confirmDraft: (draftId) => {
+        const saved = confirmImport(base, draftId, reservedRoots, currentHomes(), options.home) as { cleanupWarning?: string };
+        return saved.cleanupWarning ? [saved.cleanupWarning] : [];
+      },
+      refreshUndoPlugins: (output, grokHooks) => refreshUndoPlugins(base, output, false, undefined, undoneHomes(), undefined, grokHooks, undefined, options.home),
+      grokCopies: () => grokCopies(base, undoneHomes(), options.home),
+      grokCustody: (dest) => grokCustodyOf(base, dest),
+      grokRecord: (dest) => grokRecordOf(base, dest),
+      grokUndoUnopened: (dest, afterAbsent) => grokUndoUnopened(base, dest, afterAbsent),
+      grokClosedRecorded: () => grokClosedRecorded(base),
+      isGrokSettings: (file) => isGrokSettingsFile(base, undoneHomes(), file),
+      undoOwnership: (reverting, heldGrok) => undoNativeOwnership(base, reverting, undoneHomes, heldGrok),
+      safeUndoAgentSettings: (agent, file, text) => safeUndoAgentSettings(base, undoneHomes(), agent, file, text),
+      safeUndoGrokSettings: (file, text, heldGrokPaths) => safeUndoGrokSettings(base, file, text, heldGrokPaths),
+      confirmUndoAntigravitySettings: (file, text) => confirmUndoAntigravitySettings(base, file, text),
+      undoTrouble: (removed, restored, profiles, existingQuarantine, existingSwitches) => {
+        // A legacy copy can have an installed: ID. Its whole folder comes back, not just
+        // inventory metadata, so check the encoded name against today's reservations.
+        for (const [packId, target] of restored) {
+          if (path.resolve(target) === path.resolve(packDir(base, packId))) {
+            checkImportSlot(base, path.basename(target), reservedRoots, "locked");
+          }
+        }
+        for (const packId of removed) {
+          if (loadSwitches(base).some((item) => item.packId === packId && !existingSwitches.has(JSON.stringify(item)))) return `${packId} has switches in agent settings made since; use Restore settings first`;
+          if (loadQuarantine(base).some((item) => item.packId === packId && !existingQuarantine.has(item.id))) return `${packId} has a quarantined skill; put it back first`;
+          if (loadApprovals(base).some((item) => item.packId === packId)) return `${packId} has a yes for hooks or tool servers given since; take it back first`;
+        }
+        const going = new Set(removed);
+        // When the set left profiles.json alone, today's profiles are the ones that stay.
+        const staying = profiles === undefined ? loadProfiles(base) : profiles === null ? [] : ((JSON.parse(profiles) as Profile[] | null) ?? []);
+        const present = new Set([...loadPacks(base).map((pack) => pack.id).filter((id) => !going.has(id)), ...restored.keys()]);
+        for (const profile of staying) {
+          const missing = profile.members.find((member) => !((member.kind === "agent" || member.kind === "command") && member.packId.startsWith("installed:")) && !present.has(member.packId));
+          if (missing) return going.has(missing.packId) ? `profile ${profile.name} now holds ${missing.packId}; remove it from the profile first` : `profile ${profile.name} would hold ${missing.packId}, which is no longer in the library`;
+        }
+        return null;
+      },
+      // Undo has taken effect by now, so a folder that closed meanwhile is left out of these lines instead of failing it.
+      notices: (files, coveredClosed) => {
+        const agents = foldersToLeaveOut(base, options.homes);
+        return leavingOut([...agents, ...closedSkillFolders(options.homes, agents)], () => [
+          ...settingsReloads(options.homes, files),
+          "Agent commands the set ran are not run backwards; reload or reinstall in an agent that still shows the change",
+          ...stillActive(base, undoneHomes(), loadApprovals(base), undefined, undefined, false, [], [], undefined, coveredClosed),
+        ]);
+      },
+    };
+  };
   const crewEnv = options.crewEnv ?? process.env;
   const crewHome = baseHomes.userHome ?? os.homedir();
   const crewConfig = (): CrewConfig | undefined => {
@@ -1389,12 +1469,14 @@ export function openEngine(options: EngineOptions) {
       "this changes nothing for Gemini CLI.");
   };
   const applySet = (set: ChangeSet, digest?: string, watch = (run: () => Applied) => run()): Applied => {
-    const apply = () => applyChangeSet(options.home, pluginHost(), set, pluginLibrary(), digest, shownChecks);
+    const destination = publicationHome(options.home);
+    const apply = () => applyChangeSet(options.home, pluginHost(destination), set, pluginLibrary(undefined, undefined, destination), digest, shownChecks, undefined, destination);
     try { return watch(() => leavingClosed(apply, named, undefined, undefined, foldersForSet(set))); }
     finally { refreshAgents(); }
   };
   const undoSet = (id?: string) => {
-    try { return switching(() => undoNewest(options.home, pluginHost(), id), nextSwitch); }
+    const destination = publicationHome(options.home);
+    try { return switching(() => undoNewest(options.home, pluginHost(destination), id, destination), nextSwitch); }
     finally { refreshAgents(); }
   };
   // A switch asked for only inside a folder left out has nothing else to go on with.
@@ -2354,14 +2436,7 @@ export function openEngine(options: EngineOptions) {
       return scanInstalled(options.homes, options.home, { unopened });
     },
     createProfile(name: string): Profile {
-      const profiles = loadProfiles(options.home);
-      if (profiles.some((profile) => profile.name === name)) throw new PackdeckError(`${name} already exists`, "CONFLICT");
-      const taken = profiles.find((profile) => pluginSlug(profile.name) === pluginSlug(name));
-      if (taken) throw new PackdeckError(`${name} uses the same plugin as ${taken.name}`, "CONFLICT");
-      const profile = { name, members: [], on: false };
-      profiles.push(profile);
-      saveProfiles(options.home, profiles);
-      return profile;
+      return createProfileAt(options.home, name);
     },
     renameProfile(name: string, nextName: string): Profile {
       const { profiles, version: beforeProfiles } = loadProfilesFile(options.home);
@@ -2395,22 +2470,7 @@ export function openEngine(options: EngineOptions) {
       return profile;
     },
     deleteProfile(name: string): void {
-      const { profiles, version: beforeProfiles } = loadProfilesFile(options.home);
-      const profile = profiles.find((item) => item.name === name);
-      if (!profile) throw new PackdeckError(`no profile ${name}`, "NOT_FOUND");
-      if (profile.on) throw new PackdeckError(`turn off ${name} before deleting it`, "REFUSED");
-      const bindingPlan = prepareBindingProfileDelete(options.home, name);
-      const remaining = profiles.filter((item) => item !== profile);
-      writeProfiles(options.home, remaining);
-      if (bindingPlan.changed) {
-        try {
-          saveBindings(options.home, bindingPlan.next);
-        } catch (error) {
-          if (beforeProfiles !== null) atomicWrite(path.join(options.home, "profiles.json"), beforeProfiles);
-          throw error;
-        }
-      }
-      settleHeldNames(options.home, remaining);
+      deleteProfileAt(options.home, name);
     },
     bindings(): BindingView[] {
       return listBindingViews(options.home, loadProfiles(options.home));
@@ -2926,32 +2986,7 @@ export function openEngine(options: EngineOptions) {
     // Returns notices for generated plugins it removed or left, and for agent copies that still hold one of its hooks or
     // tool servers.
     removePack(packId: string): string[] {
-      const pack = loadPacks(options.home).find((item) => item.id === packId);
-      if (!pack) throw new PackdeckError(`unknown pack ${packId}`, "NOT_FOUND");
-      const used = loadProfiles(options.home).find((profile) => profile.members.some((member) => member.packId === packId));
-      if (used) throw new PackdeckError(`remove ${packId} from profile ${used.name} first`, "REFUSED");
-      const switches = loadSwitches(options.home);
-      const ownSwitches = switches.filter((item) => item.packId === packId);
-      if (ownSwitches.some((item) => !isSavedCopy(pack, item.name))) throw new PackdeckError(`restore settings before removing ${packId}`, "REFUSED");
-      const inventory = packStorage(options.home, pack) === "inventory";
-      checkPackSlot(options.home, packId, inventory);
-      const target = path.resolve(packDir(options.home, packId));
-      if (path.dirname(target) !== path.resolve(options.home, "library")) throw new PackdeckError("invalid library pack path", "INVALID_USAGE");
-      if (ownSwitches.length) saveSwitches(options.home, switches.filter((item) => item.packId !== packId));
-      const standing = loadApprovals(options.home);
-      const approvals = standing.filter((approval) => approval.packId !== packId);
-      dropRefusals(options.home, (refusal) => refusal.packId === packId);
-      const effects: string[] = [];
-      if (approvals.length !== standing.length) {
-        saveApprovals(options.home, approvals);
-        effects.push(...removeOrphanPlugins(options.home));
-      }
-      if (inventory) retireInventory(options.home, packId);
-      else removeCopy(options.home, packId);
-      const removedNames = [...new Set(pack.skills.map((skill) => skill.name))];
-      const staleCopies = desktopCopies(loadProfiles(options.home)).flatMap((copy) =>
-        renewSavedCopyEffects(copy, removedNames.filter((name) => copyHoldsFolders(copy.behind, copy.names, name))));
-      return [...effects, ...stillActive(options.home, options.homes, approvals), ...staleCopies];
+      return removePackAt(options.home, packId);
     },
     on(name: string): ApplyReport {
       return setProfile(options, name, true);
@@ -5434,8 +5469,8 @@ function assertCanTurnOn(home: string, profile: Profile): void {
   profileSkills(withoutGoneSkills(profile, packs), packs);
 }
 
-function setProfile(options: EngineOptions, name: string, on: boolean, checkedHomes?: Homes): ApplyReport {
-  const { base } = publicationHome(options.home);
+function setProfile(options: EngineOptions, name: string, on: boolean, checkedHomes?: Homes, destination = publicationHome(options.home)): ApplyReport {
+  const { base } = destination;
   const profiles = loadProfiles(base);
   const profile = profiles.find((item) => item.name === name);
   if (!profile) throw new PackdeckError(`no profile ${name}`, "NOT_FOUND");

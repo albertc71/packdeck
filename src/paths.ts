@@ -840,3 +840,36 @@ export function linkedTargets(base: string, ...files: (string | undefined)[]): s
 export function sameSpelling(place: string): string {
   return process.platform === "win32" || process.platform === "darwin" ? place.normalize("NFC").toLowerCase() : place;
 }
+
+// The place target names, as the file system spells it, so two spellings of one folder, such as another letter case on
+// a volume that ignores it or a path through a link, are one key. A place not made yet is named under the nearest
+// folder that is there, resolved, so a link on the way to it is followed now rather than recorded and followed again
+// later. null when something on the way is there but cannot be resolved, such as a link that leads nowhere.
+export function resolvedPlace(target: string): string | null {
+  const rest: string[] = [];
+  const missing = (error: unknown) => ["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "");
+  for (let current = path.resolve(target); ; current = path.dirname(current)) {
+    try {
+      return path.join(fs.realpathSync.native(current), ...rest);
+    } catch (error) {
+      if (!missing(error) || path.dirname(current) === current) return null;
+      try {
+        fs.lstatSync(current);
+        return null;
+      } catch (entryError) {
+        if (!missing(entryError)) return null;
+      }
+      rest.unshift(path.basename(current));
+    }
+  }
+}
+
+// Maps a path spelled beneath root onto base (root's resolved directory), without following any link below root.
+export function underResolved(root: string, base: string, place: string): string | null {
+  const fullRoot = path.resolve(root);
+  const fullPlace = path.resolve(place);
+  if (fullPlace === fullRoot) return base;
+  const sep = fullRoot.endsWith(path.sep) ? fullRoot : fullRoot + path.sep;
+  if (!fullPlace.startsWith(sep)) return null;
+  return path.join(base, fullPlace.slice(sep.length));
+}

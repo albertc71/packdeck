@@ -10,7 +10,7 @@ import { checkedLogo, logoHash, logoPath, readLogo, saveLogo } from "./agent-log
 import { manifestParents, parseManifest, resolveManifest, type Manifest } from "./agent-manifest.ts";
 import { HARNESSES, agentName, reloadLine } from "./harness-registry.ts";
 import { withPresentAgents } from "./harnesses.ts";
-import { insideSource, linkedTargets, packDir, pluginSlug } from "./paths.ts";
+import { insideSource, linkedTargets, packDir, pluginSlug, resolvedPlace, underResolved } from "./paths.ts";
 import { skillTextFile } from "./skills.ts";
 import { forgetInstalls } from "./agent-installs.ts";
 import { checkWriteRoute, heldFile, heldFolder, heldIn, onPluginRebound, onPluginReturned, pluginExpectedDigest, preparePluginCopy, treeDigests, pluginRecoveryPending, foldersAwaitingCleanup, replacePluginPath, waitingRecord, watchPluginCopy, withPluginWrites } from "./plugin-writes.ts";
@@ -19,7 +19,7 @@ import { listPrompts, getPrompt, promptPlaceholders, UNTRUSTED_SENTENCE } from "
 import { normalizePath } from "./harness-state.ts";
 import { isStrictDescendant } from "./quarantine.ts";
 import { capture, digest, isSettingsTarget, putBack, putBackSettings, savedCopy, type Saved, type Target } from "./snapshot.ts";
-import { assertCanAdd, checkImportSlot, checkPackSlot, isSkillMember, loadSwitches, PackdeckError, retireInventory, loadQuarantine, profileSkills, recordedName, rootSkills, samePackSlot, scanRoot, skillRealFolder, withoutGoneSkills, type HeldNames, type SlotCheck } from "./store.ts";
+import { assertCanAdd, checkImportSlot, checkPackSlot, isSkillMember, loadSwitches, PackdeckError, publicationHome, retireInventory, loadQuarantine, profileSkills, recordedName, rootSkills, samePackSlot, scanRoot, skillRealFolder, withoutGoneSkills, type HeldNames, type SlotCheck } from "./store.ts";
 import { atomicWrite } from "./transaction.ts";
 import type { ProfileOutcome, undoNativeOwnership } from "./apply.ts";
 import { boundDigest, type Bound, type ShownChecks } from "./shown-checks.ts";
@@ -989,11 +989,17 @@ export function readHistory(home: string): HistoryFile {
   return file as HistoryFile;
 }
 
+function assertPlainHistoryFile(file: string): void {
+  const info = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (info && !info.isFile()) throw new PackdeckError(`${file} is not a plain file`);
+}
+
 // Called under the write lock before an Apply; what it returns says, once that Apply has stopped, whether nothing of its set
 // is left. The error cannot say so: its words are written where Apply stops, before putting back has worked. History is
 // compared as well as the pending record because a commit can take effect and still report a failure. What cannot be read
 // is not known to be nothing.
-export function nothingLeftSince(home: string): () => boolean {
+export function nothingLeftSince(configuredHome: string): () => boolean {
+  const home = resolvedPlace(configuredHome) ?? configuredHome;
   const history = path.join(home, HISTORY_FILE);
   const before = readText(history);
   const waiting = waitingRecord(home);
@@ -1018,10 +1024,14 @@ export interface Applied {
 }
 
 // Check again under the caller's write lock: the library can change after the person sees the preview.
-export function applyChangeSet(home: string, host: Host, set: ChangeSet, library: Library, expected?: string, shown?: ShownChecks, now = new Date()): Applied {
+export function applyChangeSet(configuredHome: string, host: Host, set: ChangeSet, library: Library, expected?: string, shown?: ShownChecks, now = new Date(), destination = publicationHome(configuredHome)): Applied {
+  const home = destination.base;
+  const mapHome = (file: string) => underResolved(configuredHome, home, file) ?? file;
+  const historyPath = path.join(home, HISTORY_FILE);
+  assertPlainHistoryFile(historyPath);
   const loaded = loadPlugins(home);
   const history = readHistory(home);
-  const historyText = readText(path.join(home, HISTORY_FILE));
+  const historyText = readText(historyPath);
   const restores = new Map<Operation, string[]>();
   const readers = new Map<Operation, Homes>();
   const settingsHomes = new Map<Operation, Homes>();
@@ -1040,11 +1050,15 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
   const reports: ApplyReport[] = [];
   const keep = (report: ApplyReport | null) => { if (report) reports.push(report); };
   const pluginsPath = path.join(home, PLUGINS_FILE);
-  const targets: Target[] = [{ path: pluginsPath }, ...host.targets(checked.steps.map((step) => step.op), checked.touchesSettings, checkedTargets)];
+  const targets: Target[] = [
+    { path: pluginsPath },
+    ...host.targets(checked.steps.map((step) => step.op), checked.touchesSettings, checkedTargets).map((item) => ({ ...item, path: mapHome(item.path) })),
+  ];
   const refresh = new Set<string>();
   const switches = loadSwitches(home);
   const track = (file: string, flags: Omit<Target, "path"> = {}) => {
-    if (!targets.some((item) => item.path === file)) targets.push({ path: file, ...flags });
+    const mapped = mapHome(file);
+    if (!targets.some((item) => item.path === mapped)) targets.push({ path: mapped, ...flags });
   };
   for (const { agent } of checked.steps) {
     if (!agent) continue;
@@ -1075,8 +1089,10 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
   const after = structuredClone(loaded.plugins);
   const byId = new Map(after.map((plugin) => [plugin.id, plugin]));
   try {
+    destination.check();
     const saved = capture(targets, path.join(folder, "before"));
     if (historyText !== null) fs.writeFileSync(path.join(folder, "history.json"), historyText);
+    destination.check();
     withPluginWrites(home, () => writeSet(saved), saved.map((item) => [item.path, item.before] as const), (error) => {
       effects.add(`Apply committed, but agent registration stopped: ${error instanceof Error ? error.message : String(error)}`);
     });
@@ -1103,6 +1119,7 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
       replacePluginPath(item.path, staged, { expected: item.before, retain: copy });
     }
     for (const { op, agent } of checked.steps) {
+      destination.check();
       if (agent) {
         for (const { pack, stamps, only } of agent.restores ?? []) host.restoreQuarantined(pack, stamps, only);
         if (agent.writeLogo) saveLogo(home, agent.record.id.slice(6), agent.logo);
@@ -1142,6 +1159,7 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
     }
     const records = [...byId.values()];
     if (refresh.size) {
+      destination.check();
       const { homes, resolved, reserved } = agentRegistry(library.homes, records);
       const scanned = new Map<string, SkillRecord[]>();
       const held = referenced();
@@ -1170,7 +1188,7 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
     }
     const text = serializePlugins(records, loaded.extra);
     // A set that changes no plugin record leaves plugins.json as it was, so a file Packdeck never wrote stays absent.
-    if (text !== (loaded.text ?? serializePlugins(loaded.plugins, loaded.extra))) atomicWrite(pluginsPath, text);
+    if (text !== (loaded.text ?? serializePlugins(loaded.plugins, loaded.extra))) atomicWrite(pluginsPath, text, () => destination.check());
     // A member edit can change a live marketplace plugin without touching its readers' settings files.
     const marketplaceReaders = HARNESSES.filter((spec) =>
       (spec.profile === "claude-marketplace" || spec.profile === "codex-marketplace") &&
@@ -1192,8 +1210,10 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
       ...(checked.note ? { note: checked.note } : {}),
       touchesSettings: checked.touchesSettings,
     };
-    atomicWrite(path.join(home, HISTORY_FILE), JSON.stringify({ ...history, sets: [...history.sets, entry].slice(-history.keep) }, null, 2) + "\n", () => {
-      if (readText(path.join(home, HISTORY_FILE)) !== historyText) throw new PackdeckError("History changed while this set ran", "CONFLICT");
+    atomicWrite(historyPath, JSON.stringify({ ...history, sets: [...history.sets, entry].slice(-history.keep) }, null, 2) + "\n", () => {
+      destination.check();
+      assertPlainHistoryFile(historyPath);
+      if (readText(historyPath) !== historyText) throw new PackdeckError("History changed while this set ran", "CONFLICT");
     });
   }
   // Keep all recovery material while a pending record still names any of it.
@@ -1207,6 +1227,20 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
 // state was that folder now ends in the rebuilt one, so Undo still sees what Packdeck itself left and nothing else.
 // A refused Undo's saved copy came back to History after Undo had rebuilt it from the yeses that stand, so the entry's saved
 // source is the tree that came back, which Undo's next try checks and rebuilds again.
+function sameHomeTarget(home: string, targetPath: string, file: string): boolean {
+  const resolvedTarget = path.resolve(targetPath);
+  const resolvedFile = path.resolve(file);
+  if (resolvedTarget === resolvedFile) return true;
+  const rel = path.relative(home, resolvedFile);
+  if (rel === "" || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return false;
+  const suffix = `${path.sep}${rel}`;
+  const matches = process.platform === "win32"
+    ? resolvedTarget.toLowerCase().endsWith(suffix.toLowerCase())
+    : resolvedTarget.endsWith(suffix);
+  if (!matches) return false;
+  return resolvedPlace(resolvedTarget.slice(0, -suffix.length)) === home;
+}
+
 onPluginReturned((home, set, file, to) => {
   const historyPath = path.join(home, HISTORY_FILE);
   const text = readText(historyPath);
@@ -1216,13 +1250,14 @@ onPluginReturned((home, set, file, to) => {
   for (const entry of history.sets) {
     if (entry.id !== set) continue;
     for (const target of entry.targets) {
-      if (path.resolve(target.path) === path.resolve(file) && target.before !== to) {
+      if (sameHomeTarget(home, target.path, file) && target.before !== to) {
         target.before = to;
         moved = true;
       }
     }
   }
   if (moved) atomicWrite(historyPath, JSON.stringify(history, null, 2) + "\n", () => {
+    assertPlainHistoryFile(historyPath);
     if (readText(historyPath) !== text) throw new PackdeckError("History changed while recovery rebound it", "CONFLICT");
   });
 });
@@ -1235,13 +1270,14 @@ onPluginRebound((home, file, from, to) => {
   let moved = false;
   for (const entry of history.sets) {
     for (const target of entry.targets) {
-      if (path.resolve(target.path) === path.resolve(file) && target.after === from) {
+      if (sameHomeTarget(home, target.path, file) && target.after === from) {
         target.after = to;
         moved = true;
       }
     }
   }
   if (moved) atomicWrite(historyPath, JSON.stringify(history, null, 2) + "\n", () => {
+    assertPlainHistoryFile(historyPath);
     if (readText(historyPath) !== text) throw new PackdeckError("History changed while recovery rebound it", "CONFLICT");
   });
 });
@@ -1258,20 +1294,28 @@ function pruneSaves(home: string, sets: HistoryEntry[], id: string): void {
 
 // A set that writes plain files of its own, such as one harness skill switch, kept in History like a change set so it has
 // the same Undo, conflict refusal and interrupted-write recovery. The caller holds the library write lock.
-export function applyFileSet(home: string, summary: string, files: Array<string | Target>, write: () => void, now = new Date()): string {
-  const history = readHistory(home);
+export function applyFileSet(configuredHome: string, summary: string, files: Array<string | Target>, write: () => void, now = new Date()): string {
+  const destination = publicationHome(configuredHome);
+  const home = destination.base;
+  const mapHome = (file: string) => underResolved(configuredHome, home, file) ?? file;
   const historyPath = path.join(home, HISTORY_FILE);
+  assertPlainHistoryFile(historyPath);
+  const history = readHistory(home);
   const historyText = readText(historyPath);
   const id = newId();
   const folder = saves(home, id);
   try {
-    const saved = capture(files.map((file) => (typeof file === "string" ? { path: file } : file)), path.join(folder, "before"));
+    destination.check();
+    const saved = capture(files.map((file) => (typeof file === "string" ? { path: mapHome(file) } : { ...file, path: mapHome(file.path) })), path.join(folder, "before"));
     if (historyText !== null) fs.writeFileSync(path.join(folder, "history.json"), historyText);
+    destination.check();
     withPluginWrites(home, () => {
       write();
       const entry: HistoryEntry = { id, at: now.toISOString(), summary: [summary], touchesSettings: false,
         targets: saved.map((item) => ({ ...item, after: pluginExpectedDigest(item.path) })) };
       atomicWrite(historyPath, JSON.stringify({ ...history, sets: [...history.sets, entry].slice(-history.keep) }, null, 2) + "\n", () => {
+        destination.check();
+        assertPlainHistoryFile(historyPath);
         if (readText(historyPath) !== historyText) throw new PackdeckError("History changed while this set ran", "CONFLICT");
       });
     }, saved.map((item) => [item.path, item.before] as const));
@@ -1620,12 +1664,17 @@ function restoreJournal(copy: string | null, native: ReturnType<Host["undoOwners
   return JSON.stringify(state) === before ? undefined : JSON.stringify(state, null, 2) + "\n";
 }
 
-export function undoNewest(home: string, host: Host, expected?: string): { id: string; steps: string[]; effects: string[]; commands: ApplyReport["commands"] } {
+export function undoNewest(configuredHome: string, host: Host, expected?: string, destination = publicationHome(configuredHome)): { id: string; steps: string[]; effects: string[]; commands: ApplyReport["commands"] } {
+  const home = destination.base;
+  const mapHome = (file: string) => underResolved(configuredHome, home, file) ?? file;
   assertCommandsStopped(home);
+  const historyPath = path.join(home, HISTORY_FILE);
+  assertPlainHistoryFile(historyPath);
   const history = readHistory(home);
   const newest = history.sets.at(-1);
   if (!newest) throw new PackdeckError("there is no set to undo", "NOT_FOUND");
   const entry = structuredClone(newest);
+  for (const item of entry.targets) item.path = mapHome(item.path);
   if (expected !== undefined && expected !== entry.id) throw new PackdeckError("a newer set was applied since this History was read, so nothing changed; look at it again", "CONFLICT");
   const closedGrok = new Map<string, { key: string; closed: ClosedFolder }>();
   const trouble = undoTrouble(home, host, entry, closedGrok);
@@ -1653,13 +1702,16 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
     }
   }
   const folder = saves(home, entry.id);
-  const historyPath = path.join(home, HISTORY_FILE);
   const historyText = readText(historyPath);
-  const earlier = readText(path.join(folder, "history.json"));
+  const earlierPath = path.join(folder, "history.json");
+  checkWriteRoute(earlierPath);
+  assertPlainHistoryFile(earlierPath);
+  const earlier = readText(earlierPath);
   const ownership = host.undoOwnership(new Set(entry.targets.filter(reverted).map(({ path: file }) => path.resolve(file))), heldGrokKeys);
   const effects: string[] = [];
   const restoredFiles: string[] = [];
   const deniedClosed = new Set<string>();
+  destination.check();
   withPluginWrites(home, () => {
     const copies = path.join(folder, "before");
     // Undo sends no command, so after one that puts settings or plugins back, the next switch asks for every install again.
@@ -1830,7 +1882,7 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
         fs.writeFileSync(staged, text, { flag: "wx" });
         return staged;
       }
-      const backups = [...new Set(Object.values(ownership.files).flatMap((book) => book.backup ? [book.backup] : []))];
+      const backups = [...new Set(Object.values(ownership.files).flatMap((book) => book.backup ? [mapHome(book.backup)] : []))];
       if (backups.length === 0) return undefined;
       preparePluginCopy(staged, [...(item.before === "-" ? [heldFolder()] : heldIn(copy)), ...backups.flatMap((backup) => heldIn(backup, path.basename(backup)))]);
       if (item.before === "-") fs.mkdirSync(staged);
@@ -1855,6 +1907,8 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
       }
     }
     const guardHistory = () => {
+      destination.check();
+      assertPlainHistoryFile(historyPath);
       if (readText(historyPath) !== historyText) throw new PackdeckError("History changed while Undo was running", "CONFLICT");
     };
     if (earlier === null) {
@@ -1880,7 +1934,7 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
           ...(current.grokHeldAbsent?.length ? { grokHeldAbsent: current.grokHeldAbsent } : {}),
         };
       });
-      const active = new Map(replacements.map((one) => [one.path, one]));
+      const active = new Map(replacements.map((one) => [mapHome(one.path), one]));
       const carryAbsent = new Set<string>(heldAbsentGrok);
       for (const item of entry.targets) {
         if (item.grokCopy && item.after === "-" && closedGrok.has(item.path)) {
@@ -1909,7 +1963,7 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
             if (!target.grokCopy || target.undo === false || target.before === "-") return false;
             if (host.grokRecord(target.path).key !== host.grokRecord(path.join(pluginsDir, path.basename(target.path))).key) return false;
             if (target.after === "-") return true;
-            const one = active.get(target.path);
+            const one = active.get(mapHome(target.path));
             return Boolean(one && one.before === target.after && one.restored === "-");
           });
         };
@@ -1917,16 +1971,17 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
           ...usable[i],
           ...(grokHeldAbsent.length ? { grokHeldAbsent: grokHeldAbsent.sort() } : {}),
           targets: originalTargets.map((target) => {
-            const one = active.get(target.path);
+            const targetKey = mapHome(target.path);
+            const one = active.get(targetKey);
             if (!one) return target;
             // Rebasing a known safe adjustment must not bless edits that happened outside recorded sets.
             const matches = one.before === target.after || journalStill(target, { reversible: one.beforeJournal, unnamed: one.beforeUnnamed });
             if (!matches) {
-              active.delete(target.path);
+              active.delete(targetKey);
               return target;
             }
             if (changed(target) || (isGrokSettings(target) && restoresAbsentGrokIn(target.path))) {
-              active.delete(target.path);
+              active.delete(targetKey);
               const rebasedJournal = target.journal && target.afterJournal !== undefined && nextJournal?.digest === one.restored
                 ? { afterJournal: nextJournal.reversible } : {};
               return { ...target, after: one.restored, ...rebasedJournal };
