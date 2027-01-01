@@ -116,6 +116,13 @@ for (const [name, notice, what] of [["approvals.json", "approvals-error", "a lis
       const confirmation = doc.querySelector('[role="dialog"]')!.textContent!;
       assert.ok(kept.includes(name), kept);
       assert.deepEqual([/every setting/.test(confirmation), confirmation.includes("If approvals.json or disabled-hooks.json cannot be read, Restore leaves that file as it is.")], [false, true], confirmation);
+      // Returning the switched-off items keeps every yes, so only the record of the hooks can hold it up.
+      const scope = doc.querySelector<HTMLSelectElement>("#restore-scope")!;
+      Object.getOwnPropertyDescriptor(dom.window.HTMLSelectElement.prototype, "value")!.set!.call(scope, "switched-off");
+      scope.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+      const dialog = () => doc.querySelector('[role="dialog"]')!.textContent!;
+      await waitForDom(doc, "what returning them will do", () => dialog().includes("If disabled-hooks.json cannot be read, Restore leaves that file as it is.") && !dialog().includes("Reading what Restore would change"));
+      assert.deepEqual([dialog().includes("approvals.json"), dialog().includes("Left as they are")], [false, !ledger], dialog());
       button("Cancel")!.click();
       await waitForDom(doc, "the dialog closes", () => !doc.querySelector('[role="dialog"]'));
       await open("studio", "Your drafts and replies will appear here.");

@@ -351,6 +351,28 @@ for (const { name, field, damaged, readable } of both) {
     }
   });
 
+  // docs/plugin-parts.md, Restore: one agent, or the switched-off items, keeps every yes and every profile.
+  test(`bounded check: a Restore of one agent or of the switched-off items leaves a damaged ${name} as it is and keeps every yes`, (t) => {
+    const { engine, at, files, runs, lint, inSettings } = library(t);
+    const file = at(name), saved = fs.readFileSync(file, "utf8"), given = fs.readFileSync(at(APPROVALS), "utf8");
+    for (const scope of [{ kind: "agent", agent: "claude" }, { kind: "switched-off" }] as const) {
+      for (const [what, text, error] of damaged.filter(whole)) {
+        fs.writeFileSync(file, text);
+        const before = files(), plan = engine.restorePlan(scope), words = `${scope.kind}, ${what}`;
+        assert.deepEqual(files(), before, `${words}: the list changes nothing`);
+        assert.deepEqual(plan.changes.filter((change) => change.file === file).map(({ group, reason }) => [group, reason]), ledger ? [] : [["kept", error]], words);
+        const notices = engine.restore(false, { scope, expect: plan.sha256 });
+        assert.deepEqual([fs.readFileSync(file, "utf8"), ledger || fs.readFileSync(at(APPROVALS), "utf8") === given], [text, true], words);
+        assert.deepEqual(notices.filter((line) => line.includes(name) || /every yes|no yes/.test(line)), ledger ? [] : [`Packdeck could not restore stashed hooks: ${error}`], words);
+        assert.deepEqual([runs("pd-daily"), engine.status().profiles.filter((profile) => profile.on).length], [["Stop"], 1], words);
+        if (!ledger) assert.ok(!inSettings("npm run lint"), words);
+      }
+    }
+    fs.writeFileSync(file, saved);
+    engine.restore(false, { scope: { kind: "switched-off" } });
+    assert.deepEqual([inSettings("npm run lint"), engine.hooks().some((hook) => hook.stashed), runs("pd-daily")], [true, false, ["Stop"]], "the hook goes back once the file reads again");
+  });
+
   // VISION.md: "Failures are named, never guessed".
   test(`the commands that print or change what needs ${name} name a damaged one on the error output`, async (t) => {
     const { engine, env, at, files, lint, remind, tickets, part } = library(t);
