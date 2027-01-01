@@ -13,7 +13,7 @@ import { CREW_ID, CREW_UNKNOWN } from "../../../src/crew-reader-contract"
 import { count, request } from "./model"
 import { usePanel } from "./panel-state"
 import { AgentStepDetail, Cap, Note, PanelSwitch } from "./parts"
-import { StagedSets, useStagedSets } from "./staged-sets"
+import { StagedSets } from "./staged-sets"
 
 type Plugin = { manifest?: { reload: string }; logo?: string; id: string; kind: string; name: string; origin: string; enabled: boolean; settings: Record<string, string>; locked: boolean; detail?: string }
 type Operation = { op: string; id?: string; enabled?: boolean; key?: string; value?: string | null; [more: string]: unknown }
@@ -56,7 +56,7 @@ function PickLogo({ name, disabled, choose }: { name: string; disabled: boolean;
 }
 
 export function Plugins() {
-  const { state, set, run } = usePanel()
+  const { state, set, run, keep } = usePanel()
   const [plugins, setPlugins] = React.useState<Plugin[] | null>(null)
   const [history, setHistory] = React.useState<History | null>(null)
   const [receipts, setReceipts] = React.useState<SwitchReceipts | null>(null)
@@ -70,8 +70,8 @@ export function Plugins() {
   const [pasting, setPasting] = React.useState<string | null>(null)
   const [pasteError, setPasteError] = React.useState("")
   const [reviewing, setReviewing] = React.useState(false)
-  const stagedSets = useStagedSets()
-  const waiting = (stagedSets.list ?? []).filter((item) => !item.decision).length
+  const stagedSets = { list: state.staged, error: state.stagedError }
+  const waiting = (state.staged ?? []).filter((item) => !item.decision).length
 
   // The list and History are read again whenever a request ends, since any panel action can change them.
   React.useEffect(() => {
@@ -92,6 +92,16 @@ export function Plugins() {
     )
     return () => { live = false }
   }, [state.busy, state.data])
+
+  // Home's Review lands on the first set that still waits, once the list is drawn: a narrow window puts the change card
+  // below it.
+  React.useLayoutEffect(() => {
+    if (!state.focusStaged || (plugins === null && !loadError)) return
+    const card = document.querySelector<HTMLElement>("[data-staged][data-waiting]") ?? document.querySelector<HTMLElement>('[data-testid="staged-sets"]')
+    card?.focus({ preventScroll: true })
+    card?.scrollIntoView?.({ block: "start" })
+    keep({ focusStaged: false })
+  }, [state.focusStaged, plugins, loadError, keep])
 
   const payload = { ...(title.trim() ? { title: title.trim() } : {}), operations: ops }
   const asked = JSON.stringify(payload)

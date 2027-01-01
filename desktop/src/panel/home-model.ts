@@ -8,6 +8,7 @@ import { healthNeeds, type Health, type HealthNeed } from "./health-needs.ts"
 import { count, dedupeIssueCounts, harnessCapabilities, isSkillMember, isWholePackMember, nameList as list } from "./hub-shared.ts"
 import type { AgentRecord, Clash, SlashCommandRecord, HookRecord, InstalledSkill, McpServerRecord, Pack, PartItem, Profile, ProfileMemberKind, Reload, Skill, Snapshot } from "./model"
 import type { ChangeOperation } from "./panel-state"
+import type { StagedSet } from "./staged-sets"
 
 export type ProfileSwitch = { name: string; enabled: boolean }
 // A switch waiting in the preview. back lists every profile it moves when it moves more than its own, as the Undo of
@@ -73,6 +74,7 @@ export type ClashNeed = { id: string; kind: "clash"; title: string; detail: stri
 export type Need =
   | ClashNeed
   | { id: string; kind: "approval"; title: string; detail: string; parts: PartItem[] }
+  | { id: string; kind: "staged"; title: string; detail: string; label: string }
   | { id: string; kind: "duplicates"; title: string; detail: string }
   | { id: string; kind: "reload"; title: string; detail: string; steps: Reload[] }
   | HealthNeed
@@ -88,9 +90,12 @@ export const versionsText = (n: number) => `${NUMBER[n] ?? n} versions`
 // Build terminal tell servers apart by name alone, and Claude Code by what they start or connect to.
 export const clashEffect = ({ kind }: Clash) => kind === "mcp" ? `${agentName("claude")} uses each different one. ${agentName("codex")} and ${agentName("grok")} use only one.` : `Agents ${kind === "hook" ? "run" : "load"} every one they get.`
 
+// What a set the coding agent staged is called, on its change card and on Home.
+export const stagedTitle = (item: Pick<StagedSet, "name" | "set">) => item.set.title?.trim() || item.name
+
 // Everything waiting for the person, each thing once: Home draws a row for each and the sidebar counts these same rows.
 // Reload steps are left out while the first minute's last screen is showing them.
-export function homeNeeds(input: { clashes: Clash[]; parts: PartItem[]; dedupe: Snapshot["dedupe"]; reload: Reload[]; packTitle: (id: string) => string | undefined; versions?: (clash: Clash) => number; reloadShown?: boolean; health?: Health; mcpServers?: McpServerRecord[]; named?: string[]; noProfile?: boolean }): Need[] {
+export function homeNeeds(input: { clashes: Clash[]; parts: PartItem[]; dedupe: Snapshot["dedupe"]; reload: Reload[]; packTitle: (id: string) => string | undefined; versions?: (clash: Clash) => number; reloadShown?: boolean; staged?: StagedSet[]; stagedError?: string; health?: Health; mcpServers?: McpServerRecord[]; named?: string[]; noProfile?: boolean }): Need[] {
   const needs: Need[] = []
   const clashes = new Map<string, Clash>()
   for (const clash of input.clashes) {
@@ -124,6 +129,19 @@ export function homeNeeds(input: { clashes: Clash[]; parts: PartItem[]; dedupe: 
       id: `approval:${key}`, kind: "approval", parts,
       title: `${title ?? parts[0].packId ?? parts[0].name ?? key} wants to run code`,
       detail: `${list([hooks && count(hooks, "hook"), servers && count(servers, "tool server"), others && count(others, "other part")].filter(Boolean) as string[])}, off until you say yes`,
+    })
+  }
+  // A decided set keeps its change card until it is closed, but no longer waits for anyone.
+  const staged = (input.staged ?? []).filter((item) => !item.decision)
+  if (input.stagedError) {
+    needs.push({ id: "staged", kind: "staged", title: "The sets your coding agent staged could not be read", detail: input.stagedError, label: "Review why the staged sets could not be read" })
+  } else if (staged.length) {
+    const one = staged.length === 1 ? stagedTitle(staged[0]) : undefined
+    needs.push({
+      id: "staged", kind: "staged",
+      title: one ? `Your coding agent staged “${one}”` : `Your coding agent staged ${count(staged.length, "change set")}`,
+      detail: `Nothing changes until you apply ${one ? "it" : "them"}.`,
+      label: `Review ${one ?? count(staged.length, "staged change set")}`,
     })
   }
   const issues = dedupeIssueCounts(input.dedupe)

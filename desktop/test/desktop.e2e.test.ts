@@ -5044,9 +5044,9 @@ journey("an Antigravity Send shows agy's permission question and passes on the c
   await page.locator('[aria-label="Thread history"]').getByText("You chose “Reject” when Antigravity asked: Run command").waitFor();
 });
 
-// A coding agent stages sets with the packdeck command, outside the app; only the Apply on the set's own change card
-// applies one, and its Undo takes the set back.
-journey("a set your coding agent stages waits on the Plugins view's change card until Apply, and Undo and Discard take it back", { timeout: 180_000 + 12 * SHOT_ROOM_MS }, async (t) => {
+// A coding agent stages sets with the packdeck command, outside the app. Home's Needs you holds one row for those that
+// wait, which opens their change cards; only the Apply on a set's own card applies it, and its Undo takes the set back.
+journey("a set your coding agent stages shows on Home and waits on the change card until Apply, and Undo and Discard take it back", { timeout: 180_000 + 12 * SHOT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t);
   const env = scratch(root);
   const engine = engineFromEnv(env);
@@ -5082,15 +5082,39 @@ journey("a set your coding agent stages waits on the Plugins view's change card 
   const daily = { title: "Daily profile with tdd, no Grok Build Send", operations: [{ op: "add-member", profile: "profile:Daily", pack: "pack:matt", skill: "tdd" }, { op: "switch", id: "route:grok", enabled: false }] };
   const app = await launch(root, env);
   const { page } = app;
-  await tab(page, "Plugins");
-  await page.waitForSelector('[data-plugin="view:studio"]');
   await idle(page);
+  // The look for problems answers after the library settles, and here it lists a skill that some agents cannot see. Its
+  // rows are counted beside Home too, so they come first and the staged row adds one.
+  await page.locator('[data-need="unseen"]').first().waitFor();
+  const otherNeeds = Number(await page.getByTestId("needs-count").textContent());
+  const row = page.locator('[data-need="staged"]');
+  assert.equal(await row.count(), 0);
   const before = reached();
   const staged = stage("agent-set.json", daily);
   assert.equal(staged.status, 0, staged.stderr);
   assert.deepEqual(reached(), before, "staging changes nothing a set reaches");
   // The agent stages from outside the app, which reads its staged sets again when its window is focused.
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await row.getByText(`Your coding agent staged “${daily.title}”`).waitFor();
+  assert.equal(await page.getByTestId("needs-count").textContent(), String(otherNeeds + 1));
+  assert.deepEqual(await row.getByRole("button").allTextContents(), ["Review"], "Home offers no Apply");
+  await settled(page);
+  await shot(page, "home-staged");
+  // A narrow window puts the change card below the plugin list, and Review still lands on it.
+  const window760 = page.viewportSize() ?? { width: 1180, height: 760 };
+  await page.setViewportSize({ width: 760, height: 760 });
+  await row.getByRole("button").focus();
+  await page.keyboard.press("Enter");
+  await page.waitForFunction(() => {
+    const card = document.activeElement;
+    if (!card?.hasAttribute("data-staged")) return false;
+    const box = card.getBoundingClientRect();
+    return box.top >= 0 && box.top < window.innerHeight;
+  });
+  await idle(page);
+  await settled(page);
+  await shot(page, "home-staged-review-760");
+  await page.setViewportSize(window760);
   const card = page.locator('[data-testid="staged-change-card"]');
   await card.getByRole("button", { name: "Apply", exact: true }).and(page.locator(":not([disabled])")).waitFor();
   await idle(page);
@@ -5140,11 +5164,20 @@ journey("a set your coding agent stages waits on the Plugins view's change card 
   await card.getByRole("button", { name: "Apply", exact: true }).click();
   await card.getByRole("button", { name: "Undo" }).waitFor();
   await idle(page);
+  await tab(page, "Home");
+  await page.getByRole("list", { name: "Profiles" }).waitFor();
+  assert.equal(await row.count(), 0, "an applied set keeps its card but no longer waits");
+  await tab(page, "Plugins");
+  await card.getByRole("button", { name: "Undo" }).waitFor();
+  await idle(page);
   assert.equal(grokOff(), true);
   assert.deepEqual(members(), ["grill-with-docs", "tdd"]);
   assert.notDeepEqual(reached(), before);
   assert.match(await card.innerText(), /Applied/);
-  assert.equal(await page.locator('[data-testid="plugin-history"]').getByText(daily.title).count(), 1);
+  // The card is there as soon as Plugins opens, and History is read after that.
+  const applied = page.locator('[data-testid="plugin-history"]').getByText(daily.title);
+  await applied.first().waitFor();
+  assert.equal(await applied.count(), 1);
   await page.locator('[aria-label="Change card and History"]').scrollIntoViewIfNeeded();
   await settled(page);
   await shot(page, "staged-applied");
@@ -6788,7 +6821,8 @@ journey("Settings packdeck command installs a working headless shim, runs built-
   // Hand-edited shim must be left untouched and flagged as Blocked in Settings.
   const edited = Buffer.concat([ownedBytes, Buffer.from(windows ? "rem user edit\r\n" : "# user edit\n")]);
   fs.writeFileSync(shimPath, edited);
-  await click(page, "Home");
+  await tab(page, "Home");
+  await idle(page);
   await click(page, "Settings");
   await openAdvancedSettings(page);
   await section.locator('[data-testid="cli-shim-badge"]', { hasText: "Blocked" }).waitFor();
@@ -6798,7 +6832,8 @@ journey("Settings packdeck command installs a working headless shim, runs built-
 
   // Restore exact owned bytes and remove cleanly through Settings.
   fs.writeFileSync(shimPath, ownedBytes);
-  await click(page, "Home");
+  await tab(page, "Home");
+  await idle(page);
   await click(page, "Settings");
   await openAdvancedSettings(page);
   await section.locator('[data-testid="cli-shim-badge"]', { hasText: "Installed" }).waitFor();
@@ -6813,7 +6848,8 @@ journey("Settings packdeck command installs a working headless shim, runs built-
   const foreign = Buffer.from(windows ? "@echo off\r\necho foreign\r\n" : "#!/bin/sh\necho foreign\n");
   fs.mkdirSync(shimDir, { recursive: true });
   fs.writeFileSync(shimPath, foreign);
-  await click(page, "Home");
+  await tab(page, "Home");
+  await idle(page);
   await click(page, "Settings");
   await openAdvancedSettings(page);
   await section.locator('[data-testid="cli-shim-badge"]', { hasText: "Blocked" }).waitFor();
