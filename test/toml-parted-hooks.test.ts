@@ -932,9 +932,9 @@ test("switching off the only separator between a Grok header and child is refuse
     }],
   }, null, 2));
 
-  assert.throws(() => engine.toggleHook(postHook.id, false), /rejoin a separated Grok Build hook/);
-  assert.throws(() => engine.toggleHooksMany([{ id: postHook.id, enabled: false }, { id: RECOVERY_ID_BASH_0, enabled: false }]), /rejoin a separated Grok Build hook/);
-  assert.throws(() => engine.switchNamedHooks([postHook.id, RECOVERY_ID_BASH_0], false), /rejoin a separated Grok Build hook/);
+  assert.throws(() => engine.toggleHook(postHook.id, false), /rejoin the separated Grok Build PreToolUse \(Bash\) hook/);
+  assert.throws(() => engine.toggleHooksMany([{ id: postHook.id, enabled: false }, { id: RECOVERY_ID_BASH_0, enabled: false }]), /rejoin the separated Grok Build PreToolUse \(Bash\) hook/);
+  assert.throws(() => engine.switchNamedHooks([postHook.id, RECOVERY_ID_BASH_0], false), /rejoin the separated Grok Build PreToolUse \(Bash\) hook/);
   assert.equal(fs.readFileSync(configFile, "utf8"), singleSeparator);
   assert.deepEqual(loadStashedHooks(homes.packdeck), []);
   assert.deepEqual(engine.hookGuardrails(RECOVERY_ID_BASH_1).map((c) => c.id), [caseId]);
@@ -946,6 +946,26 @@ test("switching off the only separator between a Grok header and child is refuse
   assert.deepEqual(engine.hookGuardrails(RECOVERY_ID_BASH_1).map((c) => c.id), [caseId]);
   engine.toggleHook(RECOVERY_ID_BASH_0, true);
   assert.equal(fs.readFileSync(configFile, "utf8"), singleSeparator);
+
+  // Exact stashed-recovered-hook order: Bash header, PostToolUse separator, parted Bash child, unfiltered group.
+  const unfilteredEnv = openEnv(t, "packdeck-toml parted-");
+  const unfilteredCfg = path.join(unfilteredEnv.homes.grok, "config.toml");
+  write(path.join(unfilteredEnv.homes.grok, "check.mjs"), RECOVERY_SCRIPT);
+  const unfilteredToml = [
+    '[[hooks.PreToolUse]]\nmatcher = "Bash"\n',
+    '[[hooks.PostToolUse]]\ntype = "command"\ncommand = "echo post"\n',
+    `[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(RECOVERY_COMMAND)}\ntimeout = 11\n`,
+    `[[hooks.PreToolUse]]\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(RECOVERY_COMMAND)}\ntimeout = 22\n`,
+  ].join("\n");
+  write(unfilteredCfg, unfilteredToml);
+  const unfilteredHooks = unfilteredEnv.engine.hooks({ harness: "grok" });
+  const unfilteredPost = unfilteredHooks.find((h) => h.event === "PostToolUse")!;
+  assert.equal(unfilteredHooks.find((h) => h.timeout === 11)?.id, RECOVERY_ID_BASH_0);
+  assert.equal(unfilteredHooks.find((h) => h.timeout === 22)?.id, RECOVERY_ID_EMPTY_1);
+  assert.throws(() => unfilteredEnv.engine.toggleHook(unfilteredPost.id, false), /rejoin the separated Grok Build PreToolUse \(Bash\) hook/);
+  assert.throws(() => unfilteredEnv.engine.toggleHook(RECOVERY_ID_EMPTY_0, false), /changed ID to grok:config\.toml:PreToolUse:829392d0 after its group matcher was restored/);
+  assert.equal(fs.readFileSync(unfilteredCfg, "utf8"), unfilteredToml);
+  assert.deepEqual(loadStashedHooks(unfilteredEnv.homes.packdeck), []);
 
   // When [ui] still separates the header and child, switching off PostToolUse leaves the group parted and is allowed.
   const twoSeparators = [
@@ -960,6 +980,27 @@ test("switching off the only separator between a Grok header and child is refuse
   engine.toggleHook(postTwo.id, false);
   assert.equal(engine.hooks({ harness: "grok" }).find((h) => h.id === RECOVERY_ID_BASH_1)?.timeout, 11);
   assert.deepEqual(engine.hookGuardrails(RECOVERY_ID_BASH_1).map((c) => c.id), [caseId]);
+
+  // Naming two separating hooks in one command removes the first in memory, then refuses the second before any write.
+  const dualHookSepEnv = openEnv(t, "packdeck-toml parted-");
+  const dualHookCfg = path.join(dualHookSepEnv.homes.grok, "config.toml");
+  write(path.join(dualHookSepEnv.homes.grok, "check.mjs"), RECOVERY_SCRIPT);
+  const dualHookToml = [
+    '[[hooks.PreToolUse]]\nmatcher = "Bash"\n',
+    '[[hooks.PostToolUse]]\ntype = "command"\ncommand = "echo post"\n',
+    '[[hooks.Notification]]\ntype = "command"\ncommand = "echo notify"\n',
+    `[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(RECOVERY_COMMAND)}\ntimeout = 11\n`,
+  ].join("\n");
+  write(dualHookCfg, dualHookToml);
+  const dualHooks = dualHookSepEnv.engine.hooks({ harness: "grok" });
+  const dualPost = dualHooks.find((h) => h.event === "PostToolUse")!;
+  const dualNotify = dualHooks.find((h) => h.event === "Notification")!;
+  assert.throws(
+    () => dualHookSepEnv.engine.switchNamedHooks([dualPost.id, dualNotify.id], false),
+    /rejoin the separated Grok Build PreToolUse \(Bash\) hook/,
+  );
+  assert.equal(fs.readFileSync(dualHookCfg, "utf8"), dualHookToml);
+  assert.deepEqual(loadStashedHooks(dualHookSepEnv.homes.packdeck), []);
 });
 
 test("restoring a stashed nested-table group keeps it separate from an existing matching group", (t) => {
@@ -989,121 +1030,164 @@ test("restoring a stashed nested-table group keeps it separate from an existing 
   assert.equal(tomlEdit.parseTomlHookLayout(fs.readFileSync(configFile, "utf8")).groups.length, 2);
 });
 
-// Rule: Switching any hook either is refused or leaves every other hook's ID, tag slot, and guardrail cases in place
-// and never lets an old ID act on another hook.
+// Rule: Switching any hook either is refused and changes nothing, or leaves every other hook's ID and tag slot in place,
+// moves guardrails only as main does, and never lets an old ID act on another hook.
 test("bounded check: no 1- or 2-switch sequence redirects Grok IDs, tag slots, or unchanged-position guardrails", (t) => {
-  const fixtures = [
-    {
-      name: "0-separators-bash-then-empty",
-      toml: [
-        `[[hooks.PreToolUse]]\nmatcher = "Bash"\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(RECOVERY_COMMAND)}\ntimeout = 11\n`,
-        `[[hooks.PreToolUse]]\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(RECOVERY_COMMAND)}\ntimeout = 22\n`,
-      ].join("\n"),
-      expectedOldIdByTimeout: { 11: RECOVERY_ID_BASH_0, 22: RECOVERY_ID_EMPTY_0 } as Record<number, string>,
-      expectedRefused: {} as Record<string, RegExp>,
-    },
-    {
-      name: "1-separator-post-group-then-empty",
-      toml: [
-        '[[hooks.PreToolUse]]\nmatcher = "Bash"\n',
-        '[[hooks.PostToolUse]]\ntype = "command"\ncommand = "echo post"\n',
-        `[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(RECOVERY_COMMAND)}\ntimeout = 11\n`,
-        `[[hooks.PreToolUse]]\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(RECOVERY_COMMAND)}\ntimeout = 22\n`,
-      ].join("\n"),
-      expectedOldIdByTimeout: { 11: RECOVERY_ID_EMPTY_0, 22: RECOVERY_ID_EMPTY_1 } as Record<number, string>,
-      partedTimeout: 11,
-      expectedRefused: {
-        "PostToolUse:sep": /rejoin a separated Grok Build hook/,
-        "PreToolUse:11": /cannot splice safely/,
-      } as Record<string, RegExp>,
-    },
-    {
-      name: "2-separators-post-and-ui-then-empty",
-      toml: [
-        '[[hooks.PreToolUse]]\nmatcher = "Bash"\n',
-        '[[hooks.PostToolUse]]\ntype = "command"\ncommand = "echo post"\n',
-        '[ui]\ntheme = "dark"\n',
-        `[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(RECOVERY_COMMAND)}\ntimeout = 11\n`,
-        `[[hooks.PreToolUse]]\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(RECOVERY_COMMAND)}\ntimeout = 22\n`,
-      ].join("\n"),
-      expectedOldIdByTimeout: { 11: RECOVERY_ID_EMPTY_0, 22: RECOVERY_ID_EMPTY_1 } as Record<number, string>,
-      partedTimeout: 11,
-      expectedRefused: {
-        "PreToolUse:11": /cannot splice safely/,
-      } as Record<string, RegExp>,
-    },
-    {
-      name: "interleaved-post-prompt-child-with-subtable",
-      toml: [
-        "[[hooks.PostToolUse]]\n",
-        '[[hooks.PreToolUse]]\nmatcher = "Bash"\n',
-        '[[hooks.PostToolUse.hooks]]\ntype = "command"\ncommand = "echo post"\n',
-        '[[hooks.PreToolUse.hooks]]\ntype = "prompt"\nprompt = "review"\n',
-        '[hooks.PreToolUse.hooks.env]\nFOO = "1"\n',
-        `[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(RECOVERY_COMMAND)}\ntimeout = 11\n`,
-        `[[hooks.PreToolUse]]\nmatcher = "Bash"\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(RECOVERY_COMMAND)}\ntimeout = 22\n`,
-      ].join("\n"),
-      expectedOldIdByTimeout: { 11: RECOVERY_ID_BASH_0, 22: RECOVERY_ID_BASH_1 } as Record<number, string>,
-      expectedRefused: {
-        "PostToolUse:sep": /cannot splice safely/,
-        "PreToolUse:11": /cannot splice safely/,
-      } as Record<string, RegExp>,
-    },
-  ];
+  type SepKind = "none" | "post" | "post-and-ui" | "post-interleaved";
+  type PromptKind = "none" | "prompt" | "prompt-env";
+  type LaterKind = "matching" | "unfiltered" | "both";
+  const seps: SepKind[] = ["none", "post", "post-and-ui", "post-interleaved"];
+  const prompts: PromptKind[] = ["none", "prompt", "prompt-env"];
+  const laters: LaterKind[] = ["matching", "unfiltered", "both"];
 
+  const idFromBase = (base: string, slot: number) => (slot === 0 ? base : `${base}:${slot}`);
+  const buildFixture = (sep: SepKind, prompt: PromptKind, later: LaterKind) => {
+    const blocks: string[] = [];
+    if (sep === "post-interleaved") blocks.push("[[hooks.PostToolUse]]\n");
+    blocks.push('[[hooks.PreToolUse]]\nmatcher = "Bash"\n');
+    if (sep === "post") blocks.push('[[hooks.PostToolUse]]\ntype = "command"\ncommand = "echo post"\n');
+    if (sep === "post-and-ui") {
+      blocks.push('[[hooks.PostToolUse]]\ntype = "command"\ncommand = "echo post"\n');
+      blocks.push('[ui]\ntheme = "dark"\n');
+    }
+    if (sep === "post-interleaved") {
+      blocks.push('[[hooks.PostToolUse.hooks]]\ntype = "command"\ncommand = "echo post"\n');
+    }
+    if (prompt !== "none") blocks.push('[[hooks.PreToolUse.hooks]]\ntype = "prompt"\nprompt = "review"\n');
+    if (prompt === "prompt-env") blocks.push('[hooks.PreToolUse.hooks.env]\nFOO = "1"\n');
+    blocks.push(`[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(RECOVERY_COMMAND)}\ntimeout = 11\n`);
+
+    const specs: Array<{ timeout: number; trueMatcher: string; legacyMatcher: string }> = [
+      {
+        timeout: 11,
+        trueMatcher: "Bash",
+        legacyMatcher: sep === "none" || sep === "post-interleaved" ? "Bash" : "",
+      },
+    ];
+    if (later === "matching" || later === "both") {
+      blocks.push(`[[hooks.PreToolUse]]\nmatcher = "Bash"\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(RECOVERY_COMMAND)}\ntimeout = 22\n`);
+      specs.push({ timeout: 22, trueMatcher: "Bash", legacyMatcher: "Bash" });
+    }
+    if (later === "unfiltered" || later === "both") {
+      const timeout = later === "both" ? 33 : 22;
+      blocks.push(`[[hooks.PreToolUse]]\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(RECOVERY_COMMAND)}\ntimeout = ${timeout}\n`);
+      specs.push({ timeout, trueMatcher: "", legacyMatcher: "" });
+    }
+
+    // Independent expected IDs from pre-fix main's matcher carry-through and reserved displaced IDs.
+    const oldCounts = new Map<string, number>();
+    const expectedOldIdByTimeout: Record<number, string> = {};
+    const expectedLegacyMatcherByTimeout: Record<number, string> = {};
+    const reserved = new Set<string>();
+    for (const s of specs) {
+      const oldBase = s.legacyMatcher === "Bash" ? RECOVERY_ID_BASH_0 : RECOVERY_ID_EMPTY_0;
+      const slot = oldCounts.get(oldBase) ?? 0;
+      oldCounts.set(oldBase, slot + 1);
+      const oldId = idFromBase(oldBase, slot);
+      expectedOldIdByTimeout[s.timeout] = oldId;
+      expectedLegacyMatcherByTimeout[s.timeout] = s.legacyMatcher;
+      if (s.legacyMatcher !== s.trueMatcher) reserved.add(oldId);
+    }
+    const usedIds = new Set<string>(reserved);
+    const expectedCurrentIdByTimeout: Record<number, string> = {};
+    for (const s of specs) {
+      if (s.legacyMatcher === s.trueMatcher) {
+        const id = expectedOldIdByTimeout[s.timeout];
+        expectedCurrentIdByTimeout[s.timeout] = id;
+        usedIds.add(id);
+      }
+    }
+    for (const s of specs) {
+      if (s.legacyMatcher === s.trueMatcher) continue;
+      const curBase = s.trueMatcher === "Bash" ? RECOVERY_ID_BASH_0 : RECOVERY_ID_EMPTY_0;
+      let slot = 0;
+      while (usedIds.has(idFromBase(curBase, slot))) slot += 1;
+      const id = idFromBase(curBase, slot);
+      expectedCurrentIdByTimeout[s.timeout] = id;
+      usedIds.add(id);
+    }
+
+    const expectedRefused: Record<string, RegExp> = {};
+    if (sep !== "none") expectedRefused["PreToolUse:11"] = /cannot splice safely/;
+    if (sep === "post") expectedRefused["PostToolUse:sep"] = /rejoin the separated Grok Build PreToolUse \(Bash\) hook/;
+    if (sep === "post-interleaved") expectedRefused["PostToolUse:sep"] = /cannot splice safely/;
+
+    return {
+      name: `sep=${sep},prompt=${prompt},later=${later}`,
+      toml: blocks.join("\n"),
+      expectedOldIdByTimeout,
+      expectedCurrentIdByTimeout,
+      expectedLegacyMatcherByTimeout,
+      displacedOldId: sep === "post" || sep === "post-and-ui" ? expectedOldIdByTimeout[11] : undefined,
+      expectedRefused,
+    };
+  };
+
+  const fixtures = seps.flatMap((sep) => prompts.flatMap((prompt) => laters.map((later) => buildFixture(sep, prompt, later))));
   const failures: string[] = [];
   for (const fx of fixtures) {
-    const setup = () => {
-      const env = openEnv(t, "packdeck-toml parted-");
-      const cfg = path.join(env.homes.grok, "config.toml");
-      write(path.join(env.homes.grok, "check.mjs"), RECOVERY_SCRIPT);
-      write(cfg, fx.toml);
-      const initial = env.engine.hooks({ harness: "grok" });
-      const cases = initial
+    const env = openEnv(t, "packdeck-toml parted-");
+    const cfg = path.join(env.homes.grok, "config.toml");
+    const guardrailsFile = path.join(env.homes.packdeck, "hook-guardrails.json");
+    const tagsFile = path.join(env.homes.packdeck, "tags.json");
+    const stashFile = path.join(env.homes.packdeck, "disabled-hooks.json");
+    write(path.join(env.homes.grok, "check.mjs"), RECOVERY_SCRIPT);
+    write(cfg, fx.toml);
+    const initial = env.engine.hooks({ harness: "grok" });
+    const initialCasesJson = JSON.stringify({
+      version: 1,
+      cases: initial
         .filter((h) => h.event === "PreToolUse" && h.timeout !== undefined)
         .map((h, idx) => ({
           id: `10000000-0000-4000-8000-${String(idx).padStart(12, "0")}`,
           hookId: fx.expectedOldIdByTimeout[h.timeout!],
-          hookKey: legacyGrokGuardrailKey(cfg, "PreToolUse", h.timeout === fx.partedTimeout ? "" : h.matcher, RECOVERY_COMMAND, h.groupIndex ?? 0, h.hookIndex ?? 0),
+          hookKey: legacyGrokGuardrailKey(cfg, "PreToolUse", fx.expectedLegacyMatcherByTimeout[h.timeout!], RECOVERY_COMMAND, h.groupIndex ?? 0, h.hookIndex ?? 0),
           name: `case-${h.timeout}`,
           expect: "allow",
           dialect: "grok",
           event: "PreToolUse",
           stdinJson: "{}",
-        }));
-      write(path.join(env.homes.packdeck, "hook-guardrails.json"), JSON.stringify({ version: 1, cases }, null, 2));
-      saveTags(env.homes.packdeck, Object.fromEntries(initial.map((h) => [h.tagKey!, [`t-${h.timeout ?? h.event}`]])));
-      return { ...env, cfg, initial };
+        })),
+    }, null, 2);
+    const initialTags = Object.fromEntries(initial.map((h) => [h.tagKey!, [`t-${h.timeout ?? h.event}`]]));
+    const reset = () => {
+      write(cfg, fx.toml);
+      fs.rmSync(stashFile, { force: true });
+      write(guardrailsFile, initialCasesJson);
+      saveTags(env.homes.packdeck, initialTags);
     };
 
-    const probe = setup();
-    for (const h of probe.initial) {
-      if (h.timeout === undefined || h.timeout === fx.partedTimeout) continue;
-      if (h.id !== fx.expectedOldIdByTimeout[h.timeout]) {
-        failures.push(`${fx.name} [initial]: timeout=${h.timeout} got ${h.id}, want ${fx.expectedOldIdByTimeout[h.timeout]}`);
+    for (const h of initial) {
+      if (h.timeout === undefined) continue;
+      const wantId = fx.expectedCurrentIdByTimeout[h.timeout];
+      if (h.id !== wantId) {
+        failures.push(`${fx.name} [initial]: timeout=${h.timeout} got ${h.id}, want ${wantId}`);
       }
     }
 
     const sequences: number[][] = [];
-    for (let i = 0; i < probe.initial.length; i += 1) {
+    for (let i = 0; i < initial.length; i += 1) {
       sequences.push([i]);
-      for (let j = 0; j < probe.initial.length; j += 1) if (j !== i) sequences.push([i, j]);
+      for (let j = 0; j < initial.length; j += 1) if (j !== i) sequences.push([i, j]);
     }
+    const beforeByTimeout = new Map(
+      initial.filter((h) => h.timeout !== undefined).map((h) => [h.timeout!, { id: h.id, tagKey: h.tagKey!, groupIndex: h.groupIndex, hookIndex: h.hookIndex }]),
+    );
     for (const seq of sequences) {
-      const env = setup();
-      const seqLabel = seq.map((idx) => `${env.initial[idx].event}:${env.initial[idx].timeout ?? "sep"}`).join(" -> ");
-      const beforeByTimeout = new Map(
-        env.initial.filter((h) => h.timeout !== undefined).map((h) => [h.timeout!, { id: h.id, tagKey: h.tagKey!, groupIndex: h.groupIndex, hookIndex: h.hookIndex }]),
-      );
-      const oldPartedId = fx.partedTimeout !== undefined ? fx.expectedOldIdByTimeout[fx.partedTimeout] : undefined;
+      reset();
+      const seqLabel = seq.map((idx) => `${initial[idx].event}:${initial[idx].timeout ?? "sep"}`).join(" -> ");
+      const switchedOff: string[] = [];
       for (const idx of seq) {
-        const target = env.initial[idx];
+        const target = initial[idx];
         const targetKey = `${target.event}:${target.timeout ?? "sep"}`;
         const expectedRefusal = fx.expectedRefused[targetKey];
-        const cfgBeforeSwitch = fs.readFileSync(env.cfg, "utf8");
+        const cfgBeforeSwitch = fs.readFileSync(cfg, "utf8");
         const stashBeforeSwitch = loadStashedHooks(env.homes.packdeck);
+        const tagsBeforeSwitch = fs.readFileSync(tagsFile, "utf8");
+        const guardrailsBeforeSwitch = fs.readFileSync(guardrailsFile, "utf8");
         try {
           env.engine.toggleHook(target.id, false);
+          switchedOff.push(target.id);
           if (expectedRefusal) {
             failures.push(`${fx.name} [${seqLabel}]: ${targetKey} unexpectedly succeeded`);
           }
@@ -1114,11 +1198,17 @@ test("bounded check: no 1- or 2-switch sequence redirects Grok IDs, tag slots, o
           } else if (!expectedRefusal.test(message)) {
             failures.push(`${fx.name} [${seqLabel}]: ${targetKey} refused with unexpected message: ${message}`);
           }
-          if (fs.readFileSync(env.cfg, "utf8") !== cfgBeforeSwitch) {
+          if (fs.readFileSync(cfg, "utf8") !== cfgBeforeSwitch) {
             failures.push(`${fx.name} [${seqLabel}]: refused ${targetKey} modified config.toml`);
           }
           if (JSON.stringify(loadStashedHooks(env.homes.packdeck)) !== JSON.stringify(stashBeforeSwitch)) {
             failures.push(`${fx.name} [${seqLabel}]: refused ${targetKey} modified disabled-hooks.json`);
+          }
+          if (fs.readFileSync(tagsFile, "utf8") !== tagsBeforeSwitch) {
+            failures.push(`${fx.name} [${seqLabel}]: refused ${targetKey} modified tags.json`);
+          }
+          if (fs.readFileSync(guardrailsFile, "utf8") !== guardrailsBeforeSwitch) {
+            failures.push(`${fx.name} [${seqLabel}]: refused ${targetKey} modified hook-guardrails.json`);
           }
           continue;
         }
@@ -1140,16 +1230,38 @@ test("bounded check: no 1- or 2-switch sequence redirects Grok IDs, tag slots, o
             }
           }
         }
-        if (oldPartedId) {
-          const cfgBefore = fs.readFileSync(env.cfg, "utf8");
+        if (fx.displacedOldId) {
+          const cfgBefore = fs.readFileSync(cfg, "utf8");
           try {
-            const switched = env.engine.toggleHook(oldPartedId, false);
-            failures.push(`${fx.name} [${seqLabel}]: old ID ${oldPartedId} switched timeout=${switched.hook.timeout}`);
+            const switched = env.engine.toggleHook(fx.displacedOldId, false);
+            failures.push(`${fx.name} [${seqLabel}]: old ID ${fx.displacedOldId} switched timeout=${switched.hook.timeout}`);
           } catch {
-            if (fs.readFileSync(env.cfg, "utf8") !== cfgBefore) {
-              failures.push(`${fx.name} [${seqLabel}]: refused old ID ${oldPartedId} modified config.toml`);
+            if (fs.readFileSync(cfg, "utf8") !== cfgBefore) {
+              failures.push(`${fx.name} [${seqLabel}]: refused old ID ${fx.displacedOldId} modified config.toml`);
             }
           }
+        }
+      }
+      if (switchedOff.length === 0) continue;
+      // Switch back on in reverse order and confirm every hook keeps its ID, tag slot, and guardrail case.
+      for (const id of switchedOff.reverse()) {
+        try {
+          env.engine.toggleHook(id, true);
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          failures.push(`${fx.name} [${seqLabel}]: restoring ${id} failed: ${message}`);
+        }
+      }
+      const restored = env.engine.hooks({ harness: "grok" });
+      for (const [timeout, before] of beforeByTimeout) {
+        const found = restored.find((h) => h.timeout === timeout);
+        if (!found || found.id !== before.id || found.tagKey !== before.tagKey || found.stashed) {
+          failures.push(`${fx.name} [${seqLabel}]: restore broke timeout=${timeout} (got ${JSON.stringify(found && [found.id, found.tagKey, found.stashed])})`);
+          continue;
+        }
+        const owned = env.engine.hookGuardrails(found.id).map((c) => c.name);
+        if (!owned.includes(`case-${timeout}`)) {
+          failures.push(`${fx.name} [${seqLabel}]: restore lost guardrail for timeout=${timeout} (got ${JSON.stringify(owned)})`);
         }
       }
       const tagsNow = loadTags(env.homes.packdeck);

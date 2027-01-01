@@ -268,7 +268,6 @@ export interface LegacyHookRef {
   legacyId: string;
   legacyTagKey?: string;
   legacyMatcher: string;
-  currentId: string;
 }
 
 const legacyHookRefs = new WeakMap<HookRecord, LegacyHookRef>();
@@ -777,7 +776,7 @@ function assertNoPartedGroupRejoined(beforeText: string, afterText: string, muta
     );
     if (!staysParted) {
       throw new PackdeckError(
-        `switching off this hook would rejoin a separated Grok Build hook to its group header and change saved hook IDs; edit ${place} by hand`,
+        `switching off this hook would rejoin the separated Grok Build ${item.event} (${item.matcher}) hook to its group header and change saved hook IDs; edit ${place} by hand`,
       );
     }
   }
@@ -3992,7 +3991,7 @@ function scanTomlHookFile(
       duplicateStatus: { status: "unique" },
     };
     if (trackLegacy && item.legacyLostMatcher) {
-      legacyHookRefs.set(record, { legacyId: legacyIds[i], legacyMatcher: "", currentId: id });
+      legacyHookRefs.set(record, { legacyId: legacyIds[i], legacyMatcher: "" });
     }
     opts.records.push(record);
   }
