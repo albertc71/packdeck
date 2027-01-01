@@ -395,7 +395,7 @@ for (const { name, field, damaged, readable } of both) {
 
       fs.writeFileSync(at("approvals.json"), ledger);
       const denied = files();
-      assert.throws(() => engine.restore(), (thrown: Error) => thrown.message.startsWith("every yes for hooks and tool servers was taken back, but Packdeck could not read its ") && thrown.message.includes(error), what);
+      assert.throws(() => engine.restore(), (thrown: Error) => thrown.message.startsWith("every yes for hooks and MCP servers was taken back, but Packdeck could not read its ") && thrown.message.includes(error), what);
       assert.equal(yeses(), 0, what);
       fs.writeFileSync(at("approvals.json"), ledger);
       assert.deepEqual(files(), denied, `${what}: Restore changes nothing besides the yes`);
