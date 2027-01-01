@@ -780,6 +780,22 @@ export function linkPlaces(file: string): string[] {
   return linkSteps(file).map(({ place }) => place);
 }
 
+// Places outside base that opening any of files passes through or reaches via links, for naming a closed target folder.
+export function linkedTargets(base: string, ...files: (string | undefined)[]): string[] {
+  const found: string[] = [];
+  for (const file of files) {
+    if (!file) continue;
+    const steps = linkPlaces(file);
+    for (let i = 0; i < steps.length; i++) {
+      const place = steps[i];
+      if (i < steps.length - 1 && insideSource(steps[i + 1], place)) continue;
+      if (insideSource(base, place) || insideSource(place, base)) continue;
+      if (!found.includes(place)) found.push(place);
+    }
+  }
+  return found;
+}
+
 // Windows and macOS open one file under any letter case, and the file system cannot give the real name of an item that
 // is switched off. On a volume there that does tell cases apart, the worst this does is refuse a switch.
 export function sameSpelling(place: string): string {
