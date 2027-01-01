@@ -164,6 +164,8 @@ export function writeProfileFile(home: string, roots: string[], file: string, pr
   return null;
 }
 
+export const hasProfileFiles = (home: string): boolean => Object.keys(load(home)).length > 0;
+
 // Removes each profile file Packdeck wrote. Lines added to one since stay in it, and one whose own lines were changed is
 // left whole; both are named. With run.dry this changes nothing and only tells run what it would do.
 export function removeProfileFiles(home: string, roots: string[], run?: RestoreRun): string[] {

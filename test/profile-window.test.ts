@@ -111,6 +111,42 @@ test("packdeck opens a profile in Codex through a profile file it owns, and Rest
   assert.equal(fs.existsSync(codexFile), false);
 });
 
+test("Restore for Claude Code alone, or for switched-off items, leaves the Codex profile file", async (t) => {
+  const { open, codexFile, engine } = setup(t);
+  engine.on("writing");
+  engine.off("writing");
+  assert.equal((await open("codex")).status, 0);
+  const written = fs.readFileSync(codexFile, "utf8");
+
+  for (const scope of [{ kind: "agent", agent: "claude" }, { kind: "switched-off" }] as const) {
+    const plan = engine.restorePlan(scope);
+    assert.equal(plan.changes.some((change) => change.file === codexFile), false, `${scope.kind}: ${JSON.stringify(plan.changes)}`);
+    engine.restore(false, { scope, expect: plan.sha256 });
+    assert.equal(fs.readFileSync(codexFile, "utf8"), written, scope.kind);
+  }
+
+  engine.restore(false, { scope: { kind: "agent", agent: "codex" } });
+  assert.equal(fs.existsSync(codexFile), false);
+});
+
+test("Restore offers Codex when a profile file is all Packdeck has left there", async (t) => {
+  const { open, codexFile, engine } = setup(t);
+  engine.on("writing");
+  engine.off("writing");
+  assert.equal((await open("codex")).status, 0);
+  const written = fs.readFileSync(codexFile, "utf8");
+
+  // A changed line keeps the file through a Restore; once the line is put back, the file is all that remains.
+  fs.writeFileSync(codexFile, written.replace("enabled = true", "enabled = false"));
+  engine.restore();
+  fs.writeFileSync(codexFile, written);
+
+  assert.ok(engine.restorePlan().agents?.includes("codex"), JSON.stringify(engine.restorePlan().agents));
+  assert.equal(engine.restorePlan({ kind: "switched-off" }).untouched?.otherSettings, true);
+  engine.restore(false, { scope: { kind: "agent", agent: "codex" } });
+  assert.equal(fs.existsSync(codexFile), false);
+});
+
 // An off profile's edits publish nothing, so Codex's copy and the published plugin can agree and both be old.
 test("Codex is refused while its copy is older than the profile, and opens once the profile has been on again", async (t) => {
   const { skill, engine, pack, open, codexFile } = setup(t);

@@ -2,7 +2,7 @@ import { updatePack } from "./update-pack.ts";
 import { codeViews, viewsAllowed, withdrawViews, type CodeRun } from "./code-views.ts";
 import { answersAs, binding, chooseRoute, chooseSource, packagedWorker, purposeOf, type Invoke } from "./code-contracts.ts";
 import { readRecords, restoreSwitches, switchOwner } from "./harness-switch.ts";
-import { removeProfileFiles } from "./codex-profile-file.ts";
+import { hasProfileFiles, removeProfileFiles } from "./codex-profile-file.ts";
 import { isWindowAgent, profileWindow, type ProfileWindow } from "./profile-window.ts";
 import { spawn, spawnSync, type SpawnSyncReturns, type SpawnSyncOptionsWithStringEncoding } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -491,6 +491,9 @@ export function openEngine(options: EngineOptions) {
       for (const entry of loadSwitches(options.home)) switchReaders(entry).forEach(add);
     } catch { /* Restore refuses an unreadable switch record. */ }
     try {
+      if (hasProfileFiles(options.home)) add("codex");
+    } catch { /* The profile file step reports an unreadable record. */ }
+    try {
       for (const folder of foldersToLeaveOut(options.home, homes, true)) add(pathOwnerAgent(folder.path, homes));
     } catch { /* ignore */ }
     const ids = new Set([...HARNESSES.map((spec) => spec.id), ...(homes.agentNames?.keys() ?? [])]);
@@ -506,7 +509,7 @@ export function openEngine(options: EngineOptions) {
     if (scope.kind === "switched-off") {
       try { if (Object.keys(loadState(options.home).files).length > 0) otherSettings = true; } catch { /* ignore */ }
       try {
-        if (translatedAgents(options.home, options.homes).length || readRecords(options.home).length || loadSwitches(options.home).length) otherSettings = true;
+        if (translatedAgents(options.home, options.homes).length || readRecords(options.home).length || loadSwitches(options.home).length || hasProfileFiles(options.home)) otherSettings = true;
       } catch { otherSettings = true; }
     }
     return {
@@ -4197,7 +4200,9 @@ export function openEngine(options: EngineOptions) {
       // under the lock; one opened with its own homes keeps exactly those.
       let current: ApplyOptions = options;
       // Harness switches are put back first: they depend on nothing else here, so a later refusal cannot strand them.
-      const switched = [...(scope.kind === "switched-off" ? [] : restoreSwitches(options.home, switchedAgents, run, baseHomes)), ...removeProfileFiles(options.home, options.allowRoots, run)];
+      const switched = scope.kind === "switched-off" ? [] : restoreSwitches(options.home, switchedAgents, run, baseHomes);
+      // A profile file is Codex's, so only All agents and Codex alone take it.
+      if (scope.kind === "all" || (scope.kind === "agent" && scope.agent === "codex")) switched.push(...removeProfileFiles(options.home, options.allowRoots, run));
       const cleaned = restored(() => restore(options.home, (settings) => {
         if (options.settingsRoots) {
           const base = options.settingsRoots(settings);
