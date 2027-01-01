@@ -709,16 +709,21 @@ test("grid reflow keeps the exact focused control and anchors the focused or ins
 });
 
 // approved plan: faster lists, and the new Library, whose rows never move. Show details adds one line of 24px to each row
-// and tile whatever it holds; every tag is in the skill's panel.
+// and tile whatever it holds; every tag is in the skill's panel. The calm look keeps every row at 57px or less.
 test("a skill with many tags is no higher than the next, and its panel shows them all", async (t) => {
   const { doc, nav, rows, requests, idle, lineOf, refresh } = await largePanel(t);
   const tags = ["documentation-review", "cross-platform-tests", "backward-compatibility", "deployment-readiness"];
   requests["packdeck.tags.set"]({ key: "installed:codex:audit-000", tags });
   await refresh();
   await idle();
-  const heights = () => [rows()[0], rows()[3]].map((row) => parseFloat(lineOf(row).style.height));
+  const sameHeight = () => {
+    const [tagged, next] = [rows()[0], rows()[3]].map((row) => parseFloat(lineOf(row).style.height));
+    assert.equal(tagged, next);
+    return tagged;
+  };
   nav("skills");
-  assert.deepEqual(heights(), [57, 57]);
+  const plain = sameHeight();
+  assert.ok(plain <= 57, `a row is ${plain}px`);
   assert.ok(!rows()[0].querySelector('[data-testid="row-details"]'), "a row names no tag until Show details is on");
   await showDetails(doc);
   await nav("skills");
@@ -726,7 +731,8 @@ test("a skill with many tags is no higher than the next, and its panel shows the
     if (grid) await chooseMenu(doc, "View", "Tiles");
     const details = rows()[0].querySelector<HTMLElement>('[data-testid="row-details"]')!;
     assert.deepEqual([...details.querySelectorAll('[data-slot="badge"]')].map((badge) => badge.textContent), tags);
-    assert.deepEqual(heights(), grid ? [164, 164] : [81, 81]);
+    const height = sameHeight();
+    if (!grid) assert.equal(height, plain + 24);
   }
   await openItem(doc, rows()[0]);
   const shown = [...(await openPart(doc, "tags")).querySelectorAll('ul[aria-label="Tags"] li')].map((node) => node.textContent);

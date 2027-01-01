@@ -4,7 +4,7 @@ import * as React from "react"
 
 import type { LibraryKind, LibraryLine } from "./library-model"
 
-const ROW = 57
+const ROW = 52
 const TILE = 126
 const GAP = 14
 const MIN_TILE = 224

@@ -24,7 +24,7 @@ export function CreateProfileDialog() {
   return (
     <Sheet title="New profile" description="A profile is a set of skills you turn on and off together." busy={acting(state)} onClose={actions.cancelCreate}>
       <form aria-label="Create profile" onSubmit={(event) => { event.preventDefault(); create() }}>
-        <Input id="input-name" className="mt-3.5 h-[38px] rounded-[9px] px-3" aria-label="Profile name" placeholder="Name, such as Writing" autoFocus aria-invalid={missingName}
+        <Input id="input-name" className="mt-3.5 h-9" aria-label="Profile name" placeholder="Name, such as Writing" autoFocus aria-invalid={missingName}
           value={state.name} onChange={(event) => set({ name: event.target.value, ...(missingName ? { error: "" } : {}) })} />
         {state.error ? <Refusal>{state.error}</Refusal> : null}
         <SheetEnd>
@@ -47,7 +47,7 @@ function RestoreList({ plan }: { plan: RestorePlan }) {
   if (plan.changes.length === 0) return <p className="mt-3.5 text-sm text-muted-foreground">Restore has nothing to put back.</p>
   return (
     <div role="region" aria-label="What Restore will do" tabIndex={0} data-testid="restore-list"
-      className="mt-3.5 grid gap-3 rounded-[9px] border p-3 text-[13px] [overflow-wrap:anywhere]">
+      className="mt-3.5 grid gap-3 rounded-lg bg-muted p-3 text-[13px] [overflow-wrap:anywhere]">
       {(Object.keys(RESTORE_GROUPS) as RestoreGroup[]).map((group) => {
         const changes = plan.changes.filter((change) => change.group === group)
         return changes.length === 0 ? null : (
@@ -64,7 +64,7 @@ function RestoreList({ plan }: { plan: RestorePlan }) {
                       </li>
                     ))}
                   </ul>
-                  {file ? <span className="block font-mono text-[11.5px] leading-snug text-muted-foreground">{file}</span> : null}
+                  {file ? <span className="block font-mono text-xs leading-snug text-muted-foreground">{file}</span> : null}
                 </li>
               ))}
             </ul>
@@ -117,7 +117,7 @@ function RestoreLeftoversAlert({ message, detail, variant }: { message?: string;
                 return (
                   <li key={entry.item.folder} data-leftover-path={entry.item.folder}>
                     <span>{entry.item.summary}</span>
-                    <span className="block font-mono text-[11.5px] leading-snug text-muted-foreground">{entry.item.folder}</span>
+                    <span className="block font-mono text-xs leading-snug text-muted-foreground">{entry.item.folder}</span>
                   </li>
                 )
               }
@@ -126,11 +126,11 @@ function RestoreLeftoversAlert({ message, detail, variant }: { message?: string;
               return (
                 <li key={entry.parent} data-leftover-cache={entry.parent}>
                   <span>{sharedLead}</span>
-                  <span className="block font-mono text-[11.5px] leading-snug text-muted-foreground">{entry.parent}</span>
+                  <span className="block font-mono text-xs leading-snug text-muted-foreground">{entry.parent}</span>
                   <ul className="mt-1 grid gap-0.5 pl-3.5">
                     {entry.items.map((item) => (
                       <li key={item.folder} data-leftover-path={item.folder}>
-                        <span className="font-mono text-[11.5px] leading-snug text-foreground">{item.relative}</span>
+                        <span className="font-mono text-xs leading-snug text-foreground">{item.relative}</span>
                       </li>
                     ))}
                   </ul>
@@ -144,10 +144,10 @@ function RestoreLeftoversAlert({ message, detail, variant }: { message?: string;
         ) : null}
         {detail.details.length > 0 ? (
           <details key={detailsKey} data-testid="restore-leftovers-details" className="mt-2">
-            <summary className="cursor-pointer rounded-sm py-0.5 text-[12.5px] font-medium text-muted-foreground hover:text-foreground">
+            <summary className="cursor-pointer rounded-sm py-0.5 text-xs font-medium text-muted-foreground hover:text-foreground">
               {`Full details (${detail.details.length} ${detail.details.length === 1 ? "notice" : "notices"})`}
             </summary>
-            <ul tabIndex={0} className="mt-1.5 grid list-disc gap-1 pl-4 text-[12px] leading-snug text-muted-foreground">
+            <ul tabIndex={0} className="mt-1.5 grid list-disc gap-1 pl-4 text-xs leading-snug text-muted-foreground">
               {detail.details.map((line, index) => (
                 <li key={index} className="whitespace-pre-wrap [overflow-wrap:anywhere]">
                   {superseded.has(line) ? (
@@ -219,7 +219,7 @@ export function RestoreDialog() {
       {outcome ? (outcome.detail ? <RestoreLeftoversAlert message={outcome.message} detail={outcome.detail} variant={outcome.variant} /> : <Refusal>{outcome.message ?? ""}</Refusal>) : null}
       {listed === null ? <p role="status" className="mt-3.5 text-sm text-muted-foreground">Reading what Restore would change…</p> : null}
       {listed?.plan ? <RestoreList plan={listed.plan} /> : null}
-      {listed?.plan ? <p className="mt-2 text-[12px] text-muted-foreground">Agent copies that still hold a hook or tool server are named after Restore runs.</p> : null}
+      {listed?.plan ? <p className="mt-2 text-xs text-muted-foreground">Agent copies that still hold a hook or tool server are named after Restore runs.</p> : null}
       {listed?.why ? <Refusal>{`Packdeck could not list what Restore would change. ${listed.why}`}</Refusal> : null}
       <Fold title="How Restore works">
         <p>Restore releases skill switches that changed agent settings. It keeps the local enablement choices for saved Create copies. Packdeck turns off profiles, returns quarantined folders and puts back the settings it changed.</p>

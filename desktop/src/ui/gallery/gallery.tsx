@@ -2,6 +2,7 @@
 // Popups (menus, tooltips, dialogs) open on the page itself, so they follow the theme picked at the top.
 import * as React from "react"
 import { createRoot } from "react-dom/client"
+import "@/scroll-bars"
 import {
   BookOpenIcon,
   CircleAlertIcon,
@@ -56,7 +57,6 @@ import { Separator } from "@/components/ui/separator"
 import {
   Sidebar,
   SidebarContent,
-  SidebarFooter,
   SidebarGroup,
   SidebarGroupContent,
   SidebarGroupLabel,
@@ -66,6 +66,7 @@ import {
   SidebarMenuBadge,
   SidebarMenuButton,
   SidebarMenuItem,
+  SidebarMenuName,
   SidebarProvider,
   SidebarRail,
   SidebarTrigger,
@@ -102,6 +103,15 @@ function Section({ title, children }: { title: string; children: React.ReactNode
 
 function Row({ children }: { children: React.ReactNode }) {
   return <div className="flex flex-wrap items-center gap-2">{children}</div>
+}
+
+function Quiet({ on }: { on: string }) {
+  return (
+    <div data-quiet-on={on} className="flex items-center gap-2">
+      <Button size="sm" variant="outline">{on}</Button>
+      <Input aria-label={`Field on ${on}`} />
+    </div>
+  )
 }
 
 function Showcase() {
@@ -238,9 +248,20 @@ function Showcase() {
         <Row>
           <Switch aria-label="On" defaultChecked />
           <Switch aria-label="Off" />
-          <Switch aria-label="Small" size="sm" defaultChecked />
-          <Switch aria-label="Disabled" disabled />
+          <Switch aria-label="Allowed, not active" idle defaultChecked />
+          <Switch aria-label="On, disabled" defaultChecked disabled />
+          <Switch aria-label="Off, disabled" disabled />
+          <Switch aria-label="Allowed, not active, disabled" idle defaultChecked disabled />
         </Row>
+      </Section>
+
+      <Section title="Quiet controls on each fill">
+        {([["bg-muted", ["bg-background"]], ["bg-surface", ["bg-card", "bg-popover"]]] as const).map(([tint, inside]) => (
+          <div key={tint} className={`grid gap-2 rounded-xl p-3 ${tint}`}>
+            <Quiet on={tint} />
+            {inside.map((fill) => <div key={fill} className={`rounded-lg p-3 ${fill}`}><Quiet on={fill} /></div>)}
+          </div>
+        ))}
       </Section>
 
       <Section title="Toggle">
@@ -451,7 +472,7 @@ function Gallery() {
                     <SidebarMenuItem key={item.title}>
                       <SidebarMenuButton isActive={index === 0} tooltip={item.title}>
                         <item.icon />
-                        <span>{item.title}</span>
+                        <SidebarMenuName>{item.title}</SidebarMenuName>
                       </SidebarMenuButton>
                       {item.count !== undefined && <SidebarMenuBadge>{item.count}</SidebarMenuBadge>}
                     </SidebarMenuItem>
@@ -460,9 +481,6 @@ function Gallery() {
               </SidebarGroupContent>
             </SidebarGroup>
           </SidebarContent>
-          <SidebarFooter>
-            <Badge variant="brand" className="group-data-[collapsible=icon]:hidden">Claude Code · Reload</Badge>
-          </SidebarFooter>
           <SidebarRail />
         </Sidebar>
         <SidebarInset className="min-w-0">

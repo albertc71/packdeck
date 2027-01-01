@@ -1,7 +1,10 @@
-// Checks the design system's Packdeck changes in the built gallery (npm run test:ui), from the approved plan
-// for adopting shadcn/ui: the sidebar stays in the window at the 760 px minimum and collapses to an icon rail
-// that shows only the logo, Input and Textarea keep 14 px text there, the switch is Packdeck's green, the
-// bundled Geist font loads, and nothing the design system needs is packed into the installer.
+// Checks the design system's Packdeck changes in the built gallery (npm run test:ui), from the approved plan for
+// adopting shadcn/ui and the one for the calm look: the slim sidebar stays in the window at the 760 px minimum
+// with a name under each icon and collapses to an icon rail, Input and Textarea keep 14 px text there, a switch
+// shows its three states apart, also disabled and with a high contrast theme, quiet controls show on every fill,
+// the control under the keyboard has the look's ring, scroll bars are thin, the bundled Geist font loads, and
+// nothing the design system needs is packed into the installer. It needs no engine, so it is also the check of
+// these on Windows and macOS.
 import { offlineArgs } from "../platform/offline.ts";
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -77,13 +80,13 @@ function sidebar() {
   return page.evaluate(() => {
     const container = document.querySelector("[data-slot=sidebar-container]")!;
     const rect = container.getBoundingClientRect();
-    const brandName = document.querySelector("[data-slot=packdeck-brand] b")!;
+    const names = [...container.querySelectorAll<HTMLElement>("[data-slot=sidebar-menu-name]")];
     const logo = document.querySelector("[data-slot=packdeck-brand] svg")!.getBoundingClientRect();
     return {
       state: document.querySelector<HTMLElement>("[data-slot=sidebar]")!.dataset.state,
       shown: getComputedStyle(container).display !== "none" && rect.left === 0 && rect.width > 0,
       width: rect.width,
-      nameClipped: brandName.scrollWidth > brandName.clientWidth,
+      names: [...new Set(names.map((name) => (!name.getClientRects().length ? "hidden" : name.scrollWidth > name.clientWidth ? "cut" : "whole")))],
       logo: [logo.width, logo.height],
       // The page, the gallery's scrolling pane and each table must not scroll sideways.
       sideways: [document.documentElement, document.querySelector("[data-slot=sidebar-inset] > div")!, ...document.querySelectorAll("[data-slot=table-container]")]
@@ -92,13 +95,13 @@ function sidebar() {
   });
 }
 
-test("at the 760 px minimum the sidebar stays in the window, and collapses to a rail with only the logo", async () => {
+test("at the 760 px minimum the sidebar stays in the window with a whole name under each icon, and collapses to a rail of icons", async () => {
   const open = await sidebar();
-  assert.deepEqual(open, { state: "expanded", shown: true, width: 208, nameClipped: false, logo: [26, 26], sideways: 0 });
+  assert.deepEqual(open, { state: "expanded", shown: true, width: 76, names: ["whole"], logo: [26, 26], sideways: 0 });
   await page.locator("[data-slot=sidebar-trigger]").click();
   await page.waitForFunction(() => document.querySelector("[data-slot=sidebar-container]")!.getBoundingClientRect().width === 60);
   const rail = await sidebar();
-  assert.deepEqual(rail, { state: "collapsed", shown: true, width: 60, nameClipped: false, logo: [26, 26], sideways: 0 });
+  assert.deepEqual(rail, { state: "collapsed", shown: true, width: 60, names: ["hidden"], logo: [26, 26], sideways: 0 });
   await page.locator("[data-slot=sidebar-trigger]").click();
 });
 
@@ -109,21 +112,159 @@ test("Input and Textarea keep 14 px text at the 760 px minimum", async () => {
   assert.deepEqual(sizes, ["14px", "14px"]);
 });
 
-test("the switch is Packdeck's green with a white thumb when on, in both themes, and flips on a click", async () => {
-  const on = await page.evaluate(() =>
-    ["light", "dark"].map((theme) => {
-      const track = document.querySelector(`[data-theme=${theme}] [data-slot=switch][aria-label=On]`)!;
-      return [getComputedStyle(track).backgroundColor, getComputedStyle(track.firstElementChild!).backgroundColor];
-    }),
-  );
-  // #16a34a in light and #22c55e in dark, the panel's own "on" green.
-  assert.deepEqual(on, [["rgb(22, 163, 74)", "rgb(255, 255, 255)"], ["rgb(34, 197, 94)", "rgb(255, 255, 255)"]]);
+// Reads one switch as it is drawn in one theme, once its fades have ended. `edge` is the ring drawn inside the track, or
+// the border that takes its place with a high contrast theme, and `gaps` the room above, below and beside the knob.
+function drawnSwitch(theme: string, label: string) {
+  return page.evaluate(async ([theme, label]) => {
+    const column = document.querySelector(`[data-theme=${theme}]`)!;
+    const track = column.querySelector(`[data-slot=switch][aria-label="${label}"]`)!;
+    const thumb = track.firstElementChild!;
+    await Promise.all([track, thumb].flatMap((element) => element.getAnimations({ subtree: true })).map((animation) => animation.finished.catch(() => undefined)));
+    const [box, knob, press] = [track.getBoundingClientRect(), thumb.getBoundingClientRect(), getComputedStyle(track, "::before")];
+    const style = getComputedStyle(track);
+    return {
+      size: [box.width, box.height],
+      press: [parseFloat(press.width), parseFloat(press.height)],
+      knob: knob.left + knob.width / 2 < box.left + box.width / 2 ? "left" : "right",
+      gaps: [knob.top - box.top, box.bottom - knob.bottom, Math.min(knob.left - box.left, box.right - knob.right)],
+      fill: /^rgba.*, 0\)$/.test(style.backgroundColor) ? "none" : style.backgroundColor,
+      edge: style.boxShadow.match(/(rgb\([^)]*\)) 0px 0px 0px 1\.5px inset/)?.[1] ?? (style.borderTopWidth === "0px" ? "none" : style.borderTopColor),
+      thumb: getComputedStyle(thumb).backgroundColor,
+      rim: getComputedStyle(thumb).boxShadow.match(/(rgb\([^)]*\)) 0px 0px 0px 1px/)?.[1],
+      behind: getComputedStyle(column).backgroundColor,
+    };
+  }, [theme, label]);
+}
+
+// The relative luminance and contrast of WCAG 2, for colours written as rgb(r, g, b).
+function contrast(a: string, b: string) {
+  const [light, dark] = [a, b].map((colour) => {
+    const [red, green, blue] = colour.match(/\d+/g)!.map((part) => { const c = Number(part) / 255; return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4; });
+    return 0.2126 * red + 0.7152 * green + 0.0722 * blue;
+  }).sort((x, y) => y - x);
+  return (light + 0.05) / (dark + 0.05);
+}
+
+// The calm look plan's switch: on is filled green, allowed but not active is an outline with the knob right, off is an
+// outline with the knob left; 36 by 22 with a press area of 24 or more, and 3:1 against what is behind it, its knob too.
+test("a switch shows on, allowed but not active, and off apart in both themes, large enough to press and to see, and flips on a click", async () => {
+  const colours = { light: { on: "rgb(61, 154, 104)", outline: "rgb(139, 139, 150)" }, dark: { on: "rgb(74, 168, 119)", outline: "rgb(125, 125, 136)" } };
+  for (const [theme, { on, outline }] of Object.entries(colours)) {
+    const states = { "On": { knob: "right", gaps: [3, 3, 3], fill: on, edge: "none", thumb: "rgb(255, 255, 255)" }, "Allowed, not active": { knob: "right", gaps: [5, 5, 5], fill: "none", edge: outline, thumb: outline }, "Off": { knob: "left", gaps: [5, 5, 5], fill: "none", edge: outline, thumb: outline } };
+    for (const [label, look] of Object.entries(states)) {
+      const { size, press, behind, rim, ...drawn } = await drawnSwitch(theme, label);
+      assert.deepEqual(drawn, look, `${label} in ${theme}`);
+      assert.deepEqual(size, [36, 22], `${label} in ${theme}`);
+      assert.ok(Math.min(...press) >= 24, `${label} in ${theme} takes a press on ${press.join(" by ")}`);
+      const against = contrast(look.fill === "none" ? look.edge : look.fill, behind);
+      assert.ok(against >= 3, `${label} in ${theme} is ${against.toFixed(2)}:1`);
+      const knob = contrast(drawn.thumb, rim ?? (look.fill === "none" ? behind : look.fill));
+      assert.ok(knob >= 3, `the knob of ${label} in ${theme} is ${knob.toFixed(2)}:1`);
+      const { knob: at, gaps, fill, edge, thumb } = await drawnSwitch(theme, `${label}, disabled`);
+      assert.deepEqual({ knob: at, gaps, fill, edge, thumb }, look, `${label}, disabled in ${theme}`);
+    }
+  }
   const off = page.locator("[data-theme=light] [data-slot=switch][aria-label=Off]");
   assert.equal(await off.getAttribute("role"), "switch");
   assert.equal(await off.getAttribute("aria-checked"), "false");
   await off.click();
   assert.equal(await off.getAttribute("aria-checked"), "true");
   await off.click();
+});
+
+// The calm look plan keeps the three switch states apart, and its review found them one empty outline with a high contrast
+// theme, which draws every colour but the system's own as the page's.
+test("a switch shows on, allowed but not active, and off apart with a high contrast theme, also disabled", async () => {
+  try {
+    for (const colorScheme of ["light", "dark"] as const) {
+      await page.emulateMedia({ colorScheme, forcedColors: "active" });
+      const [on, onKnob, line, gray, behind] = await page.evaluate(() => ["Highlight", "HighlightText", "ButtonText", "GrayText", "Canvas"].map((name) => {
+        const swatch = document.body.appendChild(document.createElement("i"));
+        swatch.style.color = name;
+        const { color } = getComputedStyle(swatch);
+        swatch.remove();
+        return color;
+      }));
+      const looks = {
+        "On": { knob: "right", gaps: [3, 3, 3], fill: on, edge: line, thumb: onKnob },
+        "Allowed, not active": { knob: "right", gaps: [5, 5, 5], fill: "none", edge: line, thumb: line },
+        "Off": { knob: "left", gaps: [5, 5, 5], fill: "none", edge: line, thumb: line },
+        "On, disabled": { knob: "right", gaps: [3, 3, 3], fill: gray, edge: gray, thumb: behind },
+        "Allowed, not active, disabled": { knob: "right", gaps: [5, 5, 5], fill: "none", edge: gray, thumb: gray },
+        "Off, disabled": { knob: "left", gaps: [5, 5, 5], fill: "none", edge: gray, thumb: gray },
+      };
+      for (const [label, look] of Object.entries(looks)) {
+        const { knob, gaps, fill, edge, thumb } = await drawnSwitch("light", label);
+        assert.deepEqual({ knob, gaps, fill, edge, thumb }, look, `${label} with a ${colorScheme} high contrast theme`);
+      }
+    }
+  } finally {
+    await page.emulateMedia({ colorScheme: null, forcedColors: null });
+  }
+});
+
+// The calm look sets buttons and fields apart by a tint, not a line, and its review found them gone on tinted panels and
+// on white boxes inside those. Named by the fill each one stands on.
+test("a quiet button and a field show on the sheet, on a tinted box and on a sheet-coloured box inside one, in both themes", async () => {
+  const fills = await page.evaluate(() => Object.fromEntries(["light", "dark"].map((theme) => [theme, Object.fromEntries([...document.querySelectorAll(`[data-theme=${theme}] [data-quiet-on]`)]
+    .map((row) => [row.getAttribute("data-quiet-on"), [...row.children].map((control) => getComputedStyle(control).backgroundColor)]))])));
+  const [sheet, tint, darkSheet, darkTint] = ["rgb(255, 255, 255)", "rgb(245, 245, 247)", "rgb(27, 27, 30)", "rgb(35, 35, 39)"].map((fill) => [fill, fill]);
+  assert.deepEqual(fills, {
+    light: { "bg-muted": sheet, "bg-surface": sheet, "bg-background": tint, "bg-card": tint, "bg-popover": tint },
+    dark: { "bg-muted": darkSheet, "bg-surface": darkSheet, "bg-background": darkTint, "bg-card": darkTint, "bg-popover": darkTint },
+  });
+});
+
+// The calm look's preview draws a 2 px violet ring around whatever the keyboard is on, and its review found switches
+// left with the browser's own.
+test("every kind of control the keyboard reaches shows the look's own ring", async () => {
+  const slots = ["button", "checkbox", "switch", "input", "textarea", "native-select", "toggle", "tabs-trigger"];
+  await page.keyboard.press("Tab");
+  const rings: Record<string, string> = {};
+  for (const slot of slots) rings[slot] = await page.evaluate(async (slot) => {
+    const control = document.querySelector<HTMLElement>(`[data-theme=light] [data-slot=${slot}]`)!;
+    control.focus({ preventScroll: true });
+    // Some fade the ring in from their text's colour.
+    await Promise.all(control.getAnimations().map((animation) => animation.finished.catch(() => undefined)));
+    const { outlineStyle, outlineWidth, outlineColor } = getComputedStyle(control);
+    return [control === document.activeElement, outlineStyle, outlineWidth, outlineColor].join(" ");
+  }, slot);
+  assert.deepEqual(rings, Object.fromEntries(slots.map((slot) => [slot, "true solid 2px rgb(106, 102, 224)"])));
+});
+
+// The calm look plan: "Scroll bars are thin and have no arrows", on every system. macOS lays its own over the page, where
+// they take no room, unless its settings always show them.
+test("a list's scroll bar is thinner than the system's own, has no arrows and takes the look's colour in both themes", async (t) => {
+  const bars = await page.evaluate(() => {
+    const box = document.createElement("div");
+    // A colour of its own keeps this box on the system's bar, which the stylesheet replaces outside macOS.
+    box.style.cssText = "all: initial; position: fixed; width: 100px; height: 100px; overflow-y: scroll; scrollbar-color: gray white";
+    document.body.append(box);
+    const own = box.offsetWidth - box.clientWidth;
+    box.remove();
+    const pane = document.querySelector<HTMLElement>("[data-slot=sidebar-inset] > div")!;
+    const { right, bottom } = pane.getBoundingClientRect();
+    return {
+      own,
+      pane: pane.offsetWidth - pane.clientWidth,
+      end: { x: right - (pane.offsetWidth - pane.clientWidth) / 2, y: bottom - 4 },
+      page: pane.clientHeight,
+      colours: ["light", "dark"].map((theme) => {
+        const inside = document.querySelector(`[data-theme=${theme}] [data-slot=switch]`)!;
+        const own = getComputedStyle(inside).scrollbarColor;
+        return own === "auto" ? getComputedStyle(inside, "::-webkit-scrollbar-thumb").backgroundColor : own.replace(" rgba(0, 0, 0, 0)", "");
+      }),
+    };
+  });
+  t.diagnostic(`the system's own bar takes ${bars.own}px and a list's takes ${bars.pane}px`);
+  assert.deepEqual(bars.colours, ["rgb(211, 211, 217)", "rgb(61, 61, 69)"]);
+  if (!bars.own) return assert.equal(bars.pane, 0);
+  assert.ok(bars.pane < bars.own && bars.pane > 0, `${bars.pane}px beside the system's ${bars.own}px`);
+  // An arrow there would move the list by a few lines; the bar itself moves it by most of a page.
+  await page.mouse.click(bars.end.x, bars.end.y);
+  await page.waitForFunction((least) => document.querySelector("[data-slot=sidebar-inset] > div")!.scrollTop >= least, bars.page / 2, { timeout: 5000 })
+    .catch(() => assert.fail("a press at the bar's end meets the bar, not an arrow"));
+  await page.evaluate(() => document.querySelector("[data-slot=sidebar-inset] > div")!.scrollTo({ top: 0, behavior: "instant" }));
 });
 
 test("status, error, tab and sidebar labels keep 4.5:1 contrast on what is drawn behind them in both themes", async () => {

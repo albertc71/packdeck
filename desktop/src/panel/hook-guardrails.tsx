@@ -103,7 +103,7 @@ export function HookGuardrails({ hookId, hookVersion, input, canSave, unsupporte
   const disabled = busy || testRunning
 
   return (
-    <section aria-label="Saved guardrails" className="flex flex-col gap-2 rounded-lg border bg-card p-3 text-xs [overflow-wrap:anywhere]">
+    <section aria-label="Saved guardrails" className="flex flex-col gap-2 rounded-lg bg-background p-3 text-xs [overflow-wrap:anywhere]">
       <Cap>Saved guardrails</Cap>
       <p className="text-muted-foreground">Save the current JSON input with an expected decision. Use example input only. Verification runs local scripts in scratch folders and never changes approvals.</p>
       {unsupported ? <p>This hook needs a local script file Packdeck can hash before you can save or verify cases.</p> : null}
@@ -138,7 +138,7 @@ export function HookGuardrails({ hookId, hookVersion, input, canSave, unsupporte
       </div>
       {error || loadError ? <p role="alert" className="text-destructive-foreground">{error || loadError}</p> : null}
       {current ? (
-        <section aria-label="Guardrail preview" className="flex flex-col gap-2 rounded-md border bg-surface p-2.5">
+        <section aria-label="Guardrail preview" className="flex flex-col gap-2 rounded-lg bg-muted p-2.5">
           <p>Review what will run. Each case uses a fresh scratch folder. A scratch folder does not prevent a script from reaching other files or the network.</p>
           <p><strong>Command:</strong> <code className="font-mono">{current.cases[0]?.preview.resolvedCommand}</code></p>
           <p><strong>Script SHA-256:</strong> <code className="font-mono break-all">{current.cases[0]?.preview.scriptSha256}</code></p>

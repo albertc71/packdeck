@@ -164,7 +164,7 @@ function SkillState({ r, item }: { r: SkillReaderTarget; item: CatalogSkill }) {
   const locked = !(item.canToggle || kept) || (unread && !item.quarantined)
   return (
     <StateBox tone={held || elsewhere.length || omitted ? "warn" : "plain"} title={title} detail={<>{detail}{reasons.length ? <span data-testid="skill-lock" className="mt-1.5 flex gap-1.5"><LockIcon aria-hidden="true" className="mt-0.5 size-3.5 shrink-0" /><span>{reasons.map((reason) => <span key={reason} className="block">{reason}</span>)}</span></span> : null}{locked ? null : <SharedSwitchBadge className="mt-1.5 flex" pack={r.pack} name={r.skill} copies={copies} reach={item.reach} />}</>} testId="skill-state">
-      <PanelSwitch size="md" checked={item.isOn} allowedOnly={idle} profilesUnread={profilesUnread} focusKey="panel-switch" label={switchLabel(`Switch ${r.skill}`, copies, r.pack, item.reach)} disabled={state.busy || state.readerRefreshing || locked}
+      <PanelSwitch checked={item.isOn} allowedOnly={idle} profilesUnread={profilesUnread} focusKey="panel-switch" label={switchLabel(`Switch ${r.skill}`, copies, r.pack, item.reach)} disabled={state.busy || state.readerRefreshing || locked}
         onChange={() => installed ? actions.toggleInstalled(r.pack, installed.relativePath, !item.isOn) : actions.toggleSkill(r.pack, r.skill, r.relativePath)} />
     </StateBox>
   )

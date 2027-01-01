@@ -29,16 +29,16 @@ function PackdeckLogo({ className, ...props }: React.ComponentProps<"svg">) {
   )
 }
 
-// The sidebar header: logo and name. In the collapsed icon rail only the logo shows.
+// Logo and name. The sidebar is too slim for the name, which a screen reader still says there.
 function PackdeckBrand({ className, ...props }: React.ComponentProps<"div">) {
   return (
     <div
       data-slot="packdeck-brand"
-      className={cn("flex min-w-0 items-center gap-2.5 text-foreground group-data-[collapsible=icon]:justify-center", className)}
+      className={cn("flex min-w-0 items-center gap-2.5 text-foreground in-data-[slot=sidebar]:justify-center", className)}
       {...props}
     >
       <PackdeckLogo className="size-[26px]" />
-      <b className="text-base font-[650] tracking-tight group-data-[collapsible=icon]:hidden">Packdeck</b>
+      <b className="text-base font-semibold tracking-tight in-data-[slot=sidebar]:sr-only">Packdeck</b>
     </div>
   )
 }

@@ -5,7 +5,7 @@ import { Button } from "@/components/ui/button"
 
 import { UNDO_MS, usePanel } from "./panel-state"
 
-const pill = "pointer-events-auto flex max-w-full items-center gap-3 rounded-xl bg-[#18181b] py-2.5 pr-2.5 pl-[18px] text-sm font-medium text-[#fafafa] shadow-lg dark:bg-[#ededef] dark:text-[#18181b]"
+const pill = "pointer-events-auto flex max-w-full items-center gap-3 rounded-xl bg-foreground py-2.5 pr-2.5 pl-[18px] text-sm font-medium text-background shadow-lg"
 
 export function BottomMessage() {
   const { state } = usePanel()

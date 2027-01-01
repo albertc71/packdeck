@@ -32,7 +32,7 @@ export function AgentInspector({ agentId }: { agentId: string }) {
         <StateBox testId="agent-state" title={from.length ? "On" : "Off"} detail={from.length ? `From your ${wordList(from)} ${from.length === 1 ? "profile" : "profiles"}` : howToTurnOn(holders)} />
       ) : (
         <StateBox testId="agent-state" title={on ? "On" : agentStatusLabel(agent) === "Read-only" ? "Read-only" : "Off"} detail={agent.quarantined ? "Packdeck moved its file aside. Its switch puts it back." : agentCanDirectToggle(agent) ? undefined : agent.states.find((s) => s.detail)?.detail ?? "Packdeck cannot switch this subagent."}>
-          <PanelSwitch size="md" checked={on} focusKey="panel-switch" label={`Switch agent ${agent.name}`} disabled={state.busy || !agentCanDirectToggle(agent)} onChange={() => actions.toggleAgentEntity(agent.id, !on)} />
+          <PanelSwitch checked={on} focusKey="panel-switch" label={`Switch agent ${agent.name}`} disabled={state.busy || !agentCanDirectToggle(agent)} onChange={() => actions.toggleAgentEntity(agent.id, !on)} />
         </StateBox>
       )}
       <DuplicateBox duplicate={agent.duplicateStatus} fixable={agent.canDeduplicate ?? false} />

@@ -209,7 +209,7 @@ function createWindow(): void {
     minWidth: 760,
     minHeight: 560,
     // The panel's own window colour, so the window shows no other colour before the page paints.
-    backgroundColor: nativeTheme.shouldUseDarkColors ? "#111113" : "#ffffff",
+    backgroundColor: nativeTheme.shouldUseDarkColors ? "#141416" : "#f4f4f6",
     icon: windowIcon,
     title: "Packdeck",
     autoHideMenuBar: true,

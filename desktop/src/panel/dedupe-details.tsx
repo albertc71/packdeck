@@ -27,7 +27,7 @@ export function DedupeDetails() {
       </div>
 
       {dedupe.activeDuplicates.map((overlap, idx) => (
-        <div key={`dup:${overlap.harness}:${overlap.kind}:${overlap.name}:${idx}`} className="flex flex-wrap items-start gap-1.5 rounded-md border bg-background/80 px-2.5 py-1.5">
+        <div key={`dup:${overlap.harness}:${overlap.kind}:${overlap.name}:${idx}`} className="flex flex-wrap items-start gap-1.5 rounded-lg bg-background px-2.5 py-1.5">
           <Badge variant="destructive" className="text-xs">Duplicate load</Badge>
           <Badge variant="secondary" className="gap-1 text-xs">
             <HarnessIcon harness={overlap.harness} className="size-3" />
@@ -40,7 +40,7 @@ export function DedupeDetails() {
       ))}
 
       {leaked.map((item) => (
-        <div key={`leak:${item.slug}`} className="flex flex-wrap items-start gap-1.5 rounded-md border bg-background/80 px-2.5 py-1.5">
+        <div key={`leak:${item.slug}`} className="flex flex-wrap items-start gap-1.5 rounded-lg bg-background px-2.5 py-1.5">
           <Badge variant="destructive" className="text-xs">{agentName("grok")} leak</Badge>
           <Badge variant="secondary" className="gap-1 text-xs">
             <HarnessIcon harness="grok" className="size-3" />
@@ -54,7 +54,7 @@ export function DedupeDetails() {
       ))}
 
       {dedupe.shadowed.map((overlap, idx) => (
-        <div key={`shadow:${overlap.harness}:${overlap.kind}:${overlap.name}:${idx}`} className="flex flex-wrap items-start gap-1.5 rounded-md border bg-background/80 px-2.5 py-1.5">
+        <div key={`shadow:${overlap.harness}:${overlap.kind}:${overlap.name}:${idx}`} className="flex flex-wrap items-start gap-1.5 rounded-lg bg-background px-2.5 py-1.5">
           <Badge variant="warning" className="text-xs">Shadowed</Badge>
           <Badge variant="secondary" className="gap-1 text-xs">
             <HarnessIcon harness={overlap.harness} className="size-3" />
@@ -67,7 +67,7 @@ export function DedupeDetails() {
       ))}
 
       {dedupe.warnings.map((warning, idx) => (
-        <div key={`warn:${warning.code}:${idx}`} className="flex flex-wrap items-start gap-1.5 rounded-md border bg-background/80 px-2.5 py-1.5">
+        <div key={`warn:${warning.code}:${idx}`} className="flex flex-wrap items-start gap-1.5 rounded-lg bg-background px-2.5 py-1.5">
           <Badge variant="warning" className="text-xs">{warning.code}</Badge>
           {warning.harness ? (
             <Badge variant="secondary" className="gap-1 text-xs">
