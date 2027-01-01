@@ -226,6 +226,24 @@ test("bounded check: Restore held to a list forgets only the refusals that list 
   assert.equal(cases, 32);
 });
 
+// A row shows at most the start of a saved hash; the list is held to the whole record, for a yes as for a refusal.
+test("a saved answer replaced by one whose row reads the same makes Restore's list stale", (t) => {
+  const { engine, homes } = setup(t);
+  for (const key of ["approvals", "refusals"]) {
+    const file = path.join(homes.packdeck, `${key}.json`);
+    const record = (end: string) => JSON.stringify({ version: 1, [key]: [{ id: "guard-kit:saved", packId: "guard-kit", kind: "hook", config: "", key: "", command: "sh saved.sh", hash: "a".repeat(12) + end.repeat(52), at: "2027-01-01T00:00:00.000Z" }] });
+    fs.writeFileSync(file, record("b"));
+    const plan = engine.restorePlan();
+    fs.writeFileSync(file, record("c"));
+    const replaced = engine.restorePlan();
+    assert.deepEqual(replaced.changes, plan.changes, `${key}: the rows read the same`);
+    assert.notEqual(replaced.sha256, plan.sha256, key);
+    assert.throws(() => engine.restore(false, { expect: plan.sha256 }), RestoreChanged, key);
+    assert.equal(fs.readFileSync(file, "utf8"), record("c"), `${key}: the replacement is still there`);
+    engine.restore(false, { expect: replaced.sha256 });
+  }
+});
+
 // The ask: each hook and tool server with its "exact command, files", and "a refused part names its reason". An address
 // can carry a password or token, which is hidden everywhere else a tool server's address is shown.
 test("an address a hook sends to is shown without its secrets, and a refused part lists the files it names", (t) => {

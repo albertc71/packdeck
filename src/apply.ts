@@ -1089,9 +1089,9 @@ function cleanAfterWithdrawal(home: string, homePlace: string, optionsFor: (sett
 }
 
 // null for a record that cannot be read, or holds an entry that is no yes.
-function approvalsToName(home: string): Pick<Approval, "kind" | "id" | "packId" | "command">[] | null {
+function approvalsToName(home: string): Pick<Approval, "kind" | "id" | "packId" | "command" | "hash">[] | null {
   try {
-    return loadApprovals(home).map(({ kind, id, packId, command }) => ({ kind, id, packId, command }));
+    return loadApprovals(home).map(({ kind, id, packId, command, hash }) => ({ kind, id, packId, command, hash }));
   } catch {
     return null;
   }
@@ -1116,10 +1116,11 @@ function noteTakenBack(home: string, run: RestoreRun, approvals: ReturnType<type
     return labels.get(id);
   };
   for (const approval of approvals ?? []) {
+    run.cover("yes", approval.id, approval.packId, approval.hash);
     run.note("part", `${labelOf(approval.packId, approval.id) ?? `${approval.kind === "hook" ? "hook" : "tool server"} ${approval.command}`} from ${approval.packId}`);
   }
-  // The id and hash tell two refusals apart, so a list held to its sha256 covers each one.
   for (const { id, packId, hash } of refusals) {
+    run.cover("no", id, packId, hash);
     run.note("removed", `your refusal of ${labelOf(packId, id) ?? "a hook or tool server"} from ${packId} (${id}, SHA-256 ${hash.slice(0, 12)})`);
   }
 }
