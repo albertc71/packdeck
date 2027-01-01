@@ -19,16 +19,16 @@ import type { HarnessId, SavedCopy } from "../src/types.ts";
 const product = <T extends Record<string, readonly unknown[]>>(axes: T) =>
   Object.entries(axes).reduce<Record<string, unknown>[]>((all, [key, values]) => all.flatMap((one) => values.map((value) => ({ ...one, [key]: value }))), [{}]) as { [K in keyof T]: T[K][number] }[];
 
-test("bounded check: a saved copy is read exactly when Claude Code has its plugin on and installed for the user (108 cases)", (t) => {
+test("bounded check: a saved copy is read exactly when Claude Code has its plugin on and installed for the user (144 cases)", (t) => {
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-saved-rule-")));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   // The last id would put a second command after the plugin's name in the commands a person pastes.
-  const cases = product({ id: ["pd-work@packdeck", "pd-work@packdeck@;x"], enabled: [true, false, "absent"], scope: ["user", "project", "none"], copy: [true, false], generated: ["holds", "lacks", "gone"] } as const);
-  assert.equal(cases.length, 108);
-  const plugin = (folder: string, holds: boolean) => {
+  const cases = product({ id: ["pd-work@packdeck", "pd-work@packdeck@;x"], enabled: [true, false, "absent"], scope: ["user", "project", "none"], copy: [true, false], generated: ["holds", "recased", "lacks", "gone"] } as const);
+  assert.equal(cases.length, 144);
+  const plugin = (folder: string, held: string[]) => {
     fs.mkdirSync(path.join(folder, ".claude-plugin"), { recursive: true });
     fs.writeFileSync(path.join(folder, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "pd-work", version: "0.0.0", skills: "./skills/" }));
-    for (const name of holds ? ["alpha", "beta"] : ["beta"]) {
+    for (const name of held) {
       fs.mkdirSync(path.join(folder, "skills", name), { recursive: true });
       fs.writeFileSync(path.join(folder, "skills", name, "SKILL.md"), `---\nname: ${name}\ndescription: ${name}.\n---\n`);
     }
@@ -36,8 +36,9 @@ test("bounded check: a saved copy is read exactly when Claude Code has its plugi
   for (const [index, one] of cases.entries()) {
     const home = path.join(root, String(index)), library = path.join(home, ".packdeck");
     const saved = path.join(home, ".claude", "plugins", "cache", "packdeck", "pd-work", "0.0.0");
-    plugin(saved, one.copy);
-    if (one.generated !== "gone") plugin(path.join(library, "generated", "marketplace", "plugins", "pd-work"), one.generated === "holds");
+    plugin(saved, one.copy ? ["alpha", "beta"] : ["beta"]);
+    const now = { holds: ["alpha", "beta"], recased: ["Alpha", "beta"], lacks: ["beta"], gone: null }[one.generated];
+    if (now) plugin(path.join(library, "generated", "marketplace", "plugins", "pd-work"), now);
     fs.writeFileSync(path.join(home, ".claude", "settings.json"), JSON.stringify(one.enabled === "absent" ? {} : { enabledPlugins: { [one.id]: one.enabled } }));
     fs.writeFileSync(path.join(home, ".claude", "plugins", "installed_plugins.json"), JSON.stringify({ version: 2, plugins: one.scope === "none" ? {} : { [one.id]: [{ scope: one.scope, installPath: saved, version: "0.0.0" }] } }));
 
@@ -55,8 +56,8 @@ test("bounded check: a saved copy is read exactly when Claude Code has its plugi
 });
 
 const DESKTOP: HarnessId = "cursor";
-const copy = (profile: string, holds: boolean, behind: boolean): SavedCopy => ({
-  profile, skills: holds ? ["alpha"] : ["other"], behind: behind && holds ? ["alpha"] : [], refresh: behind && holds ? ["renew"] : [],
+const copy = (profile: string, holds: boolean, behind: boolean, folder: string): SavedCopy => ({
+  profile, skills: holds ? [folder] : ["other"], behind: behind && holds ? [folder] : [], refresh: behind && holds ? ["renew"] : [],
 });
 const state = (harness: HarnessId, status: HarnessSkillStateKind, canToggle = true): HarnessSkillState => ({ harness, status, canToggle, mode: harness === DESKTOP ? "quarantine" : "config" });
 
@@ -72,15 +73,16 @@ function row(fields: Pick<CatalogSkill, "states" | "isOn" | "quarantined"> & Par
   };
 }
 
-test("bounded check: the desktop app is never shown off for a skill a folder or a saved copy gives it (336 cases)", () => {
+test("bounded check: the desktop app is never shown off for a skill a folder or a saved copy gives it (672 cases)", () => {
   // Whether each of up to two enabled saved copies holds the skill, and whether Claude Code's plugin still does.
   const COPIES = ["none", "lacks", "holds", "stale"] as const;
   const library = product({ first: COPIES, second: COPIES, off: ["none", "claude", "all"], inProfile: [true, false] } as const).map((one) => ({ ...one, kind: "library" as const }));
   const installed = product({ first: COPIES, second: COPIES, folder: ["absent", "on", "quarantined", "on-elsewhere", "read-only"], claude: ["on", "off-packdeck", "quarantined"] } as const).map((one) => ({ ...one, kind: "installed" as const }));
-  const cases = [...library, ...installed];
-  assert.equal(cases.length, 336);
+  // The copy's folder can be written in another case than the skill's name.
+  const cases = product({ folderName: ["alpha", "Alpha"] } as const).flatMap(({ folderName }) => [...library, ...installed].map((one) => ({ ...one, folderName })));
+  assert.equal(cases.length, 672);
   for (const one of cases) {
-    const copies = [one.first, one.second].flatMap((held, index) => held === "none" ? [] : [copy(index ? "Play" : "Work", held !== "lacks", held === "stale")]);
+    const copies = [one.first, one.second].flatMap((held, index) => held === "none" ? [] : [copy(index ? "Play" : "Work", held !== "lacks", held === "stale", one.folderName)]);
     let item: CatalogSkill;
     if (one.kind === "library") {
       const agents: HarnessId[] = ["claude", "codex", "antigravity", "grok"];
@@ -143,30 +145,31 @@ test("bounded check: the notice counts exactly the skills every other agent has 
   }
 });
 
-test("bounded check: the desktop app is never said to be unable to see a skill a folder it reads or a saved copy gives it (16 cases)", (t) => {
+test("bounded check: the desktop app is never said to be unable to see a skill a folder it reads or a saved copy gives it (96 cases)", (t) => {
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-unseen-rule-")));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   // The second name cannot be a folder's, so the saved copy holds it under another one.
-  const cases = product({ folder: [".codex/skills", ".pi/agent/skills"], name: ["alpha", "team:alpha"], copy: ["holds", "lacks", "disabled", "none"] } as const);
-  assert.equal(cases.length, 16);
+  const cases = product({ folder: [".codex/skills", ".pi/agent/skills"], name: ["alpha", "team:alpha"], copy: ["holds", "lacks", "disabled", "none"], written: ["same", "upper"], app: ["found", "paused", "absent"] } as const);
+  assert.equal(cases.length, 96);
   const skill = (folder: string, name: string) => {
     fs.mkdirSync(folder, { recursive: true });
     fs.writeFileSync(path.join(folder, "SKILL.md"), `---\nname: ${name}\ndescription: Notes.\n---\n`);
   };
   for (const [index, one] of cases.entries()) {
     const home = path.join(root, String(index)), homes = defaultHomes(home);
-    for (const folder of [".claude/plugins", ".codex", ".cursor", ".pi/agent"]) fs.mkdirSync(path.join(home, folder), { recursive: true });
+    for (const folder of [".claude/plugins", ".codex", ...(one.app === "absent" ? [] : [".cursor"]), ".pi/agent"]) fs.mkdirSync(path.join(home, folder), { recursive: true });
     skill(path.join(home, one.folder, skillLinkName(one.name)), one.name);
     if (one.copy !== "none") {
       const saved = path.join(home, ".claude", "plugins", "cache", "packdeck", "pd-work", "0.0.0");
       const held = one.copy === "lacks" ? "other" : one.name;
-      skill(path.join(saved, "skills", skillLinkName(held)), held);
+      skill(path.join(saved, "skills", one.written === "upper" ? skillLinkName(held).toUpperCase() : skillLinkName(held)), held);
       fs.writeFileSync(path.join(home, ".claude", "settings.json"), JSON.stringify({ enabledPlugins: { "pd-work@packdeck": one.copy !== "disabled" } }));
       fs.writeFileSync(path.join(home, ".claude", "plugins", "installed_plugins.json"), JSON.stringify({ version: 2, plugins: { "pd-work@packdeck": [{ scope: "user", installPath: saved, version: "0.0.0" }] } }));
     }
 
-    const unseen = computeBlindSpots(homes, homes.packdeck).skippedFolders.filter((found) => found.harness === DESKTOP).flatMap((found) => found.skills);
+    const unseen = computeBlindSpots(one.app === "paused" ? { ...homes, inactiveAgents: [DESKTOP] } : homes, homes.packdeck).skippedFolders.filter((found) => found.harness === DESKTOP).flatMap((found) => found.skills);
     const given = one.folder === ".codex/skills" || one.copy === "holds";
-    assert.deepEqual(unseen, given ? [] : [one.name], JSON.stringify(one));
+    // An app that is not on this computer, or is paused, has no row at all.
+    assert.deepEqual(unseen, given || one.app !== "found" ? [] : [one.name], JSON.stringify(one));
   }
 });

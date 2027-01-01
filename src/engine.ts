@@ -42,7 +42,7 @@ import { HARNESSES, agentName, reloadLine } from "./harness-registry.ts";
 import { absentAgents, harnessReports, unreadableGeminiCliFiles, withPresentAgents } from "./harnesses.ts";
 import { crewBadge, crewScanner, crewSource, crewState, infinitaryDataFolder, readCrewSkills } from "./infinitary-crew.ts";
 import { savedProfileCopies } from "./saved-copies.ts";
-import { skillNamesIn } from "./skill-folder.ts";
+import { holdsSkill, skillNamesIn } from "./skill-folder.ts";
 import { CREW_ID, CREW_LABEL, CREW_RELOAD, CREW_ROOTS, type CrewBadge, type CrewConfig, type CrewCopy } from "./crew-reader-contract.ts";
 import { checkQuarantineRestore, isStrictDescendant, orderQuarantineRestores, pruneQuarantinedAncestors, quarantineSkill, restoreAllQuarantined, restoreAllQuarantinedEntities, restoreQuarantinedSkill, skillQuarantinePaths, SkillStaysOnError, switchRoutes, undoMergedRestore, type MergeRestoreUndo } from "./quarantine.ts";
 import { publicHookRecord } from "./hook-env.ts";
@@ -1176,7 +1176,7 @@ export function openEngine(options: EngineOptions) {
   // Claude Code's own switch and Packdeck's plugin leave the saved copy as it was, so a switch off says how to renew it.
   const renewEffects = (copy: SavedCopy, names: string[]) => names.length ? [`${agentName("cursor")} still loads ${names.join(", ")} from Claude Code's saved copy of ${copy.profile}. To take ${names.length === 1 ? "it" : "them"} out, run ${copy.refresh.map((command) => `\`${command}\``).join(" and then ")}.`] : [];
   const desktopCopyEffects = (off: string[]) => desktopCopies(loadProfiles(options.home))
-    .flatMap((copy) => renewEffects(copy, [...new Set(off)].filter((name) => copy.behind.includes(skillLinkName(name)))));
+    .flatMap((copy) => renewEffects(copy, [...new Set(off)].filter((name) => holdsSkill(copy.behind, name))));
   const libraryReaders = () => {
     const readers = configHarnessesForRoot("library");
     const active = readers.filter((id) => !options.homes.inactiveAgents?.includes(id));

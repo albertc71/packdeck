@@ -3,7 +3,7 @@
 
 import type { AgentIdentity } from "@/components/harness-icons"
 import { agentName, HARNESSES } from "../../../src/harness-registry.ts"
-import { skillLinkName } from "../../../src/skill-folder.ts"
+import { holdsSkill } from "../../../src/skill-folder.ts"
 import type { DedupeOverlap, DedupeReport } from "../../../src/dedupe"
 import type { HookDialect, HookTestPreview } from "../../../src/hook-runner"
 import type { AgentRecord, DuplicateStatus, HarnessId, HookRecord, McpServerRecord, SavedCopy, SlashCommandRecord, UnreadPackFile } from "../../../src/types"
@@ -862,8 +862,7 @@ export function summarizeContents(input: {
 // so it is never shown as off for such a skill.
 export function withSavedCopies<T extends Omit<CatalogSkill, "signature" | "searchText">>(item: T, copies: SavedCopy[]): T {
   const desktop: HarnessId = "cursor"
-  const name = skillLinkName(item.name)
-  const held = copies.filter((copy) => copy.skills.includes(name))
+  const held = copies.filter((copy) => holdsSkill(copy.skills, item.name))
   if (!held.length) return item
   const names = held.map((copy) => copy.profile)
   const through = `through the ${wordList(names)} ${names.length === 1 ? "profile" : "profiles"}`
@@ -881,7 +880,7 @@ export function withSavedCopies<T extends Omit<CatalogSkill, "signature" | "sear
     saved: {
       through,
       only: !folder,
-      refresh: held.filter((copy) => copy.behind.includes(name)).map((copy) => ({ profile: copy.profile, commands: copy.refresh })),
+      refresh: held.filter((copy) => holdsSkill(copy.behind, item.name)).map((copy) => ({ profile: copy.profile, commands: copy.refresh })),
     },
   }
 }

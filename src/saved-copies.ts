@@ -7,6 +7,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { isPluginSlug, pluginSlug } from "./paths.ts";
+import { holdsSkill } from "./skill-folder.ts";
 import type { Profile, SavedCopy } from "./types.ts";
 
 const record = (value: unknown): Record<string, unknown> =>
@@ -53,8 +54,8 @@ export function savedProfileCopies(userHome: string, library: string, profiles: 
     if (typeof root !== "string" || !path.isAbsolute(root)) return [];
     const skills = pluginSkills(root);
     const generated = path.join(library, "generated", "marketplace", "plugins", slug);
-    const current = new Set(pluginSkills(generated));
-    const behind = skills.filter((skill) => !current.has(skill));
+    const current = pluginSkills(generated);
+    const behind = skills.filter((skill) => !holdsSkill(current, skill));
     // A profile that is gone has no plugin to install again.
     const commands = [`claude plugin uninstall ${id} --scope user --keep-data`, ...(fs.existsSync(generated) ? [`claude plugin install ${id} --scope user`] : [])];
     return [{
