@@ -45,6 +45,7 @@ import {
   HOOK_TIMEOUT_PRESETS,
   hookCanDirectToggle,
   hookIsOn,
+  hookIsReadOnly,
   hookStatusLabel,
   hookTagKey,
   hookTestInputKey,
@@ -125,7 +126,7 @@ export function HookInspector({ hookId }: { hookId: string }) {
             : notLoaded ? notLoaded.detail ?? "Antigravity did not load any hooks from this file."
             : hook.stashed || hook.quarantined ? "Packdeck moved its files aside. Its switch puts them back."
             : hookCanDirectToggle(hook) ? undefined : hook.states.find((s) => s.detail)?.detail ?? "Packdeck cannot switch this hook."}>
-          {hook.enforced || notLoaded ? null : <PanelSwitch size="md" checked={isOn} focusKey="panel-switch" label={`Switch hook ${title}`} disabled={state.busy || !hookCanDirectToggle(hook)} onChange={() => actions.toggleHook(hook.id, !isOn, firstToggleableHookHarness(hook))} />}
+          {hook.enforced || notLoaded || hookIsReadOnly(hook) ? null : <PanelSwitch size="md" checked={isOn} focusKey="panel-switch" label={`Switch hook ${title}`} disabled={state.busy || !hookCanDirectToggle(hook)} onChange={() => actions.toggleHook(hook.id, !isOn, firstToggleableHookHarness(hook))} />}
         </StateBox>
       )}
       <DuplicateBox duplicate={hook.duplicateStatus} fixable={hook.canDeduplicate ?? false} />

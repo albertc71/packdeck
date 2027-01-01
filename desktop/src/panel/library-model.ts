@@ -3,7 +3,7 @@
 import { oldAgentNames } from "../../../src/harness-registry.ts"
 import type { AgentRecord, DuplicateStatus, HarnessId, HookRecord, McpServerRecord, SlashCommandRecord } from "../../../src/types"
 import {
-  agentCanDirectToggle, agentIsOn, agentList, agentTagKey, commandCanDirectToggle, commandIsOn, commandReadOnlyLabel, commandTagKey, duplicateLabel, entityStateLabel, hookCanDirectToggle, hookIsOn, hookTagKey,
+  agentCanDirectToggle, agentIsOn, agentList, agentTagKey, commandCanDirectToggle, commandIsOn, commandReadOnlyLabel, commandTagKey, duplicateLabel, entityStateLabel, hookCanDirectToggle, hookIsOn, hookIsReadOnly, hookTagKey,
   hookTitle, hubTabShown, keptByLink, mcpCanDirectToggle, mcpIsOn, mcpTagKey, NO_READER_NOTE, omissionLabel, omissionReason, readerless,
 } from "./hub-shared.ts"
 import type { CatalogSkill } from "./model"
@@ -158,6 +158,7 @@ export function hookEntry(hook: HookRecord, tags: string[], labels: Record<strin
     control: hook.enforced ? { type: "fixed", text: "Always on", ...(hook.policyReason ? { why: hook.policyReason } : {}) }
       : notLoaded ? { type: "fixed", text: entityStateLabel("not-loaded"), warn: true, ...(notLoaded.detail ? { why: notLoaded.detail } : {}) }
       : hook.sourceKind === "library" ? approvalControl(hook)
+      : hookIsReadOnly(hook) ? { type: "fixed", text: entityStateLabel("read-only"), why: hook.states.find((s) => s.detail)?.detail }
       : { type: "switch", on, locked: !hookCanDirectToggle(hook), idle: false, ...(hookCanDirectToggle(hook) ? {} : { why: hook.states.find((s) => s.detail)?.detail }) },
     waits: waitsForYes(hook), trouble: mayLoadTwice(hook.duplicateStatus), duplicate: hook.duplicateStatus,
     tags, tagKey: hookTagKey(hook), source: hook.sourceKind, event: hook.event, transport: "",

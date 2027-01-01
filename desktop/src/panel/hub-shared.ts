@@ -92,6 +92,10 @@ export function hookCanDirectToggle(hook: HookRecord): boolean {
   return hook.states.some((s) => s.canToggle)
 }
 
+// A hook every agent only reads, such as one in Codex's config.toml, has nothing to switch, so no switch is drawn for it.
+export const hookIsReadOnly = (hook: HookRecord) =>
+  !hook.enforced && hook.sourceKind !== "library" && hook.states.length > 0 && hook.states.every((s) => s.status === "read-only")
+
 export function duplicateLabel(status: DuplicateStatus): string {
   if (status.status !== "active-duplicate" || !status.codexCopies?.length) return entityStateLabel(status.status)
   return status.codexCopies.length > 1 ? "Old Codex copies run too" : "Old Codex copy runs too"
