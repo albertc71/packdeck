@@ -1306,15 +1306,16 @@ function leftOutTrouble(home: string, entry: HistoryEntry, item: Saved): string 
 
 export const CODEX_KEY = /^toml-key:\[(?:marketplaces\.packdeck\]|plugins\.")/;
 
-interface JournalView { digest: string; reversible: string; unnamed: string }
-export interface JournalSnapshot extends JournalView { state: StateFile }
+export interface JournalView { digest: string; reversible: string; unnamed: string; state?: StateFile }
 
 // An earlier version named no value it wrote for a Codex key, and the next write adds one without changing a setting. Only a
 // set made by such a version may also match the journal without those values.
 const journalStill = (item: Saved, view: { reversible?: string; unnamed?: string }) => item.afterJournal !== undefined &&
   (view.reversible === item.afterJournal || (!item.journalValues && view.unnamed === item.afterJournal));
 
-function cleanJournal(state: StateFile) {
+const stamp = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+
+function reversibleState(state: StateFile) {
   // A later switch reads the agents' own copies again, so a skill the person installed since the set is no reason to
   // refuse Undo.
   const { antigravityCopies, installedCopies, files, ...rest } = state;
@@ -1325,10 +1326,13 @@ function cleanJournal(state: StateFile) {
   return { rest, clean };
 }
 
-function readJournalFile(file: string): { absent: true } | JournalSnapshot | null {
+// Registration after commit may change install ownership, but never grants Undo permission to replace other settings
+// journal entries. An ownership-only book can survive Undo even when the previous journal had no such book.
+export function journalView(file: string): JournalView | null {
   checkWriteRoute(file);
   const named = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
-  if (!named) return { absent: true };
+  const empty = { version: 1, takeovers: [], files: {} };
+  if (!named) return { digest: "-", reversible: stamp(empty), unnamed: stamp(empty) };
   if (!named.isFile()) return null;
   const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
   try {
@@ -1338,8 +1342,7 @@ function readJournalFile(file: string): { absent: true } | JournalSnapshot | nul
     const text = bytes.toString("utf8");
     const state = JSON.parse(text) as StateFile;
     if (!bytes.equals(Buffer.from(JSON.stringify(state, null, 2) + "\n"))) return null;
-    const stamp = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
-    const { rest, clean } = cleanJournal(state);
+    const { rest, clean } = reversibleState(state);
     const unnamed = Object.fromEntries(Object.entries(clean).map(([place, book]) =>
       [place, { ...book, entries: book.entries.map((entry) => CODEX_KEY.test(entry.pointer) ? { ...entry, wrote: undefined } : entry) }]));
     return { digest: `f:${createHash("sha256").update(bytes).digest("hex")}`, reversible: stamp({ ...rest, files: clean }), unnamed: stamp({ ...rest, files: unnamed }), state };
@@ -1350,67 +1353,50 @@ function readJournalFile(file: string): { absent: true } | JournalSnapshot | nul
   }
 }
 
-export function readJournalSnapshot(file: string): JournalSnapshot | null {
-  const result = readJournalFile(file);
-  return result && !("absent" in result) ? result : null;
-}
-
-// Registration after commit may change install ownership, but never grants Undo permission to replace other settings
-// journal entries. An ownership-only book can survive Undo even when the previous journal had no such book.
-function journalView(file: string): JournalView | null {
-  const result = readJournalFile(file);
-  if (!result) return null;
-  if ("absent" in result) {
-    const stamp = (state: unknown) => createHash("sha256").update(JSON.stringify(state)).digest("hex");
-    const empty = { version: 1, takeovers: [], files: {} };
-    return { digest: "-", reversible: stamp(empty), unnamed: stamp(empty) };
+function withoutCodexFillIn(before: StateFile, after: StateFile, writtenFiles: ReadonlySet<string>): StateFile {
+  const filledCodexHomes = new Set<string>();
+  const files = Object.fromEntries(Object.entries(after.files).map(([place, book]) => {
+    const prior = before.files[place];
+    if (!prior || writtenFiles.has(book.path) || writtenFiles.has(place)) return [place, book];
+    if ((prior.agent !== undefined && prior.agent !== "codex") || book.agent !== "codex") return [place, book];
+    const next = { ...book };
+    if (prior.agent === undefined) delete next.agent;
+    next.entries = next.entries.map((entry, index) => {
+      const had = prior.entries[index];
+      if (!had || had.pointer !== entry.pointer || !CODEX_KEY.test(entry.pointer)) return entry;
+      if (had.wrote !== undefined || typeof entry.wrote !== "string") return entry;
+      const { wrote: _filled, ...rest } = entry;
+      return rest;
+    });
+    filledCodexHomes.add(path.dirname(book.path));
+    return [place, next];
+  }));
+  let agentHomes = after.agentHomes;
+  if (before.agentHomes && agentHomes?.codex && filledCodexHomes.size > 0) {
+    const had = new Set(before.agentHomes.codex);
+    const codex = agentHomes.codex.filter((dir) => had.has(dir) || !filledCodexHomes.has(dir));
+    if (codex.length !== agentHomes.codex.length) agentHomes = { ...agentHomes, codex };
   }
-  return { digest: result.digest, reversible: result.reversible, unnamed: result.unnamed };
+  return { ...after, files, ...(agentHomes ? { agentHomes } : {}) };
 }
 
-function codexRecordUpdateOnly(before: StateFile, after: StateFile): boolean {
-  const a = cleanJournal(before);
-  const b = cleanJournal(after);
-  if (JSON.stringify(a.rest) !== JSON.stringify(b.rest)) return false;
-  const aKeys = Object.keys(a.clean);
-  const bKeys = Object.keys(b.clean);
-  if (aKeys.length !== bKeys.length || aKeys.some((key, index) => key !== bKeys[index])) return false;
-  let backfilled = false;
-  for (const key of aKeys) {
-    const bookA = a.clean[key];
-    const bookB = b.clean[key];
-    const { entries: entriesA, ...metaA } = bookA;
-    const { entries: entriesB, ...metaB } = bookB;
-    if (JSON.stringify(metaA) !== JSON.stringify(metaB)) return false;
-    if (entriesA.length !== entriesB.length) return false;
-    for (let i = 0; i < entriesA.length; i++) {
-      const entryA = entriesA[i];
-      const entryB = entriesB[i];
-      if (JSON.stringify(entryA) === JSON.stringify(entryB)) continue;
-      if ((bookA.agent !== undefined && bookA.agent !== "codex") || !CODEX_KEY.test(entryA.pointer)) return false;
-      if (entryA.wrote !== undefined || typeof entryB.wrote !== "string") return false;
-      if (JSON.stringify({ ...entryA, wrote: undefined }) !== JSON.stringify({ ...entryB, wrote: undefined })) return false;
-      backfilled = true;
-    }
-  }
-  return backfilled;
-}
-
-// When Packdeck's own write changes no settings file and only fills in missing wrote values on an older Codex record in
-// state.json, let Undo of sets made beside that older record follow the updated journal. Outside edits never run this,
-// and any gap between History and before stops the walk so an intervening edit is never adopted.
-export function rebindCodexJournalUpdate(home: string, before: JournalSnapshot, expectedState: StateFile): void {
+// When Packdeck's own write leaves Codex's config.toml untouched and only fills in missing Codex record fields in
+// state.json (wrote, agent, or its agentHomes.codex entry), let Undo of sets made beside that older record follow the
+// updated journal. Outside edits never run this, and any gap between History and before stops the walk.
+export function rebindCodexJournalUpdate(home: string, before: JournalView, expectedState: StateFile, writtenFiles: ReadonlySet<string>): void {
+  if (!before.state) return;
   const journalPath = path.join(home, "state.json");
   const expectedBytes = Buffer.from(JSON.stringify(expectedState, null, 2) + "\n");
   const expectedDigest = `f:${createHash("sha256").update(expectedBytes).digest("hex")}`;
-  let after: JournalSnapshot | null;
+  let after: JournalView | null;
   try {
-    after = readJournalSnapshot(journalPath);
+    after = journalView(journalPath);
   } catch {
     return;
   }
-  if (!after || after.digest !== expectedDigest) return;
-  if (!codexRecordUpdateOnly(before.state, after.state)) return;
+  if (!after?.state || after.digest !== expectedDigest || after.reversible === before.reversible) return;
+  const stripped = reversibleState(withoutCodexFillIn(before.state, after.state, writtenFiles));
+  if (stamp({ ...stripped.rest, files: stripped.clean }) !== before.reversible) return;
   const historyPath = path.join(home, HISTORY_FILE);
   try {
     const historyText = readText(historyPath);

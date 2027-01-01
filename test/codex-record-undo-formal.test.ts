@@ -1,11 +1,11 @@
-// Intent: after a change set made beside an unavailable Codex folder holding an older Packdeck record (no recorded
-// wrote values on Codex toml-key entries), Packdeck's own later write that only fills in those Codex values made Undo
-// of the set refuse.
+// Intent: after a change set made beside an unavailable Codex folder holding an older Packdeck record (missing wrote
+// values on Codex toml-key entries, and in released records also missing book.agent or backup on a created config.toml),
+// Packdeck's own later write that only fills in those Codex record fields made Undo of the set refuse.
 //
 // Rule: After a change set made beside an unavailable Codex folder holding an older Packdeck record, Undo goes ahead
-// when only Packdeck's own later write filled in those Codex values without changing Codex's config or another tracked
-// file (leaving Codex's config untouched and keeping the recorded values), and refuses without changing any file if an
-// outside journal edit or a real settings change intervened.
+// when only Packdeck's own later write filled in those Codex record fields without writing Codex's config.toml or
+// changing another tracked file or journal record (leaving Codex's config untouched and keeping the recorded wrote
+// values), and refuses without changing any file if an outside journal edit or a real settings/journal change intervened.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
@@ -14,13 +14,32 @@ import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
-import { CODEX_KEY, readHistory } from "../src/plugins.ts";
+import { readHistory } from "../src/plugins.ts";
 import { loadProfiles, loadState } from "../src/store.ts";
 import { writeJson } from "./agent-commands.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 const fixtures = fileURLToPath(new URL("./fixtures", import.meta.url));
+
+const BASE_CODEX_POINTERS = [
+  "toml-key:[marketplaces.packdeck]/source_type",
+  "toml-key:[marketplaces.packdeck]/source",
+  'toml-key:[plugins."pd-daily@packdeck"]/enabled',
+] as const;
+
+const TAKEOVER_CODEX_POINTERS = [
+  "toml-key:[marketplaces.packdeck]/source_type",
+  "toml-key:[marketplaces.packdeck]/source",
+  'toml-key:[plugins."pd-daily@packdeck"]/enabled',
+  'toml-key:[plugins."pd-other@packdeck"]/enabled',
+  'toml-key:[plugins."pstack@official"]/enabled',
+  'toml-key:[plugins."pstack@pstack-claude"]/enabled',
+] as const;
+
+type RecordShape = "no-wrote" | "released-no-agent" | "created-once";
+type UnavailMode = "closed" | "emptied" | "missing-link";
+type UpdatePath = "dedupe" | "on-daily" | "single-skill" | "grok-dedupe";
 
 function writeSkillPack(dir: string, skills: string[]): void {
   for (const name of skills) {
@@ -33,16 +52,34 @@ function writeSkillPack(dir: string, skills: string[]): void {
   }
 }
 
-function codexEntries(state: ReturnType<typeof loadState>) {
-  return Object.values(state.files)
-    .flatMap(({ entries }) => entries)
-    .filter((entry) => CODEX_KEY.test(entry.pointer));
+function codexBook(state: ReturnType<typeof loadState>, configPath: string) {
+  const realDir = fs.existsSync(path.dirname(configPath)) ? fs.realpathSync(path.dirname(configPath)) : path.dirname(configPath);
+  const expected = path.join(realDir, path.basename(configPath));
+  const book = Object.values(state.files).find((item) => item.path === expected);
+  assert.ok(book, `expected Codex journal book for ${expected}`);
+  return book;
+}
+
+function codexEntriesByPointers(state: ReturnType<typeof loadState>, configPath: string, pointers: readonly string[]) {
+  const book = codexBook(state, configPath);
+  return pointers.map((pointer) => {
+    const found = book.entries.find((entry) => entry.pointer === pointer);
+    assert.ok(found, `expected Codex journal entry ${pointer}`);
+    return found;
+  });
 }
 
 function setupOlderCodex(
   t: TestContext,
-  opts: { linkedCodex?: boolean; withTakeover?: boolean; markFirstLegacy?: boolean } = {},
+  opts: {
+    linkedCodex?: boolean;
+    withTakeover?: boolean;
+    markFirstLegacy?: boolean;
+    recordShape?: RecordShape;
+  } = {},
 ) {
+  const recordShape = opts.recordShape ?? "no-wrote";
+  const pointers: readonly string[] = opts.withTakeover ? TAKEOVER_CODEX_POINTERS : BASE_CODEX_POINTERS;
   const root = scratchFolder(t, "packdeck-codex-record-undo-");
   const home = path.join(root, "home");
   fs.mkdirSync(home, { recursive: true });
@@ -52,13 +89,18 @@ function setupOlderCodex(
     fs.mkdirSync(external, { recursive: true });
     fs.symlinkSync(external, homes.codex);
   }
-  for (const [fixture, folder, file] of [
+  const seedFiles: Array<[string, string, string]> = [
     ["claude-settings.json", homes.claude, "settings.json"],
-    ["codex-config.toml", homes.codex, "config.toml"],
     ["gemini-config.json", homes.gemini, "config.json"],
     ["gemini-skills.json", homes.gemini, "skills.json"],
     ["grok-config.toml", homes.grok, "config.toml"],
-  ]) {
+  ];
+  if (recordShape !== "created-once") {
+    seedFiles.push(["codex-config.toml", homes.codex, "config.toml"]);
+  } else {
+    fs.mkdirSync(homes.codex, { recursive: true });
+  }
+  for (const [fixture, folder, file] of seedFiles) {
     fs.mkdirSync(folder, { recursive: true });
     fs.copyFileSync(path.join(fixtures, "settings", fixture), path.join(folder, file));
   }
@@ -94,10 +136,20 @@ function setupOlderCodex(
   const stateFile = path.join(homes.packdeck, "state.json");
   const config = path.join(homes.codex, "config.toml");
   const state = loadState(homes.packdeck);
-  const keys = codexEntries(state);
-  assert.ok(keys.length > 0, "expected Codex toml-key entries");
-  const codexKeyCount = keys.length;
+  const book = codexBook(state, config);
+  const actualTomlKeys = book.entries.filter((entry) => entry.pointer.startsWith("toml-key:")).map((entry) => entry.pointer).sort();
+  assert.deepEqual(actualTomlKeys, [...pointers].sort(), "expected exact Codex toml-key pointers");
+
+  const keys = codexEntriesByPointers(state, config, pointers);
   for (const entry of keys) delete entry.wrote;
+  if (recordShape === "released-no-agent") {
+    delete book.agent;
+    delete state.agentHomes;
+  } else if (recordShape === "created-once") {
+    assert.equal(book.created, true, "created-once setup should create config.toml");
+    assert.equal(book.backup, null, "created-once setup should have null backup before second write");
+    delete book.agent;
+  }
   const unnamedBytes = `${JSON.stringify(state, null, 2)}\n`;
   fs.writeFileSync(stateFile, unnamedBytes);
 
@@ -111,12 +163,12 @@ function setupOlderCodex(
     writeJson(path.join(homes.packdeck, "plugin-history.json"), history);
   }
 
-  const namedCount = () => codexEntries(loadState(homes.packdeck)).filter((entry) => entry.wrote !== undefined).length;
+  const namedCount = () => codexEntriesByPointers(loadState(homes.packdeck), config, pointers).filter((entry) => entry.wrote !== undefined).length;
   assert.equal(namedCount(), 0);
-  return { root, home, homes, engine, extraPack, pstackPack, first, stateFile, config, codexKeyCount, namedCount };
+  return { root, home, homes, engine, extraPack, pstackPack, first, stateFile, config, pointers, namedCount };
 }
 
-function makeUnavailable(t: TestContext, root: string, codexDir: string, mode: "closed" | "emptied" | "missing-link"): () => void {
+function makeUnavailable(t: TestContext, root: string, codexDir: string, mode: UnavailMode): () => void {
   let done = false;
   const once = (fn: () => void) => {
     const restore = () => {
@@ -146,112 +198,256 @@ function makeUnavailable(t: TestContext, root: string, codexDir: string, mode: "
   });
 }
 
-test("bounded check: Undo goes ahead when only Packdeck's own update filled in an older Codex record", (t) => {
-  type PositiveCase = {
-    name: string;
-    unavail: "closed" | "emptied" | "missing-link";
-    update: "dedupe" | "on-daily" | "single-skill" | "grok-dedupe";
-    chain?: "non-settings" | "later-set-undone" | "unwind-first" | "close-again-on-undo";
-    linkedCodex?: boolean;
-    withTakeover?: boolean;
-    verifyRestoreHandEdit?: boolean;
-  };
-  const cases: PositiveCase[] = [
-    { name: "closed + dedupe --fix + Restore hand-edit check", unavail: "closed", update: "dedupe", verifyRestoreHandEdit: true },
-    { name: "emptied + dedupe --fix", unavail: "emptied", update: "dedupe" },
-    { name: "missing linked + dedupe --fix", unavail: "missing-link", update: "dedupe", linkedCodex: true },
-    { name: "closed + engine.on(Daily)", unavail: "closed", update: "on-daily" },
-    { name: "closed + setSingleSkillSwitch(true)", unavail: "closed", update: "single-skill" },
-    { name: "closed + setGrokDedupeMode(smart-omission)", unavail: "closed", update: "grok-dedupe" },
-    { name: "closed + non-settings follow-up set + dedupe --fix", unavail: "closed", update: "dedupe", chain: "non-settings" },
-    { name: "closed + dedupe --fix + later set undone", unavail: "closed", update: "dedupe", chain: "later-set-undone" },
-    { name: "closed + dedupe --fix + unwind into earlier legacy set", unavail: "closed", update: "dedupe", chain: "unwind-first" },
-    { name: "closed + dedupe --fix + close again before Undo", unavail: "closed", update: "dedupe", chain: "close-again-on-undo" },
-    { name: "closed + Codex takeover record (direct home)", unavail: "closed", update: "dedupe", withTakeover: true, verifyRestoreHandEdit: true },
-    { name: "closed + Codex takeover record (symlinked Codex home)", unavail: "closed", update: "dedupe", linkedCodex: true, withTakeover: true },
-  ];
+test("bounded check: Undo goes ahead across all 3 unavailable modes x 3 older record shapes x 4 Packdeck update paths", (t) => {
+  const unavailModes: readonly UnavailMode[] = ["closed", "emptied", "missing-link"];
+  const recordShapes: readonly RecordShape[] = ["no-wrote", "released-no-agent", "created-once"];
+  const updatePaths: readonly UpdatePath[] = ["dedupe", "on-daily", "single-skill", "grok-dedupe"];
 
   let ran = 0;
-  for (const item of cases) {
-    if (item.unavail === "closed" && readsEverything) continue;
-    ran++;
-    const ctx = setupOlderCodex(t, {
-      linkedCodex: item.linkedCodex,
-      withTakeover: item.withTakeover,
-      markFirstLegacy: item.chain === "unwind-first",
-    });
+  for (const unavail of unavailModes) {
+    if (unavail === "closed" && readsEverything) continue;
+    for (const recordShape of recordShapes) {
+      for (const update of updatePaths) {
+        ran++;
+        const label = `${unavail}/${recordShape}/${update}`;
+        const ctx = setupOlderCodex(t, { linkedCodex: unavail === "missing-link", recordShape });
+        const configBefore = fs.readFileSync(ctx.config, "utf8");
+
+        const restoreCodex = makeUnavailable(t, ctx.root, ctx.homes.codex, unavail);
+        let set;
+        try {
+          set = ctx.engine.plugins.apply({
+            operations: [{ op: "add-member", profile: "profile:Daily", pack: `pack:${ctx.extraPack.id}`, skill: "extra-two" }],
+          });
+        } finally {
+          restoreCodex();
+        }
+        assert.equal(ctx.namedCount(), 0, `${label}: older record kept unnamed while unavailable`);
+        const bookAfterSet = codexBook(loadState(ctx.homes.packdeck), ctx.config);
+        if (recordShape !== "no-wrote") assert.equal(bookAfterSet.agent, undefined, `${label}: agent stays absent while unavailable`);
+        if (recordShape === "created-once") assert.equal(bookAfterSet.backup, null, `${label}: backup stays null while unavailable`);
+
+        if (update === "dedupe") ctx.engine.dedupe({ fix: true });
+        else if (update === "on-daily") ctx.engine.on("Daily");
+        else if (update === "single-skill") ctx.engine.setSingleSkillSwitch(true);
+        else ctx.engine.setGrokDedupeMode("smart-omission");
+
+        assert.equal(fs.readFileSync(ctx.config, "utf8"), configBefore, `${label}: Packdeck update left config.toml unchanged`);
+        assert.equal(ctx.namedCount(), ctx.pointers.length, `${label}: Packdeck update filled in all expected Codex wrote values`);
+        const bookAfterUpdate = codexBook(loadState(ctx.homes.packdeck), ctx.config);
+        assert.equal(bookAfterUpdate.agent, "codex", `${label}: Packdeck update filled in book.agent`);
+        if (recordShape === "created-once") {
+          assert.equal(bookAfterUpdate.backup, null, `${label}: second write keeps null backup on created config.toml`);
+          const codexBackup = path.join(ctx.homes.packdeck, "backups", `config.toml.${createHash("sha256").update(bookAfterUpdate.path).digest("hex")}`);
+          assert.equal(fs.existsSync(codexBackup), false, `${label}: second write creates no backup file for created config.toml`);
+        }
+
+        ctx.engine.plugins.undo(set.id);
+        assert.equal(fs.readFileSync(ctx.config, "utf8"), configBefore, `${label}: Undo left config.toml untouched`);
+        assert.equal(
+          loadProfiles(ctx.homes.packdeck).find((profile) => profile.name === "Daily")!.members.length,
+          1,
+          `${label}: profile reverted to 1 member`,
+        );
+        assert.equal(ctx.namedCount(), ctx.pointers.length, `${label}: Undo kept recorded Codex wrote values in state.json`);
+      }
+    }
+  }
+  assert.equal(ran, readsEverything ? 24 : 36, "exhaustive Cartesian product count");
+});
+
+test("examples: chains, takeovers, other-agent rewrite, and Restore hand-edit protection after a Codex record update", (t) => {
+  const unavailMode: UnavailMode = readsEverything ? "emptied" : "closed";
+
+  // 1. Non-settings follow-up set before dedupe --fix
+  {
+    const ctx = setupOlderCodex(t);
     const configBefore = fs.readFileSync(ctx.config, "utf8");
-    const targetProfile = item.withTakeover ? "Other" : "Daily";
-    const restoreCodex = makeUnavailable(t, ctx.root, ctx.homes.codex, item.unavail);
+    const restoreCodex = makeUnavailable(t, ctx.root, ctx.homes.codex, unavailMode);
     let set;
     let nonSettings;
     try {
       set = ctx.engine.plugins.apply({
-        operations: [{ op: "add-member", profile: `profile:${targetProfile}`, pack: `pack:${ctx.extraPack.id}`, skill: "extra-two" }],
+        operations: [{ op: "add-member", profile: "profile:Daily", pack: `pack:${ctx.extraPack.id}`, skill: "extra-two" }],
       });
-      if (item.chain === "non-settings") {
-        nonSettings = ctx.engine.plugins.apply({ operations: [{ op: "switch", id: "view:studio", enabled: false }] });
-      }
+      nonSettings = ctx.engine.plugins.apply({ operations: [{ op: "switch", id: "view:studio", enabled: false }] });
     } finally {
       restoreCodex();
     }
-    assert.equal(ctx.namedCount(), 0, `${item.name}: older record kept unnamed while unavailable`);
+    ctx.engine.dedupe({ fix: true });
+    ctx.engine.plugins.undo(nonSettings.id);
+    ctx.engine.plugins.undo(set.id);
+    assert.equal(fs.readFileSync(ctx.config, "utf8"), configBefore);
+    assert.equal(ctx.namedCount(), ctx.pointers.length);
+  }
 
-    if (item.update === "dedupe") ctx.engine.dedupe({ fix: true });
-    else if (item.update === "on-daily") ctx.engine.on("Daily");
-    else if (item.update === "single-skill") ctx.engine.setSingleSkillSwitch(true);
-    else ctx.engine.setGrokDedupeMode("smart-omission");
-
-    assert.equal(fs.readFileSync(ctx.config, "utf8"), configBefore, `${item.name}: Packdeck update left config.toml unchanged`);
-    assert.equal(ctx.namedCount(), ctx.codexKeyCount, `${item.name}: Packdeck update filled in all Codex wrote values`);
-
-    if (item.chain === "later-set-undone") {
-      const later = ctx.engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Daily", enabled: false }] });
-      ctx.engine.plugins.undo(later.id);
-      assert.equal(fs.readFileSync(ctx.config, "utf8"), configBefore, `${item.name}: later set undo kept config.toml`);
+  // 2. Later set applied and undone after dedupe --fix
+  {
+    const ctx = setupOlderCodex(t);
+    const configBefore = fs.readFileSync(ctx.config, "utf8");
+    const restoreCodex = makeUnavailable(t, ctx.root, ctx.homes.codex, unavailMode);
+    let set;
+    try {
+      set = ctx.engine.plugins.apply({
+        operations: [{ op: "add-member", profile: "profile:Daily", pack: `pack:${ctx.extraPack.id}`, skill: "extra-two" }],
+      });
+    } finally {
+      restoreCodex();
     }
-    if (nonSettings) ctx.engine.plugins.undo(nonSettings.id);
+    ctx.engine.dedupe({ fix: true });
+    const later = ctx.engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Daily", enabled: false }] });
+    ctx.engine.plugins.undo(later.id);
+    ctx.engine.plugins.undo(set.id);
+    assert.equal(fs.readFileSync(ctx.config, "utf8"), configBefore);
+    assert.equal(ctx.namedCount(), ctx.pointers.length);
+  }
 
-    const reopenSecond = item.chain === "close-again-on-undo" ? makeUnavailable(t, ctx.root, ctx.homes.codex, "closed") : () => {};
+  // 3. Unwind through to an earlier legacy set across all 3 older record shapes
+  for (const recordShape of ["no-wrote", "released-no-agent", "created-once"] as const) {
+    const ctx = setupOlderCodex(t, { recordShape, markFirstLegacy: true });
+    const configBefore = fs.readFileSync(ctx.config, "utf8");
+    const restoreCodex = makeUnavailable(t, ctx.root, ctx.homes.codex, unavailMode);
+    let set;
+    try {
+      set = ctx.engine.plugins.apply({
+        operations: [{ op: "add-member", profile: "profile:Daily", pack: `pack:${ctx.extraPack.id}`, skill: "extra-two" }],
+      });
+    } finally {
+      restoreCodex();
+    }
+    ctx.engine.dedupe({ fix: true });
+    ctx.engine.plugins.undo(set.id);
+    assert.equal(fs.readFileSync(ctx.config, "utf8"), configBefore, `${recordShape}: first Undo leaves config.toml`);
+    ctx.engine.plugins.undo(ctx.first.id);
+    assert.equal(loadProfiles(ctx.homes.packdeck).find((profile) => profile.name === "Daily")!.on, false, `${recordShape}: earlier legacy set undid`);
+    if (recordShape === "created-once") {
+      assert.equal(fs.existsSync(ctx.config), false, "created-once: undoing initial set removes created config.toml");
+    }
+  }
+
+  // 4. Re-closing Codex before Undo
+  if (!readsEverything) {
+    const ctx = setupOlderCodex(t);
+    const configBefore = fs.readFileSync(ctx.config, "utf8");
+    const restore1 = makeUnavailable(t, ctx.root, ctx.homes.codex, "closed");
+    let set;
+    try {
+      set = ctx.engine.plugins.apply({
+        operations: [{ op: "add-member", profile: "profile:Daily", pack: `pack:${ctx.extraPack.id}`, skill: "extra-two" }],
+      });
+    } finally {
+      restore1();
+    }
+    ctx.engine.dedupe({ fix: true });
+    const restore2 = makeUnavailable(t, ctx.root, ctx.homes.codex, "closed");
     try {
       ctx.engine.plugins.undo(set.id);
     } finally {
-      reopenSecond();
+      restore2();
     }
+    assert.equal(fs.readFileSync(ctx.config, "utf8"), configBefore);
+    assert.equal(ctx.namedCount(), ctx.pointers.length);
+  }
 
-    assert.equal(fs.readFileSync(ctx.config, "utf8"), configBefore, `${item.name}: Undo left config.toml untouched`);
-    assert.equal(
-      loadProfiles(ctx.homes.packdeck).find((profile) => profile.name === targetProfile)!.members.length,
-      1,
-      `${item.name}: profile reverted to 1 member`,
-    );
-    assert.equal(ctx.namedCount(), ctx.codexKeyCount, `${item.name}: Undo kept recorded Codex wrote values in state.json`);
-
-    if (item.chain === "unwind-first") {
-      ctx.engine.plugins.undo(ctx.first.id);
-      assert.equal(loadProfiles(ctx.homes.packdeck).find((profile) => profile.name === "Daily")!.on, false, `${item.name}: earlier legacy set also undid cleanly`);
-      assert.equal(codexEntries(loadState(ctx.homes.packdeck)).length, 0, `${item.name}: earlier legacy set cleared Codex journal`);
+  // 5. Codex takeover on direct and symlinked Codex home + Restore hand-edit protection
+  for (const linkedCodex of [false, true]) {
+    const ctx = setupOlderCodex(t, { linkedCodex, withTakeover: true });
+    const configBefore = fs.readFileSync(ctx.config, "utf8");
+    const restoreCodex = makeUnavailable(t, ctx.root, ctx.homes.codex, unavailMode);
+    let set;
+    try {
+      set = ctx.engine.plugins.apply({
+        operations: [{ op: "add-member", profile: "profile:Other", pack: `pack:${ctx.extraPack.id}`, skill: "extra-two" }],
+      });
+    } finally {
+      restoreCodex();
     }
-    if (item.verifyRestoreHandEdit) {
-      const section = item.withTakeover
-        ? '[plugins."pstack@official"]\nenabled = true'
-        : '[plugins."pd-daily@packdeck"]\nenabled = true';
-      const edited = section.replace("enabled = true", "enabled = false");
-      assert.ok(configBefore.includes(section), `${item.name}: expected section in config.toml`);
+    ctx.engine.dedupe({ fix: true });
+    ctx.engine.plugins.undo(set.id);
+    assert.equal(fs.readFileSync(ctx.config, "utf8"), configBefore, `takeover linked=${linkedCodex}: config.toml untouched`);
+    assert.equal(ctx.namedCount(), ctx.pointers.length, `takeover linked=${linkedCodex}: all Codex wrote kept`);
+    if (!linkedCodex) {
+      const section = '[plugins."pstack@official"]\nenabled = true';
+      const edited = '[plugins."pstack@official"]\nenabled = false';
+      assert.ok(configBefore.includes(section));
       fs.writeFileSync(ctx.config, configBefore.replace(section, edited));
       ctx.engine.restore();
-      assert.ok(fs.readFileSync(ctx.config, "utf8").includes(edited), `${item.name}: Restore kept hand-edited Codex key`);
+      assert.ok(fs.readFileSync(ctx.config, "utf8").includes(edited), "Restore kept hand-edited takeover key after Undo");
     }
   }
-  assert.ok(ran >= 2, "at least emptied and missing-link cases always run");
-  if (!readsEverything) assert.equal(ran, cases.length);
+
+  // 6. Restore hand-edit survival on existing and created-once records, plus clean removal of unedited created config.toml
+  for (const [recordShape, handEdit] of [
+    ["no-wrote", true],
+    ["created-once", true],
+    ["created-once", false],
+  ] as const) {
+    const ctx = setupOlderCodex(t, { recordShape });
+    const configBefore = fs.readFileSync(ctx.config, "utf8");
+    const restoreCodex = makeUnavailable(t, ctx.root, ctx.homes.codex, unavailMode);
+    let set;
+    try {
+      set = ctx.engine.plugins.apply({
+        operations: [{ op: "add-member", profile: "profile:Daily", pack: `pack:${ctx.extraPack.id}`, skill: "extra-two" }],
+      });
+    } finally {
+      restoreCodex();
+    }
+    ctx.engine.dedupe({ fix: true });
+    ctx.engine.plugins.undo(set.id);
+    if (handEdit) {
+      const section = '[plugins."pd-daily@packdeck"]\nenabled = true';
+      const edited = '[plugins."pd-daily@packdeck"]\nenabled = false';
+      assert.ok(configBefore.includes(section));
+      fs.writeFileSync(ctx.config, configBefore.replace(section, edited));
+      ctx.engine.restore();
+      assert.ok(fs.readFileSync(ctx.config, "utf8").includes(edited), `${recordShape}: Restore kept hand-edited Codex key`);
+    } else {
+      ctx.engine.restore();
+      assert.equal(fs.existsSync(ctx.config), false, "created-once: unedited created config.toml removed on Restore");
+    }
+  }
+
+  // 7. Rewriting another agent's settings (Claude settings.json) while backfilling Codex still lets Undo go ahead
+  {
+    const ctx = setupOlderCodex(t, { recordShape: "released-no-agent" });
+    const configBefore = fs.readFileSync(ctx.config, "utf8");
+    const claudeSettings = path.join(ctx.homes.claude, "settings.json");
+    const restoreCodex = makeUnavailable(t, ctx.root, ctx.homes.codex, unavailMode);
+    let set;
+    try {
+      set = ctx.engine.plugins.apply({
+        operations: [{ op: "add-member", profile: "profile:Daily", pack: `pack:${ctx.extraPack.id}`, skill: "extra-two" }],
+      });
+    } finally {
+      restoreCodex();
+    }
+    const claudeAfterSet = fs.readFileSync(claudeSettings, "utf8");
+    const parsed = JSON.parse(claudeAfterSet) as { enabledPlugins: Record<string, boolean> };
+    assert.equal(parsed.enabledPlugins["pd-daily@packdeck"], true, "expected pd-daily in Claude settings.json");
+    delete parsed.enabledPlugins["pd-daily@packdeck"];
+    fs.writeFileSync(claudeSettings, `${JSON.stringify(parsed, null, 2)}\n`);
+
+    ctx.engine.on("Daily");
+    const claudeAfterOn = fs.readFileSync(claudeSettings, "utf8");
+    assert.deepEqual(JSON.parse(claudeAfterOn), JSON.parse(claudeAfterSet), "engine.on(Daily) restored Claude settings.json");
+    assert.equal(fs.readFileSync(ctx.config, "utf8"), configBefore, "engine.on(Daily) left Codex config.toml untouched");
+
+    ctx.engine.plugins.undo(set.id);
+    assert.equal(fs.readFileSync(ctx.config, "utf8"), configBefore, "Undo left Codex config.toml untouched");
+    assert.equal(fs.readFileSync(claudeSettings, "utf8"), claudeAfterOn, "Undo left Claude settings.json intact");
+    assert.equal(loadProfiles(ctx.homes.packdeck).find((profile) => profile.name === "Daily")!.members.length, 1);
+    assert.equal(ctx.namedCount(), ctx.pointers.length);
+  }
 });
 
-test("bounded check: Undo still refuses when an outside journal edit or a real settings change intervened", (t) => {
+test("examples: Undo still refuses when an outside journal edit or a real settings change intervened", (t) => {
   type AdverseCase = {
     name: string;
     setKind: "edit-daily" | "daily-off" | "new-profile-on" | "drop-takeover";
+    recordShape?: RecordShape;
     withTakeover?: boolean;
+    expectedError?: RegExp;
     intervene: (ctx: ReturnType<typeof setupOlderCodex>) => void;
   };
   const cases: AdverseCase[] = [
@@ -260,7 +456,7 @@ test("bounded check: Undo still refuses when an outside journal edit or a real s
       setKind: "edit-daily",
       intervene: (ctx) => {
         const state = loadState(ctx.homes.packdeck);
-        codexEntries(state)[0].wrote = '"local"';
+        codexEntriesByPointers(state, ctx.config, ctx.pointers)[0].wrote = '"local"';
         fs.writeFileSync(ctx.stateFile, `${JSON.stringify(state, null, 2)}\n`);
       },
     },
@@ -269,9 +465,19 @@ test("bounded check: Undo still refuses when an outside journal edit or a real s
       setKind: "edit-daily",
       intervene: (ctx) => {
         const state = loadState(ctx.homes.packdeck);
-        codexEntries(state)[0].wrote = '"local"';
+        codexEntriesByPointers(state, ctx.config, ctx.pointers)[0].wrote = '"local"';
         fs.writeFileSync(ctx.stateFile, `${JSON.stringify(state, null, 2)}\n`);
         ctx.engine.dedupe({ fix: true });
+      },
+    },
+    {
+      name: "outside edit adds agent on a released Codex record without Packdeck update",
+      setKind: "edit-daily",
+      recordShape: "released-no-agent",
+      intervene: (ctx) => {
+        const state = loadState(ctx.homes.packdeck);
+        codexBook(state, ctx.config).agent = "codex";
+        fs.writeFileSync(ctx.stateFile, `${JSON.stringify(state, null, 2)}\n`);
       },
     },
     {
@@ -290,7 +496,7 @@ test("bounded check: Undo still refuses when an outside journal edit or a real s
       intervene: (ctx) => {
         ctx.engine.dedupe({ fix: true });
         const state = loadState(ctx.homes.packdeck);
-        codexEntries(state)[0].wrote = '"edited"';
+        codexEntriesByPointers(state, ctx.config, ctx.pointers)[0].wrote = '"edited"';
         fs.writeFileSync(ctx.stateFile, `${JSON.stringify(state, null, 2)}\n`);
       },
     },
@@ -300,7 +506,7 @@ test("bounded check: Undo still refuses when an outside journal edit or a real s
       intervene: (ctx) => {
         ctx.engine.dedupe({ fix: true });
         const state = loadState(ctx.homes.packdeck);
-        delete codexEntries(state)[0].wrote;
+        delete codexEntriesByPointers(state, ctx.config, ctx.pointers)[0].wrote;
         fs.writeFileSync(ctx.stateFile, `${JSON.stringify(state, null, 2)}\n`);
       },
     },
@@ -319,7 +525,19 @@ test("bounded check: Undo still refuses when an outside journal edit or a real s
       intervene: (ctx) => {
         const before = fs.readFileSync(ctx.config, "utf8");
         ctx.engine.dedupe({ fix: true });
-        assert.notEqual(fs.readFileSync(ctx.config, "utf8"), before, "dedupe --fix should have added Other to config.toml");
+        assert.notEqual(fs.readFileSync(ctx.config, "utf8"), before, "dedupe --fix should have added Second to config.toml");
+      },
+    },
+    {
+      name: "dedupe --fix rewrites hand-edited config.toml while filling in wrote",
+      setKind: "edit-daily",
+      intervene: (ctx) => {
+        const before = fs.readFileSync(ctx.config, "utf8");
+        const edited = before.replace('[plugins."pd-daily@packdeck"]\nenabled = true', '[plugins."pd-daily@packdeck"]\nenabled = false');
+        assert.notEqual(edited, before, "expected pd-daily enabled = true in config.toml");
+        fs.writeFileSync(ctx.config, edited);
+        ctx.engine.dedupe({ fix: true });
+        assert.equal(fs.readFileSync(ctx.config, "utf8"), before, "dedupe --fix should have rewritten config.toml");
       },
     },
     {
@@ -330,11 +548,23 @@ test("bounded check: Undo still refuses when an outside journal edit or a real s
         ctx.engine.dedupe({ fix: true });
       },
     },
+    {
+      name: "hand edit to Claude settings.json changed during set still refuses even after engine.on(Daily) backfills Codex",
+      setKind: "new-profile-on",
+      expectedError: /settings\.json changed after this set|state\.json changed after this set/,
+      intervene: (ctx) => {
+        const claudeSettings = path.join(ctx.homes.claude, "settings.json");
+        const parsed = JSON.parse(fs.readFileSync(claudeSettings, "utf8")) as { enabledPlugins: Record<string, boolean>; handEdited?: boolean };
+        parsed.handEdited = true;
+        fs.writeFileSync(claudeSettings, `${JSON.stringify(parsed, null, 2)}\n`);
+        ctx.engine.on("Daily");
+      },
+    },
   ];
 
-  const unavailMode = readsEverything ? "emptied" : "closed";
+  const unavailMode: UnavailMode = readsEverything ? "emptied" : "closed";
   for (const item of cases) {
-    const ctx = setupOlderCodex(t, { withTakeover: item.withTakeover });
+    const ctx = setupOlderCodex(t, { withTakeover: item.withTakeover, recordShape: item.recordShape });
     if (item.setKind === "new-profile-on") {
       ctx.engine.createProfile("Second");
       ctx.engine.addToProfile("Second", ctx.extraPack.id, "extra-two");
@@ -361,7 +591,7 @@ test("bounded check: Undo still refuses when an outside journal edit or a real s
     const stateBefore = fs.readFileSync(ctx.stateFile, "utf8");
     const configBefore = fs.readFileSync(ctx.config, "utf8");
     const profilesBefore = fs.readFileSync(path.join(ctx.homes.packdeck, "profiles.json"), "utf8");
-    assert.throws(() => ctx.engine.plugins.undo(set.id), /state\.json changed after this set/, item.name);
+    assert.throws(() => ctx.engine.plugins.undo(set.id), item.expectedError ?? /state\.json changed after this set/, item.name);
     assert.equal(fs.readFileSync(ctx.stateFile, "utf8"), stateBefore, `${item.name}: state.json unchanged`);
     assert.equal(fs.readFileSync(ctx.config, "utf8"), configBefore, `${item.name}: config.toml unchanged`);
     assert.equal(fs.readFileSync(path.join(ctx.homes.packdeck, "profiles.json"), "utf8"), profilesBefore, `${item.name}: profiles.json unchanged`);
@@ -369,6 +599,7 @@ test("bounded check: Undo still refuses when an outside journal edit or a real s
 });
 
 test("rebind walks past an unchanged state.json set to an earlier closed-Codex set without blessing an intervening edit", { skip: readsEverything }, (t) => {
+  const pointers = [...BASE_CODEX_POINTERS, 'toml-key:[plugins."pd-other@packdeck"]/enabled'] as const;
   for (const interveningEdit of [false, true]) {
     const ctx = setupOlderCodex(t);
     // Give Other a user-owned Grok folder so adding a skill to Other leaves state.json unchanged during commit.
@@ -379,7 +610,7 @@ test("rebind walks past an unchanged state.json set to an earlier closed-Codex s
     ctx.engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Other", enabled: true }] });
     // Strip wrote so Codex holds an older record before both closed-Codex sets s0 (changed state.json) and s1 (unchanged).
     const state = loadState(ctx.homes.packdeck);
-    for (const entry of codexEntries(state)) delete entry.wrote;
+    for (const entry of codexEntriesByPointers(state, ctx.config, pointers)) delete entry.wrote;
     fs.writeFileSync(ctx.stateFile, `${JSON.stringify(state, null, 2)}\n`);
 
     let s0;
@@ -399,7 +630,7 @@ test("rebind walks past an unchanged state.json set to an earlier closed-Codex s
 
     if (interveningEdit) {
       const edited = loadState(ctx.homes.packdeck);
-      codexEntries(edited)[0].before = '"intervening"';
+      codexEntriesByPointers(edited, ctx.config, pointers)[0].before = '"intervening"';
       fs.writeFileSync(ctx.stateFile, `${JSON.stringify(edited, null, 2)}\n`);
     }
 
@@ -427,4 +658,3 @@ test("rebind walks past an unchanged state.json set to an earlier closed-Codex s
     }
   }
 });
-

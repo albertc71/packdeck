@@ -21,7 +21,7 @@ import { discoverSkills, frontmatter, isGone, listSkillFiles, readSkillText, ski
 import { CommandStillRunning, PackdeckError, availableMembers, collectingSettingsErrors, inventorySkills, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, packageRunnersAllowed, packStorage, presentSkills, readProfiles, readSwitches, loadSwitches, pluginSkills, recordedName, removeTree, saveState, saveSwitches, scanInstalled, settingsRead, settingsText, skillPlace, skillRealFolder, loadProfilesFile, readState, STATE_FILE, type LeaveOut, type PackdeckSettings } from "./store.ts";
 import { claudeInstalls, forgetInstall, forgetInstalls, installsDone, rememberInstall } from "./agent-installs.ts";
 import { afterPluginCommit, changeForUndo, checkWriteRoute, ensurePluginDirectory, heldFile, heldFolder, isPluginTracked, keepWithWrite, leavePluginCopy, pluginExpectedDigest, pluginWriteActive, preparePluginCopy, refuseWaiting, replacePluginPath, writeDigest, writeNode } from "./plugin-writes.ts";
-import { CODEX_KEY, readJournalSnapshot, rebindCodexJournalUpdate, type JournalSnapshot } from "./plugins.ts";
+import { CODEX_KEY, journalView, rebindCodexJournalUpdate, type JournalView } from "./plugins.ts";
 import { ownFileText } from "./profile-previews.ts";
 import { PATH_REFUSED, profileOwnFile } from "./quarantine.ts";
 import { skillsKeptByPlugins } from "./native-plugins.ts";
@@ -348,9 +348,9 @@ export function apply(
   const switches = pending?.switches ?? loadSwitches(home);
   const storedPacks = loadPacks(home);
   const packs = publicationPacks(home, configured, storedPacks);
-  let beforeJournal: JournalSnapshot | null = null;
+  let beforeJournal: JournalView | null = null;
   if (!pluginWriteActive()) {
-    try { beforeJournal = readJournalSnapshot(path.join(home, "state.json")); }
+    try { beforeJournal = journalView(path.join(home, "state.json")); }
     catch { beforeJournal = null; }
   }
   const state = loadState(home);
@@ -412,7 +412,7 @@ export function apply(
   if (!pluginWriteActive()) {
     assertPlainGeneratedMarketplace(home, profiles.filter((profile) => only?.has(pluginSlug(profile.name)) !== false));
   }
-  let writtenSettings = 0;
+  let writtenFiles = new Set<string>();
   try {
     // Inside the rollback: when one plugin or the settings cannot be written, each plugin already changed is written again
     // from the saved profiles and yeses.
@@ -456,7 +456,7 @@ export function apply(
       saveState(home, state);
       destination.check();
       if (pending?.keepSwitches) saveSwitches(home, pending.keepSwitches);
-      writtenSettings = writeOptions[writes]!.length;
+      writtenFiles = new Set(writeOptions[writes]!.map(({ file }) => bookKey(file)));
       for (const line of settingsReloads(options.homes, writeOptions[writes]!.map(({ file }) => file))) reloads.add(line);
     });
   } catch (error) {
@@ -516,9 +516,7 @@ export function apply(
     }
   }
   if (grok.settle.length > 0) saveState(home, state);
-  if (beforeJournal && writtenSettings === 0 && changedPlugins.size === 0 && !grok.changed && grok.settle.length === 0) {
-    rebindCodexJournalUpdate(home, beforeJournal, state);
-  }
+  if (beforeJournal?.state) rebindCodexJournalUpdate(home, beforeJournal, state, writtenFiles);
   if (changedPlugins.size) {
     for (const spec of profileAgents) {
       if (spec.id !== "claude" && spec.id !== "codex") continue;
@@ -7869,7 +7867,7 @@ function samePlace(file: string, place: string, options: ApplyOptions): void {
 function backupFirst(home: string, state: StateFile, given: string, original: string, options: ApplyOptions): void {
   const file = bookKey(given);
   const journal = state.files[file] ?? { path: file, backup: null, created: false, entries: [] };
-  if (!journal.backup) {
+  if (!journal.created && !journal.backup) {
     const backup = path.join(home, "backups", `${path.basename(file)}.${createHash("sha256").update(file).digest("hex")}`);
     // A switch pins its backup to the physical library, but its allowed roots can still name the configured link.
     if (!insideRoot(backup, options.allowRoots) && !insideRoot(backup, options.allowRoots.map(placeKey))) {
@@ -7881,8 +7879,8 @@ function backupFirst(home: string, state: StateFile, given: string, original: st
       else fs.writeFileSync(backup, original);
     }
     journal.backup = backup;
-    if (!journal.created && (!original.trim() || jsonFileEmpty(original))) journal.emptyOriginal = original;
-    if (!journal.created && file.endsWith(".toml")) journal.original = { lastTable: lastTableDigest(original), ending: LAST_ENDINGS.exec(original)![0] };
+    if (!original.trim() || jsonFileEmpty(original)) journal.emptyOriginal = original;
+    if (file.endsWith(".toml")) journal.original = { lastTable: lastTableDigest(original), ending: LAST_ENDINGS.exec(original)![0] };
   }
   state.files[file] = journal;
 }
