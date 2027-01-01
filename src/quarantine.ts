@@ -690,8 +690,8 @@ export function restoreAllQuarantined(
   return { restored, failed };
 }
 
-// Whether putting this folder or file back would fill the place.
-function fills(entry: QuarantineEntry | EntityQuarantineEntry, place: string): boolean {
+// Whether putting this folder back would fill the place.
+function fills(entry: QuarantineEntry, place: string): boolean {
   const rel = path.relative(path.resolve(entry.originalPath), path.resolve(place));
   if (rel === "") return true;
   return !rel.startsWith("..") && !path.isAbsolute(rel) && fs.lstatSync(path.join(entry.quarantinePath, rel), { throwIfNoEntry: false }) !== undefined;
@@ -705,9 +705,9 @@ function isLink(target: string): boolean {
   }
 }
 
-function hashSkill(directory: string): string {
+function hashSkill(directory: string, moves: readonly Move[] = []): string {
   try {
-    const files = listSkillFiles(directory);
+    const files = listSkillFiles(directory).filter((file) => moves.length === 0 || kindAfter(path.join(directory, file), moves));
     const lines = files.map((file) => {
       const digest = createHash("sha256").update(fs.readFileSync(path.join(directory, file))).digest("hex");
       return `${digest}  ${file}`;
@@ -737,7 +737,24 @@ function entityIdentity(file: string): string | null {
   }
 }
 
-function assertPlainAncestors(target: string, boundaryRoots: string[], label: string): void {
+// What a listing of Restore said it moves and did not: a file or folder from one place to another, a link made again, which
+// comes from nowhere, or an emptied folder removed.
+interface Move { from?: string; to?: string }
+
+// What is at a place after those moves, found by following them back to where it lies now.
+function kindAfter(place: string, moves: readonly Move[]): "link" | "folder" | "file" | "other" | undefined {
+  for (const { from, to } of moves.toReversed()) {
+    if (to && insideRoot(place, [to])) {
+      if (!from) return "link";
+      place = path.join(from, path.relative(to, place));
+    } else if (to && insideRoot(to, [place])) return "folder";
+    else if (from && insideRoot(place, [from])) return undefined;
+  }
+  const info = fs.lstatSync(place, { throwIfNoEntry: false });
+  return info && (info.isSymbolicLink() ? "link" : info.isDirectory() ? "folder" : info.isFile() ? "file" : "other");
+}
+
+function assertPlainAncestors(target: string, boundaryRoots: string[], label: string, moves: readonly Move[] = []): void {
   const leaf = path.resolve(target);
   const root = boundaryRoots
     .map((candidate) => path.resolve(candidate))
@@ -749,9 +766,9 @@ function assertPlainAncestors(target: string, boundaryRoots: string[], label: st
   let current = root;
   for (const step of ["", ...steps]) {
     current = step ? path.join(current, step) : current;
-    const stat = fs.lstatSync(current, { throwIfNoEntry: false });
-    if (!stat) continue;
-    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    const kind = kindAfter(current, moves);
+    if (!kind) continue;
+    if (kind !== "folder") {
       throw new PackdeckError(`Cannot safely switch ${label}: parent path ${current} is a link or not a plain directory`, "REFUSED");
     }
   }
@@ -900,7 +917,7 @@ export function quarantineEntity(
   const existing = at === undefined && manifest.filter(isRestorable).find((entry) => entry.entityKind === input.entityKind && entry.id === input.id);
   if (existing) {
     if (!fs.existsSync(input.targetPath) && !isLink(input.targetPath)) return existing;
-    // Only one of the two could go back to that path.
+    // At most one of the two could go back to that path.
     throw new PackdeckError(`Cannot switch ${input.name}: another copy is already switched off`);
   }
 
@@ -975,40 +992,36 @@ export function quarantineEntity(
   return entry;
 }
 
-export function assertEntityRestoreRoute(entry: EntityQuarantineEntry, allowRoots: string[]): void {
+export function assertEntityRestoreRoute(entry: EntityQuarantineEntry, allowRoots: string[], moves: readonly Move[] = []): void {
   if (!insideRoot(entry.originalPath, allowRoots)) {
     throw new PackdeckError(`refusing to restore outside allowed roots: ${entry.originalPath}`, "REFUSED");
   }
-  assertPlainAncestors(entry.originalPath, allowRoots, entry.name);
+  assertPlainAncestors(entry.originalPath, allowRoots, entry.name, moves);
   checkWriteRoute(entry.originalPath);
   checkWriteRoute(entry.quarantinePath);
 }
 
-// earlier is what a listing said goes back before this entry: it moved nothing, so their places still look empty and
-// their copies still look there.
-export function checkEntityRestore(entry: EntityQuarantineEntry, allowRoots: string[], earlier: EntityQuarantineEntry[] = []): void {
+export function checkEntityRestore(entry: EntityQuarantineEntry, allowRoots: string[], moves: readonly Move[] = []): void {
   refuseLeftOut(entry.originalPath);
-  assertEntityRestoreRoute(entry, allowRoots);
-  const filled = earlier.some((other) => fills(other, entry.originalPath) || insideRoot(other.originalPath, [entry.originalPath]));
-  if (filled || fs.existsSync(entry.originalPath) || isLink(entry.originalPath)) {
+  assertEntityRestoreRoute(entry, allowRoots, moves);
+  if (fs.existsSync(entry.originalPath) || isLink(entry.originalPath) || (moves.length > 0 && kindAfter(entry.originalPath, moves))) {
     throw new PackdeckError(`Cannot restore ${entry.name}: ${entry.originalPath} already exists`, "CONFLICT");
   }
   if (entry.isSymlink) {
     if (!entry.symlinkTarget) throw new PackdeckError(`Cannot restore linked ${entry.entityKind} ${entry.name}: missing symlink target`, "REFUSED");
   } else {
-    const taken = earlier.some((other) => !other.isSymlink && insideRoot(entry.quarantinePath, [other.quarantinePath]));
-    const qStat = fs.lstatSync(entry.quarantinePath, { throwIfNoEntry: false });
-    if (taken || !qStat) throw new PackdeckError(`Cannot restore ${entry.name}: quarantined copy is missing`, "NOT_FOUND");
-    if (entry.isDirectory && !qStat.isDirectory()) {
+    const copy = kindAfter(entry.quarantinePath, moves);
+    if (!copy) throw new PackdeckError(`Cannot restore ${entry.name}: quarantined copy is missing`, "NOT_FOUND");
+    if (entry.isDirectory && copy !== "folder") {
       throw new PackdeckError(`Cannot restore ${entry.name}: quarantined copy is not a plain directory`, "REFUSED");
     }
-    if (!entry.isDirectory && !qStat.isFile()) {
+    if (!entry.isDirectory && copy !== "file") {
       throw new PackdeckError(`Cannot restore ${entry.name}: quarantined copy is not a plain file`, "REFUSED");
     }
     // Every move records a digest, so a record without one was changed since.
     if (!entry.sha256 && entry.entityKind === "command") throw new PackdeckError(`Cannot restore ${entry.name}: Packdeck's record has no SHA-256 digest to check the quarantined copy against`, "CONFLICT");
     if (entry.sha256) {
-      const actual = entry.isDirectory ? hashSkill(entry.quarantinePath) : hashFile(entry.quarantinePath);
+      const actual = entry.isDirectory ? hashSkill(entry.quarantinePath, moves) : hashFile(entry.quarantinePath);
       if (actual !== entry.sha256) {
         throw new PackdeckError(`Cannot restore ${entry.name}: quarantined copy no longer matches the recorded SHA-256 digest`, "CONFLICT");
       }
@@ -1126,11 +1139,15 @@ export function restoreAllQuarantinedEntities(
   const entries = usable.filter((entry) => scopedAgent === null || exclusiveOwner(entry, readers(entry)) === scopedAgent);
   const restored: EntityQuarantineEntry[] = [];
   const failed: Array<{ entry: EntityQuarantineEntry; error: string }> = [];
-  for (const entry of entries.reverse()) {
+  const moves: Move[] = [];
+  for (const entry of entries) {
     const name = `${entry.entityKind} ${entry.name}`;
     try {
-      if (run?.dry) checkEntityRestore(entry, allowRoots, restored);
-      else restoreQuarantinedEntity(home, entry, allowRoots);
+      if (run?.dry) {
+        checkEntityRestore(entry, allowRoots, moves);
+        moves.push({ to: entry.originalPath, ...(entry.isSymlink ? {} : { from: entry.quarantinePath }) });
+        pruneEmptyDirs(path.dirname(entry.quarantinePath), path.join(home, "disabled"), moves);
+      } else restoreQuarantinedEntity(home, entry, allowRoots);
       restored.push(entry);
       run?.note("folder", name, entry.originalPath);
     } catch (error) {
@@ -1144,15 +1161,16 @@ export function restoreAllQuarantinedEntities(
   return { restored, failed, ...(unread ? { unread } : {}) };
 }
 
-function pruneEmptyDirs(dir: string, stopAt: string): void {
+// With moves it removes nothing, and adds what it would.
+function pruneEmptyDirs(dir: string, stopAt: string, moves?: Move[]): void {
   const stop = path.resolve(stopAt);
   let current = path.resolve(dir);
   while (isStrictDescendant(current, stop)) {
     try {
-      const info = fs.lstatSync(current);
-      if (info.isSymbolicLink() || !info.isDirectory()) break;
-      if (fs.readdirSync(current).length > 0) break;
-      fs.rmdirSync(current);
+      if (kindAfter(current, moves ?? []) !== "folder") break;
+      if (fs.readdirSync(current).some((name) => !moves || kindAfter(path.join(current, name), moves))) break;
+      if (moves) moves.push({ from: current });
+      else fs.rmdirSync(current);
       current = path.dirname(current);
     } catch {
       break;

@@ -8,10 +8,11 @@
 //   leaves as it is, with the reason", and a Restore held to that list goes through.
 // Bound: a record of a subagent, a slash command and a linked subagent as Packdeck saves it, with each value of an entry
 //   swapped for every other kind of JSON value and each field left out, in the entry's place and beside the whole one; an
-//   entry that is no object, at every place; an entry Restore can use but not put back, before and after the others; the
+//   entry that is no object, at every place; entries Restore can use whose places or moved copies meet, in both orders; the
 //   whole file swapped the same way; texts that are no JSON; a file that cannot be read; a link that leads nowhere in
 //   place of the file or its folder; and a file in place of its folder.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
@@ -123,13 +124,13 @@ test("bounded check: Restore puts the agents' settings back beside a record of s
 });
 
 test("bounded check: beside an entry Restore cannot use every other switched-off file goes back, and the record is named and keeps that entry", (t) => {
-  const { root, homes, own, record, switchFiles, agents, whole, moved } = library(t);
+  const { root, homes, at, own, record, switchFiles, agents, whole, moved } = library(t);
   const saved = switchFiles(), entries = JSON.parse(saved) as EntityQuarantineEntry[], off = agents(), files = moved();
   const reviewer = entries.find((entry) => entry.name === "reviewer")!, elsewhere = path.join(path.dirname(reviewer.originalPath), "old", "reviewer.md");
   const backBut = (...names: string[]) => new Map([...off, ...Object.entries(own).filter(([name]) => !names.includes(name)).map(([, file]): [string, string] => [file, whole.get(file)!])]);
   // As the switches above left it, without their scans of the whole library.
   const switchedOff = () => {
-    for (const file of [...Object.values(own), path.dirname(elsewhere)]) fs.rmSync(file, { recursive: true, force: true });
+    for (const file of [...Object.values(own), path.dirname(elsewhere), at("disabled")]) fs.rmSync(file, { recursive: true, force: true });
     for (const [file, bytes] of files) { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, bytes, "base64"); }
     fs.writeFileSync(record, saved);
     assert.deepEqual([agents(), moved()], [off, files]);
@@ -186,39 +187,56 @@ test("bounded check: beside an entry Restore cannot use every other switched-off
   const lost = { ...reviewer, originalPath: elsewhere, quarantinePath: `${reviewer.quarantinePath}.old` };
   const wrong = { ...reviewer, sha256: "0".repeat(64) }, sameCopy = { ...reviewer, originalPath: elsewhere };
   const ship = entries.find((entry) => entry.name === "ship")!, itsFolder = { ...ship, originalPath: path.dirname(elsewhere) };
-  // A subagent kept as a folder, which holds the reviewer.md another entry would put there.
-  const folder = { ...itsFolder, entityKind: reviewer.entityKind, name: "old", isDirectory: true, quarantinePath: path.dirname(reviewer.quarantinePath), sha256: "" };
+  // A subagent kept as a folder, whose moved copy holds the reviewer's.
+  const copies = path.dirname(reviewer.quarantinePath), sha256 = (text: string | Buffer) => createHash("sha256").update(text).digest("hex");
+  const folder = { ...itsFolder, entityKind: reviewer.entityKind, name: "old", isDirectory: true, quarantinePath: copies, sha256: "" };
   const inFolder = { ...ship, originalPath: elsewhere };
-  const missing = "quarantined copy is missing", taken = "something else is already there";
+  // The same with a file of its own beside the reviewer's, and the digest of one or both.
+  const notes = { ...folder, sha256: sha256(`${sha256("notes")}  notes.md`) }, both = { ...folder, sha256: sha256(`${sha256("notes")}  notes.md\n${reviewer.sha256}  reviewer.md`) };
+  const missing = "quarantined copy is missing", taken = "something else is already there", mismatch = "quarantined copy no longer matches the recorded SHA-256 digest";
+  const inNoFolder = `Cannot safely switch reviewer: parent path ${path.dirname(elsewhere)} is a link or not a plain directory`;
+  const linked = entries.filter((entry) => entry.isSymlink).map((entry) => ({ ...entry, originalPath: path.dirname(elsewhere) }));
   // The last entry goes back first.
   const cases: Array<[rows: EntityQuarantineEntry[], stays?: EntityQuarantineEntry, why?: string]> = [
     [[lost, ...entries], lost, missing],
     [[...entries, lost], lost, missing],
     [[wrong, ...entries], wrong, taken],
-    [[...entries, wrong], wrong, "quarantined copy no longer matches the recorded SHA-256 digest"],
+    [[...entries, wrong], wrong, mismatch],
     [[sameCopy, ...entries], sameCopy, missing],
     [[...entries, sameCopy], reviewer, missing],
     [[itsFolder, sameCopy], itsFolder, taken],
+    [[sameCopy, itsFolder], sameCopy, inNoFolder],
+    ...linked.map((link): [EntityQuarantineEntry[], EntityQuarantineEntry, string] => [[sameCopy, link], sameCopy, inNoFolder]),
     [[inFolder, folder], inFolder, taken],
+    [[folder, reviewer], folder, missing],
+    [[notes, reviewer]],
+    [[both, reviewer], both, mismatch],
     [[reviewer, ...entries]],
+    [[reviewer, sameCopy, reviewer], sameCopy, missing],
   ];
   for (const [at, [rows, stays, why]] of cases.entries()) {
     const what = `case ${at + 1}`, back = rows.filter((entry) => entry !== stays);
     switchedOff();
+    if (rows[0] === notes || rows[0] === both) fs.writeFileSync(path.join(copies, "notes.md"), "notes");
     fs.writeFileSync(record, JSON.stringify(rows));
     const list = listed();
     assert.deepEqual(list.filter(([group]) => group === "kept"), stays ? [["kept", `${stays.entityKind} ${stays.name}`, why]] : [], what);
-    assert.deepEqual([told(false), agents()], [list, new Map([...off, ...back.map((entry): [string, string] => entry === folder ? [elsewhere, whole.get(own.reviewer)!] : [entry.originalPath, whole.get(own[entry.name])!])])], what);
+    assert.deepEqual([told(false), agents()], [list, new Map([...off, ...back.map((entry): [string, string] =>
+      entry === folder ? [elsewhere, whole.get(own.reviewer)!]
+      : entry === notes ? [path.join(path.dirname(elsewhere), "notes.md"), Buffer.from("notes").toString("base64")]
+      : [entry.originalPath, whole.get(own[entry.name])!])])], what);
     assert.deepEqual(fs.existsSync(record) ? JSON.parse(fs.readFileSync(record, "utf8")) : [], stays ? [stays] : [], what);
   }
 });
 
-// Rule (bounded check): beside another entry with the same id, a switch and its undo move their own file, and the other
-//   entry stays in the record for the person to fix. Beside one that Restore could put back, a file is not switched off.
-// Bound: a subagent and a slash command, a damaged entry before and after theirs, and one with a wrong digest; the switch
-//   of one file, and the one that several files and every hook file go through, each way and undone; and a linked subagent
-//   made again. A slash command that is back beside an entry with its id is a conflict Packdeck shows and does not switch
-//   until it is resolved.
+// Rule (bounded check): a switch and its undo move only the file of their own entry. They never replace another copy, and
+//   never drop another entry with the same id, which tells where a copy Packdeck could not match goes: VISION.md, "When a
+//   file cannot be read or matched to Packdeck's record, Packdeck leaves it alone and says so."
+// Bound: a subagent and a slash command, beside an entry with a path that is no text, before and after theirs, and beside
+//   one whose digest does not match; the switch of one file, and the one that several files and every hook file go through,
+//   each way and undone; and a linked subagent made again with another target. A subagent is not switched off beside an
+//   entry with every field Restore needs, whether or not that entry's own copy could go back, and a slash command beside
+//   neither: Packdeck shows that as a conflict until it is resolved.
 test("bounded check: a switch and its undo move their own file beside another entry with the same id, and leave that entry", (t) => {
   const { root, homes, engine, own, record, switchFiles, whole } = library(t);
   const entries = JSON.parse(switchFiles()) as EntityQuarantineEntry[];

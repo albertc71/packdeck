@@ -950,11 +950,11 @@ export function loadEntityQuarantine(home: string): EntityQuarantineEntry[] {
   return [...entries.filter(isRestorable), ...entries.filter((entry) => !isRestorable(entry))];
 }
 
-// For Restore: the entries it can put back, one that is there twice only once, and what is wrong with the record when it
-// does not hold them all.
+// For Restore: the entries it can put back, the last one first and one that is there twice only once, and what is wrong with
+// the record when it does not hold them all.
 export function restorableEntities(home: string): { entries: EntityQuarantineEntry[]; error?: string } {
   const { value, error } = readSaved(SWITCHED_OFF_FILES, () => switchedOffRecord(home), [], FIX_OR_PUT_BACK);
-  const entries = [...new Map(value.filter(isRestorable).map((entry) => [JSON.stringify(entry), entry])).values()];
+  const entries = [...new Map(value.filter(isRestorable).reverse().map((entry) => [JSON.stringify(entry), entry])).values()];
   const wrong = value.flatMap((entry, at) => isRestorable(entry) ? [] : [isObject(entry) && isText(entry.name) && entry.name ? entry.name : `number ${at + 1}`]);
   if (error || wrong.length === 0) return { entries, ...(error ? { error } : {}) };
   // Not to put back a whole copy: the files of the other entries go back now, and it would still list them.
