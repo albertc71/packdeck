@@ -11,7 +11,7 @@ import { agents, readJson, writeJson } from "./agent-commands.ts";
 import { closed, passesThrough } from "./agent-folders.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
 import { canLinkFiles } from "./link-swap.ts";
-import { setup, waitForDom } from "./panel-setup.ts";
+import { openAgentSwitches, setup, waitForDom } from "./panel-setup.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 // The README promises that Deduplicate leaves a person's own files in place. Each offer is checked against the warning
@@ -96,7 +96,7 @@ test("bounded check: the Agent Inspector offers Deduplicate only for a warning t
   }
 });
 
-// One refusal stops the whole fix, so what Home and each Inspector offer is checked against the real fix in the same state.
+// One refusal stops the whole fix, so what Home and every Inspector offer is checked against the real fix in the same state.
 function refusalBox(t: TestContext) {
   const root = scratchFolder(t, "pd-fix-refused-");
   const homes = defaultHomes(root);
@@ -117,11 +117,11 @@ function refusalBox(t: TestContext) {
   fs.writeFileSync(path.join(homes.grok, "agents/left.md"), "Compare notes");
   fs.writeFileSync(path.join(homes.cursor!, "agents/right.md"), "Compare notes");
   saveSettings(homes.packdeck, { ...loadSettings(homes.packdeck), grokDedupeMode: "disable-compat" });
-  return { root, homes, open, settings, pack: packDir(homes.packdeck, id), generated: path.join(homes.packdeck, "generated/marketplace") };
+  return { root, homes, open, settings, id, pack: packDir(homes.packdeck, id), generated: path.join(homes.packdeck, "generated/marketplace") };
 }
 type RefusalBox = ReturnType<typeof refusalBox>;
 
-test("bounded check: neither Home nor an Inspector offers Deduplicate where a check or agent settings edit would stop the fix", (t) => {
+test("bounded check: neither Home nor any Inspector offers Deduplicate where a check or agent settings edit would stop the fix", (t) => {
   const moveBehindLink = (place: string, root: string, kind: "junction" | "file") => {
     const moved = path.join(root, "moved");
     if (fs.existsSync(place)) fs.renameSync(place, moved);
@@ -167,6 +167,9 @@ test("bounded check: neither Home nor an Inspector offers Deduplicate where a ch
       { name: "agent command records closed", arrange: ({ homes }: RefusalBox) => fs.mkdirSync(path.join(homes.packdeck, "commands"), { recursive: true }), shut: ({ homes }: RefusalBox) => path.join(homes.packdeck, "commands"), refusal: /one may still be running/ },
       { name: "Grok Build's folder read-only", shut: ({ homes }: RefusalBox) => homes.grok, deny: readOnly, refusal: /EACCES|EPERM/ },
       { name: "Grok Build's config read-only", shut: ({ homes }: RefusalBox) => path.join(homes.grok, "config.toml"), deny: readOnly, refusal: /EACCES|EPERM/ },
+      { name: "an installed plugin Claude Code's folder missed the release of while closed", arrange: missedRelease },
+      { name: "an installed plugin Claude Code's folder missed the release of while closed, and that folder now read-only",
+        arrange: missedRelease, shut: ({ homes }: RefusalBox) => homes.claude, deny: readOnly, refusal: /EACCES|EPERM/ },
       { name: "Codex's folder read-only, with nothing to write there", shut: ({ homes }: RefusalBox) => homes.codex, deny: readOnly },
       { name: "Antigravity's folder closed, which the fix leaves out", shut: ({ homes }: RefusalBox) => homes.gemini },
     ]),
@@ -177,9 +180,13 @@ test("bounded check: neither Home nor an Inspector offers Deduplicate where a ch
     closed(shut ? [shut(box)] : [], () => {
       const { subagents, hooks, dedupe } = createPanelRequests(box.open(commands))["packdeck.snapshot"]();
       const pair = subagents.filter(({ duplicateStatus }) => duplicateStatus.status === "active-duplicate").map(({ canDeduplicate }) => Boolean(canDeduplicate));
-      assert.deepEqual(pair, withoutGrok ? [] : [!refusal, !refusal], `subagents: ${name}`);
-      assert.equal(hooks.some(({ canDeduplicate }) => canDeduplicate), !refusal, `hooks: ${name}`);
-      assert.equal([...dedupe.activeDuplicates, ...dedupe.grokFallbacks, ...dedupe.warnings].some(({ fixable }) => fixable), !refusal, `Home: ${name}`);
+      const offered = {
+        subagents: pair,
+        hooks: hooks.some(({ canDeduplicate }) => canDeduplicate),
+        home: [...dedupe.activeDuplicates, ...dedupe.grokFallbacks, ...dedupe.warnings].some(({ fixable }) => fixable),
+        skills: !dedupe.fixRefused,
+      };
+      assert.deepEqual(offered, { subagents: withoutGrok ? [] : [!refusal, !refusal], hooks: !refusal, home: !refusal, skills: !refusal }, name);
       const config = path.join(box.homes.grok, "config.toml");
       const text = () => fs.existsSync(config) ? fs.readFileSync(config, "utf8") : "";
       const waiting = text();
@@ -191,8 +198,55 @@ test("bounded check: neither Home nor an Inspector offers Deduplicate where a ch
   }
 });
 
+test("the Skill Inspector still names a duplicate but offers no Deduplicate while the whole fix would stop", async (t) => {
+  const { dir, doc, button, nav, refresh, requests, until } = await setup(t, undefined, (dir) => {
+    const at = (name: string) => path.join(dir, name);
+    return { homes: { packdeck: at("packdeck"), claude: at("claude"), codex: at("codex"), gemini: at("gemini"), grok: at("grok"),
+      skillRoots: [{ id: "grok", path: at("grok/skills"), harnesses: ["grok"], configHarnesses: [] }] } };
+  });
+  requests["packdeck.profile.create"]({ name: "Daily" });
+  requests["packdeck.profile.add"]({ name: "Daily", pack: "matt", skill: "tdd" });
+  requests["packdeck.profile.switch"]({ name: "Daily", enabled: true });
+  fs.cpSync(path.join(dir, "matt/skills/tdd"), path.join(dir, "grok/skills/tdd"), { recursive: true });
+  const settings = path.join(dir, "gemini/config.json");
+  const whole = fs.readFileSync(settings);
+  nav("skills");
+  for (const refused of [true, false]) {
+    fs.writeFileSync(settings, refused ? "{ nope" : whole);
+    refresh();
+    await until("the refreshed skill", () => doc.querySelector('#app[aria-busy="false"] .skill-card[data-skill-key="matt:skills/tdd"]'));
+    await openAgentSwitches(doc, doc.querySelector('.skill-card[data-skill-key="matt:skills/tdd"]')!);
+    const drawer = () => doc.querySelector(".inspector-drawer");
+    assert.ok(drawer()!.textContent!.includes("Active duplicate load"), `the duplicate is named, refused ${refused}`);
+    assert.equal([...drawer()!.querySelectorAll("button")].some((item) => item.textContent?.trim() === "Deduplicate"), !refused, `refused ${refused}`);
+    button("Close inspector").click();
+    await waitForDom(doc, "the Inspector closes", () => !drawer());
+  }
+});
+
 function unverifiedCopy({ homes, generated }: RefusalBox): void {
   fs.cpSync(path.join(generated, "plugins/pd-work"), path.join(homes.codex, "plugins/cache/packdeck/pd-work/0.0.0"), { recursive: true });
+}
+
+// Switching the other profile off switched the plugin off, and its pack left that profile while the folder was closed, so the
+// next write gives the plugin back. Work stays on with its hook.
+function missedRelease({ root, homes, open, settings }: RefusalBox): void {
+  const engine = open();
+  // Grok Build's setting is left waiting, as the other cases have it.
+  saveSettings(homes.packdeck, { ...loadSettings(homes.packdeck), grokDedupeMode: "smart-omission" });
+  const pack = path.join(root, "helper");
+  writeJson(path.join(pack, ".claude-plugin/plugin.json"), { name: "helper", version: "1.0.0" });
+  fs.mkdirSync(path.join(pack, "skills/tidy"), { recursive: true });
+  fs.writeFileSync(path.join(pack, "skills/tidy/SKILL.md"), "---\nname: tidy\ndescription: Tidies up.\n---\n\nTidy.\n");
+  const { id } = engine.add(pack);
+  engine.addToProfile("Other", id);
+  writeJson(settings, { ...readJson(settings), enabledPlugins: { ...readJson(settings).enabledPlugins, "helper@market": true } });
+  engine.on("Other");
+  engine.off("Other");
+  assert.equal(readJson(settings).enabledPlugins["helper@market"], false);
+  closed([homes.claude], () => void engine.removeFromProfile("Other", id));
+  assert.equal(readJson(settings).enabledPlugins["helper@market"], false);
+  saveSettings(homes.packdeck, { ...loadSettings(homes.packdeck), grokDedupeMode: "disable-compat" });
 }
 
 function readOnly(folder: string): () => void {

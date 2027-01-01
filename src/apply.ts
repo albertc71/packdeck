@@ -327,7 +327,7 @@ export function publicationPacks(home: string, configured: string, packs = loadP
 export function apply(
   configured: string,
   rawOptions: ApplyOptions,
-  pending?: { profiles?: Profile[]; switches?: SkillSwitch[]; selectedSwitches?: SkillSwitch[]; keepSwitches?: SkillSwitch[]; previousProfiles?: Profile[]; previousSingleSkillSwitch?: boolean; approvals?: Approval[]; checkedHomes?: Homes; agentsOff?: SwitchedOffAgent[]; plugins?: PluginWrites; profileSwitch?: boolean },
+  pending?: { profiles?: Profile[]; switches?: SkillSwitch[]; selectedSwitches?: SkillSwitch[]; keepSwitches?: SkillSwitch[]; approvals?: Approval[]; checkedHomes?: Homes; agentsOff?: SwitchedOffAgent[]; plugins?: PluginWrites; profileSwitch?: boolean },
 ): ApplyReport {
   const destination = publicationHome(configured, pending?.plugins?.base);
   const home = destination.base;
@@ -418,7 +418,8 @@ export function apply(
     ];
     destination.check();
     settingsTransaction(home, options, (writeOptions) => {
-      state.takeovers = discoverTakeovers(options.homes, packs, readIf, settingsEdit);
+      const previousTakeovers = state.takeovers;
+      state.takeovers = keepLeftOutTakeovers(previousTakeovers, discoverTakeovers(options.homes, packs, readIf, settingsEdit), options.homes);
       rememberCopies(state, dedupePlan.installed);
       const edit: EditAgentSettings = (file, mutate, confirm, agent) => {
         if (!agent) return editOwned(home, state, file, writeOptions, mutate, confirm);
@@ -439,9 +440,7 @@ export function apply(
           throw new PackdeckError(`${lost}. ${errorMessage(error)}`, { cause: error });
         }
       };
-      if (pending?.previousProfiles || pending?.previousSingleSkillSwitch) {
-        releasePlugins(edit, writeOptions.homes, state, pending.previousProfiles ?? profiles, profiles, state.takeovers, pending.previousSingleSkillSwitch ?? singleSkillSwitch, singleSkillSwitch, mayChange);
-      }
+      releasePlugins(edit, writeOptions.homes, state, profiles, state.takeovers, previousTakeovers, singleSkillSwitch, mayChange, notices);
       ({ codexPlace, claudePlace } = writeAgentSettings(home, edit, writeOptions, state, profiles, storedPacks, marketplace, state.takeovers, switches, singleSkillSwitch, mayChange, grok, notices, pending?.selectedSwitches, grokDedupeMode, dedupePlan.claudePdSlugs, grokOverrides, (settings, id) => forgetInstall(home, id, settings), pending?.profileSwitch));
       assertCheckedAgents();
       rememberHomes(state, options.homes);
@@ -1824,7 +1823,7 @@ function settingsAfterSwitches(home: string, options: ApplyOptions, state: State
 export function profileSettingsChecker(home: string, base: ApplyOptions, switches: SkillSwitch[]) {
   let journal: StateFile | undefined;
   let texts = new Map<string, string>();
-  return (homes: Homes, profiles: Profile[], packs: PackRecord[], previousProfiles?: Profile[]): { files: Array<{ path: string; agentSettings?: "codex" | "antigravity" }>; grokCopies: string[] } => {
+  return (homes: Homes, profiles: Profile[], packs: PackRecord[]): { files: Array<{ path: string; agentSettings?: "codex" | "antigravity" }>; grokCopies: string[] } => {
     const options = { ...base, homes: withoutBlockedHomes(homes) };
     assertCommandsStopped(home, { readOnly: true });
     for (const { file } of profileSettingsFiles(options.homes)) settingsPlace(file, options.allowRoots);
@@ -1840,11 +1839,12 @@ export function profileSettingsChecker(home: string, base: ApplyOptions, switche
       if (!destinations.has(place) || agentSettings) destinations.set(place, agentSettings);
       return place;
     };
-    state.takeovers = discoverTakeovers(options.homes, packs, read, settingsEdit);
+    const previousTakeovers = state.takeovers;
+    state.takeovers = keepLeftOutTakeovers(previousTakeovers, discoverTakeovers(options.homes, packs, read, settingsEdit), options.homes);
     const single = loadSettings(home).singleSkillSwitch === "on";
     const gemini = placeKey(options.homes.gemini);
     const mayChange = (slug: string) => foreignAntigravityCopy(options.homes.gemini, gemini, state, slug) === null;
-    if (previousProfiles) releasePlugins(edit, options.homes, state, previousProfiles, profiles, state.takeovers, single, single, mayChange);
+    releasePlugins(edit, options.homes, state, profiles, state.takeovers, previousTakeovers, single, mayChange);
     writeAgentSettings(home, edit, options, state, profiles, packs, path.join(home, "generated", "marketplace"), state.takeovers, switches, single, mayChange);
     const grokCopies = !options.homes.inactiveAgents?.includes("grok") && isFolder(options.homes.grok)
       ? grokPluginTargets(options, state, profiles.map((profile) => profile.name))
@@ -1904,7 +1904,9 @@ export function draftDedupeFix(configured: string, base: ApplyOptions) {
     return place;
   };
   const switched = new Set<string>();
-  state.takeovers = discoverTakeovers(homes, packs, read, settingsEdit);
+  const previousTakeovers = state.takeovers;
+  state.takeovers = keepLeftOutTakeovers(previousTakeovers, discoverTakeovers(homes, packs, read, settingsEdit), homes);
+  releasePlugins(edit, homes, state, profiles, state.takeovers, previousTakeovers, singleSkillSwitch, mayChange);
   const { codexPlace } = writeAgentSettings(home, edit, options, state, profiles, storedPacks, marketplace, state.takeovers, switches, singleSkillSwitch, mayChange,
     undefined, [], undefined, grokMode, undefined, undefined, (place, id) => switched.add(`${place}\0${id}`));
   const antigravityPlugins: unknown = homes.inactiveAgents?.includes("antigravity") ? undefined
@@ -5830,22 +5832,36 @@ function contentHash(directory: string): string {
 
 type EditAgentSettings = (file: string, mutate: (text: string, place: string) => string, confirm?: (place: string) => void, agent?: HarnessId) => string;
 
+// Keep takeover records for left-out agents so an unavailable folder does not lose them while open agents update.
+function keepLeftOutTakeovers(previous: StateFile["takeovers"], found: StateFile["takeovers"], homes: Homes): StateFile["takeovers"] {
+  const homeOf = (agent: AgentId) => (agent === "claude" ? homes.claude : agent === "codex" ? homes.codex : homes.gemini);
+  return [
+    ...found,
+    ...previous.filter((item) => isLeftOut(homeOf(item.agent)) && !found.some((other) => other.agent === item.agent && other.pluginId === item.pluginId)),
+  ];
+}
+
+// Releases any journaled installed-plugin takeover that current profiles and single-skill-switch no longer manage,
+// including one left behind in a folder that was unavailable when the setting or profile changed.
 function releasePlugins(
   edit: EditAgentSettings,
   homes: Homes,
   state: StateFile,
-  previousProfiles: Profile[],
   profiles: Profile[],
   takeovers: StateFile["takeovers"],
-  previousSingleSkillSwitch: boolean,
+  previousTakeovers: StateFile["takeovers"],
   singleSkillSwitch: boolean,
   mayChange: (slug: string) => boolean,
+  notices?: string[],
 ): void {
-  for (const taken of takeovers) {
+  const candidates = [
+    ...takeovers,
+    ...previousTakeovers.filter((item) => !takeovers.some((other) => other.agent === item.agent && other.pluginId === item.pluginId)),
+  ];
+  for (const taken of candidates) {
     if (homes.inactiveAgents?.includes(taken.agent)) continue;
-    const before = desiredPlugins(taken.agent, previousProfiles, takeovers, previousSingleSkillSwitch);
     const after = desiredPlugins(taken.agent, profiles, takeovers, singleSkillSwitch);
-    if (!before.has(taken.pluginId) || after.has(taken.pluginId)) continue;
+    if (after.has(taken.pluginId)) continue;
     const file = taken.agent === "claude" ? path.join(homes.claude, "settings.json")
       : taken.agent === "codex" ? path.join(homes.codex, "config.toml")
       : taken.agent === "antigravity" ? path.join(homes.gemini, "config.json") : null;
@@ -5858,17 +5874,49 @@ function releasePlugins(
     const entry = book?.entries.find((item) => item.pointer === pointer);
     if (!entry) continue;
     let restored = false;
+    let leftAlone: "unverified" | "changed" | null = null;
+    let targetPlace = file;
     edit(file, (text, place) => {
+      targetPlace = place;
       // The entry undone is the one recorded for the file about to be written.
       if (place !== book.path) return text;
-      if (pointer.startsWith("json:") && entry.wrote !== undefined) {
+      if (entry.wrote === undefined) {
+        leftAlone = "unverified";
+        return text;
+      }
+      if (pointer.startsWith("json:")) {
         const parts = pointer.slice(5).split("/");
         const key = parts.pop()!;
-        if (jsonBefore(text, parts, key) !== entry.wrote) return text;
+        if (jsonBefore(text, parts, key) !== entry.wrote) {
+          leftAlone = "changed";
+          return text;
+        }
+      } else if (pointer.startsWith("toml-key:")) {
+        const body = pointer.slice("toml-key:".length);
+        const slash = body.lastIndexOf("/");
+        const header = body.slice(0, slash);
+        const key = body.slice(slash + 1);
+        if (assignmentValue(text, header, key) !== entry.wrote) {
+          leftAlone = "changed";
+          return text;
+        }
       }
       restored = true;
       return undoEntry(text, entry.pointer, entry.before, entry.wrote);
-    }, taken.agent === "antigravity" ? (place) => confirmAntigravity(path.dirname(place), state, [id]) : undefined, taken.agent);
+    }, taken.agent === "antigravity" ? (place) => { if (restored) confirmAntigravity(path.dirname(place), state, [id]); } : undefined, taken.agent);
+    if (leftAlone) {
+      // Drop the declined takeover entry from the journal so a later Restore does not overwrite the hand-edited or unverified key.
+      book.entries = book.entries.filter((item) => item !== entry);
+      if (taken.agent === "codex") {
+        book.entries = book.entries.filter((item) => !(item.pointer === `toml-present:[plugins."${id}"]` && item.before === "absent"));
+      }
+      notices?.push(
+        leftAlone === "unverified"
+          ? `Packdeck left ${taken.pluginId} alone in ${targetPlace} because its record does not name the value Packdeck last wrote there.`
+          : `Packdeck left ${taken.pluginId} alone in ${targetPlace} because it changed since Packdeck wrote it.`,
+      );
+      continue;
+    }
     if (!restored) continue;
     book.entries = book.entries.filter((item) => item !== entry);
     if (taken.agent === "codex") {
@@ -7482,10 +7530,17 @@ function rememberTomlTable(
 ): string {
   const present = tableExists(text, header);
   remember(state, file, `toml-present:${header}`, present ? "present" : "absent");
+  const next = upsertTable(text, header, assignments);
   for (const key of Object.keys(assignments)) {
-    remember(state, file, `toml-key:${header}/${key}`, present ? assignmentValue(text, header, key) : "absent");
+    remember(
+      state,
+      file,
+      `toml-key:${header}/${key}`,
+      present ? assignmentValue(text, header, key) : "absent",
+      assignmentValue(next, header, key),
+    );
   }
-  return upsertTable(text, header, assignments);
+  return next;
 }
 
 function rememberSkillsConfig(state: StateFile, file: string, text: string, skillPath: string, enabled: boolean): string {

@@ -2,6 +2,7 @@
 import * as React from "react"
 
 import { HarnessIcon, type AgentIdentity } from "@/components/harness-icons"
+import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Input } from "@/components/ui/input"
@@ -158,6 +159,8 @@ function CheckStep({ rows, reached, unreached, onBack }: { rows: CoverageRow[]; 
   const found = new Map(rows.map((row) => [row.name, row.have]))
   const skills = (capture?.included ?? []).filter((item) => item.kind === "skill")
   const others = (capture?.included ?? []).filter((item) => item.kind !== "skill")
+  const unavailable = (capture?.omitted ?? []).filter((item) => item.kind === "folder")
+  const otherOmitted = (capture?.omitted ?? []).filter((item) => item.kind !== "folder")
   const otherNames = nameList(others.map((item) => `${(KIND[item.kind] ?? item.kind).toLowerCase()} ${item.name}`))
   const shown = skills.map((item) => ({ name: item.name, have: found.get(item.name) ?? new Set<string>() })).sort((a, b) => a.name.localeCompare(b.name))
   const picked = skills.filter((item) => !left.has(item.name))
@@ -209,6 +212,15 @@ function CheckStep({ rows, reached, unreached, onBack }: { rows: CoverageRow[]; 
           <span className="flex items-center gap-2"><i className={`size-3.5 rounded-full ${DOT.will[0]}`} />Will get it</span>
         </div>
         {others.length ? <p className="mt-3 text-[13px] text-muted-foreground [overflow-wrap:anywhere]">{`Also saved: ${otherNames}.`}</p> : null}
+        {unavailable.length ? (
+          <Alert variant="warning" className="mt-3.5" data-testid="first-check-unopened">
+            <AlertDescription>
+              <ul className="list-none space-y-1 p-0">
+                {unavailable.map((item) => <li key={item.name} className="[overflow-wrap:anywhere]">{item.detail}</li>)}
+              </ul>
+            </AlertDescription>
+          </Alert>
+        ) : null}
         <label className="mt-[18px] flex max-w-[290px] items-center gap-3 text-sm font-medium">Name
           <Input aria-label="Profile name" className="h-[38px] rounded-[9px] px-3 font-normal" value={name} aria-invalid={!name.trim()} disabled={state.busy} onChange={(event) => setName(event.target.value)} />
         </label>
@@ -222,9 +234,9 @@ function CheckStep({ rows, reached, unreached, onBack }: { rows: CoverageRow[]; 
           {files.length ? <ul className="list-disc space-y-1 pl-4">{files.map(([file, ids]) => <li key={file}>{nameList(ids.map(agentName))}: {file}</li>)}</ul> : <p>{checking ? "Checking" : "Nothing yet"}</p>}
           <p>Your own skill files stay as they are.{unreached.length ? ` ${unreachedNote(unreached)}` : ""}</p>
         </Fold>
-        {capture?.omitted.length ? (
+        {otherOmitted.length ? (
           <Fold title="What is not saved in this profile">
-            <ul className="list-disc space-y-1 pl-4">{capture.omitted.map((item, index) => <li key={index}><b className="font-medium text-foreground">{item.name}</b>: {item.detail}</li>)}</ul>
+            <ul className="list-disc space-y-1 pl-4">{otherOmitted.map((item, index) => <li key={index}><b className="font-medium text-foreground">{item.name}</b>: {item.detail}</li>)}</ul>
           </Fold>
         ) : null}
       </div>

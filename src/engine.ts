@@ -69,7 +69,7 @@ import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./appr
 import { PACKDECK_WRITES, PACKDECK_WRITES_IN_TEXT } from "./compatibility.ts";
 import { MOD_LEFT_OUT, modsBesideParts, packMods, type ListedMod } from "./mods.ts";
 import { gateFrontMatter, packParts, shownEntries, SOURCE_LIMITS, unlistedFolder, unreadMayBe, unreadMayHold, unreadPackFileReason, type ExecPart, type Inventory, type PartKind, type UnreadPart } from "./plugin-parts.ts";
-import { fingerprint, frontmatter, linkedInsideDetail, linkedParentDetail, linksBefore, listSkillFiles, readSkillFile, readSkillText, unopenedInsideDetail, unreadableDetail, type DiscoverOptions } from "./skills.ts";
+import { fingerprint, frontmatter, linkedInsideDetail, linkedParentDetail, linksBefore, listSkillFiles, readSkillFile, readSkillText, skillTextFile, unopenedInsideDetail, unreadableDetail, type DiscoverOptions } from "./skills.ts";
 import {
   parseSource,
   commandLimit,
@@ -279,7 +279,10 @@ export type CurrentStateOmissionReason =
   | "unapproved-part"
   | "unreadable-skill"
   | "gone-skill"
-  | "lost-pack";
+  | "lost-pack"
+  | "unopened-folder"
+  | "emptied-folder"
+  | "missing-folder";
 
 export interface CurrentStateIncludedItem {
   kind: ProfileMemberKind;
@@ -291,7 +294,7 @@ export interface CurrentStateIncludedItem {
 
 export interface CurrentStateOmittedItem {
   reason: CurrentStateOmissionReason;
-  kind: ProfileMemberKind | "override";
+  kind: ProfileMemberKind | "override" | "folder";
   name: string;
   detail: string;
 }
@@ -867,9 +870,8 @@ export function openEngine(options: EngineOptions) {
       }
     }
     if (index < 0) throw new PackdeckError(`profile ${name} does not contain that member`);
-    const previousProfiles = structuredClone(profiles);
     profile.members.splice(index, 1);
-    const report = apply(options.home, options, { profiles, plugins: { base }, previousProfiles, ...(checkedHomes ? { checkedHomes } : {}) });
+    const report = apply(options.home, options, { profiles, plugins: { base }, ...(checkedHomes ? { checkedHomes } : {}) });
     saveProfiles(base, profiles);
     return { profile, report };
   };
@@ -2060,20 +2062,45 @@ export function openEngine(options: EngineOptions) {
     resolveBinding(directory: string) {
       return resolveBindingReadOnly(options.home, loadProfiles(options.home), directory);
     },
-    previewCurrentStateProfile(resolved = effectiveHomes()): CurrentStateProfilePreview {
+    previewCurrentStateProfile(resolved = effectiveHomes(), skippedDetails?: string[]): CurrentStateProfilePreview {
       const { homes, allowRoots } = resolved;
       const profiles = loadProfiles(options.home);
       const packs = loadPacks(options.home);
       const switches = loadSwitches(options.home);
       const quarantine = loadQuarantine(options.home);
-      const missing = absentAgents(homes);
-      // Read-only scan: rootSkills inspects folders without writing pack.json or retiring inventories.
-      const installedRaw = homes.skillRoots.flatMap((root) => rootSkills(root, quarantine, { knownName: recordedName(options.home, root) }));
-      const installedInventory = buildInstalledInventory(homes, options.home, installedRaw, missing);
-      const allHooks = scanHooks(homes, options.home);
-      const allAgents = scanAgents(homes, options.home);
-      const allMcp = scanMcpServers(homes, options.home);
-      const allCommands = scanCommands(homes, options.home);
+      const leftOut = foldersToLeaveOut(options.home, homes);
+      const emptied = leftOut.filter((folder) => folder.emptied);
+      const unopened = new Map<string, ClosedFolder>(leftOut.map((folder) => [folder.path, folder]));
+      const onUnopened: DiscoverOptions["unopened"] = (folder, error) => {
+        if (!insideClosed(leftOut, folder) && !unopened.has(folder)) unopened.set(folder, { path: folder, error });
+      };
+      const library: LibraryReads = { errors: new Map<string, string>(), closed: leftOut };
+      const withheld = (target?: string) => {
+        if (!target) return false;
+        if (isLeftOut(target)) return true;
+        try { return isLeftOut(fs.realpathSync(target)); } catch { return false; }
+      };
+      const { installedRaw, installedInventory, allHooks, allAgents, allMcp, allCommands } = leavingOut(leftOut, () =>
+        whileShowing(() => collectingSettingsErrors(library, () => {
+          const missing = absentAgents(homes);
+          // Read-only scan: rootSkills inspects folders without writing pack.json or retiring inventories.
+          const installedRaw = homes.skillRoots
+            .filter((root) => !withheld(root.path))
+            .flatMap((root) => rootSkills(root, quarantine, { knownName: recordedName(options.home, root), unopened: onUnopened }))
+            .filter((skill) => !withheld(skill.directory) && !withheld(skillTextFile(skill)));
+          const installedInventory = buildInstalledInventory(homes, options.home, installedRaw, missing);
+          const allHooks = scanHooks(homes, options.home, { unopened: onUnopened })
+            .filter((hook) => hook.sourceKind === "library" || !withheld(hook.sourceFile));
+          const allAgents = scanAgents(homes, options.home, { unopened: onUnopened })
+            .filter((agent) => agent.sourceKind === "library" || (!withheld(agent.sourceFile) && !withheld(agent.originalPath)));
+          const allMcp = scanMcpServers(homes, options.home)
+            .filter((srv) => srv.sourceKind === "library" || !withheld(srv.sourceFile));
+          const allCommands = scanCommands(homes, options.home, { unopened: onUnopened })
+            .filter((cmd) => cmd.sourceKind === "library" || !withheld(cmd.sourceFile));
+          return { installedRaw, installedInventory, allHooks, allAgents, allMcp, allCommands };
+        }), emptied),
+      );
+      if (library.errors.size > 0) throw new PackdeckError([...library.errors.values()].join("\n"));
 
       const included: CurrentStateIncludedItem[] = [];
       const omitted: CurrentStateOmittedItem[] = [];
@@ -2104,6 +2131,7 @@ export function openEngine(options: EngineOptions) {
       const activeAgentMembers: ProfileMember[] = [];
       const activeCommandMembers: ProfileMember[] = [];
       const activeLibrarySkills: Array<{ packId: string; name: string; relativePath?: string }> = [];
+      const goneFolders = new Set<string>();
 
       const librarySkillGloballyOff = (packId: string, skillName: string, relativePath?: string) =>
         switches.some((sw) =>
@@ -2128,8 +2156,10 @@ export function openEngine(options: EngineOptions) {
           if (skill.system || librarySkillGloballyOff(skill.packId, skill.name, skill.relativePath)) continue;
           activeLibrarySkills.push({ packId: skill.packId, name: skill.name, relativePath: skill.relativePath });
         }
-        presentSkills(profile, scannedPacks, (what, _pack, them, folder, name = what) =>
-          omitted.push({ reason: "gone-skill", kind: "skill", name, detail: `${profile.name} holds ${them}, but Packdeck could not find or open ${them} in ${folder}.` }));
+        presentSkills(profile, scannedPacks, (what, _pack, them, folder, name = what) => {
+          goneFolders.add(path.resolve(folder));
+          omitted.push({ reason: "gone-skill", kind: "skill", name, detail: `${profile.name} holds ${them}, but Packdeck could not find or open ${them} in ${folder}.` });
+        });
         for (const member of lostMembers(profile, scannedPacks)) {
           const name = member.skillName ?? member.memberName ?? member.memberId;
           omitted.push({
@@ -2406,6 +2436,24 @@ export function openEngine(options: EngineOptions) {
         });
       }
 
+      const leftOutPaths = new Set(leftOut.map((folder) => path.resolve(folder.path)));
+      const sortedUnopened = [...unopened.values()].sort((a, b) => a.path.localeCompare(b.path));
+      const folderDetail = (folder: ClosedFolder) => folder.emptied
+        ? `${couldNotOpen(folder)}, so anything it held is not included in this profile.`
+        : `${couldNotOpen(folder)}, so anything inside it is not included in this profile.`;
+      for (const folder of sortedUnopened) {
+        const detail = folderDetail(folder);
+        skippedDetails?.push(detail);
+        // An active profile's missing skill already names its own closed skill folder once via presentSkills.
+        if (!leftOutPaths.has(path.resolve(folder.path)) && goneFolders.has(path.resolve(folder.path))) continue;
+        omitted.push({
+          reason: folder.emptied ? "emptied-folder" : folder.missing ? "missing-folder" : "unopened-folder",
+          kind: "folder",
+          name: folder.path,
+          detail,
+        });
+      }
+
       const members = included.map((item) => item.member);
       const digest = createHash("sha256").update(JSON.stringify({ members, omitted })).digest("hex");
       return {
@@ -2424,7 +2472,7 @@ export function openEngine(options: EngineOptions) {
         note: "Starts off without changing agent settings. Turning this profile off later removes Packdeck's generated plugin while keeping your original agent folders.",
       };
     },
-    saveCurrentStateProfile(name: string, digest: string): { profile: Profile; preview: CurrentStateProfilePreview } {
+    saveCurrentStateProfile(name: string, digest: string): { profile: Profile; preview: CurrentStateProfilePreview; effects: string[] } {
       if (typeof digest !== "string" || !/^[0-9a-f]{64}$/.test(digest)) {
         throw new PackdeckError("packdeck.profile.capture.save requires the exact 64-character digest returned by packdeck.profile.capture.preview");
       }
@@ -2432,21 +2480,39 @@ export function openEngine(options: EngineOptions) {
       const trimmed = validateProfileName(profiles, name);
 
       const resolved = effectiveHomes();
-      const preview = engine.previewCurrentStateProfile(resolved);
+      const skippedDetails: string[] = [];
+      const preview = engine.previewCurrentStateProfile(resolved, skippedDetails);
       if (digest !== preview.digest) {
-        throw new PackdeckError("Your current setup changed since this preview was generated; review the updated preview before saving.");
+        throw new PackdeckError(skippedDetails.length
+          ? `Your current setup changed since this preview was generated; review the updated preview before saving. ${skippedDetails.join(" ")}`
+          : "Your current setup changed since this preview was generated; review the updated preview before saving.");
       }
       if (preview.members.length === 0) {
-        throw new PackdeckError("No supported active items were found to save in a profile.");
+        throw new PackdeckError(skippedDetails.length
+          ? `No supported active items were found to save in a profile. ${skippedDetails.join(" ")}`
+          : "No supported active items were found to save in a profile.");
       }
-      if (preview.members.some((member) => member.packId.startsWith("installed:"))) {
-        scanInstalled(resolved.homes, options.home);
+      const neededInstalled = new Set(
+        preview.members
+          .filter((member) => isSkillMember(member) && member.packId.startsWith("installed:"))
+          .map((member) => member.packId),
+      );
+      if (neededInstalled.size > 0) {
+        const referenced = new Set([...profiles.flatMap((profile) => profile.members.map((member) => member.packId)), ...neededInstalled]);
+        const quarantine = loadQuarantine(options.home);
+        // Scan only open skill roots that contributed skills here; whole unavailable roots stay untouched by the save
+        // itself (a partially closed contributing root or a later snapshot/scan can still update its inventory).
+        leavingOut(foldersToLeaveOut(options.home, resolved.homes), () => {
+          for (const root of resolved.homes.skillRoots) {
+            if (neededInstalled.has(`installed:${root.id}`)) scanRoot(options.home, root, referenced, quarantine);
+          }
+        });
       }
       const profile: Profile = { name: trimmed, members: preview.members, on: false };
       assertUniqueNames(profileSkills(profile, loadPacks(options.home)), trimmed);
       profiles.push(profile);
       saveProfiles(options.home, profiles);
-      return { profile, preview };
+      return { profile, preview, effects: skippedDetails };
     },
     exportProfiles(opts?: { profiles?: string[] }): ExportProfilesResult {
       return exportPortableProfiles(options.home, {
@@ -2519,9 +2585,8 @@ export function openEngine(options: EngineOptions) {
     allProfilesOff(): ApplyReport {
       const { base } = publicationHome(options.home);
       const profiles = loadProfiles(base);
-      const previousProfiles = structuredClone(profiles);
       for (const profile of profiles) profile.on = false;
-      const report = apply(options.home, options, { profiles, plugins: { base }, previousProfiles, profileSwitch: true });
+      const report = apply(options.home, options, { profiles, plugins: { base }, profileSwitch: true });
       saveProfiles(base, profiles);
       return report;
     },
@@ -2537,7 +2602,6 @@ export function openEngine(options: EngineOptions) {
       const target = profiles.find((item) => item.name === name);
       if (!target) throw new PackdeckError(`no profile ${name}`);
       assertCanTurnOn(base, target);
-      const previousProfiles = structuredClone(profiles);
       const activated = !target.on;
       const deactivated: string[] = [];
       target.on = true;
@@ -2549,7 +2613,7 @@ export function openEngine(options: EngineOptions) {
           }
         }
       }
-      const report = apply(options.home, options, { profiles, plugins: { base }, previousProfiles, profileSwitch: true });
+      const report = apply(options.home, options, { profiles, plugins: { base }, profileSwitch: true });
       saveProfiles(base, profiles);
       return { profile: target.name, activated, deactivated, report };
     },
@@ -3417,7 +3481,11 @@ export function openEngine(options: EngineOptions) {
       const next = enabled ? "on" : "off";
       saveSettings(base, { ...before, singleSkillSwitch: next });
       try {
-        return apply(options.home, options, { plugins: { base }, previousSingleSkillSwitch: before.singleSkillSwitch === "on" });
+        return leavingClosed(
+          () => apply(options.home, options, { plugins: { base } }),
+          named,
+          (once) => `it saved the setting, changed nothing there and kept its record of what it wrote there. ${once}, your next profile switch brings it up to date.`,
+        );
       } catch (error) {
         saveSettings(base, before);
         throw error;

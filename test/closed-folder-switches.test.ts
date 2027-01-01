@@ -11,6 +11,7 @@
 // Subagent and slash command switches went through but left the saved profiles unwritten.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -18,8 +19,10 @@ import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
-import { homesFromEnv, withCustomSkillRoots } from "../src/paths.ts";
+import { defaultHomes, homesFromEnv, withCustomSkillRoots } from "../src/paths.ts";
+import { readHistory } from "../src/plugins.ts";
 import { loadProfiles, loadState, loadSwitches } from "../src/store.ts";
+import { assignmentValue } from "../src/toml-edit.ts";
 import { agents, readJson, source, writeJson } from "./agent-commands.ts";
 import { fileOnlyEnv } from "./agent-env.ts";
 import { agentFiles, agentFolders, closed, filesOf, inside, passesThrough } from "./agent-folders.ts";
@@ -90,6 +93,8 @@ const LEFT = {
   switch: "so it changed nothing there and kept its record of what it wrote there. Once you can open that folder, switch again.",
   // Of what asking again would not repeat.
   edit: "so it changed nothing there and kept its record of what it wrote there. Once you can open that folder, your next profile switch brings it up to date.",
+  singleSkill: "so it saved the setting, changed nothing there and kept its record of what it wrote there. Once you can open that folder, your next profile switch brings it up to date.",
+  grokSetting: "so it saved the setting but changed nothing there. Once you can open that folder, run packdeck dedupe --fix.",
   Restore: "so it restored nothing there and kept its record of what it wrote there; hooks and tool servers there may still run. Once you can open that folder, run Restore again.",
   fix: "so it changed nothing there and kept its record of what it wrote there. Once you can open that folder, run packdeck dedupe --fix again.",
   // Of a folder of subagents, which holds no hook or tool server of its own.
@@ -151,6 +156,10 @@ const switches: Array<{ name: string; needs?: string[]; needsDisabledHooks?: tru
   { name: "an installed skill off by moving it", needs: [".cursor"], moves: { ".cursor": "refactor" }, run: (engine) => engine.toggleInstalledSkill({ packId: "installed:cursor", relativePath: "refactor", harness: "cursor", enabled: false }).effects },
   { name: "selected skills on", again: true, run: (engine, _, without) => selection(engine, true, without) },
   { name: "selected skills off", again: true, moves: selected, run: (engine, _, without) => selection(engine, false, without) },
+  { name: "single-skill-switch on", left: LEFT.singleSkill, run: (engine) => engine.setSingleSkillSwitch(true).effects },
+  { name: "single-skill-switch off", left: LEFT.singleSkill, run: (engine) => engine.setSingleSkillSwitch(false).effects },
+  { name: "grok-dedupe disable-compat", left: LEFT.grokSetting, run: (engine) => engine.setGrokDedupeMode("disable-compat").effects },
+  { name: "grok-dedupe smart-omission", left: LEFT.grokSetting, run: (engine) => engine.setGrokDedupeMode("smart-omission").effects },
   { name: "All off", run: (engine) => engine.allProfilesOff().effects },
   { name: "the duplicate fix", left: LEFT.fix, run: (engine) => {
     const { applied, warnings } = engine.dedupe({ fix: true });
@@ -1304,4 +1313,470 @@ test("Restore says nothing more of a closed folder Packdeck never wrote in than 
       assert.deepEqual(engine.restore().map((line) => line.replaceAll(home, "~")), [`Packdeck could not open ~/${folder} (EACCES), ${LEFT.Restore}`]);
     });
   }
+});
+
+// Intent: single-skill-switch and grok-dedupe must work for open agents beside a closed or emptied agent or subagent
+// folder, name the folder, keep takeover records for left-out agents, release taken-over installed plugins on the next
+// profile switch once the folder returns, and roll back the setting on an unrelated write failure.
+test("bounded check: single-skill-switch and grok-dedupe keep and release installed-plugin takeovers beside closed and emptied folders, from engine and CLI", { skip }, (t) => {
+  const fixtures = fileURLToPath(new URL("./fixtures", import.meta.url));
+  const setupTakeover = (extra?: { beforeWrite?: (file: string) => void }) => {
+    const home = scratchFolder(t, "packdeck-single-closed-");
+    const homes = defaultHomes(home);
+    for (const dir of [homes.claude, homes.codex, homes.gemini, homes.grok, path.join(home, ".agents/skills"), path.join(homes.claude, "agents/reviewer")]) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    fs.copyFileSync(path.join(fixtures, "settings/claude-settings.json"), path.join(homes.claude, "settings.json"));
+    fs.copyFileSync(path.join(fixtures, "settings/codex-config.toml"), path.join(homes.codex, "config.toml"));
+    const gem = JSON.parse(fs.readFileSync(path.join(fixtures, "settings/gemini-config.json"), "utf8")) as { plugins: Record<string, unknown> };
+    gem.plugins.pstack = { enabled: true, note: "kept" };
+    fs.writeFileSync(path.join(homes.gemini, "config.json"), `${JSON.stringify(gem, null, 2)}\n`);
+    fs.copyFileSync(path.join(fixtures, "settings/gemini-skills.json"), path.join(homes.gemini, "skills.json"));
+    fs.copyFileSync(path.join(fixtures, "settings/grok-config.toml"), path.join(homes.grok, "config.toml"));
+    fs.writeFileSync(path.join(homes.claude, "agents/reviewer/agent.md"), "---\nname: reviewer\ndescription: Reviews\n---\n\nCheck.\n");
+    fs.mkdirSync(path.join(home, ".agents/skills/house-style"), { recursive: true });
+    fs.writeFileSync(path.join(home, ".agents/skills/house-style/SKILL.md"), "---\nname: house-style\ndescription: Style\n---\n\nStyle.\n");
+    const pstackSrc = path.join(home, "pstack");
+    fs.cpSync(path.join(fixtures, "pstack"), pstackSrc, { recursive: true });
+    const originalGemini = JSON.parse(fs.readFileSync(path.join(homes.gemini, "config.json"), "utf8"));
+    const originalAgentFiles = agentFiles(home);
+    const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [home], registerWithCli: false, ...extra });
+    const { id } = engine.add(pstackSrc);
+    engine.createProfile("Daily mix");
+    engine.addToProfile("Daily mix", id, "blast-radius");
+    engine.on("Daily mix");
+    return { home, homes, engine, originalGemini, originalAgentFiles };
+  };
+
+  const control = (() => {
+    const single = setupTakeover();
+    single.engine.setSingleSkillSwitch(true);
+    const singleOn = filesOf(single.home);
+    assert.equal(JSON.parse(singleOn.get(".claude/settings.json")!).enabledPlugins["pstack@cursor-plugins"], false);
+    assert.match(singleOn.get(".codex/config.toml")!, /\[plugins\."pstack@pstack-claude"\]\r?\nenabled = false\b/);
+    assert.equal(JSON.parse(singleOn.get(".gemini/config/config.json")!).plugins.pstack.enabled, false);
+    single.engine.setSingleSkillSwitch(false);
+    const singleOff = filesOf(single.home);
+    assert.equal(JSON.parse(singleOff.get(".claude/settings.json")!).enabledPlugins["pstack@cursor-plugins"], true);
+    assert.match(singleOff.get(".codex/config.toml")!, /\[plugins\."pstack@pstack-claude"\]\r?\nenabled = true\b/);
+    assert.deepEqual(JSON.parse(singleOff.get(".gemini/config/config.json")!).plugins.pstack, { enabled: true, note: "kept" });
+    single.engine.restore();
+    const singleRestored = agentFiles(single.home);
+    for (const file of [".claude/settings.json", ".codex/config.toml", ".grok/config.toml"]) {
+      assert.equal(singleRestored.get(file), single.originalAgentFiles.get(file), `open Restore ${file}`);
+    }
+    assert.deepEqual(JSON.parse(singleRestored.get(".gemini/config/config.json")!), single.originalGemini);
+
+    const grok = setupTakeover();
+    grok.engine.setGrokDedupeMode("disable-compat");
+    const grokCompat = filesOf(grok.home);
+    const grokCompatToml = grokCompat.get(".grok/config.toml")!;
+    for (const header of ["[compat.claude]", "[compat.cursor]"]) {
+      for (const key of ["skills", "agents", "hooks"]) {
+        assert.equal(assignmentValue(grokCompatToml, header, key), "false", `${header}.${key} disabled`);
+      }
+    }
+    grok.engine.setGrokDedupeMode("smart-omission");
+    const grokSmart = filesOf(grok.home);
+    const grokSmartToml = grokSmart.get(".grok/config.toml")!;
+    for (const header of ["[compat.claude]", "[compat.cursor]"]) {
+      for (const key of ["skills", "agents", "hooks"]) {
+        assert.equal(assignmentValue(grokSmartToml, header, key), "absent", `${header}.${key} removed`);
+      }
+    }
+    return { singleOn, singleOff, singleRestored, grokCompat, grokSmart };
+  })();
+
+  const layoutCases: Array<{ folder: string; deny: typeof denyRead }> = [
+    ...[".claude", ".codex", ".gemini/config", ".grok", ".agents", ".claude/agents/reviewer"].map((folder) => ({ folder, deny: denyRead })),
+    ...[".claude", ".codex", ".gemini/config", ".grok"].map((folder) => ({ folder, deny: dropOut })),
+  ];
+  assert.equal(layoutCases.length, 10);
+
+  for (const { folder, deny } of layoutCases) {
+    const isEmptied = deny === dropOut;
+    const { home, homes, engine, originalGemini, originalAgentFiles } = setupTakeover();
+    const at = path.join(home, folder);
+    const expectedLine = isEmptied
+      ? `Packdeck found ${at} empty, ${LEFT.singleSkill.replace("Once you can open that folder", "Once its files are back")} If you emptied it yourself, put any file in it first.`
+      : `Packdeck could not open ${at} (EACCES), ${LEFT.singleSkill}`;
+
+    const beforeOn = new Map([...filesOf(home)].filter(([file]) => inside(file, [folder])));
+    closed([at], () => {
+      const rep = engine.setSingleSkillSwitch(true);
+      assert.ok(rep.effects.includes(expectedLine), `${folder} (${isEmptied ? "emptied" : "closed"}): ${rep.effects.join("\n")}`);
+      assert.equal(engine.status().singleSkillSwitch, "on");
+      assert.deepEqual(filesOf(home, [folder]), new Map([...control.singleOn].filter(([file]) => !inside(file, [folder]))), `ON outside ${folder}`);
+    }, deny);
+    assert.deepEqual(new Map([...filesOf(home)].filter(([file]) => inside(file, [folder]))), beforeOn, `ON inside ${folder}`);
+    engine.on("Daily mix");
+    assert.deepEqual(filesOf(home), control.singleOn, `ON catch-up ${folder}`);
+
+    const takeoversBeforeOff = loadState(homes.packdeck).takeovers;
+    assert.equal(takeoversBeforeOff.length, 3);
+    const beforeOff = new Map([...filesOf(home)].filter(([file]) => inside(file, [folder])));
+    closed([at], () => {
+      const rep = engine.setSingleSkillSwitch(false);
+      assert.ok(rep.effects.includes(expectedLine), `OFF ${folder}: ${rep.effects.join("\n")}`);
+      assert.equal(engine.status().singleSkillSwitch, "off");
+      assert.deepEqual(filesOf(home, [folder]), new Map([...control.singleOff].filter(([file]) => !inside(file, [folder]))), `OFF outside ${folder}`);
+      assert.deepEqual(loadState(homes.packdeck).takeovers.map((item) => item.agent).sort(), ["antigravity", "claude", "codex"], `kept takeovers ${folder}`);
+    }, deny);
+    assert.deepEqual(new Map([...filesOf(home)].filter(([file]) => inside(file, [folder]))), beforeOff, `OFF inside ${folder}`);
+    engine.on("Daily mix");
+    assert.deepEqual(filesOf(home), control.singleOff, `OFF catch-up ${folder}`);
+    engine.restore();
+    const restoredFiles = agentFiles(home);
+    assert.deepEqual(restoredFiles, control.singleRestored, `Restore ${folder}`);
+    for (const [file, bytes] of originalAgentFiles) {
+      if (file === ".gemini/config/config.json") {
+        assert.deepEqual(JSON.parse(restoredFiles.get(file)!), originalGemini, `Restore JSON ${folder}`);
+      } else {
+        assert.equal(restoredFiles.get(file), bytes, `Restore bytes ${folder} ${file}`);
+      }
+    }
+  }
+
+  for (const { folder, deny } of [{ folder: ".grok", deny: denyRead }, { folder: ".claude", deny: denyRead }, { folder: ".grok", deny: dropOut }]) {
+    const isEmptied = deny === dropOut;
+    const { home, homes, engine } = setupTakeover();
+    const at = path.join(home, folder);
+    const expectedLine = isEmptied
+      ? `Packdeck found ${at} empty, ${LEFT.grokSetting.replace("Once you can open that folder", "Once its files are back")} If you emptied it yourself, put any file in it first.`
+      : `Packdeck could not open ${at} (EACCES), ${LEFT.grokSetting}`;
+    closed([at], () => {
+      const rep = engine.setGrokDedupeMode("disable-compat");
+      assert.ok(rep.effects.includes(expectedLine), rep.effects.join("\n"));
+      assert.deepEqual(filesOf(home, [folder]), new Map([...control.grokCompat].filter(([file]) => !inside(file, [folder]))));
+      assert.deepEqual(loadState(homes.packdeck).takeovers.map((item) => item.agent).sort(), ["antigravity", "claude", "codex"]);
+    }, deny);
+    engine.dedupe({ fix: true });
+    assert.deepEqual(filesOf(home), control.grokCompat);
+    closed([at], () => {
+      const rep = engine.setGrokDedupeMode("smart-omission");
+      assert.ok(rep.effects.includes(expectedLine), rep.effects.join("\n"));
+      assert.deepEqual(filesOf(home, [folder]), new Map([...control.grokSmart].filter(([file]) => !inside(file, [folder]))));
+    }, deny);
+    engine.dedupe({ fix: true });
+    assert.deepEqual(filesOf(home), control.grokSmart);
+  }
+
+  {
+    const { home, homes } = setupTakeover();
+    fs.mkdirSync(path.join(home, "bin"), { recursive: true });
+    for (const target of [homes.claude, path.join(homes.claude, "agents/reviewer")]) {
+      closed([target], () => {
+        const onJson = packdeck(home, "setting", "single-skill-switch", "on", "--json");
+        assert.equal(onJson.status, 0, onJson.stderr);
+        assert.deepEqual(JSON.parse(onJson.stdout), { singleSkillSwitch: "on" });
+        assert.ok(onJson.stderr.includes(`Packdeck could not open ${target} (EACCES), ${LEFT.singleSkill}`), onJson.stderr);
+
+        const offPlain = packdeck(home, "setting", "single-skill-switch", "off");
+        assert.equal(offPlain.status, 0, offPlain.stderr);
+        assert.ok(offPlain.stderr.includes(`Packdeck could not open ${target} (EACCES), ${LEFT.singleSkill}`), offPlain.stderr);
+
+        const grokJson = packdeck(home, "setting", "grok-dedupe", "disable-compat", "--json");
+        assert.equal(grokJson.status, 0, grokJson.stderr);
+        assert.deepEqual(JSON.parse(grokJson.stdout), { grokDedupeMode: "disable-compat" });
+        assert.ok(grokJson.stderr.includes(`Packdeck could not open ${target} (EACCES), ${LEFT.grokSetting}`), grokJson.stderr);
+
+        const grokBack = packdeck(home, "setting", "grok-dedupe", "smart-omission");
+        assert.equal(grokBack.status, 0, grokBack.stderr);
+        assert.ok(grokBack.stderr.includes(`Packdeck could not open ${target} (EACCES), ${LEFT.grokSetting}`), grokBack.stderr);
+      });
+    }
+  }
+
+  {
+    let failCodex = false;
+    const { homes, engine } = setupTakeover({
+      beforeWrite: (file) => {
+        if (failCodex && inside(file, [homes.codex])) throw new Error("disk full");
+      },
+    });
+    failCodex = true;
+    closed([homes.claude], () => {
+      assert.throws(() => engine.setSingleSkillSwitch(true), /disk full/);
+      assert.equal(engine.status().singleSkillSwitch, "off");
+    });
+  }
+});
+
+// Intent: after single-skill-switch turns off while an agent folder is closed, a hand-edited or unverified plugin entry
+// (including a Codex table whose enabled key was deleted by hand) must be left untouched by draft checks, later switches,
+// and Restore while untouched keys and files still restore cleanly.
+test("reopening Codex, Claude or Antigravity after turning single-skill-switch off leaves hand-edited or unverified plugin keys alone through Restore and names them", { skip }, (t) => {
+  const fixtures = fileURLToPath(new URL("./fixtures", import.meta.url));
+  const setupAfterClosedOff = (closedFolder: "codex" | "claude" | "gemini") => {
+    const home = scratchFolder(t, `packdeck-reopen-hand-edit-${closedFolder}-`);
+    const homes = defaultHomes(home);
+    for (const dir of [homes.claude, homes.codex, homes.gemini, homes.grok]) fs.mkdirSync(dir, { recursive: true });
+    fs.copyFileSync(path.join(fixtures, "settings/claude-settings.json"), path.join(homes.claude, "settings.json"));
+    fs.copyFileSync(path.join(fixtures, "settings/codex-config.toml"), path.join(homes.codex, "config.toml"));
+    const gem = JSON.parse(fs.readFileSync(path.join(fixtures, "settings/gemini-config.json"), "utf8")) as { plugins: Record<string, unknown> };
+    gem.plugins.pstack = { enabled: true, note: "kept" };
+    fs.writeFileSync(path.join(homes.gemini, "config.json"), `${JSON.stringify(gem, null, 2)}\n`);
+    fs.copyFileSync(path.join(fixtures, "settings/gemini-skills.json"), path.join(homes.gemini, "skills.json"));
+    fs.copyFileSync(path.join(fixtures, "settings/grok-config.toml"), path.join(homes.grok, "config.toml"));
+    const pstackSrc = path.join(home, "pstack");
+    fs.cpSync(path.join(fixtures, "pstack"), pstackSrc, { recursive: true });
+    const originals = {
+      claude: fs.readFileSync(path.join(homes.claude, "settings.json"), "utf8"),
+      codex: fs.readFileSync(path.join(homes.codex, "config.toml"), "utf8"),
+      grok: fs.readFileSync(path.join(homes.grok, "config.toml"), "utf8"),
+      gemini: JSON.parse(fs.readFileSync(path.join(homes.gemini, "config.json"), "utf8")),
+    };
+    const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [home], registerWithCli: false });
+    const { id } = engine.add(pstackSrc);
+    engine.createProfile("Daily mix");
+    engine.addToProfile("Daily mix", id, "blast-radius");
+    engine.on("Daily mix");
+    engine.setSingleSkillSwitch(true);
+    const stateOn = loadState(homes.packdeck);
+    const codexFile = fs.realpathSync(path.join(homes.codex, "config.toml"));
+    const codexEntry = stateOn.files[codexFile]?.entries.find((item) => item.pointer === 'toml-key:[plugins."pstack@pstack-claude"]/enabled');
+    assert.equal(codexEntry?.wrote, "false");
+
+    const shut = closedFolder === "codex" ? homes.codex : closedFolder === "claude" ? homes.claude : homes.gemini;
+    closed([shut], () => {
+      engine.setSingleSkillSwitch(false);
+    });
+    return { home, homes, engine, originals };
+  };
+
+  // Codex: user deletes enabled = false by hand while keeping the plugin table.
+  {
+    const { homes, engine, originals } = setupAfterClosedOff("codex");
+    const codexConfig = path.join(homes.codex, "config.toml");
+    const edited = fs.readFileSync(codexConfig, "utf8").replace(
+      /(\[plugins\."pstack@pstack-claude"\]\r?\n)enabled = false\r?\n/,
+      '$1note = "manual"\n',
+    );
+    assert.match(edited, /\[plugins\."pstack@pstack-claude"\]\r?\nnote = "manual"\r?\n/);
+    assert.equal(assignmentValue(edited, '[plugins."pstack@pstack-claude"]', "enabled"), "absent");
+    fs.writeFileSync(codexConfig, edited);
+
+    const checked = engine.plugins.check({ operations: [{ op: "switch", id: "profile:Daily mix", enabled: false }] });
+    assert.equal(checked.ok, true);
+    assert.equal(fs.readFileSync(codexConfig, "utf8"), edited);
+
+    const report = engine.on("Daily mix");
+    const after = fs.readFileSync(codexConfig, "utf8");
+    assert.equal(assignmentValue(after, '[plugins."pstack@pstack-claude"]', "note"), '"manual"');
+    assert.equal(assignmentValue(after, '[plugins."pstack@pstack-claude"]', "enabled"), "absent");
+    assert.ok(
+      report.effects.some((line) => line.includes("pstack@pstack-claude") && line.includes("config.toml") && line.includes("changed since Packdeck wrote it")),
+      report.effects.join("\n"),
+    );
+
+    engine.restore();
+    const restoredCodex = fs.readFileSync(codexConfig, "utf8");
+    assert.equal(assignmentValue(restoredCodex, '[plugins."pstack@pstack-claude"]', "note"), '"manual"');
+    assert.equal(assignmentValue(restoredCodex, '[plugins."pstack@pstack-claude"]', "enabled"), "absent");
+    assert.doesNotMatch(restoredCodex, /pd-daily-mix@packdeck|\[marketplaces\.packdeck\]/);
+    assert.equal(fs.readFileSync(path.join(homes.claude, "settings.json"), "utf8"), originals.claude);
+    assert.equal(fs.readFileSync(path.join(homes.grok, "config.toml"), "utf8"), originals.grok);
+  }
+
+  // Codex: user changes enabled = false to enabled = true by hand.
+  {
+    const { homes, engine, originals } = setupAfterClosedOff("codex");
+    const codexConfig = path.join(homes.codex, "config.toml");
+    const edited = fs.readFileSync(codexConfig, "utf8").replace(
+      /(\[plugins\."pstack@pstack-claude"\]\r?\n)enabled = false\r?\n/,
+      "$1enabled = true # manual\n",
+    );
+    fs.writeFileSync(codexConfig, edited);
+    const report = engine.on("Daily mix");
+    assert.match(fs.readFileSync(codexConfig, "utf8"), /\[plugins\."pstack@pstack-claude"\]\r?\nenabled = true # manual\r?\n/);
+    assert.ok(
+      report.effects.some((line) => line.includes("pstack@pstack-claude") && line.includes("config.toml") && line.includes("changed since Packdeck wrote it")),
+      report.effects.join("\n"),
+    );
+    engine.restore();
+    assert.match(fs.readFileSync(codexConfig, "utf8"), /\[plugins\."pstack@pstack-claude"\]\r?\nenabled = true # manual\r?\n/);
+    assert.doesNotMatch(fs.readFileSync(codexConfig, "utf8"), /pd-daily-mix@packdeck|\[marketplaces\.packdeck\]/);
+    assert.equal(fs.readFileSync(path.join(homes.claude, "settings.json"), "utf8"), originals.claude);
+  }
+
+  // Codex: legacy state entry with no recorded wrote value is left alone as unverified through Restore and named.
+  {
+    const { homes, engine, originals } = setupAfterClosedOff("codex");
+    const stateFile = path.join(homes.packdeck, "state.json");
+    const codexConfig = fs.realpathSync(path.join(homes.codex, "config.toml"));
+    const state = JSON.parse(fs.readFileSync(stateFile, "utf8")) as ReturnType<typeof loadState>;
+    const entry = state.files[codexConfig]?.entries.find((item) => item.pointer === 'toml-key:[plugins."pstack@pstack-claude"]/enabled');
+    assert.ok(entry);
+    delete entry.wrote;
+    fs.writeFileSync(stateFile, `${JSON.stringify(state, null, 2)}\n`);
+    const beforeText = fs.readFileSync(codexConfig, "utf8");
+
+    const report = engine.on("Daily mix");
+    assert.equal(fs.readFileSync(codexConfig, "utf8"), beforeText);
+    assert.ok(
+      report.effects.some((line) => line.includes("pstack@pstack-claude") && line.includes("config.toml") && line.includes("does not name the value Packdeck last wrote")),
+      report.effects.join("\n"),
+    );
+    engine.restore();
+    const restoredCodex = fs.readFileSync(codexConfig, "utf8");
+    assert.equal(assignmentValue(restoredCodex, '[plugins."pstack@pstack-claude"]', "enabled"), "false");
+    assert.doesNotMatch(restoredCodex, /pd-daily-mix@packdeck|\[marketplaces\.packdeck\]/);
+    assert.equal(fs.readFileSync(path.join(homes.claude, "settings.json"), "utf8"), originals.claude);
+  }
+
+  // Claude: user deletes the plugin key by hand; switch and Restore must not recreate it.
+  {
+    const { homes, engine, originals } = setupAfterClosedOff("claude");
+    const claudeFile = path.join(homes.claude, "settings.json");
+    const claudeJson = JSON.parse(fs.readFileSync(claudeFile, "utf8")) as { enabledPlugins: Record<string, boolean> };
+    delete claudeJson.enabledPlugins["pstack@cursor-plugins"];
+    fs.writeFileSync(claudeFile, `${JSON.stringify(claudeJson, null, 2)}\n`);
+    const report = engine.on("Daily mix");
+    assert.equal("pstack@cursor-plugins" in (JSON.parse(fs.readFileSync(claudeFile, "utf8")) as { enabledPlugins: Record<string, boolean> }).enabledPlugins, false);
+    assert.ok(
+      report.effects.some((line) => line.includes("pstack@cursor-plugins") && line.includes("settings.json") && line.includes("changed since Packdeck wrote it")),
+      report.effects.join("\n"),
+    );
+    engine.restore();
+    const restoredClaude = JSON.parse(fs.readFileSync(claudeFile, "utf8")) as { enabledPlugins?: Record<string, boolean>; extraKnownMarketplaces?: Record<string, unknown> };
+    assert.equal("pstack@cursor-plugins" in (restoredClaude.enabledPlugins ?? {}), false);
+    assert.equal("pd-daily-mix@packdeck" in (restoredClaude.enabledPlugins ?? {}), false);
+    assert.equal(restoredClaude.extraKnownMarketplaces?.packdeck, undefined);
+    assert.equal(fs.readFileSync(path.join(homes.codex, "config.toml"), "utf8"), originals.codex);
+    assert.equal(fs.readFileSync(path.join(homes.grok, "config.toml"), "utf8"), originals.grok);
+  }
+
+  // Antigravity: hand-edited plugin note must stay intact through both switch catch-up and Restore.
+  {
+    const { homes, engine, originals } = setupAfterClosedOff("gemini");
+    const gemFile = path.join(homes.gemini, "config.json");
+    const gemJson = JSON.parse(fs.readFileSync(gemFile, "utf8")) as { plugins: Record<string, Record<string, unknown>> };
+    gemJson.plugins.pstack = { enabled: true, note: "hand-edited" };
+    fs.writeFileSync(gemFile, `${JSON.stringify(gemJson, null, 2)}\n`);
+    const report = engine.on("Daily mix");
+    assert.deepEqual((JSON.parse(fs.readFileSync(gemFile, "utf8")) as { plugins: Record<string, unknown> }).plugins.pstack, { enabled: true, note: "hand-edited" });
+    assert.ok(
+      report.effects.some((line) => line.includes("pstack") && line.includes("config.json") && line.includes("changed since Packdeck wrote it")),
+      report.effects.join("\n"),
+    );
+    engine.restore();
+    const restoredGem = JSON.parse(fs.readFileSync(gemFile, "utf8")) as { plugins: Record<string, unknown> };
+    assert.deepEqual(restoredGem.plugins.pstack, { enabled: true, note: "hand-edited" });
+    assert.equal(restoredGem.plugins["pd-daily-mix"], undefined);
+    assert.equal(fs.readFileSync(path.join(homes.claude, "settings.json"), "utf8"), originals.claude);
+    assert.equal(fs.readFileSync(path.join(homes.codex, "config.toml"), "utf8"), originals.codex);
+    assert.equal(fs.readFileSync(path.join(homes.grok, "config.toml"), "utf8"), originals.grok);
+  }
+});
+
+// A change set that switched Daily on, and the Codex keys Packdeck's record names a value for.
+function codexSet(t: TestContext) {
+  const fixtures = fileURLToPath(new URL("./fixtures", import.meta.url));
+  const home = scratchFolder(t, "packdeck-undo-codex-record-");
+  const homes = defaultHomes(home);
+  for (const [fixture, folder, file] of [["claude-settings.json", homes.claude, "settings.json"], ["codex-config.toml", homes.codex, "config.toml"],
+    ["gemini-config.json", homes.gemini, "config.json"], ["gemini-skills.json", homes.gemini, "skills.json"], ["grok-config.toml", homes.grok, "config.toml"]]) {
+    fs.mkdirSync(folder, { recursive: true });
+    fs.copyFileSync(path.join(fixtures, "settings", fixture), path.join(folder, file));
+  }
+  const config = path.join(homes.codex, "config.toml");
+  const original = fs.readFileSync(config, "utf8");
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [home], registerWithCli: false });
+  const { id } = engine.add(path.join(fixtures, "pstack"));
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", id);
+  const set = engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Daily", enabled: true }] });
+  const stateFile = path.join(homes.packdeck, "state.json");
+  const keys = (state: ReturnType<typeof loadState>) => Object.values(state.files).flatMap(({ entries }) => entries).filter((entry) => entry.pointer.startsWith("toml-key:"));
+  const named = () => keys(loadState(homes.packdeck)).filter((entry) => entry.wrote !== undefined).length;
+  assert.ok(named() > 0);
+  // The record as an earlier Packdeck left it, with no value it wrote for a Codex key.
+  const unname = () => {
+    const state = loadState(homes.packdeck);
+    for (const entry of keys(state)) delete entry.wrote;
+    const bytes = `${JSON.stringify(state, null, 2)}\n`;
+    fs.writeFileSync(stateFile, bytes);
+    return { state, bytes };
+  };
+  return { homes, engine, set, config, original, stateFile, keys, named, unname };
+}
+
+// The next write adds the values an earlier Packdeck kept no record of, without changing a setting.
+for (const later of [false, true]) test(`Undo still takes back a change set an earlier Packdeck applied once a later write names what it wrote in Codex's config${later ? ", and after a later set is undone" : ""}`, (t) => {
+  const { homes, engine, set, config, original, named, unname } = codexSet(t);
+  const codexKeys = named();
+  const { state, bytes } = unname();
+  // History as the earlier version left it.
+  const sum = (text: string) => createHash("sha256").update(text).digest("hex");
+  const history = readHistory(homes.packdeck);
+  const target = history.sets.find((item) => item.id === set.id)!.targets.find((item) => item.path.endsWith("state.json"))!;
+  const { antigravityCopies, installedCopies, files, ...rest } = state;
+  delete target.journalValues;
+  Object.assign(target, { after: `f:${sum(bytes)}`, afterJournal: sum(JSON.stringify({ ...rest, files })) });
+  writeJson(path.join(homes.packdeck, "plugin-history.json"), history);
+
+  const applied = fs.readFileSync(config, "utf8");
+  engine.dedupe({ fix: true });
+  assert.equal(fs.readFileSync(config, "utf8"), applied);
+  assert.equal(named(), codexKeys);
+  if (later) {
+    // Undo makes Grok Build's plugin folder again, so the older set must follow the record of the new folder.
+    const off = engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Daily", enabled: false }] });
+    engine.plugins.undo(off.id);
+    assert.equal(fs.readFileSync(config, "utf8"), applied);
+  }
+
+  engine.plugins.undo(set.id);
+  assert.equal(fs.readFileSync(config, "utf8"), original);
+  assert.equal(loadProfiles(homes.packdeck)[0].on, false);
+});
+
+test("Undo refuses a change set once a value Packdeck recorded for Codex's config is changed or removed in its record", (t) => {
+  const { homes, engine, set, config, original, stateFile, keys } = codexSet(t);
+  const recorded = fs.readFileSync(stateFile, "utf8");
+  const applied = fs.readFileSync(config, "utf8");
+  for (const [edit, change] of [
+    ["changed", (entry) => { entry.wrote = `${entry.wrote} `; }],
+    ["removed", (entry) => { delete entry.wrote; }],
+  ] as Array<[string, (entry: { wrote?: string }) => void]>) {
+    const state = loadState(homes.packdeck);
+    change(keys(state)[0]);
+    const edited = `${JSON.stringify(state, null, 2)}\n`;
+    assert.notEqual(edited, recorded);
+    fs.writeFileSync(stateFile, edited);
+    assert.throws(() => engine.plugins.undo(set.id), /state\.json changed after this set/, edit);
+    assert.equal(fs.readFileSync(stateFile, "utf8"), edited, edit);
+    assert.equal(fs.readFileSync(config, "utf8"), applied, edit);
+    fs.writeFileSync(stateFile, recorded);
+  }
+  engine.plugins.undo(set.id);
+  assert.equal(fs.readFileSync(config, "utf8"), original);
+});
+
+// The closed folder keeps the earlier version's record of Codex as it was, so the new set's record names no value there either.
+for (const later of [false, true]) test(`Undo refuses a change set made beside a closed ~/.codex once a value is added to an earlier Packdeck's record of Codex${later ? ", and after a later set is undone" : ""}`, { skip: readsEverything }, (t) => {
+  const { homes, engine, config, stateFile, keys, named, unname } = codexSet(t);
+  unname();
+  const open = denyRead(homes.codex);
+  let set;
+  try { set = engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Daily", enabled: false }] }); } finally { open(); }
+  assert.equal(named(), 0);
+  const recorded = fs.readFileSync(stateFile, "utf8");
+  const applied = fs.readFileSync(config, "utf8");
+
+  const state = loadState(homes.packdeck);
+  keys(state)[0].wrote = "true";
+  const edited = `${JSON.stringify(state, null, 2)}\n`;
+  fs.writeFileSync(stateFile, edited);
+  if (later) engine.plugins.undo(engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Daily", enabled: true }] }).id);
+  const left = fs.readFileSync(stateFile, "utf8");
+  assert.equal(keys(loadState(homes.packdeck))[0].wrote, "true");
+  assert.throws(() => engine.plugins.undo(set.id), /state\.json changed after this set/);
+  assert.equal(fs.readFileSync(stateFile, "utf8"), left);
+  assert.equal(fs.readFileSync(config, "utf8"), applied);
+  assert.equal(loadProfiles(homes.packdeck)[0].on, false);
+
+  fs.writeFileSync(stateFile, recorded);
+  engine.plugins.undo(set.id);
+  assert.equal(loadProfiles(homes.packdeck)[0].on, true);
 });

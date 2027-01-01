@@ -2,7 +2,8 @@
 // file shows a named error while the rest of the window stays usable. VISION.md: "When a file cannot be read or matched
 // to Packdeck's record, Packdeck leaves it alone and says so."
 // Rule 1 (bounded check): whatever switches.json holds, the window gets switches it can draw - the file's own when it is
-//   a list of skill switches, otherwise none and an error naming the file - and everything else as it is without them.
+//   a list of skill switches, otherwise none and an error naming the file. The rest of the Library stays as usable as
+//   with an empty list, while the duplicate check names that file and offers no fix it would stop.
 // Rule 2 (bounded check): while switches.json is no such list, no change replaces it or an agent's settings.
 // Rule 3 (bounded check): whatever switches.json holds, a yes taken back leaves every generated plugin the switches do not
 //   decide. docs/plugin-parts.md: "A yes taken back is withdrawn from approvals.json first and then leaves every generated
@@ -118,12 +119,12 @@ function library(t: TestContext) {
 test("bounded check: the window gets the switches of a readable list, and for anything else none, the reason and the whole library", (t) => {
   const { engine, requests, switches } = library(t);
   // rest is what the window shows besides the switches, the error and the warning that repeats it, for which the
-  // duplicate check no longer reads as clean.
+  // duplicate check no longer reads as clean and its fix would stop.
   const read = (text: string) => {
     fs.writeFileSync(switches, text);
     const { switches: list, switchesError, dedupe, ...rest } = requests["packdeck.snapshot"]();
-    const { warnings, clean, ...duplicates } = dedupe;
-    return { list, switchesError, warnings, clean, rest: { ...rest, duplicates } };
+    const { warnings, clean, fixRefused, ...duplicates } = dedupe;
+    return { list, switchesError, warnings, clean, fixRefused, rest: { ...rest, duplicates } };
   };
 
   const lists: Array<[string, Array<Omit<SkillSwitch, "harness" | "relativePath"> & { harness?: string | null; relativePath?: string | null }>]> = [
@@ -135,7 +136,7 @@ test("bounded check: the window gets the switches of a readable list, and for an
   ];
   for (const [what, value] of lists) {
     const shown = read(JSON.stringify(value));
-    assert.deepEqual([shown.list, shown.switchesError, shown.warnings, shown.clean], [value, undefined, [], true], what);
+    assert.deepEqual([shown.list, shown.switchesError, shown.warnings, shown.clean, shown.fixRefused], [value, undefined, [], true, false], what);
   }
 
   const empty = read("[]").rest;
@@ -143,7 +144,7 @@ test("bounded check: the window gets the switches of a readable list, and for an
   assert.deepEqual([empty.profiles.length, empty.hooks.length, empty.mcpServers.length], [2, 3, 1]);
   for (const [what, text, error] of damaged) {
     const shown = read(text);
-    assert.deepEqual([shown.list, shown.switchesError, shown.clean], [[], error, false], what);
+    assert.deepEqual([shown.list, shown.switchesError, shown.clean, shown.fixRefused], [[], error, false, true], what);
     assert.deepEqual(shown.warnings, [{ code: "unreadable-path", path: switches, message: error }], what);
     assert.deepEqual(shown.rest, empty, what);
     assert.deepEqual(engine.loadout().warnings.filter((warning) => warning.path === switches), [{ path: switches, scope: "library", message: error }], what);

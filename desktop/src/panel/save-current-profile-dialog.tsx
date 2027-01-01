@@ -31,6 +31,9 @@ const OMISSION_LABELS: Record<CurrentStateOmittedItem["reason"], string> = {
   "unreadable-skill": "Unreadable",
   "gone-skill": "Missing",
   "lost-pack": "Missing",
+  "unopened-folder": "Could not open",
+  "emptied-folder": "Empty folder",
+  "missing-folder": "Missing",
 }
 
 export function defaultCaptureName(existing: string[]): string {
@@ -82,9 +85,10 @@ export function SaveCurrentProfileDialog({ onClose }: { onClose: () => void }) {
     setError("")
     void run(async () => {
       try {
-        await request("packdeck.profile.capture.save", { name: trimmed, digest: preview.digest })
+        const result = await request("packdeck.profile.capture.save", { name: trimmed, digest: preview.digest })
         set({ view: "profiles", profileOpen: trimmed, selected: trimmed, target: trimmed, create: false })
         onClose()
+        return result
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err))
         throw err
@@ -160,7 +164,7 @@ export function SaveCurrentProfileDialog({ onClose }: { onClose: () => void }) {
 
               <section className="flex flex-col gap-1.5 rounded-lg border bg-card p-3" data-testid="capture-omitted">
                 <div className="flex items-center justify-between gap-2">
-                  <Cap className="min-w-0">Kept local, not saved in this profile</Cap>
+                  <Cap className="min-w-0">Not saved in this profile</Cap>
                   <Badge variant={preview.omitted.length ? "warning" : "secondary"} className="shrink-0">
                     {preview.omitted.length ? count(preview.omitted.length, "item") : "None"}
                   </Badge>
@@ -169,11 +173,20 @@ export function SaveCurrentProfileDialog({ onClose }: { onClose: () => void }) {
                   <ul className="flex flex-col gap-1.5 text-xs">
                     {preview.omitted.map((item, idx) => (
                       <li key={`${item.reason}:${item.name}:${idx}`} className="flex flex-col gap-0.5 rounded border border-warning-border/50 bg-warning-soft/40 px-2 py-1.5">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <span className="font-medium [overflow-wrap:anywhere]">{item.name}</span>
-                          <Badge variant="warning" className="px-1.5 py-0 text-[10px]">{OMISSION_LABELS[item.reason]}</Badge>
-                        </div>
-                        <span className="text-[11px] text-muted-foreground">{item.detail}</span>
+                        {item.kind === "folder" ? (
+                          <div className="flex items-start justify-between gap-2">
+                            <span className="min-w-0 [overflow-wrap:anywhere] text-foreground">{item.detail}</span>
+                            <Badge variant="warning" className="shrink-0 px-1.5 py-0 text-[10px]">{OMISSION_LABELS[item.reason]}</Badge>
+                          </div>
+                        ) : (
+                          <>
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="font-medium [overflow-wrap:anywhere]">{item.name}</span>
+                              <Badge variant="warning" className="px-1.5 py-0 text-[10px]">{OMISSION_LABELS[item.reason]}</Badge>
+                            </div>
+                            <span className="text-[11px] text-muted-foreground [overflow-wrap:anywhere]">{item.detail}</span>
+                          </>
+                        )}
                       </li>
                     ))}
                   </ul>

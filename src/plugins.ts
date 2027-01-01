@@ -334,7 +334,7 @@ export interface Library {
   offKnown: boolean;
   // Read only. A string says why the draft cannot be saved.
   draft(id: string): DraftView | string;
-  checkProfileSettings(homes: Homes, profiles: Profile[], packs: PackRecord[], previousProfiles?: Profile[]): { files: Array<{ path: string; agentSettings?: "codex" | "antigravity" }>; grokCopies: string[] };
+  checkProfileSettings(homes: Homes, profiles: Profile[], packs: PackRecord[]): { files: Array<{ path: string; agentSettings?: "codex" | "antigravity" }>; grokCopies: string[] };
   profileOutcome(homes: Homes, profiles: Profile[], packs: PackRecord[]): ProfileOutcome;
   profileClashes(profiles: Profile[], packs: PackRecord[]): Clash[];
   checkQuarantine(packId: string, only?: string[]): { destination: string; stamp: string; nestedIn?: string[] }[];
@@ -540,13 +540,13 @@ function inspectChangeSet(
     const checkedSource = own(prior?.packs, pack);
     return checkedSource ? leftOutAt(checkedSource) : undefined;
   };
-  const settings = (n: number, op: Operation, previousProfiles?: Profile[]) => {
+  const settings = (n: number, op: Operation) => {
     touchesSettings = true;
     try {
       const { homes, specs } = registry();
       const present = withPresentAgents(homes);
       const agents = specs.filter((spec) => spec.settings && !present.inactiveAgents?.includes(spec.id)).map((spec) => spec.id);
-      const { files, grokCopies } = library.checkProfileSettings(present, [...world.profiles.values()], [...world.packs.values()], previousProfiles);
+      const { files, grokCopies } = library.checkProfileSettings(present, [...world.profiles.values()], [...world.packs.values()]);
       destinations.push({ n, agents, files: files.map(({ path: file }) => file), grokCopies });
       settingsHomes.set(op, present);
       written = { homes: present, profiles: structuredClone([...world.profiles.values()]), packs: [...world.packs.values()] };
@@ -603,10 +603,9 @@ function inspectChangeSet(
         const matched = op.skill === undefined ? packRecord.skills : packRecord.skills.filter((skill) => skill.name === op.skill);
         if (matched.length) checkedMembers[memberKey(op)] = matched.map(skillPaths);
       }
-      const previous = profile.on ? structuredClone([...world.profiles.values()]) : undefined;
       profile.members.splice(at, 1);
       if (op.skill === undefined) heldNames = heldNames.filter((entry) => entry.profile !== profile.name || entry.packId !== pack);
-      if (profile.on) settings(n, op, previous);
+      if (profile.on) settings(n, op);
       return step(`Remove ${what} from ${op.profile}`);
     }
     const id = op.id;
@@ -1180,7 +1179,7 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
         if (!item.journal) return { ...item, after };
         const beforeJournal = journalView(savedCopy(path.join(folder, "before"), item, index));
         const afterJournal = journalView(item.path);
-        return { ...item, after, ...(beforeJournal?.digest === item.before ? { beforeJournal: beforeJournal.reversible } : {}),
+        return { ...item, after, journalValues: true, ...(beforeJournal?.digest === item.before ? { beforeJournal: beforeJournal.reversible } : {}),
           ...(afterJournal?.digest === after ? { afterJournal: afterJournal.reversible } : {}) };
       }),
       ...(checked.note ? { note: checked.note } : {}),
@@ -1295,14 +1294,23 @@ function leftOutTrouble(home: string, entry: HistoryEntry, item: Saved): string 
   return `${couldNotOpen(folder)}, and this set changed ${item.path}`;
 }
 
+const CODEX_KEY = /^toml-key:\[(?:marketplaces\.packdeck\]|plugins\.")/;
+
+interface JournalView { digest: string; reversible: string; unnamed: string }
+
+// An earlier version named no value it wrote for a Codex key, and the next write adds one without changing a setting. Only a
+// set made by such a version may also match the journal without those values.
+const journalStill = (item: Saved, view: { reversible?: string; unnamed?: string }) => item.afterJournal !== undefined &&
+  (view.reversible === item.afterJournal || (!item.journalValues && view.unnamed === item.afterJournal));
+
 // Registration after commit may change install ownership, but never grants Undo permission to replace other settings
 // journal entries. An ownership-only book can survive Undo even when the previous journal had no such book.
-function journalView(file: string): { digest: string; reversible: string } | null {
+function journalView(file: string): JournalView | null {
   checkWriteRoute(file);
   const named = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
   const stamp = (state: unknown) => createHash("sha256").update(JSON.stringify(state)).digest("hex");
   const empty = { version: 1, takeovers: [], files: {} };
-  if (!named) return { digest: "-", reversible: stamp(empty) };
+  if (!named) return { digest: "-", reversible: stamp(empty), unnamed: stamp(empty) };
   if (!named.isFile()) return null;
   const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
   try {
@@ -1319,7 +1327,9 @@ function journalView(file: string): { digest: string; reversible: string } | nul
       const { codexInstalls, codexCopies, ...owned } = book;
       return codexInstalls?.length && owned.entries.length === 0 ? [] : [[place, owned]];
     }));
-    return { digest: `f:${createHash("sha256").update(bytes).digest("hex")}`, reversible: stamp({ ...rest, files: clean }) };
+    const unnamed = Object.fromEntries(Object.entries(clean).map(([place, book]) =>
+      [place, { ...book, entries: book.entries.map((entry) => CODEX_KEY.test(entry.pointer) ? { ...entry, wrote: undefined } : entry) }]));
+    return { digest: `f:${createHash("sha256").update(bytes).digest("hex")}`, reversible: stamp({ ...rest, files: clean }), unnamed: stamp({ ...rest, files: unnamed }) };
   } catch {
     return null;
   } finally {
@@ -1360,7 +1370,7 @@ function undoTrouble(home: string, host: Host, entry: HistoryEntry): string | nu
     const found = digest(item.path);
     if (found !== item.after) {
       const view = item.afterJournal === undefined ? null : journalView(item.path);
-      if (!view || view.digest !== found || view.reversible !== item.afterJournal) return `${path.basename(item.path)} changed after this set (${item.path}); Undo would overwrite that change`;
+      if (!view || view.digest !== found || !journalStill(item, view)) return `${path.basename(item.path)} changed after this set (${item.path}); Undo would overwrite that change`;
       item.after = found;
     }
     if (item.before !== "-" && item.link === undefined && digest(copy) !== item.before) return `the saved copy of ${item.path} is gone or changed`;
@@ -1554,7 +1564,7 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
       let liveJournal = journal.after!;
       if (found !== liveJournal) {
         const view = journal.afterJournal === undefined ? null : journalView(journal.path);
-        if (!view || view.digest !== found || view.reversible !== journal.afterJournal) {
+        if (!view || view.digest !== found || !journalStill(journal, view)) {
           throw new PackdeckError(`${path.basename(journal.path)} changed after this set (${journal.path}); Undo would overwrite that change`);
         }
         liveJournal = found;
@@ -1667,10 +1677,12 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
       const file = JSON.parse(earlier) as HistoryFile;
       const live = new Map(history.sets.map((saved) => [saved.id, saved]));
       const nextJournal = journal && restoring(journal) ? journalView(journal.path) : null;
+      const savedJournal = journal ? journalView(savedCopy(copies, journal, entry.targets.indexOf(journal))) : null;
       // An earlier set meets a file left out as this set left it.
       const replacements = entry.targets.filter((item) => (restoring(item) && special(item)) || (changed(item) && isLeftOut(item.path))).map((item) => ({
         ...item,
         beforeJournal: item.beforeJournal ?? (item === journal ? refreshedJournalView : undefined),
+        beforeUnnamed: item === journal && savedJournal?.digest === item.before ? savedJournal.unnamed : undefined,
         restored: isLeftOut(item.path) ? item.after! : pluginExpectedDigest(item.path),
       }));
       const usable = file.sets.filter((item) => fs.existsSync(saves(home, item.id))).map((item) => ({
@@ -1685,7 +1697,7 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
             const one = active.get(target.path);
             if (!one) return target;
             // Rebasing a known safe adjustment must not bless edits that happened outside recorded sets.
-            const matches = one.before === target.after || (one.beforeJournal !== undefined && one.beforeJournal === target.afterJournal);
+            const matches = one.before === target.after || journalStill(target, { reversible: one.beforeJournal, unnamed: one.beforeUnnamed });
             if (!matches) {
               active.delete(target.path);
               return target;
