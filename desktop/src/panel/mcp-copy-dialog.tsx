@@ -170,7 +170,7 @@ export function McpCopyDialog({ target }: { target: { id: string; name: string }
                             data-writable={item.writable ? "true" : "false"}
                             disabled={applying}
                             onClick={() => loadPreview(item.harness)}
-                            className={`flex items-center gap-2 rounded-lg border px-2.5 py-2 text-left text-xs transition-colors outline-none focus-visible:outline-2 focus-visible:outline-brand ${
+                            className={`flex items-center gap-2 rounded-lg border px-2.5 py-2 text-left text-xs transition-colors focus-visible:outline-2 focus-visible:outline-ring ${
                               isSelected
                                 ? "border-brand bg-brand-soft font-semibold text-brand-foreground"
                                 : item.writable
@@ -181,7 +181,7 @@ export function McpCopyDialog({ target }: { target: { id: string; name: string }
                             <HarnessIcon harness={item.harness} className="size-4 shrink-0" />
                             <span className="grid min-w-0 flex-1">
                               <span className="truncate">{item.label}</span>
-                              <span className={`text-[11px] font-normal ${item.writable ? "text-success-foreground" : "text-warning-foreground"}`}>{stateText}</span>
+                              <span className={`font-normal ${item.writable ? "text-success-foreground" : "text-warning-foreground"}`}>{stateText}</span>
                             </span>
                           </button>
                         )

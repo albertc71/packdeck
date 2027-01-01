@@ -9280,6 +9280,8 @@ journey("copying an installed tool server previews exact text, guards secrets, r
   const previewAdded = (await page.getByTestId("mcp-copy-added").textContent()) ?? "";
   assert.match(previewAdded, /\[mcp_servers\.linear\]/);
   assert.match(previewAdded, /bearer_token_env_var = "LINEAR_MCP_TOKEN"/);
+  // Gemini CLI has no drawing of its own, so its icon is a small letter that nobody has to read.
+  assert.deepEqual((await calm(page)).odd.filter((text) => text !== "G: 10px at 560"), [], "the copy window keeps to the approved text sizes and weights");
 
   // Cancel writes nothing.
   await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
