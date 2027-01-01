@@ -9,7 +9,7 @@ import { leavingOut } from "../src/closed-folders.ts";
 import { openEngine } from "../src/engine.ts";
 import { loadStashedHooks } from "../src/hooks.ts";
 import { homesFromEnv } from "../src/paths.ts";
-import { commandHome } from "./command-home.ts";
+import { commandHome, withEveryReader } from "./command-home.ts";
 import { canLinkFiles } from "./link-swap.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
@@ -158,7 +158,7 @@ interface Listed { id: string; command?: string; sourceFile: string; states: Arr
 // "claude guard" for Claude Code's hook that echoes guard, "codex check.sh" for a script in Codex's folder.
 const nameOf = ({ id, command: line, sourceFile }: Listed) => `${id.split(":")[0]} ${/^echo (\w+)$/.exec(line ?? "")?.[1] ?? path.basename(sourceFile)}`;
 
-function setup(t: TestContext, { files = {}, links = {}, grokReadsOnlyItsOwn, later, ignoresCase }: Partial<Layout>) {
+function setup(t: TestContext, { files = {}, links = {}, grokReadsOnlyItsOwn, grokEmptied, later, ignoresCase }: Partial<Layout>) {
   if (ignoresCase && process.platform === "linux") {
     const real = Object.getOwnPropertyDescriptor(process, "platform")!;
     t.after(() => { Object.defineProperty(process, "platform", real); });
@@ -197,7 +197,10 @@ function setup(t: TestContext, { files = {}, links = {}, grokReadsOnlyItsOwn, la
     const places = [...own, ...(agent === "grok" && !grokReadsOnlyItsOwn ? GROK_ALSO : [])];
     return [agent, places.map((file) => look(at(file)))];
   }));
-  const hooks = async (): Promise<Listed[]> => JSON.parse((await packdeck("hooks", "--json")).stdout);
+  const hooks = async (): Promise<Listed[]> => {
+    const listed: Listed[] = JSON.parse((await packdeck("hooks", "--json")).stdout);
+    return grokEmptied ? withEveryReader(home, "hooks", listed) : listed;
+  };
   const ok = async (...words: string[]) => {
     const { status, stderr } = await packdeck("hooks", ...words);
     assert.equal(status, 0, `${words.join(" ")}: ${stderr}`);
