@@ -1,13 +1,13 @@
 // One pack's hooks and tool servers waiting for a yes, listed whole on Home so one press can answer for the list shown.
 import * as React from "react"
 
-import { BanIcon, HouseIcon } from "@/components/icons"
+import { BanIcon, ChevronLeftIcon } from "@/components/icons"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 
 import type { PackReview, ReviewPart } from "../../../src/pack-review"
 import { nameList } from "./home-model"
-import { QUIET, Refusal, ScreenHeading, SMALL } from "./home-parts"
+import { BACK, BIG, PAGE, Refusal, ScreenHeading, SMALL } from "./home-parts"
 import { hookLine } from "./library-model"
 import { shown as word } from "./mcp-inspector"
 import { count, packTitle, request } from "./model"
@@ -107,10 +107,12 @@ export function PackReviewPage({ packId }: { packId: string }) {
   }
 
   return (
-    <div className="mx-auto w-full max-w-[900px] px-8 pt-[26px] pb-[84px] max-[700px]:px-4 max-[700px]:pt-5" data-testid="pack-review">
-      <Button variant="ghost" className={`${QUIET} mb-2.5 -ml-1 gap-1.5`} data-focus-key="pack-review-back" onClick={() => actions.go("profiles")}><HouseIcon />Home</Button>
-      <ScreenHeading className="text-2xl">{!review || allowable.length ? `${title} wants to run code` : `Nothing in ${title} waits for you`}</ScreenHeading>
-      {rows.length ? <p className="mt-[5px] text-muted-foreground">{[allowable.length ? `${count(allowable.length, "thing")}. Untick any you do not want.` : "", never ? `Packdeck refuses ${never}${allowable.length ? " more" : ""}.` : ""].filter(Boolean).join(" ")}</p> : null}
+    <div className={PAGE} data-testid="pack-review">
+      <Button variant="ghost" className={BACK} data-focus-key="pack-review-back" onClick={() => actions.go("profiles")}><ChevronLeftIcon />Home</Button>
+      <div className="mb-[22px] min-h-[50px]">
+        <ScreenHeading className="text-2xl">{!review || allowable.length ? `${title} wants to run code` : `Nothing in ${title} waits for you`}</ScreenHeading>
+        {rows.length ? <p className="mt-[3px] text-muted-foreground">{[allowable.length ? `${count(allowable.length, "thing")}. Untick any you do not want.` : "", never ? `Packdeck refuses ${never}${allowable.length ? " more" : ""}.` : ""].filter(Boolean).join(" ")}</p> : null}
+      </div>
       {failed ? <Refusal>{failed}</Refusal> : null}
       {refused ? <Refusal>{refused}</Refusal> : null}
       {moved ? (
@@ -123,7 +125,7 @@ export function PackReviewPage({ packId }: { packId: string }) {
       {review?.ownPlugins.length ? <p className="mt-2 text-[13px] text-warning-foreground [overflow-wrap:anywhere]">{`${nameList(review.ownPlugins.map((item) => labels[item.agent] ?? item.agent))} also loads this pack as its own plugin, which runs without your yes.`}</p> : null}
       {!review && !failed ? <p className="mt-[18px] text-muted-foreground">Reading what it runs…</p> : null}
       {rows.length ? (
-        <ul aria-label={`Waiting in ${title}`} className="mt-[18px] list-none divide-y overflow-hidden rounded-xl border bg-card p-0">
+        <ul aria-label={`Waiting in ${title}`} className="list-none rounded-xl bg-muted px-0 py-1">
           {rows.map((part) => (
             <Row key={part.id} part={part} ticked={!unticked.has(part.id)} busy={state.busy} held={moved}
               onTick={(on) => tick(part.id, on)}
@@ -135,11 +137,11 @@ export function PackReviewPage({ packId }: { packId: string }) {
       {allowable.length ? (
         <>
           <div className="mt-4 flex flex-wrap gap-2">
-            <Button variant="brand" className="h-10 min-w-[220px] flex-1 rounded-[9px] px-4 font-[550]" data-focus-key="pack-allow" disabled={state.busy || moved || !picked.length}
+            <Button variant="brand" className={`${BIG} min-w-[220px] flex-1`} data-focus-key="pack-allow" disabled={state.busy || moved || !picked.length}
               onClick={() => void decide("packdeck.pack.allow", picked, `Allowing ${count(picked.length, "part")} of ${title}`, `Allowed ${picked.length} in ${title}`, true)}>
               {picked.length ? `Allow ${picked.length === 1 ? "this one" : `these ${picked.length}`}` : "Nothing ticked"}
             </Button>
-            <Button variant="outline" className="h-10 rounded-[9px] px-4" data-focus-key="pack-refuse-all" disabled={state.busy || moved}
+            <Button variant="outline" className={BIG} data-focus-key="pack-refuse-all" disabled={state.busy || moved}
               onClick={() => void decide("packdeck.pack.refuse", allowable, `Refusing ${title}`, `Refused ${allowable.length} in ${title}`, true)}>Refuse all</Button>
           </div>
           <p className="mt-3 text-[13px] text-muted-foreground">If a file changes later, you are asked again. What each can do is read from its text; nothing was run.</p>
@@ -162,13 +164,13 @@ function Row({ part, ticked, busy, held, onTick, onRefuse, onOpen }: { part: Rev
   const names = [...(part.envKeys ?? []), ...(part.headerKeys ?? [])]
   return (
     <li className="flex items-start gap-3 px-3.5 py-3.5" data-testid="pack-review-part">
-      {part.refused !== null ? <BanIcon aria-hidden className="mt-0.5 size-[18px] shrink-0 text-muted-foreground" /> : <Checkbox className="mt-0.5 size-[18px] data-checked:border-brand data-checked:bg-brand data-checked:text-background dark:data-checked:bg-brand" aria-labelledby={id} checked={ticked} disabled={busy} data-focus-key={`pack-tick:${part.id}`} onCheckedChange={(on) => onTick(Boolean(on))} />}
+      {part.refused !== null ? <BanIcon aria-hidden className="mt-0.5 size-[18px] shrink-0 text-muted-foreground" /> : <Checkbox className="mt-0.5 size-[18px]" aria-labelledby={id} checked={ticked} disabled={busy} data-focus-key={`pack-tick:${part.id}`} onCheckedChange={(on) => onTick(Boolean(on))} />}
       <div className="grid min-w-0 flex-1 grid-cols-[minmax(0,1fr)] gap-1">
         <h2 id={id} className="font-medium [overflow-wrap:anywhere]">{name}{part.refused !== null ? <span className="ml-2 text-[13px] font-medium text-destructive-foreground">Refused</span> : part.changed ? <span className="ml-2 text-[13px] font-medium text-warning-foreground">Changed since your yes</span> : null}</h2>
         {part.refused !== null ? <p className="text-[13px] text-destructive-foreground [overflow-wrap:anywhere]">{`Packdeck never lets this run: ${part.refused}.`}</p> : null}
         <p className="text-[13px] text-muted-foreground">{plain.join(" ")}</p>
         {warnings.length ? <p className="text-[13px] text-warning-foreground [overflow-wrap:anywhere]">{warnings.join(" ")}</p> : null}
-        {command ? <pre data-testid="pack-review-command" className="mt-0.5 rounded-lg bg-secondary px-3 py-2 font-mono text-xs leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere]"><span className="text-brand-foreground">{seen(program)}</span>{seen(command.slice(program.length))}</pre> : null}
+        {command ? <pre data-testid="pack-review-command" className="mt-0.5 rounded-lg bg-background px-3 py-2 font-mono text-xs leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere]"><span className="text-brand-foreground">{seen(program)}</span>{seen(command.slice(program.length))}</pre> : null}
         {names.length ? <p className="text-[13px] text-muted-foreground [overflow-wrap:anywhere]">{`It is given ${nameList(names)}.`}</p> : null}
         <p className="flex flex-wrap items-baseline gap-x-3 text-xs text-muted-foreground">
           <span className="min-w-0 [overflow-wrap:anywhere]">{part.files.length ? part.files.map(seen).join(", ") : "No files of the pack"}</span>

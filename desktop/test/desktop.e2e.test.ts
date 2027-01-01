@@ -3164,6 +3164,7 @@ journey("every page's title starts at one place, also beside a side panel, and i
   await tab(page, "Home");
   await profileSwitch(page, "Daily").click();
   await confirmImpactIfOpen(page);
+  await addPack(page, path.join(fixtures, "guard-kit"));
 
   const titled = async (what: string, level = 1) => {
     await settled(page);
@@ -3203,6 +3204,10 @@ journey("every page's title starts at one place, also beside a side panel, and i
       const { left, top } = range.getBoundingClientRect();
       return [left, top].map(Math.round);
     }), home, `Settings at ${width} px`);
+    await tab(page, "Home");
+    await page.locator('[data-need="approval"]').filter({ hasText: "guard-kit" }).getByRole("button").click();
+    await page.getByTestId("pack-review-part").first().waitFor();
+    assert.equal((await titled("Pack review"))[0], home[0], `a pack's list waiting for a yes at ${width} px`);
   }
 });
 

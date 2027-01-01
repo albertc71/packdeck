@@ -12,7 +12,7 @@ import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { MOD_LEFT_OUT } from "../../../src/mod-words"
 import { agentReach, hookNames, nameList, versionsText } from "./home-model"
 import { hookTitle, omissionFor, omissionReason } from "./hub-shared"
-import { AgentStack, Fold, MEDIUM, MENU, MENU_ITEM, PAGE, QUIET, Refusal, ScreenHeading, Sheet, SheetEnd, SMALL, useContents, useLoaded, useMenuFocus } from "./home-parts"
+import { AgentStack, BACK, Fold, MEDIUM, MENU, MENU_ITEM, PAGE, Refusal, ScreenHeading, Sheet, SheetEnd, SMALL, useContents, useLoaded, useMenuFocus } from "./home-parts"
 import { agentList, count, isSkillMember, isWholePackMember, keptByLink, packSwitchState, packTitle, request, type CatalogSkill, type Member, type PartItem, type Profile, type SkillOmission } from "./model"
 import { ModsUnread } from "./mod-inspector"
 import { modLabel, modLine, modsLeftOutOf } from "./mods-model"
@@ -95,7 +95,7 @@ export function ProfilePage({ profile: p, onExport }: { profile: Profile; onExpo
 
   return (
     <div className={PAGE} data-testid="profile-page">
-      <Button variant="ghost" className={`${QUIET} -mt-2.5 mb-1.5 -ml-1.5 h-6 gap-0.5 py-0 pr-1.5 pl-0 text-[13px] font-normal`} data-focus-key="profile-back" onClick={() => actions.go("profiles")}><ChevronLeftIcon />Home</Button>
+      <Button variant="ghost" className={BACK} data-focus-key="profile-back" onClick={() => actions.go("profiles")}><ChevronLeftIcon />Home</Button>
       <div className="mb-[22px] flex min-h-[50px] items-start gap-3">
         <div className="min-w-0 flex-1">
           <ScreenHeading className="text-2xl">{p.name}</ScreenHeading>
