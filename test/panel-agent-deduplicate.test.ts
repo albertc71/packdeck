@@ -135,6 +135,7 @@ test("bounded check: neither Inspector offers Deduplicate where a check or agent
   type State = { name: string; refusal?: RegExp; commands?: true; arrange?: (box: RefusalBox) => void; shut?: (box: RefusalBox) => string; deny?: typeof denyRead; withoutGrok?: true };
   const states: State[] = [
     { name: "nothing in the way" },
+    { name: "Packdeck's own folder behind a link", arrange: ({ root, homes }) => moveBehindLink(homes.packdeck, root, "junction") },
     { name: "a Codex copy Packdeck cannot verify, with agent commands off", arrange: unverifiedCopy },
     { name: "a Codex copy Packdeck cannot verify, with agent commands on", commands: true, arrange: unverifiedCopy, refusal: /cannot verify it installed/ },
     ...[".", ".claude-plugin", ".agents", "plugins", "plugins/pd-other", "plugins/pd-work.next"].map((place): State => ({

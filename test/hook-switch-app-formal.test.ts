@@ -646,6 +646,50 @@ test("batch execution re-checks readers per item, preserves relative link on che
   assert.equal(fs.existsSync(at(".config/opencode/plugins/b.ts")), true);
 });
 
+test("a batch undo stops at the original library when the Packdeck home link moves", (t) => {
+  const settings = ".config/opencode/opencode.json";
+  const grokSettings = ".grok/config.toml";
+  const { at, app, listHooks, packdeckHome } = setup(t, {
+    files: { [settings]: bash("one", "two"), [grokSettings]: "[compat.claude]\nhooks = false\n" },
+    readers: {},
+  });
+  const [library, copied] = [at("library-one"), at("library-two")];
+  fs.mkdirSync(library);
+  fs.rmSync(packdeckHome, { recursive: true, force: true });
+  fs.symlinkSync(library, packdeckHome, "junction");
+  const hooks = listHooks();
+  const items = ([["two", "opencode"], ["one", "opencode"], ["guard", "claude"]] as const)
+    .map(([name, harness]) => ({ id: hooks.find((hook) => hook.command === `echo ${name}`)!.id, enabled: false, harness }));
+
+  const saved = (home: string) => fs.readFileSync(path.join(home, "disabled-hooks.json"), "utf8");
+  const rename = fs.renameSync;
+  let writes = 0;
+  let atMove = "";
+  const mock = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    rename(from, to);
+    if (path.basename(String(to)) !== "disabled-hooks.json") return;
+    writes += 1;
+    // Once both OpenCode hooks are off, Grok Build starts reading Claude Code's, so the batch undoes them.
+    if (writes === 2) fs.rmSync(at(grokSettings));
+    if (writes !== 3) return;
+    fs.cpSync(library, copied, { recursive: true });
+    atMove = saved(copied);
+    fs.unlinkSync(packdeckHome);
+    fs.symlinkSync(copied, packdeckHome, "junction");
+  });
+  assert.throws(
+    () => app["packdeck.hooks.toggleMany"]({ items, singleAgent: true }),
+    /could not safely undo earlier switch.*moved while Packdeck was writing it/,
+  );
+  mock.mock.restore();
+  assert.deepEqual(JSON.parse(atMove).map((entry: { entryJson: { command: string } }) => entry.entryJson.command), ["echo two"]);
+  assert.equal(saved(copied), atMove);
+  assert.equal(saved(library), atMove);
+  const text = fs.readFileSync(at(settings), "utf8");
+  assert.match(text, /echo one/);
+  assert.doesNotMatch(text, /echo two/);
+});
+
 for (const enabled of [false, true]) {
   test(`rollback ownership: two OpenCode settings switches before a Pi fallback (enable=${enabled})`, (t) => {
     if (!canLinkFiles(t, scratchFolder(t, "packdeck-undo-probe-"))) return;

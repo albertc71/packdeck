@@ -192,16 +192,23 @@ test("an install refused after its marketplace was added again is still asked fo
   assert.deepEqual(unrelated().sent, []);
 });
 
-// Packdeck keeps no record of a plugin's files in a home reached through a link, so what cannot be compared is installed.
-test("a home reached through a link still switches, installing every time, and restores", (t) => {
+// A linked Packdeck home still keeps its publishing record under the resolved folder, so unchanged switches skip installs.
+test("a home reached through a link keeps its record, skips unchanged installs, and restores", (t) => {
   const outer = scratchFolder(t, "packdeck-linked-home-");
+  const real = path.join(outer, "real");
   const linked = path.join(outer, "linked");
-  fs.mkdirSync(path.join(outer, "real"));
-  fs.symlinkSync(path.join(outer, "real"), linked, "junction");
+  fs.mkdirSync(real);
+  fs.symlinkSync(real, linked, "junction");
   const { homes, engine, during, unrelated, turnedOn } = setup(t, ["Work"], linked);
   assert.deepEqual(during(() => engine.on("Work")).sent.sort(), [...CLAUDE, ...CODEX].sort());
-  assert.deepEqual(unrelated().sent.sort(), [...CLAUDE, ...CODEX].sort());
+  const record = path.join(real, ".packdeck", "generated", "published", "pd-work.json");
+  assert.ok(fs.lstatSync(record).isFile());
+  assert.deepEqual(unrelated().sent, []);
   assert.equal(turnedOn(), true);
+  fs.rmSync(record);
+  assert.deepEqual(unrelated().sent.sort(), [...CLAUDE, ...CODEX].sort());
+  assert.ok(fs.lstatSync(record).isFile());
+  assert.deepEqual(unrelated().sent, []);
   engine.restore();
   assert.deepEqual(readJson(path.join(homes.packdeck, "agent-installs.json")), {});
 });

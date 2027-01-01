@@ -940,6 +940,40 @@ test("parent-only approval withdrawal refreshes owned legacy Grok copies across 
   assert.ok(activeCopies(homes.packdeck, homes, loadApprovals(homes.packdeck)).some((item) => item.where === grokChild));
 });
 
+test("approval withdrawal refreshes an owned legacy Grok copy when the Packdeck home is a link", (t) => {
+  const root = scratchFolder(t, "packdeck-nested-linked-home-");
+  const homes = defaultHomes(root);
+  for (const folder of [homes.claude, homes.codex, homes.gemini, homes.grok]) fs.mkdirSync(folder, { recursive: true });
+  const target = path.join(root, "packdeck-data");
+  fs.mkdirSync(target);
+  fs.symlinkSync(target, homes.packdeck, "junction");
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
+  const { source, stripped } = nestedSkillContent("hook");
+  const packSrc = path.join(root, "check-kit");
+  writeFile(path.join(packSrc, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "check-kit" }));
+  writeFile(path.join(packSrc, "scripts", "notify.js"), NOTIFY_SCRIPT);
+  writeFile(path.join(packSrc, "skills", "parent", "SKILL.md"), parentSkillContent());
+  writeFile(path.join(packSrc, "skills", "parent", "child", "SKILL.md"), source);
+  const pack = engine.add(packSrc);
+  engine.createProfile("Work");
+  // Selecting parent alone leaves holdsParts() false when child's hook approval is withdrawn.
+  engine.addToProfile("Work", pack.id, "parent");
+  engine.on("Work");
+  const hook = (engine.parts() as { id?: string; hash?: string; kind: string }[]).find((part) => part.kind === "hook")!;
+  engine.allowPart(hook.id!, hook.hash!);
+
+  const relFile = "skills/parent/child/SKILL.md";
+  const grokDir = path.join(homes.grok, "plugins", "pd-work");
+  seedLegacyPublishedFile(homes.packdeck, "pd-work", relFile, source);
+  seedLegacyGrokFile(homes.packdeck, grokDir, relFile, source, true);
+
+  const denied = engine.denyPart(hook.id!);
+  assert.equal(fs.readFileSync(path.join(target, "generated", "marketplace", "plugins", "pd-work", ...relFile.split("/")), "utf8"), stripped);
+  assert.equal(fs.readFileSync(path.join(grokDir, ...relFile.split("/")), "utf8"), stripped);
+  assert.ok(denied.effects.includes(GROK_EFFECT), denied.effects.join("\n"));
+  assert.deepEqual(activeCopies(homes.packdeck, homes, loadApprovals(homes.packdeck)), []);
+});
+
 test("nested skill file permissions are preserved on publish, comparison and Restore", { skip: process.platform === "win32" }, (t) => {
   const { root, homes, engine } = setupHomes(t, "packdeck-nested-mode-");
   const packSrc = path.join(root, "mode-kit");

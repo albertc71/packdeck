@@ -10,7 +10,7 @@ import path from "node:path";
 import { setImmediate as yieldTurn } from "node:timers/promises";
 import { needsPreview, switchClashes } from "./profile-preview-rule.ts";
 import { forgetPreviewed, markPreviewed, previewedUnchanged, profileScope } from "./profile-previews.ts";
-import { GROK_EFFECT, profileOmissions, savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, allProfileClashes, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, checkDedupeFix, clashes, codexSkillAvailability, switchOffCodexSkill, grokCopies, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, finishRestore, grokSkillsOff, keepStoppedWrite, settingsReloads, profileOutcome, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, refreshWithdrawnGrokCopies, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, watchAgentFolders, writeProfilePlugins, writtenSkillOffs, type ApplyOptions, type GrokPluginOverrides, type PluginWrites } from "./apply.ts";
+import { GROK_EFFECT, publicationHome, publicationPacks, profileOmissions, savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, allProfileClashes, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, checkDedupeFix, clashes, codexSkillAvailability, switchOffCodexSkill, grokCopies, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, finishRestore, grokSkillsOff, keepStoppedWrite, settingsReloads, profileOutcome, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, refreshWithdrawnGrokCopies, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, watchAgentFolders, writeProfilePlugins, writtenSkillOffs, type ApplyOptions, type GrokPluginOverrides, type PluginWrites } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { jobLauncher, launcherEnv, POWERSHELL_LIMITED, powershellLimitedNote } from "./windows-job.ts";
 import { isSavedCopy } from "./copy-switches.ts";
@@ -760,7 +760,8 @@ export function openEngine(options: EngineOptions) {
     return [...targets.values()];
   };
   const addProfileMembers = (name: string, items: ProfileMember[], checkedHomes?: Homes): { profile: Profile; report: ApplyReport | null } => {
-    const profiles = loadProfiles(options.home);
+    const { base } = publicationHome(options.home);
+    const profiles = loadProfiles(base);
     const profile = profiles.find((item) => item.name === name);
     if (!profile) throw new PackdeckError(`no profile ${name}`);
     const held = [...profile.members];
@@ -771,12 +772,12 @@ export function openEngine(options: EngineOptions) {
     const packs = loadPacks(options.home);
     assertCanAdd({ ...profile, members: held }, profile.members.slice(held.length), packs, loadHeldNames(options.home));
     let report: ApplyReport | null = null;
-    if (profile.on) report = apply(options.home, options, { profiles, ...(checkedHomes ? { checkedHomes } : {}) });
+    if (profile.on) report = apply(options.home, options, { profiles, plugins: { base }, ...(checkedHomes ? { checkedHomes } : {}) });
     else {
       const effects = goneSkills(profile, packs);
       if (effects.length > 0) report = { clashes: [], effects, commands: [] };
     }
-    saveProfiles(options.home, profiles);
+    saveProfiles(base, profiles);
     return { profile, report };
   };
   const removeProfileMember = (
@@ -786,7 +787,8 @@ export function openEngine(options: EngineOptions) {
     member?: { kind?: ProfileMemberKind; memberId?: string; memberName?: string },
     checkedHomes?: Homes,
   ): { profile: Profile; report: ApplyReport | null } => {
-    const profiles = loadProfiles(options.home);
+    const { base } = publicationHome(options.home);
+    const profiles = loadProfiles(base);
     const profile = profiles.find((item) => item.name === name);
     if (!profile) throw new PackdeckError(`no profile ${name}`);
     const matchMember = (item: ProfileMember) => {
@@ -831,8 +833,8 @@ export function openEngine(options: EngineOptions) {
     if (index < 0) throw new PackdeckError(`profile ${name} does not contain that member`);
     const previousProfiles = structuredClone(profiles);
     profile.members.splice(index, 1);
-    const report = apply(options.home, options, { profiles, previousProfiles, ...(checkedHomes ? { checkedHomes } : {}) });
-    saveProfiles(options.home, profiles);
+    const report = apply(options.home, options, { profiles, plugins: { base }, previousProfiles, ...(checkedHomes ? { checkedHomes } : {}) });
+    saveProfiles(base, profiles);
     return { profile, report };
   };
   // Undo asks only after it has put the plugin list back, so its plugins suit the agents that list names and, as in a switch,
@@ -2464,11 +2466,12 @@ export function openEngine(options: EngineOptions) {
       return setProfile(options, name, false);
     },
     allProfilesOff(): ApplyReport {
-      const profiles = loadProfiles(options.home);
+      const { base } = publicationHome(options.home);
+      const profiles = loadProfiles(base);
       const previousProfiles = structuredClone(profiles);
       for (const profile of profiles) profile.on = false;
-      const report = apply(options.home, options, { profiles, previousProfiles, profileSwitch: true });
-      saveProfiles(options.home, profiles);
+      const report = apply(options.home, options, { profiles, plugins: { base }, previousProfiles, profileSwitch: true });
+      saveProfiles(base, profiles);
       return report;
     },
     useProfile(name: string, opts: { exclusive?: boolean } = {}): {
@@ -2478,10 +2481,11 @@ export function openEngine(options: EngineOptions) {
       report: ApplyReport;
     } {
       const exclusive = opts.exclusive !== false;
-      const profiles = loadProfiles(options.home);
+      const { base } = publicationHome(options.home);
+      const profiles = loadProfiles(base);
       const target = profiles.find((item) => item.name === name);
       if (!target) throw new PackdeckError(`no profile ${name}`);
-      assertCanTurnOn(options.home, target);
+      assertCanTurnOn(base, target);
       const previousProfiles = structuredClone(profiles);
       const activated = !target.on;
       const deactivated: string[] = [];
@@ -2494,8 +2498,8 @@ export function openEngine(options: EngineOptions) {
           }
         }
       }
-      const report = apply(options.home, options, { profiles, previousProfiles, profileSwitch: true });
-      saveProfiles(options.home, profiles);
+      const report = apply(options.home, options, { profiles, plugins: { base }, previousProfiles, profileSwitch: true });
+      saveProfiles(base, profiles);
       return { profile: target.name, activated, deactivated, report };
     },
     packSwitch(packId: string, enabled: boolean): ApplyReport {
@@ -2725,6 +2729,7 @@ export function openEngine(options: EngineOptions) {
       ).map(({ op }) => op);
       let restoreIndex = 0;
       const orderedQuarantineOps = quarantineOps.map((op) => (op.enabled ? orderedRestores[restoreIndex++] : op));
+      const { base } = publicationHome(options.home);
       const changed = new Set<string>();
       try {
         for (const op of orderedQuarantineOps) {
@@ -2794,7 +2799,7 @@ export function openEngine(options: EngineOptions) {
             }
             remaining.push(...kept(item).filter(({ harness }) => matched.some((op) => op.enabled && (!op.harness || op.harness === harness))));
           }
-          report = applySwitches(packs, remaining, configOps, { changed });
+          report = applySwitches(packs, remaining, configOps, { base, changed });
         } else if (appliedQuarantine.length > 0) {
           const after = applyAfterMove(options.home, options);
           report = after.report ?? report;
@@ -2812,11 +2817,11 @@ export function openEngine(options: EngineOptions) {
                 const kept = isSymlink ? `The link at ${originalPath} still needs restoring to ${symlinkTarget}.` : `The folder is at ${quarantinePath}.`;
                 throw new PackdeckError(`${name} stays switched off because Packdeck could not verify its parent folders. ${kept}`, { cause });
               }
-              restoreQuarantinedSkill(options.home, done.entry, options.allowRoots);
+              restoreQuarantinedSkill(base, done.entry, options.allowRoots);
             } else if (done.mergeUndo) {
-              undoMergedRestore(options.home, done.entry, done.mergeUndo, routes);
+              undoMergedRestore(base, done.entry, done.mergeUndo, routes);
             } else {
-              quarantineSkill(options.home, {
+              quarantineSkill(base, {
                 packId: done.entry.packId,
                 name: done.entry.name,
                 author: "already on this computer",
@@ -2826,7 +2831,7 @@ export function openEngine(options: EngineOptions) {
                 isSymlink: done.entry.isSymlink,
                 symlinkTarget: done.entry.symlinkTarget,
               }, allSkills, options.allowRoots, done.entry.harness, routes);
-              pruneQuarantinedAncestors(options.home, done.entry.originalPath);
+              pruneQuarantinedAncestors(base, done.entry.originalPath);
             }
           } catch (rollbackError) {
             rollbackErrors.push(rollbackError);
@@ -2837,9 +2842,9 @@ export function openEngine(options: EngineOptions) {
           const leftOut: string[] = [];
           try {
             // apply() wrote the profiles back while the folders were still moved.
-            leavingOut(foldersToLeaveOut(options.home, options.homes), () => {
-              scanInstalled(options.homes, options.home);
-              writeProfilePlugins(options.home, loadApprovals(options.home), undefined, undefined, undefined, options.homes, { only: changed, leftOut });
+            leavingOut(foldersToLeaveOut(base, options.homes), () => {
+              scanInstalled(options.homes, base);
+              writeProfilePlugins(base, loadApprovals(base), undefined, undefined, undefined, options.homes, { only: changed, leftOut });
             });
           } catch (rebuildError) {
             failures.push(rebuildError);
@@ -3148,13 +3153,14 @@ export function openEngine(options: EngineOptions) {
         throw new PackdeckError("grok-dedupe needs smart-omission or disable-compat");
       }
       return locked(() => {
-        const before = loadSettings(options.home);
-        saveSettings(options.home, { ...before, grokDedupeMode: mode });
+        const { base } = publicationHome(options.home);
+        const before = loadSettings(base);
+        saveSettings(base, { ...before, grokDedupeMode: mode });
         try {
-          return leavingClosed(() => apply(options.home, options), named,
+          return leavingClosed(() => apply(options.home, options, { plugins: { base } }), named,
             (once) => `it saved the setting but changed nothing there. ${once}, run packdeck dedupe --fix.`);
         } catch (error) {
-          saveSettings(options.home, before);
+          saveSettings(base, before);
           throw error;
         }
       });
@@ -3260,12 +3266,14 @@ export function openEngine(options: EngineOptions) {
     },
     setPackageRunners(enabled: boolean): (ApplyReport | { effects: string[] }) & { packageRunners: "on" | "off" } {
       const next = enabled === true ? "on" : "off";
-      saveSettings(options.home, { ...loadSettings(options.home), packageRunners: next });
+      const destination = publicationHome(options.home);
+      const { base } = destination;
+      saveSettings(base, { ...loadSettings(base), packageRunners: next });
       if (next === "on") return { packageRunners: next, effects: [] };
-      const approvals = loadApprovals(options.home);
+      const approvals = loadApprovals(base);
       const runnerPartIds = new Set<string>();
-      for (const pack of loadPacks(options.home)) {
-        for (const rootParts of packParts(packFilesRoot(options.home, pack.id), pack, undefined, { allowPackageRunners: false })) {
+      for (const pack of publicationPacks(base, options.home)) {
+        for (const rootParts of packParts(packFilesRoot(base, pack.id), pack, undefined, { allowPackageRunners: false })) {
           for (const part of [...rootParts.hooks, ...rootParts.servers]) {
             if (part.packageRunner !== undefined) runnerPartIds.add(part.id);
           }
@@ -3276,16 +3284,17 @@ export function openEngine(options: EngineOptions) {
       const kept = approvals.filter((approval) => !runnerPartIds.has(approval.id));
       const removedPackIds = new Set(removed.map((approval) => approval.packId));
       const removedIds = new Set(removed.map((approval) => approval.id));
-      const holds = loadProfiles(options.home).some((profile) =>
+      const holds = loadProfiles(base).some((profile) =>
         profile.on &&
         profile.members.some((member) =>
           (removedPackIds.has(member.packId) && isWholePackMember(member)) ||
           ((member.kind === "hook" || member.kind === "mcp") && member.memberId !== undefined && removedIds.has(member.memberId)),
         ),
       );
-      saveApprovals(options.home, kept);
+      saveApprovals(base, kept);
       const refreshed = besideLost(() => refreshWithdrawnApprovals(
         options,
+        destination,
         kept,
         holds,
         `Packdeck turned off package runners and withdrew ${removed.length} approval(s), but could not refresh the agents' copies`,
@@ -3339,13 +3348,14 @@ export function openEngine(options: EngineOptions) {
       return { updated: uniqueKeys.length, allTags: loadTags(options.home) };
     },
     setSingleSkillSwitch(enabled: boolean): ApplyReport {
-      const before = loadSettings(options.home);
+      const { base } = publicationHome(options.home);
+      const before = loadSettings(base);
       const next = enabled ? "on" : "off";
-      saveSettings(options.home, { ...before, singleSkillSwitch: next });
+      saveSettings(base, { ...before, singleSkillSwitch: next });
       try {
-        return apply(options.home, options, { previousSingleSkillSwitch: before.singleSkillSwitch === "on" });
+        return apply(options.home, options, { plugins: { base }, previousSingleSkillSwitch: before.singleSkillSwitch === "on" });
       } catch (error) {
-        saveSettings(options.home, before);
+        saveSettings(base, before);
         throw error;
       }
     },
@@ -3426,8 +3436,8 @@ export function openEngine(options: EngineOptions) {
     },
     // Several hooks a command names: all are switched, or none.
     switchNamedHooks(ids: string[], enabled: boolean, harness?: HarnessId) {
-      return switchNamedHooks(options.home, options, ids, enabled, harness, (kept, withdrawn) =>
-        refreshWithdrawnApprovals(options, kept, holdsParts(options.home, withdrawn), "Packdeck took the yeses back, but could not refresh the agents' copies"));
+      return switchNamedHooks(options.home, options, ids, enabled, harness, (kept, withdrawn, destination) =>
+        refreshWithdrawnApprovals(options, destination, kept, holdsParts(destination.base, withdrawn), "Packdeck took the yeses back, but could not refresh the agents' copies"));
     },
     readPanelAgents(unopened: DiscoverOptions["unopened"]) {
       const records = scanAgents(options.homes, options.home, { unopened });
@@ -3721,17 +3731,18 @@ export function openEngine(options: EngineOptions) {
       return reapply(options, part.packId, approvals);
     },
     denyPart(id: string): ApplyReport | { effects: string[] } {
-      const approvals = loadApprovals(options.home);
+      const destination = publicationHome(options.home);
+      const approvals = loadApprovals(destination.base);
       const found = approvals.find((approval) => approval.id === id);
       if (!found) {
         // A yes an interrupted write took out of the ledger is not there to deny, yet finishing that write would bring it
         // back: deny keeps it from returning, for this one id only.
-        if (releasePluginRecovery(options.home, path.join(options.home, "approvals.json"), [id])) {
+        if (releasePluginRecovery(destination.base, path.join(destination.base, "approvals.json"), [id])) {
           return { effects: [`${id} was taken out of the yes record by a write that was interrupted; Packdeck will not give it back when that write is finished`] };
         }
         throw new PackdeckError(`no yes recorded for ${id}`);
       }
-      return reapply(options, found.packId, approvals.filter((approval) => approval.id !== id));
+      return reapply(options, found.packId, approvals.filter((approval) => approval.id !== id), destination);
     },
     // Returns notices for agent copies that still hold a hook or tool server. Quarantined skill folders go back after
     // the settings and plugins; a failure in any step after the settings and plugins keeps their notices beside it.
@@ -4184,22 +4195,25 @@ export function openEngine(options: EngineOptions) {
       return trouble === null ? result : { ...result, effects: [...result.effects, `Packdeck could not finish an interrupted plugin write first, so it kept its recovery copies for a later write: ${trouble}`] };
     },
     toggleHook: (...args: Parameters<typeof engine.toggleHook>) => locked(() => {
+      const { base } = publicationHome(options.home);
       const result = besideLost(() => engine.toggleHook(...args));
       if (result.needsConfirmation) return { ...result, effects: [] };
       const [id, on, harness] = args;
       const action = result.notices.length ? "Restore shared hook" : `Switch hook ${id}${harness ? ` for ${harness}` : ""} ${on ? "on" : "off"}`;
-      recordHookSwitchReceipt(options.home, action, result, "Toggle the hook back, or use Restore agent settings (also clears approvals).");
+      recordHookSwitchReceipt(base, action, result, "Toggle the hook back, or use Restore agent settings (also clears approvals).");
       return result;
     }),
     toggleHooksMany: (...args: Parameters<typeof engine.toggleHooksMany>) => locked(() => {
+      const { base } = publicationHome(options.home);
       const result = besideLost(() => engine.toggleHooksMany(...args));
       if (result.needsConfirmation) return { ...result, effects: [] };
-      recordHookSwitchReceipt(options.home, `Switch ${args[0].length} hook${args[0].length === 1 ? "" : "s"}`, result, "Toggle those hooks back, or use Restore agent settings (also clears approvals).");
+      recordHookSwitchReceipt(base, `Switch ${args[0].length} hook${args[0].length === 1 ? "" : "s"}`, result, "Toggle those hooks back, or use Restore agent settings (also clears approvals).");
       return result;
     }),
     switchNamedHooks: (...args: Parameters<typeof engine.switchNamedHooks>) => locked(() => {
+      const { base } = publicationHome(options.home);
       const result = besideLost(() => engine.switchNamedHooks(...args));
-      recordHookSwitchReceipt(options.home, `Switch ${args[0].length} hooks`, result, "Toggle those hooks back, or use Restore agent settings (also clears approvals).");
+      recordHookSwitchReceipt(base, `Switch ${args[0].length} hooks`, result, "Toggle those hooks back, or use Restore agent settings (also clears approvals).");
       return result;
     }),
     toggleAgent: (...args: Parameters<typeof engine.toggleAgent>) => locked(() => {
@@ -4215,14 +4229,16 @@ export function openEngine(options: EngineOptions) {
     }),
     applyMcpTranslation: (...args: Parameters<typeof engine.applyMcpTranslation>) => locked(() => engine.applyMcpTranslation(...args)),
     toggleMcpServer: (...args: Parameters<typeof engine.toggleMcpServer>) => locked(() => {
+      const { base } = publicationHome(options.home);
       const result = besideLost(() => engine.toggleMcpServer(...args));
       const [id, on, harness] = args;
-      recordDirectReceipt(options.home, "mcp", `Switch MCP server ${id}${harness ? ` for ${harness}` : ""} ${on ? "on" : "off"}`, result.effects, "Toggle the MCP server back, or use Restore agent settings (also clears approvals).");
+      recordDirectReceipt(base, "mcp", `Switch MCP server ${id}${harness ? ` for ${harness}` : ""} ${on ? "on" : "off"}`, result.effects, "Toggle the MCP server back, or use Restore agent settings (also clears approvals).");
       return result;
     }),
     toggleMcpServersMany: (...args: Parameters<typeof engine.toggleMcpServersMany>) => locked(() => {
+      const { base } = publicationHome(options.home);
       const result = besideLost(() => engine.toggleMcpServersMany(...args));
-      recordDirectReceipt(options.home, "mcp", `Switch ${args[0].length} MCP server${args[0].length === 1 ? "" : "s"}`, result.effects, "Toggle those MCP servers back, or use Restore agent settings (also clears approvals).");
+      recordDirectReceipt(base, "mcp", `Switch ${args[0].length} MCP server${args[0].length === 1 ? "" : "s"}`, result.effects, "Toggle those MCP servers back, or use Restore agent settings (also clears approvals).");
       return result;
     }),
     toggleCommand: (...args: Parameters<typeof engine.toggleCommand>) => locked(() => {
@@ -4691,13 +4707,14 @@ function assertCanTurnOn(home: string, profile: Profile): void {
 }
 
 function setProfile(options: EngineOptions, name: string, on: boolean, checkedHomes?: Homes): ApplyReport {
-  const profiles = loadProfiles(options.home);
+  const { base } = publicationHome(options.home);
+  const profiles = loadProfiles(base);
   const profile = profiles.find((item) => item.name === name);
   if (!profile) throw new PackdeckError(`no profile ${name}`);
-  if (on) assertCanTurnOn(options.home, profile);
+  if (on) assertCanTurnOn(base, profile);
   profile.on = on;
-  const report = apply(options.home, options, { profiles, ...(checkedHomes ? { checkedHomes } : {}), profileSwitch: true });
-  saveProfiles(options.home, profiles);
+  const report = apply(options.home, options, { profiles, plugins: { base }, ...(checkedHomes ? { checkedHomes } : {}), profileSwitch: true });
+  saveProfiles(base, profiles);
   return report;
 }
 
@@ -4753,23 +4770,24 @@ function holdsParts(home: string, packs: Array<{ packId: string }>): boolean {
 // agents' copies are first put back without it, and the yes is withdrawn only when no copy still holds the part;
 // otherwise it stays recorded and the copies holding it are named. A yes taken back is withdrawn on record first, so a
 // failure on the way can never bring the part back with a later switch, and the copies still holding it are named.
-function reapply(options: EngineOptions, packId: string, approvals: Approval[]): ApplyReport | { effects: string[] } {
-  const previous = loadApprovals(options.home);
-  const holds = holdsParts(options.home, [{ packId }]);
+function reapply(options: EngineOptions, packId: string, approvals: Approval[], destination = publicationHome(options.home)): ApplyReport | { effects: string[] } {
+  const { base, current } = destination;
+  const previous = loadApprovals(base);
+  const holds = holdsParts(base, [{ packId }]);
   const grants = approvals.some((approval) => !previous.some((item) => item.id === approval.id && item.hash === approval.hash));
   const inventory: Inventory = new Map();
   const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
   if (grants) {
     // Every plugin is written from the saved switches, so they are read before the yes is saved: a yes saved first
     // could stay on record after a refusal that nothing about the part caused.
-    loadSwitches(options.home);
+    loadSwitches(base);
     const changed = new Set<string>();
-    const lostMeanwhile = watchAgentFolders(options.home, options);
-    saveApprovals(options.home, approvals);
+    const lostMeanwhile = watchAgentFolders(base, options);
+    saveApprovals(base, approvals);
     try {
-      if (holds) return apply(options.home, options, { approvals, plugins: { changed } });
-      const effects = writeProfilePlugins(options.home, approvals, inventory, undefined, undefined, options.homes, { changed });
-      return { effects: [...effects, ...stillActive(options.home, options.homes, approvals, inventory)] };
+      if (holds) return apply(options.home, options, { approvals, plugins: { base, changed } });
+      const effects = writeProfilePlugins(options.home, approvals, inventory, undefined, undefined, options.homes, { base, changed });
+      return { effects: [...effects, ...stillActive(base, options.homes, approvals, inventory)] };
     } catch (error) {
       const problems: string[] = [];
       const leftOut: string[] = [];
@@ -4778,10 +4796,12 @@ function reapply(options: EngineOptions, packId: string, approvals: Approval[]):
         const { folders, copies } = lostMeanwhile();
         outOfReach = copies.map((copy) => `the copy at ${copy}, which Packdeck could not reach`);
         // An agent's folder that closed during the write would stop this too, and leave the part in the other agents' plugins.
-        leavingOut([...foldersToLeaveOut(options.home, options.homes), ...folders], () => {
-          const plugins = { only: changed, leftOut };
-          if (holds) apply(options.home, options, { approvals: previous, plugins });
-          else writeProfilePlugins(options.home, previous, undefined, undefined, undefined, options.homes, plugins);
+        leavingOut([...foldersToLeaveOut(base, options.homes), ...folders], () => {
+          const plugins = { base, only: changed, leftOut };
+          // If the marketplace name moved, it is no longer safe to register it. Rebuild locally and audit any copies
+          // still holding the part before withdrawing its approval.
+          if (holds && current()) apply(options.home, options, { approvals: previous, plugins });
+          else writeProfilePlugins(base, previous, undefined, undefined, undefined, options.homes, plugins);
         });
       } catch (reconcileError) {
         problems.push(`the plugins could not all be put back without it: ${message(reconcileError)}`);
@@ -4792,48 +4812,52 @@ function reapply(options: EngineOptions, packId: string, approvals: Approval[]):
       // agent loads, so it holds no yes back however its two observations here differ.
       let held: string[];
       try {
-        const before = new Set(activeCopies(options.home, options.homes, approvals).map(activeLine));
-        held = activeCopies(options.home, options.homes, previous).filter((item) => !item.kept && (item.unverified || !before.has(activeLine(item)))).map(activeLine);
+        const before = new Set(activeCopies(base, options.homes, approvals).map(activeLine));
+        held = activeCopies(base, options.homes, previous).filter((item) => !item.kept && (item.unverified || !before.has(activeLine(item)))).map(activeLine);
       } catch (auditError) {
         held = [`the agents' copies could not be checked: ${message(auditError)}`];
       }
       held.push(...outOfReach);
-      if (held.length === 0) saveApprovals(options.home, previous);
+      if (held.length === 0) saveApprovals(base, previous);
       else problems.push(`the yes stays recorded while these copies hold it: ${held.join("; ")}`);
       if (problems.length > 0 && error instanceof Error) error.message += `; ${problems.join("; ")}`;
       throw error;
     }
   }
-  saveApprovals(options.home, approvals);
-  return refreshWithdrawnApprovals(options, approvals, holds, "Packdeck took the yes back, but could not refresh the agents' copies", inventory);
+  saveApprovals(base, approvals);
+  return refreshWithdrawnApprovals(options, destination, approvals, holds, "Packdeck took the yes back, but could not refresh the agents' copies", inventory);
 }
 
 // Writes the plugins and the agents' copies again after yeses were taken back on record. It never throws: the yeses are
 // gone either way, so a failure is told among the effects.
 function refreshWithdrawnApprovals(
   options: EngineOptions,
+  destination: ReturnType<typeof publicationHome>,
   approvals: Approval[],
   holds: boolean,
   failPrefix: string,
   inventory: Inventory = new Map(),
 ): ApplyReport | { effects: string[] } {
   const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
+  const { base, configured } = destination;
   let effects: string[] = [];
   try {
-    const orphans = removeOrphanPlugins(options.home);
+    const orphans = removeOrphanPlugins(base);
     effects = [...orphans];
     const writtenSlugs = new Set<string>();
     const grokOverrides = new Map<string, GrokPluginOverrides>();
-    effects.push(...writeProfilePlugins(options.home, approvals, inventory, undefined, undefined, options.homes, undefined, grokOverrides, writtenSlugs));
+    effects.push(...writeProfilePlugins(configured, approvals, inventory, undefined, undefined, options.homes, { base }, grokOverrides, writtenSlugs));
+    // The last record write may have reported a moved link only as a warning. Never register that new marketplace.
+    destination.check();
     if (holds) {
-      const report = apply(options.home, options, { approvals });
+      const report = apply(configured, options, { approvals, plugins: { base } });
       return { ...report, effects: [...orphans, ...report.effects] };
     }
-    effects.push(...refreshWithdrawnGrokCopies(options.home, options, writtenSlugs, grokOverrides));
+    effects.push(...refreshWithdrawnGrokCopies(base, options, writtenSlugs, grokOverrides));
   } catch (error) {
-    return { effects: [...effects, `${failPrefix}: ${message(error)}`, ...stillActive(options.home, options.homes, approvals)] };
+    return { effects: [...effects, `${failPrefix}: ${message(error)}`, ...stillActive(base, options.homes, approvals)] };
   }
-  return { effects: [...effects, ...stillActive(options.home, options.homes, approvals, inventory)] };
+  return { effects: [...effects, ...stillActive(base, options.homes, approvals, inventory)] };
 }
 
 function fileHash(skill: SkillRecord): string {

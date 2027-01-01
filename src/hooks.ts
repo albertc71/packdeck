@@ -5,6 +5,7 @@ import { loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import {
   activeCopies,
   applyAfterHookSwitch,
+  publicationHome,
   placesOf,
   checkNativeHook,
   grokCustodyOf,
@@ -5395,11 +5396,12 @@ export function toggleHook(
   },
   mode?: HookSwitchMode,
 ): HookToggleResult {
-  const result = switchHook(home, options, id, enabled, harness, libraryOps, mode);
+  const destination = publicationHome(home);
+  const result = switchHook(destination, options, id, enabled, harness, libraryOps, mode);
   return {
     ...result,
     hook: publicHookRecord(result.hook),
-    ...(ownHookSwitched(result) ? withProfiles(home, options, result.effects) : {}),
+    ...(ownHookSwitched(result) && destination.current() ? withProfiles(home, options, result.effects) : {}),
   };
 }
 
@@ -5454,7 +5456,7 @@ function hookMove(hook: HookRecord): QuarantineEntityInput {
 }
 
 function switchHook(
-  home: string,
+  destination: ReturnType<typeof publicationHome>,
   options: ApplyOptions,
   id: string,
   enabled: boolean,
@@ -5469,6 +5471,9 @@ function switchHook(
   mode?: HookSwitchMode,
   step?: { onUndo?: (undo: HookUndo) => void; onShared?: (shared: HookSharedReaders) => void },
 ): HookToggleResult {
+  destination.check();
+  const home = destination.configured;
+  const readBack = () => scanHooks(options.homes, destination.forRead()).find((item) => item.id === id);
   const hooks = scanHooks(options.homes, home);
   const hook = hooks.find((item) => item.id === id);
   if (!hook) throw new PackdeckError(`no hook found with id ${id}`);
@@ -5501,7 +5506,7 @@ function switchHook(
         );
       }
       const res = libraryOps.allowPart(hook.id, libraryOps.approvalHash);
-      const refreshed = scanHooks(options.homes, home).find((item) => item.id === id) ?? hook;
+      const refreshed = readBack() ?? hook;
       return { hook: refreshed, changed: true, effects: res.effects, notices: [] };
     }
     const hasStandingApproval = loadApprovals(home).some((approval) => approval.id === hook.id);
@@ -5512,7 +5517,7 @@ function switchHook(
       throw new PackdeckError(`cannot revoke library hook ${hook.id} without library approval handler`);
     }
     const res = libraryOps.denyPart(hook.id);
-    const refreshed = scanHooks(options.homes, home).find((item) => item.id === id) ?? hook;
+    const refreshed = readBack() ?? hook;
     return { hook: refreshed, changed: true, effects: res.effects, notices: [] };
   }
 
@@ -5593,7 +5598,7 @@ function switchHook(
     }
   }
 
-  const refreshed = scanHooks(options.homes, home).find((item) => item.id === id);
+  const refreshed = readBack();
   if (!refreshed && changed && legacySharedRestore(hook, enabled)) {
     const { stashed, quarantined, ...restored } = hook;
     return {
@@ -5616,8 +5621,9 @@ export function toggleHooksMany(
   },
   mode?: { askShared: true },
 ): HooksToggleManyResult {
+  const destination = publicationHome(home);
   const collectShared = (hooks: HookRecord[]) => {
-    const readBy = hookReaders(options.homes, home);
+    const readBy = hookReaders(options.homes, destination.forRead());
     const shared: HookSharedReaders[] = [];
     let needsAsk = false;
     for (let index = 0; index < items.length; index += 1) {
@@ -5675,7 +5681,7 @@ export function toggleHooksMany(
   const observed: HookSharedReaders[] = [];
   const settle = () => {
     const effects = [...new Set(done.flatMap((item) => item.effects))];
-    const settled: Pick<HookToggleResult, "effects" | "commands"> = done.some(ownHookSwitched) ? withProfiles(home, options, effects) : { effects };
+    const settled: Pick<HookToggleResult, "effects" | "commands"> = done.some(ownHookSwitched) && destination.current() ? withProfiles(home, options, effects) : { effects };
     return { ...settled, notices: [...new Set(done.flatMap((item) => item.notices))] };
   };
   try {
@@ -5686,7 +5692,7 @@ export function toggleHooksMany(
       let stepUndo: HookUndo | undefined;
       let stepShared: HookSharedReaders | undefined;
       const res = switchHook(
-        home,
+        destination,
         options,
         item.id,
         item.enabled,
@@ -5715,6 +5721,7 @@ export function toggleHooksMany(
             continue;
           }
           try {
+            destination.check();
             prev.undo(restoredFiles);
           } catch (failure) {
             const why = failure instanceof Error ? failure.message : String(failure);
@@ -5730,7 +5737,7 @@ export function toggleHooksMany(
             `Stopped before switching ${res.needsConfirmation.name} (${res.needsConfirmation.sourceFile}) because ${names} now read${res.needsConfirmation.readers.length === 1 ? "s" : ""} it; could not safely undo earlier switch${stuck.length === 1 ? "" : "es"}: ${stuck.reverse().join("; ")}`,
           );
         }
-        const restored = scanHooks(options.homes, home);
+        const restored = scanHooks(options.homes, destination.forRead());
         const keyOf = (id: string, harness: HarnessId) => `${id}\0${harness}`;
         const atRest = new Map(collectShared(restored).shared.map((entry) => [keyOf(entry.id, entry.requestedHarness), entry]));
         const nextByKey = new Map(atRest);
@@ -5761,7 +5768,7 @@ export function toggleHooksMany(
     throw error;
   }
   const settled = settle();
-  return { hooks: scanHooks(options.homes, home).map(publicHookRecord), changed: done.some((item) => item.changed), ...settled };
+  return { hooks: scanHooks(options.homes, destination.forRead()).map(publicHookRecord), changed: done.some((item) => item.changed), ...settled };
 }
 
 // Takes these hooks out of one settings file or puts them back, in an order that keeps the place each of the others is
@@ -5863,10 +5870,11 @@ export function switchNamedHooks(
   ids: string[],
   enabled: boolean,
   harness: HarnessId | undefined,
-  refreshCopies: (kept: Approval[], withdrawn: Approval[]) => { effects: string[] },
+  refreshCopies: (kept: Approval[], withdrawn: Approval[], destination: ReturnType<typeof publicationHome>) => { effects: string[] },
 ): { hooks: HookRecord[]; changed: boolean; effects: string[]; notices: string[]; commands?: ApplyReport["commands"] } {
+  const destination = publicationHome(home);
   const hooks = scanHooks(options.homes, home);
-  const approvals = loadApprovals(home);
+  const approvals = loadApprovals(destination.base);
   const { allowRoots } = options;
   const reasons: string[] = [];
   const moves: SwitchStep[] = [];
@@ -6157,8 +6165,8 @@ export function switchNamedHooks(
     ...(withdrawn.size ? [{
       id: [...withdrawn].join(", "),
       run: () => {
-        saveApprovals(home, kept);
-        return () => saveApprovals(home, approvals);
+        saveApprovals(destination.base, kept);
+        return () => saveApprovals(destination.base, approvals);
       },
     }] : []),
     ...(native.length ? [{
@@ -6168,13 +6176,15 @@ export function switchNamedHooks(
       },
     }] : []),
   ]);
-  if (withdrawn.size) for (const line of refreshCopies(kept, approvals.filter(({ id }) => withdrawn.has(id))).effects) effects.add(line);
+  if (withdrawn.size) for (const line of refreshCopies(kept, approvals.filter(({ id }) => withdrawn.has(id)), destination).effects) effects.add(line);
   const own = moved.length + native.length > 0;
+  // A mixed switch must not follow a redirected home for a second profile update after the withdrawal refused it.
+  const redirected = withdrawn.size > 0 && !destination.current();
   return {
-    hooks: scanHooks(options.homes, home).map(publicHookRecord),
+    hooks: scanHooks(options.homes, redirected ? destination.base : home).map(publicHookRecord),
     changed: own || withdrawn.size > 0,
     notices: restored.map(sharedRestoreNotice),
-    ...(own ? withProfiles(home, options, [...effects]) : { effects: [...effects] }),
+    ...(own && !redirected ? withProfiles(home, options, [...effects]) : { effects: [...effects] }),
   };
 }
 
