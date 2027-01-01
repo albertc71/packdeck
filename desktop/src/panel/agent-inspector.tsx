@@ -190,9 +190,11 @@ export function AgentInspector({ agentId }: { agentId: string }) {
                     <b className="font-semibold">{agent.duplicateStatus.status === "active-duplicate" ? "Active duplicate load" : agent.duplicateStatus.status === "shadowed" ? "Shadowed agent" : "Symlink alias"}</b>
                     {agent.duplicateStatus.detail ? <div className="mt-0.5 text-foreground">{agent.duplicateStatus.detail}</div> : null}
                   </div>
-                  <Button type="button" variant="outline" size="xs" disabled={busy} onClick={actions.runDeduplicate}>
-                    <GitCompareIcon data-icon="inline-start" />Deduplicate
-                  </Button>
+                  {agent.canDeduplicate ? (
+                    <Button type="button" variant="outline" size="xs" disabled={busy} onClick={actions.runDeduplicate}>
+                      <GitCompareIcon data-icon="inline-start" />Deduplicate
+                    </Button>
+                  ) : null}
                 </div>
               </section>
             ) : null}

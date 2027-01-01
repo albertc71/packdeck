@@ -10,7 +10,7 @@ import path from "node:path";
 import { setImmediate as yieldTurn } from "node:timers/promises";
 import { needsPreview, switchClashes } from "./profile-preview-rule.ts";
 import { forgetPreviewed, markPreviewed, previewedUnchanged, profileScope } from "./profile-previews.ts";
-import { GROK_EFFECT, profileOmissions, savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, allProfileClashes, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, clashes, codexPluginUpdates, codexSkillAvailability, switchOffCodexSkill, grokCopies, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, finishRestore, grokSkillsOff, keepStoppedWrite, settingsReloads, profileOutcome, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, refreshWithdrawnGrokCopies, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, watchAgentFolders, writeProfilePlugins, writtenSkillOffs, type ApplyOptions, type GrokPluginOverrides, type PluginWrites } from "./apply.ts";
+import { GROK_EFFECT, profileOmissions, savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, allProfileClashes, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, checkDedupeFix, clashes, codexSkillAvailability, switchOffCodexSkill, grokCopies, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, finishRestore, grokSkillsOff, keepStoppedWrite, settingsReloads, profileOutcome, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, refreshWithdrawnGrokCopies, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, watchAgentFolders, writeProfilePlugins, writtenSkillOffs, type ApplyOptions, type GrokPluginOverrides, type PluginWrites } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { jobLauncher, launcherEnv, POWERSHELL_LIMITED, powershellLimitedNote } from "./windows-job.ts";
 import { isSavedCopy } from "./copy-switches.ts";
@@ -43,7 +43,7 @@ import { checkQuarantineRestore, isStrictDescendant, orderQuarantineRestores, pr
 import { publicHookRecord } from "./hook-env.ts";
 import { LIBRARY_HOOK_HARNESSES, readHooks, readHookSource, restoreAllStashedHooks, scanHooks, switchNamedHooks, toggleHook, toggleHooksMany, type HookBatchItem, type HookSourceRead, type HookSwitchMode, type HookToggleResult, type HooksToggleManyResult } from "./hooks.ts";
 import { hookGuardrails, previewHookGuardrails, previewHookTest, removeHookGuardrail, runHookTest, saveHookGuardrail, verifyHookGuardrails, type HookGuardrailInput, type HookRunOptions, type HookTestOptions, type HookTestPreview, type HookTestResult } from "./hook-runner.ts";
-import { LIBRARY_AGENT_HARNESSES, readAgentSource, scanAgents, toggleAgent, toggleAgentsMany, type AgentSourceRead, type AgentToggleResult } from "./agents.ts";
+import { LIBRARY_AGENT_HARNESSES, markRemovableAgentLoads, readAgentSource, scanAgents, toggleAgent, toggleAgentsMany, type AgentSourceRead, type AgentToggleResult } from "./agents.ts";
 import { scanNativePlugins, skillsKeptByPlugins, type NativePluginReport } from "./native-plugins.ts";
 import { scanInstructionsAndRules, type InstructionsDriftReport } from "./instructions-drift.ts";
 import { LIBRARY_SERVER_HARNESSES, createMcpAuditContext, readMcpServerSource, restoreAllStashedMcpServers, scanMcpAndPartSummaries, scanMcpServers, toggleMcpServer, toggleMcpServersMany, type McpSourceRead, type McpToggleResult } from "./mcp.ts";
@@ -3189,6 +3189,15 @@ export function openEngine(options: EngineOptions) {
       // can omit recorded duplicates for a closed agent, but the report cannot check what that agent currently loads.
       return { ...leavingOut(left, () => check(registry().homes)), applied };
     },
+    dedupeFixRefused(): boolean {
+      try {
+        // The Library reads a file it cannot parse as an empty one, but the fix stops there.
+        collectingSettingsErrors(undefined, () => leavingClosed(() => checkDedupeFix(options.home, options), (checked) => checked));
+        return false;
+      } catch {
+        return true;
+      }
+    },
     loadout(opts?: { workspaceDir?: string; pendingReloads?: string[] }): LoadoutReport {
       const expanded = auditWorkspace(opts?.workspaceDir, os.homedir());
       return computeLoadout(registry().homes, options.home, {
@@ -3348,13 +3357,11 @@ export function openEngine(options: EngineOptions) {
       rejectedAntigravityFile?: (issue: AntigravityHookFileRejection) => void,
     ) {
       const finish = readHooks(options.homes, options.home, { unopened, rejectedAntigravityFile });
-      return (harnesses?: DedupeReport["harnesses"]) => {
-        let codex: ReturnType<typeof codexPluginUpdates> | undefined;
-        return finish(harnesses && {
-          harnesses,
-          codex: () => codex ??= harnesses.some(({ harness }) => harness === "codex") ? codexPluginUpdates(options.home, options) : "off",
-        }).map(publicHookRecord);
-      };
+      return (harnesses?: DedupeReport["harnesses"]) => finish(harnesses && {
+        harnesses,
+        // Without agent commands the generated plugin changes but Codex's cache does not.
+        installsInCodex: Boolean(options.registerWithCli && options.runner) && harnesses.some(({ harness }) => harness === "codex"),
+      }).map(publicHookRecord);
     },
     hooks(
       filters?: { harness?: HarnessId; sourceKind?: HookRecord["sourceKind"]; event?: string },
@@ -3421,6 +3428,13 @@ export function openEngine(options: EngineOptions) {
     switchNamedHooks(ids: string[], enabled: boolean, harness?: HarnessId) {
       return switchNamedHooks(options.home, options, ids, enabled, harness, (kept, withdrawn) =>
         refreshWithdrawnApprovals(options, kept, holdsParts(options.home, withdrawn), "Packdeck took the yeses back, but could not refresh the agents' copies"));
+    },
+    readPanelAgents(unopened: DiscoverOptions["unopened"]) {
+      const records = scanAgents(options.homes, options.home, { unopened });
+      return (warnings: DedupeReport["warnings"] = []): AgentRecord[] => {
+        markRemovableAgentLoads(records, warnings);
+        return records;
+      };
     },
     agents(filters?: { harness?: HarnessId; sourceKind?: AgentRecord["sourceKind"]; agentKind?: AgentRecord["agentKind"] }, unopened?: DiscoverOptions["unopened"]): AgentRecord[] {
       const all = scanAgents(options.homes, options.home, { unopened });

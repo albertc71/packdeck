@@ -9,6 +9,7 @@ import {
   readGrokSubagentTogglesFromFile,
   SKIP_DIRS,
   type DedupeOverlap,
+  type DedupeWarning,
 } from "./dedupe.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { HARNESSES, reloadLine } from "./harness-registry.ts";
@@ -596,6 +597,22 @@ function annotateAgentDuplicates(records: AgentRecord[]): void {
       };
     }
   }
+}
+
+// Regeneration leaves installed subagents where they are, so it can change their warnings only by turning off a setting
+// that makes the Grok Build terminal read the subagents of Grok Build desktop (formerly Cursor). The warning is compared,
+// not the load: a third copy can keep it as it was.
+export function markRemovableAgentLoads(records: AgentRecord[], warnings: readonly DedupeWarning[]): void {
+  if (!warnings.some(({ settings }) => settings?.includes("compat.cursor.agents"))) return;
+  const after = records.map((agent) => agent.rootId === "cursor"
+    ? { ...agent, harnesses: agent.harnesses.filter((id) => id !== "grok"), states: agent.states.filter(({ harness }) => harness !== "grok") }
+    : { ...agent });
+  annotateAgentDuplicates(after);
+  records.forEach((agent, index) => {
+    const now = agent.duplicateStatus;
+    const then = after[index].duplicateStatus;
+    if (now.status !== then.status || now.detail !== then.detail) agent.canDeduplicate = true;
+  });
 }
 
 // Marks personal subagents that an active former Antigravity copy also loads, from the same duplicate report Home and
