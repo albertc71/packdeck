@@ -168,7 +168,7 @@ const Item = React.memo(function Item({ entry, tile, details, selected, open, po
       title={`Copy the ${said}`}
       data-focus-key={`hook-copy:${entry.key}`}
       onClick={() => void navigator.clipboard.writeText(preview).then(() => set({ notice: `Copied the ${said}.` }), (error: Error) => set({ error: error.message }))}
-      className={`${above} h-8 rounded-lg px-3 text-[13px] font-[550] ${onRequest}`}
+      className={`${above} ${onRequest}`}
     >
       Copy
     </Button>

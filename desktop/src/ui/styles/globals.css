@@ -406,7 +406,7 @@
   .code-box {
     border: 1px solid var(--border);
     border-radius: 8px;
-    background: var(--surface);
+    background: var(--background);
     padding: 8px 0;
     color: var(--foreground);
     direction: ltr;
