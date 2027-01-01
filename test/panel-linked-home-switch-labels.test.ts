@@ -82,7 +82,7 @@ test("panel hub, inspectors, and Coverage Matrix label Packdeck switch-offs as O
       },
       "manual-gate": {
         enabled: false,
-        SessionStart: [{ matcher: "*", hooks: [{ type: "command", command: "echo agy-ext" }] }],
+        SessionStart: [{ type: "command", command: "echo agy-ext" }],
       },
     }),
   );

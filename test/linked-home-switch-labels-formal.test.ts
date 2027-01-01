@@ -131,7 +131,7 @@ function seedWorld(root: string, layout: HomeLayout) {
       },
       "ext-gate": {
         enabled: false,
-        SessionStart: [{ matcher: "*", hooks: [{ type: "command", command: "echo agy-ext" }] }],
+        SessionStart: [{ type: "command", command: "echo agy-ext" }],
       },
     }),
   );
