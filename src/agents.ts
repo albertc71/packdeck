@@ -23,7 +23,7 @@ import { checkedMove, quarantineEntity, restoreQuarantinedEntity, runAllOrNone, 
 import { resolveLinks, spellOut } from "./resolve-links.ts";
 import { assertPlainWritableSettingsTarget } from "./settings-access.ts";
 import type { DiscoverOptions } from "./skills.ts";
-import { loadEntityQuarantine, loadPacks, loadState, nothingSwitched, packageRunnersAllowed, PackdeckError, settingsRead, unreadInLibrary } from "./store.ts";
+import { loadEntityQuarantine, loadPacks, nothingSwitched, packageRunnersAllowed, PackdeckError, readState, settingsRead, unreadInLibrary } from "./store.ts";
 import { readTomlTopLevel, tomlTableHeaders } from "./toml-edit.ts";
 import type {
   AgentKind,
@@ -265,6 +265,7 @@ function scanAgentDir(
     grokConfigFile: string;
     grokToggles: Record<string, boolean>;
     state: StateFile;
+    stateError?: string;
     allowNestedAgentMd?: boolean;
     acceptToml?: boolean;
     records: AgentRecord[];
@@ -314,6 +315,16 @@ function scanAgentDir(
           return { harness, status: "read-only", canToggle: false, mode: "config", detail: "Packdeck could not read this agent’s settings." };
         }
         const disabled = opts.grokToggles[meta.name] === false;
+        if (disabled && opts.stateError) {
+          return {
+            harness,
+            status: "read-only",
+            canToggle: false,
+            mode: "config",
+            knownOff: true,
+            detail: `Disabled in ~/.grok/config.toml; Packdeck cannot tell whether it switched this subagent off: ${opts.stateError}`,
+          };
+        }
         const byPackdeck = disabled && journalHasPointer(
           opts.state,
           opts.grokConfigFile,
@@ -666,7 +677,7 @@ export function markAgentPluginDuplicates(records: AgentRecord[], overlaps: read
 // unopened hears of each folder of subagents, or folder inside one, that Packdeck cannot look inside.
 export function scanAgents(homes: Homes, home: string, { unopened }: Pick<DiscoverOptions, "unopened"> = {}): AgentRecord[] {
   const records: AgentRecord[] = [];
-  const state = loadState(home);
+  const { state, error: stateError } = readState(home);
   const { dirs, grokConfigFile, homeScope } = installedAgentDirs(homes);
   const grokToggles = readGrokSubagentTogglesFromFile(grokConfigFile, undefined, homeScope);
   const codexConfig = path.join(homes.codex, "config.toml");
@@ -681,6 +692,7 @@ export function scanAgents(homes: Homes, home: string, { unopened }: Pick<Discov
       grokConfigFile,
       grokToggles,
       state,
+      stateError,
       allowNestedAgentMd: spec.allowNestedAgentMd,
       acceptToml: spec.acceptToml,
       records,

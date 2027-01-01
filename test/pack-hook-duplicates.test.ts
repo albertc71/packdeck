@@ -993,7 +993,7 @@ test("one held hook shared by two packs in a profile counts for one pack only af
 // Intent: a renamed or deleted profile hid a hook that ran twice, since its copy was looked for only under the names of
 // saved profiles. Antigravity's plugin setting and each hook's own switch still decide what runs (README, Hooks and duplicate loads).
 for (const change of ["renamed", "deleted"]) {
-  test(`bounded check: Antigravity reports the hook in a ${change} profile's old copy twice exactly while the copy and the matching personal hook both run (16 states)`, (t) => {
+  test(`bounded check: Antigravity reports the hook in a ${change} profile's old copy twice exactly while the copy and the matching personal hook both run (32 states)`, (t) => {
     const { home, homes, panel, plugin, add, allowAll, profileOn, list, reported } = open(t);
     const script = "process.exit(0);\n", own = path.join(home, "guard.mjs");
     write(own, script);
@@ -1008,6 +1008,7 @@ for (const change of ["renamed", "deleted"]) {
     if (change === "renamed") panel["packdeck.profile.rename"]({ name: "Work", nextName: "Daily" });
     else panel["packdeck.profile.delete"]({ name: "Work" });
     let checked = 0;
+    const savedProfiles = fs.readFileSync(path.join(homes.packdeck, "profiles.json"), "utf8");
     for (const pack of ["approved", "removed"]) {
       if (pack === "removed") {
         if (change === "renamed") panel["packdeck.profile.remove"]({ name: "Daily", pack: part.packId! });
@@ -1015,18 +1016,22 @@ for (const change of ["renamed", "deleted"]) {
         assert.equal(fs.existsSync(plugin), false, "nothing outside the copy names the old profile any more");
       }
       const both = pack === "approved" ? ["installed antigravity", "library antigravity"] : ["installed antigravity"];
-      for (const pluginOn of [true, false]) for (const hookOn of [true, false]) for (const personalOn of [true, false]) {
-        write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: pluginOn ? {} : { "pd-work": { enabled: false } } }));
-        write(hooksFile, JSON.stringify({ [part.id]: { ...installed[part.id], enabled: hookOn } }));
-        write(path.join(homes.gemini, "hooks.json"), JSON.stringify({ guard: { enabled: personalOn, PreToolUse: [{ matcher: "run_command", hooks: [{ type: "command", command: `node "${own}"` }] }] } }));
-        const marks = panel["packdeck.hooks.list"]({}).filter(({ duplicateStatus }) => duplicateStatus.status === "active-duplicate")
-          .map(({ sourceKind, duplicateStatus }) => `${sourceKind} ${duplicateStatus.harnesses}`).sort();
-        const twice = pluginOn && hookOn && personalOn;
-        assert.deepEqual([marks, reported()], twice ? [both, ["antigravity"]] : [[], []], JSON.stringify({ pack, pluginOn, hookOn, personalOn }));
-        checked++;
+      for (const damagedProfiles of [false, true]) {
+        write(path.join(homes.packdeck, "profiles.json"), damagedProfiles ? "{}\n" : savedProfiles);
+        for (const pluginOn of [true, false]) for (const hookOn of [true, false]) for (const personalOn of [true, false]) {
+          write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: pluginOn ? {} : { "pd-work": { enabled: false } } }));
+          write(hooksFile, JSON.stringify({ [part.id]: { ...installed[part.id], enabled: hookOn } }));
+          write(path.join(homes.gemini, "hooks.json"), JSON.stringify({ guard: { enabled: personalOn, PreToolUse: [{ matcher: "run_command", hooks: [{ type: "command", command: `node "${own}"` }] }] } }));
+          const marks = panel["packdeck.hooks.list"]({}).filter(({ duplicateStatus }) => duplicateStatus.status === "active-duplicate")
+            .map(({ sourceKind, duplicateStatus }) => `${sourceKind} ${duplicateStatus.harnesses}`).sort();
+          const twice = pluginOn && hookOn && personalOn;
+          assert.deepEqual([marks, reported()], twice ? [both, ["antigravity"]] : [[], []], JSON.stringify({ pack, damagedProfiles, pluginOn, hookOn, personalOn }));
+          checked++;
+        }
       }
+      write(path.join(homes.packdeck, "profiles.json"), savedProfiles);
     }
-    assert.equal(checked, 16);
+    assert.equal(checked, 32);
   });
 }
 
@@ -1077,7 +1082,7 @@ test("a plugin that holds the hook is not counted once its profile or its agent 
   }
 });
 
-test("of two packs with the same hook in one profile, only the one the plugin left out is marked, whichever way the second names the program or every tool", (t) => {
+test("of two packs with the same hook in one profile, only the one the plugin left out is marked, and both while the profiles cannot be read, whichever way the second names the program or every tool", (t) => {
   type Spell = (bin: string) => Hook;
   const pairs: Record<string, [Spell, Spell]> = {
     "the same words": [() => ({ matcher: "Bash", command: "echo hi" }), () => ({ matcher: "Bash", command: "echo hi" })],
@@ -1093,6 +1098,10 @@ test("of two packs with the same hook in one profile, only the one the plugin le
     const marks = () => list("library").map((hook) => hook.duplicateStatus.status).sort();
     assert.equal(held("claude", "echo"), 1, second);
     assert.deepEqual(marks(), ["inactive-duplicate", "unique"], second);
+    const profiles = path.join(homes.packdeck, "profiles.json"), saved = fs.readFileSync(profiles, "utf8");
+    write(profiles, "{}\n");
+    assert.deepEqual(marks(), ["possible-duplicate", "possible-duplicate"], `${second}: which one the plugin left out cannot be told`);
+    write(profiles, saved);
     write(path.join(homes.claude, "settings.json"), declared([first(bin)]));
     assert.deepEqual(marks(), ["active-duplicate", "inactive-duplicate"], second);
   }

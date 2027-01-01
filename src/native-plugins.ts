@@ -19,13 +19,13 @@ import { pluginMods, type Mod, type PluginFolder } from "./mods.ts";
 import { insideRoot, isPluginSlug, resolveHarnessHomes, sameEntry } from "./paths.ts";
 import { resolveLinks, spellOut, stepsBack } from "./resolve-links.ts";
 import { isGone } from "./skills.ts";
-import { loadPacks, loadProfiles, loadState } from "./store.ts";
+import { loadPacks, readProfiles, readState } from "./store.ts";
 import { assignmentValue, tomlTableHeaders } from "./toml-edit.ts";
 import type { AgentId, Homes, KeptByPlugin, PackRecord, Profile, SkillSwitch, StateFile } from "./types.ts";
 
 export type NativePluginAgent = AgentId;
 export type NativePluginState = "on" | "off" | "unknown";
-export type NativePluginOrigin = "third-party" | "packdeck-generated";
+export type NativePluginOrigin = "third-party" | "packdeck-generated" | "unknown";
 
 export interface NativePluginParts {
   skills: string[];
@@ -106,6 +106,7 @@ export interface NativePluginReport extends PluginDiscovery {
     total: number;
     thirdParty: number;
     packdeckGenerated: number;
+    unknownOrigin?: number;
     on: number;
     off: number;
     unknown: number;
@@ -2031,6 +2032,7 @@ function scanCodexPlugins(
   userHome: string,
   state: StateFile,
   scan: PluginDiscovery,
+  stateError?: string,
 ): Omit<NativePluginRecord, "overlaps" | "packdeckTakeover" | "packdeckPackId">[] {
   const results: Omit<NativePluginRecord, "overlaps" | "packdeckTakeover" | "packdeckPackId">[] = [];
   const folders = discoveryFolders("codex", codexHome, scan);
@@ -2160,7 +2162,7 @@ function scanCodexPlugins(
     const origin: NativePluginOrigin =
       ownedInstalls.has(pluginId) || (marketplace === "packdeck" && isPluginSlug(name))
         ? "packdeck-generated"
-        : "third-party";
+        : stateError ? "unknown" : "third-party";
 
     results.push({
       id: `codex:${pluginId}`,
@@ -2306,6 +2308,7 @@ function scanGrokPlugins(
   state: StateFile,
   scan: PluginDiscovery,
   stateOnly = false,
+  stateError?: string,
 ) {
   const results: Omit<NativePluginRecord, "overlaps" | "packdeckTakeover" | "packdeckPackId">[] = [];
   const grokHome = homes.grok;
@@ -2382,7 +2385,9 @@ function scanGrokPlugins(
 
     const isOwned = folder ? ownedGrok.has(normalizeKeyPath(folder)) : false;
     if (!isOwned && isPluginSlug(pluginId)) {
-      warnings.push("Matches Packdeck pd-* naming but is not recorded in Packdeck's state journal");
+      warnings.push(stateError
+        ? `Matches Packdeck pd-* naming, but Packdeck could not check its state journal: ${stateError}`
+        : "Matches Packdeck pd-* naming but is not recorded in Packdeck's state journal");
     }
 
     results.push({
@@ -2393,7 +2398,7 @@ function scanGrokPlugins(
       name,
       ...(safeString(manifest?.version, 64) ? { version: safeString(manifest?.version, 64) } : {}),
       ...(safeString(manifest?.description, 240) ? { description: safeString(manifest?.description, 240) } : {}),
-      origin: isOwned ? "packdeck-generated" : "third-party",
+      origin: isOwned ? "packdeck-generated" : stateError ? "unknown" : "third-party",
       state: stateKind,
       stateDetail,
       source: folder ? "$GROK_HOME/plugins" : "config.toml",
@@ -2552,6 +2557,7 @@ function scanAntigravityPlugins(
   userHome: string,
   state: StateFile,
   scan: PluginDiscovery,
+  stateError?: string,
 ): Omit<NativePluginRecord, "overlaps" | "packdeckTakeover" | "packdeckPackId">[] {
   const ownedCopies = new Set(Object.keys(state.antigravityCopies ?? {}).map(normalizeKeyPath));
   return evaluateAntigravityPlugins(geminiHome, userHome, scan).map(({ pluginId, folder, manifest, state: stateKind, stateDetail, warnings, parts, unopenedFolders, installationUnknown }) => {
@@ -2566,7 +2572,7 @@ function scanAntigravityPlugins(
       name: safeString(manifest?.name, 100) ?? name,
       ...(safeString(manifest?.version, 64) ? { version: safeString(manifest?.version, 64) } : {}),
       ...(safeString(manifest?.description, 240) ? { description: safeString(manifest?.description, 240) } : {}),
-      origin: isOwned ? "packdeck-generated" : "third-party",
+      origin: isOwned ? "packdeck-generated" : stateError ? "unknown" : "third-party",
       state: stateKind,
       stateDetail,
       source: folder ? "plugins/" : "config.json",
@@ -2584,19 +2590,19 @@ export function scanNativePlugins(homes: Homes, packdeckHome = homes.packdeck, c
   const resolved = resolveHarnessHomes(homes);
   const warnings: string[] = [];
 
-  let profiles: Profile[] = [];
   let packs: PackRecord[] = [];
-  let state: StateFile = { version: 1, files: {}, takeovers: [] };
-  try { profiles = loadProfiles(packdeckHome); } catch { warnings.push("Could not load Packdeck profiles for overlap checks"); }
+  const { profiles, error: profilesError } = readProfiles(packdeckHome);
+  if (profilesError) warnings.push(`Could not load Packdeck profiles for overlap checks: ${profilesError}`);
   try { packs = loadPacks(packdeckHome); } catch { warnings.push("Could not load Packdeck library packs for overlap checks"); }
-  try { state = loadState(packdeckHome); } catch { warnings.push("Could not load Packdeck state journal for ownership checks"); }
+  const { state, error: stateError } = readState(packdeckHome);
+  if (stateError) warnings.push(`Could not load Packdeck state journal for ownership checks: ${stateError}`);
 
   const discovery: PluginDiscovery = { warnings };
   const rawPlugins = [
     ...scanClaudePlugins(resolved.claude, resolved.userHome, discovery, closedModFolder),
-    ...scanCodexPlugins(resolved.codex, resolved.userHome, state, discovery),
-    ...scanGrokPlugins(resolved, state, discovery).plugins,
-    ...scanAntigravityPlugins(resolved.gemini, resolved.userHome, state, discovery),
+    ...scanCodexPlugins(resolved.codex, resolved.userHome, state, discovery, stateError),
+    ...scanGrokPlugins(resolved, state, discovery, false, stateError).plugins,
+    ...scanAntigravityPlugins(resolved.gemini, resolved.userHome, state, discovery, stateError),
   ];
 
   const plugins: NativePluginRecord[] = rawPlugins.map((plugin) => {
@@ -2609,15 +2615,17 @@ export function scanNativePlugins(homes: Homes, packdeckHome = homes.packdeck, c
     };
   });
 
+  const originRank = (origin: NativePluginOrigin) => origin === "third-party" ? 0 : origin === "unknown" ? 1 : 2;
   plugins.sort((a, b) =>
     a.agent.localeCompare(b.agent)
-    || (a.origin === b.origin ? 0 : a.origin === "third-party" ? -1 : 1)
+    || (originRank(a.origin) - originRank(b.origin))
     || a.pluginId.localeCompare(b.pluginId),
   );
 
   const byAgent: Record<NativePluginAgent, number> = { claude: 0, codex: 0, grok: 0, antigravity: 0 };
   let thirdParty = 0;
   let packdeckGenerated = 0;
+  let unknownOrigin = 0;
   let on = 0;
   let off = 0;
   let unknown = 0;
@@ -2626,7 +2634,8 @@ export function scanNativePlugins(homes: Homes, packdeckHome = homes.packdeck, c
   for (const plugin of plugins) {
     byAgent[plugin.agent] += 1;
     if (plugin.origin === "third-party") thirdParty += 1;
-    else packdeckGenerated += 1;
+    else if (plugin.origin === "packdeck-generated") packdeckGenerated += 1;
+    else unknownOrigin += 1;
     if (plugin.state === "on") on += 1;
     else if (plugin.state === "off") off += 1;
     else unknown += 1;
@@ -2642,6 +2651,7 @@ export function scanNativePlugins(homes: Homes, packdeckHome = homes.packdeck, c
       total: plugins.length,
       thirdParty,
       packdeckGenerated,
+      ...(unknownOrigin > 0 ? { unknownOrigin } : {}),
       on,
       off,
       unknown,

@@ -147,6 +147,9 @@ test("bounded check: neither Home nor any panel offers Deduplicate where a check
     { name: "damaged Antigravity settings", arrange: ({ homes }) => damaged(path.join(homes.gemini, "config.json")), refusal: /config\.json was not written/ },
     { name: "a damaged Claude Code plugin list", arrange: ({ homes }) => damaged(path.join(homes.claude, "plugins/installed_plugins.json")), refusal: /installed_plugins\.json could not be read/ },
     { name: "a damaged settings file the fix never reads", arrange: ({ homes }) => damaged(path.join(homes.claude, "settings.local.json")) },
+    ...["profiles.json", "state.json"].map((file): State => ({
+      name: `a ${file} of the wrong kind`, arrange: ({ homes }) => writeJson(path.join(homes.packdeck, file), "text"), refusal: new RegExp(file.replace(".", "\\.")),
+    })),
     { name: "Grok Build's config under a second name", arrange: ({ root, homes }) => fs.linkSync(path.join(homes.grok, "config.toml"), path.join(root, "second.toml")), refusal: /another hard link/ },
     { name: "Grok Build's folder a link that leads nowhere, which the fix leaves out", withoutGrok: true, arrange: ({ root, homes }) => {
       moveBehindLink(homes.grok, root, "junction");

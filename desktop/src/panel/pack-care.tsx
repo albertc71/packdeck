@@ -37,9 +37,10 @@ function usePackCare(p: Pack | undefined) {
 }
 
 function PackSwitch({ pack }: { pack: Pack }) {
+  const { profilesError } = usePanel()
   const care = usePackCare(pack)!
   const { sw } = care
-  return sw.total > 0 ? <PanelSwitch checked={sw.checked} allowedOnly={!pack.id.startsWith("installed:") && sw.checked && sw.activeCount === 0} focusKey={`pack-switch:${pack.id}`} label={`Switch ${care.title}`} disabled={care.busy} onChange={care.toggle} /> : null
+  return sw.total > 0 ? <PanelSwitch checked={sw.checked} allowedOnly={!pack.id.startsWith("installed:") && sw.checked && sw.activeCount === 0} profilesUnread={Boolean(profilesError)} focusKey={`pack-switch:${pack.id}`} label={`Switch ${care.title}`} disabled={care.busy} onChange={care.toggle} /> : null
 }
 
 const UPDATES_OFF = "Pack updates are off by default. Settings has the switch."

@@ -10,7 +10,7 @@ import { Input } from "@/components/ui/input"
 
 import { MEDIUM, Refusal, SMALL } from "./home-parts"
 import { useFolds } from "./item-panel"
-import { duplicateLabel } from "./hub-shared"
+import { ACTIVE_UNKNOWN, duplicateLabel } from "./hub-shared"
 import { isWholePackMember, tagBadgeClass, wordList, type DuplicateStatus, type HarnessId, type HookRecord, type McpServerRecord, type Member, type Profile } from "./model"
 import { OldCopies } from "./old-copies"
 import { PackCare } from "./pack-care"
@@ -163,9 +163,9 @@ const runsWith = (profiles: string[]) => profiles.length ? `Runs with your ${wor
 export function Approval({ kind, part, activeIn, canAllow, canTakeBack, onAllow, onTakeBack, children }: {
   kind: "hook" | "mcp"; part: Approvable; activeIn: string[]; canAllow: boolean; canTakeBack: boolean; onAllow: () => void; onTakeBack: () => void; children: React.ReactNode
 }) {
-  const { state, actions } = usePanel()
+  const { state, profilesError, actions } = usePanel()
   const said = APPROVAL[part.approvalStatus ?? ""] ?? (part.refused ? APPROVAL.refused! : WAITING)
-  const detail = said.tone === "ok" ? runsWith(activeIn) : said.tone === "bad" ? part.refused || said.detail : [said.detail, part.refused].filter(Boolean).join(" ")
+  const detail = said.tone === "ok" ? profilesError ? ACTIVE_UNKNOWN : runsWith(activeIn) : said.tone === "bad" ? part.refused || said.detail : [said.detail, part.refused].filter(Boolean).join(" ")
   const buttons = React.useRef<HTMLDivElement>(null)
   const pressed = React.useRef(false)
   // The pressed button leaves once its answer is saved, so the keyboard goes on from the one that took its place.
@@ -196,7 +196,7 @@ export function Approval({ kind, part, activeIn, canAllow, canTakeBack, onAllow,
 // Any agent can be given a skill, so a skill's panel also names the person's agents that do not have it. The other types
 // work in only some agents, where naming the rest would suggest they could be added there.
 export function AgentsPart({ lines, everyAgent, note, children }: { lines: AgentLine[]; everyAgent?: boolean; note?: string; children?: React.ReactNode }) {
-  const { state, agents } = usePanel()
+  const { state, agents, profilesError } = usePanel()
   const busy = state.busy || state.readerRefreshing
   const without = !everyAgent ? [] : agents.filter((agent) => agent.folderFound && !agent.paused && agent.id !== "custom" && !lines.some((line) => line.harness === agent.id))
   const name = (id: string) => agents.find((agent) => agent.id === id)?.display ?? id
@@ -211,7 +211,7 @@ export function AgentsPart({ lines, everyAgent, note, children }: { lines: Agent
             {line.onToggle && line.press
               ? <Button variant="outline" className={`${SMALL} shrink-0 text-foreground`} aria-label={line.label} data-focus-key={`agent-switch:${line.harness}`} disabled={busy} onClick={line.onToggle}>{line.press}</Button>
               : line.onToggle
-              ? <PanelSwitch checked={line.on} allowedOnly={line.idle} label={line.label} focusKey={`agent-switch:${line.harness}`} disabled={busy} onChange={line.onToggle} />
+              ? <PanelSwitch checked={line.on} allowedOnly={line.idle} profilesUnread={Boolean(profilesError)} label={line.label} focusKey={`agent-switch:${line.harness}`} disabled={busy} onChange={line.onToggle} />
               : <span role="img" aria-label={line.fixed ?? "Packdeck cannot switch this"} title={line.fixed ?? "Packdeck cannot switch this"} className="shrink-0"><LockIcon aria-hidden="true" className="size-3.5" /></span>}
           </li>
         ))}
@@ -232,6 +232,9 @@ export function AgentsPart({ lines, everyAgent, note, children }: { lines: Agent
 // A profile that holds the whole pack brings this item with it, so it needs no adding there.
 export const holdsMember = (profile: Profile, packId: string, own: (member: Member) => boolean) =>
   profile.members.some((member) => own(member) || (isWholePackMember(member) && member.packId === packId))
+
+// What an item of a pack says while the profiles cannot be read: neither on nor off.
+export const PROFILES_UNREAD = { title: "Can't tell whether it is on", detail: "Your profiles could not be read." }
 
 // How to turn on an item of a pack that no profile which is on brings to the agents.
 export function howToTurnOn(holders: Profile[]) {

@@ -34,7 +34,7 @@ import {
   type CatalogSkill,
 } from "./model"
 import { ClashDialog } from "./needs-you"
-import { AgentsPart, Code, CopyButton, Doings, DuplicateBox, Facts, howToTurnOn, PanelShell, Part, Path, ProfilesPart, ReadText, Said, SourcePart, StateBox, TagsPart } from "./panel-parts"
+import { AgentsPart, Code, CopyButton, Doings, DuplicateBox, Facts, howToTurnOn, PanelShell, Part, Path, PROFILES_UNREAD, ProfilesPart, ReadText, Said, SourcePart, StateBox, TagsPart } from "./panel-parts"
 import { usePanel, viewOn, type ReaderTarget } from "./panel-state"
 import { builtLabel, builtTitle, PanelSwitch, SharedSwitchBadge, switchLabel } from "./parts"
 import { CapabilityReach, reachNote } from "./reach-card"
@@ -140,6 +140,7 @@ function SkillState({ r, item }: { r: SkillReaderTarget; item: CatalogSkill }) {
   const holders = profiles.filter((profile) => inProfile(profile, r.pack, r.skill, r.relativePath))
   const from = holders.filter((profile) => profile.on).map((profile) => profile.name)
   const idle = entry.control.type === "switch" && entry.control.idle
+  const profilesUnread = entry.control.type === "switch" && entry.control.profilesUnread
   const where = installed ? `Found in ${item.compactPath}` : from.length ? `From your ${wordList(from)} ${from.length === 1 ? "profile" : "profiles"}` : `From ${pack ? packTitle(pack) : r.pack}`
   const elsewhere = item.states.filter((s) => s.status === "on-elsewhere").map((s) => labels[s.harness] ?? s.harness)
   const held = item.isOn ? null : keptOn(item)
@@ -153,6 +154,7 @@ function SkillState({ r, item }: { r: SkillReaderTarget; item: CatalogSkill }) {
     : unread ? ["No agent reads it", NO_READER_NOTE]
     : pack?.libraryOnly ? ["Only in your library", "No agent can use it from this pack."]
     : omitted && !item.activeInProfile ? [omittedSummary, omittedDetail]
+    : profilesUnread ? [PROFILES_UNREAD.title, PROFILES_UNREAD.detail]
     : idle ? ["No profile that is on uses it", howToTurnOn(holders)]
     : omitted ? [using ? `On in ${count(using, "agent")}` : "Partly active", `${omittedSummary}. ${omittedDetail}`]
     : entry.on ? [using ? `On in ${count(using, "agent")}` : "On", where]
@@ -162,7 +164,7 @@ function SkillState({ r, item }: { r: SkillReaderTarget; item: CatalogSkill }) {
   const locked = !(item.canToggle || kept) || (unread && !item.quarantined)
   return (
     <StateBox tone={held || elsewhere.length || omitted ? "warn" : "plain"} title={title} detail={<>{detail}{reasons.length ? <span data-testid="skill-lock" className="mt-1.5 flex gap-1.5"><LockIcon aria-hidden="true" className="mt-0.5 size-3.5 shrink-0" /><span>{reasons.map((reason) => <span key={reason} className="block">{reason}</span>)}</span></span> : null}{locked ? null : <SharedSwitchBadge className="mt-1.5 flex" pack={r.pack} name={r.skill} copies={copies} reach={item.reach} />}</>} testId="skill-state">
-      <PanelSwitch size="md" checked={item.isOn} allowedOnly={idle} focusKey="panel-switch" label={switchLabel(`Switch ${r.skill}`, copies, r.pack, item.reach)} disabled={state.busy || state.readerRefreshing || locked}
+      <PanelSwitch size="md" checked={item.isOn} allowedOnly={idle} profilesUnread={profilesUnread} focusKey="panel-switch" label={switchLabel(`Switch ${r.skill}`, copies, r.pack, item.reach)} disabled={state.busy || state.readerRefreshing || locked}
         onChange={() => installed ? actions.toggleInstalled(r.pack, installed.relativePath, !item.isOn) : actions.toggleSkill(r.pack, r.skill, r.relativePath)} />
     </StateBox>
   )
@@ -213,7 +215,7 @@ function SkillAgents({ r, item }: { r: SkillReaderTarget; item: CatalogSkill }) 
       const omissionText = omittedHere.map(omissionLabel).join(" · ")
       const words = missingHere ? omissionText
         : omittedHere.length ? `${STATUS_WORDS[s.status] ?? s.status} · ${omissionText}`
-        : idle && on ? "On once a profile that is on holds it"
+        : idle && on ? `On ${item.activeInProfile === undefined ? "if" : "once"} a profile that is on holds it`
         : STATUS_WORDS[s.status] ?? s.status
       return {
         harness: s.harness, on, idle: (idle || missingHere) && on, warn: shared || omittedHere.length > 0,

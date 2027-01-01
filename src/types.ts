@@ -199,15 +199,18 @@ export type EntityStateStatus =
 export interface HarnessEntityState {
   harness: HarnessId;
   status: EntityStateStatus;
+  // Read-only can mean the setting itself is unreadable, or just that the journal cannot say who switched it off.
+  knownOff?: true;
   detail?: string;
   canToggle: boolean;
   mode: EntityToggleMode;
 }
 
-// inactive-duplicate marks an approved pack hook no plugin loads for the agents that already run the same hook, and
-// standby-duplicate one that their plugins hold but that runs only where the agent cannot find its script's program.
+// inactive-duplicate marks an approved pack hook no plugin loads for the agents that already run the same hook,
+// standby-duplicate one that their plugins hold but that runs only where the agent cannot find its script's program, and
+// possible-duplicate marks a match whose load depends on unreadable profiles, including a matching copy left after withdrawal.
 // A check-incomplete hook may run twice: Packdeck could not read a skill in Claude Code's copy.
-export type DuplicateStatusKind = "unique" | "check-incomplete" | "active-duplicate" | "standby-duplicate" | "inactive-duplicate" | "shadowed" | "symlink-alias";
+export type DuplicateStatusKind = "unique" | "check-incomplete" | "active-duplicate" | "standby-duplicate" | "inactive-duplicate" | "possible-duplicate" | "shadowed" | "symlink-alias";
 
 export interface DuplicateStatus {
   status: DuplicateStatusKind;
@@ -427,6 +430,8 @@ export interface McpServerRecord {
   activeIn?: string[];
   activeInProfiles?: string[];
   effectiveActive?: boolean;
+  // Set on an approved library server while profiles.json cannot be read: whether a profile runs it is then not known.
+  profilesUnread?: true;
   declaredIn?: string;
   loadedBy?: string[];
   sourceFile: string;
@@ -668,6 +673,9 @@ export interface ApplyReport {
   clashes: Clash[];
   effects: string[];
   commands: Array<CommandResult & { command: string }>;
+  // The agents' own skills, as packId:relativePath, that this switch changed for at least one agent. One that already was as
+  // asked, or whose folder could not be moved, is not named.
+  switched?: string[];
 }
 
 export interface CommandResult {

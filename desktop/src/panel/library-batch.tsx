@@ -24,7 +24,7 @@ type Picked<K extends LibraryKind> = Array<Extract<LibraryEntry, { kind: K }>["r
 function skillBatch(items: Picked<"skills">, all: LibraryEntry[], selected: Set<string>, only: HarnessId | undefined, { state, actions, enabled }: Panel): Batch {
   const installedItems = items
     .filter((item) => item.installed && !item.system && item.states.some((s) => s.canToggle && (!only || s.harness === only)))
-  const target = (item: Picked<"skills">[number]) => ({ packId: item.packId, relativePath: item.installed!.relativePath, ...(only ? { harness: only } : {}) })
+  const target = (item: Picked<"skills">[number]) => ({ packId: item.packId, relativePath: item.installed!.relativePath, name: item.name, ...(only ? { harness: only } : {}) })
   const installedTargets = installedItems.map(target)
   // A folder no found agent reads that Packdeck moved can only be put back, which Turn on does for every agent at once.
   const restoreTargets = only ? [] : items.filter((item) => item.installed && !item.system && restorable(item)).map(target)
@@ -85,8 +85,8 @@ function skillBatch(items: Picked<"skills">, all: LibraryEntry[], selected: Set<
   if (skipped > 0) notes.push({ quiet: true, text: `${count(skipped, "library skill")} skipped. Allow this in Settings, Batch switch library skills.` })
   const some = installedTargets.length > 0 || libraryTargets.length > 0
   return {
-    on: some || restoreTargets.length ? () => actions.toggleSkillsBatch([...installedTargets, ...restoreTargets, ...leftOutTargets], libraryTargets, true) : null,
-    off: some ? () => actions.toggleSkillsBatch([...installedTargets, ...leftOutTargets], libraryTargets, false) : null,
+    on: some || restoreTargets.length ? () => actions.toggleSkillsBatch([...installedTargets, ...restoreTargets], leftOutTargets, libraryTargets, true) : null,
+    off: some ? () => actions.toggleSkillsBatch(installedTargets, leftOutTargets, libraryTargets, false) : null,
     notes,
     everyAgent: shared > 0,
     members: () => items.filter((item) => !grokOnly(item.pack) && !item.pack.libraryOnly && !item.system)
@@ -148,7 +148,7 @@ function batchOf(kind: LibraryKind, picked: LibraryEntry[], all: LibraryEntry[],
 export function SelectionBar({ kind, entries, shown }: { kind: LibraryKind; entries: LibraryEntry[]; shown: LibraryEntry[] }) {
   const panel = usePanel()
   const menu = useMenuFocus()
-  const { state, set, profiles, actions, labels } = panel
+  const { state, set, profiles, profilesError, actions, labels } = panel
   const { busy, selectedKeys, filters: { agent } } = state
   const bar = React.useRef<HTMLElement>(null)
   // The messages at the bottom of the window stand above this bar instead of over its buttons.
@@ -204,7 +204,8 @@ export function SelectionBar({ kind, entries, shown }: { kind: LibraryKind; entr
                 <DropdownMenuTrigger ref={menu.trigger} render={<Button variant="outline" className={SMALL} disabled={busy || !picked.length} />}>Add to profile</DropdownMenuTrigger>
                 <DropdownMenuContent align="end" finalFocus={menu.finalFocus} className={MENU}>
                   {profiles.map((profile) => <DropdownMenuItem key={profile.name} className={MENU_ITEM} disabled={!batch.members(profile).length} onClick={() => add(profile)}><span className="truncate">{profile.name}</span></DropdownMenuItem>)}
-                  {profiles.length ? null : <DropdownMenuItem className={MENU_ITEM} onClick={actions.startCreate}>New profile</DropdownMenuItem>}
+                  {profilesError ? <DropdownMenuItem className={MENU_ITEM} disabled>Your profiles could not be read</DropdownMenuItem>
+                    : profiles.length ? null : <DropdownMenuItem className={MENU_ITEM} onClick={actions.startCreate}>New profile</DropdownMenuItem>}
                 </DropdownMenuContent>
               </DropdownMenu>
             )}

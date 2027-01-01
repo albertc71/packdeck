@@ -3,7 +3,7 @@
 import { oldAgentNames } from "../../../src/harness-registry.ts"
 import type { AgentRecord, DuplicateStatus, HarnessId, HookRecord, McpServerRecord, SlashCommandRecord } from "../../../src/types"
 import {
-  agentCanDirectToggle, agentIsOn, agentList, agentTagKey, commandCanDirectToggle, commandIsOn, commandReadOnlyLabel, commandTagKey, duplicateLabel, entityStateLabel, hookCanDirectToggle, hookIsOn, hookIsReadOnly, hookTagKey,
+  ACTIVE_UNKNOWN, agentCanDirectToggle, agentIsOn, agentList, agentTagKey, commandCanDirectToggle, commandIsOn, commandReadOnlyLabel, commandTagKey, duplicateLabel, entityStateLabel, hookCanDirectToggle, hookIsOn, hookIsReadOnly, hookTagKey,
   hookTitle, hubTabShown, keptByLink, mcpCanDirectToggle, mcpIsOn, mcpTagKey, NO_READER_NOTE, omissionLabel, omissionReason, readerless,
 } from "./hub-shared.ts"
 import type { CatalogSkill } from "./model"
@@ -17,11 +17,11 @@ export const isLibraryKind = (tab: HubTab): tab is LibraryKind => (LIBRARY_KINDS
 // leads to the panel that shows that file. A locked switch that asks can still be pressed: only a link to another skill
 // keeps that skill on, so the person is warned first.
 export type RowControl =
-  | { type: "switch"; on: boolean; locked: boolean; asks?: boolean; idle: boolean; why?: string }
+  | { type: "switch"; on: boolean; locked: boolean; asks?: boolean; idle: boolean; profilesUnread?: boolean; why?: string }
   | { type: "waits"; text: string }
   | { type: "allowed" }
   | { type: "refused"; why?: string }
-  | { type: "fixed"; text: string; warn?: boolean; why?: string }
+  | { type: "fixed"; text: string; warn?: boolean; profilesUnread?: boolean; why?: string }
 
 type EntryBase = {
   key: string
@@ -80,7 +80,7 @@ const leftOut = (item: CatalogSkill) => item.omissions?.length
   : null
 
 const mayLoadTwice = (duplicate: DuplicateStatus | undefined) =>
-  duplicate?.status === "active-duplicate" || duplicate?.status === "check-incomplete" ? { text: duplicateLabel(duplicate), why: duplicate.detail } : null
+  duplicate?.status === "active-duplicate" || duplicate?.status === "possible-duplicate" || duplicate?.status === "check-incomplete" ? { text: duplicateLabel(duplicate), why: duplicate.detail } : null
 
 const searchText = (words: Array<string | null | undefined>, harnesses: HarnessId[], labels: Record<string, string>, tags: string[]) =>
   [...words, ...harnesses, ...oldAgentNames(harnesses), ...harnesses.map((id) => labels[id] ?? id), ...tags].filter(Boolean).join(" ").toLowerCase()
@@ -140,7 +140,7 @@ export function skillEntry(item: CatalogSkill, duplicate: DuplicateStatus | unde
   return {
     kind: "skills", record: item, key: item.key, name: item.name, packId: item.packId, line: item.installed ? item.compactPath : `From ${item.packTitle}`,
     agents: shownAgents, on,
-    control: { type: "switch", on: item.isOn, locked: !item.canToggle, asks: Boolean(kept), idle, ...(why ? { why } : {}) },
+    control: { type: "switch", on: item.isOn, locked: !item.canToggle, asks: Boolean(kept), idle, ...(idle && item.activeInProfile === undefined ? { profilesUnread: true } : {}), ...(why ? { why } : {}) },
     waits: false,
     trouble: item.installed?.unreadable ? { text: "Can't be read" } : stillOn(item) ?? keptOn(item) ?? leftOut(item) ?? mayLoadTwice(duplicate), duplicate,
     tags: item.tags, tagKey: item.key, source: item.sourceKind, event: "", transport: "",
@@ -167,9 +167,9 @@ export function hookEntry(hook: HookRecord, tags: string[], labels: Record<strin
   }
 }
 
-export function agentEntry(agent: AgentRecord, tags: string[], labels: Record<string, string>, inUse: boolean): LibraryEntry {
+export function agentEntry(agent: AgentRecord, tags: string[], labels: Record<string, string>, inUse: boolean | undefined): LibraryEntry {
   const library = agent.sourceKind === "library"
-  const on = library ? inUse : agentIsOn(agent)
+  const on = library ? Boolean(inUse) : agentIsOn(agent)
   return {
     kind: "agents", record: agent, key: agent.id, name: agent.name, packId: agent.packId, line: agent.description || agent.relativePath,
     agents: agentsShown(agent.harnesses, agent.states, on), on,
@@ -197,14 +197,14 @@ export function serverEntry(mcp: McpServerRecord, tags: string[], labels: Record
   }
 }
 
-export function commandEntry(cmd: SlashCommandRecord, tags: string[], labels: Record<string, string>): LibraryEntry {
+export function commandEntry(cmd: SlashCommandRecord, tags: string[], labels: Record<string, string>, profilesUnread = false): LibraryEntry {
   const library = cmd.sourceKind === "library"
   const on = commandIsOn(cmd)
   const why = cmd.states.find((s) => s.detail)?.detail
   return {
     kind: "commands", record: cmd, key: cmd.id, name: cmd.slashName, packId: cmd.packId, line: cmd.description || cmd.relativePath,
     agents: library && cmd.activeHarnesses?.length ? cmd.activeHarnesses : cmd.harnesses, on,
-    control: library ? followsProfiles(on)
+    control: library ? followsProfiles(on || !profilesUnread ? on : undefined)
       : commandCanDirectToggle(cmd) ? { type: "switch", on, locked: false, idle: false }
       : { type: "fixed", text: commandReadOnlyLabel(cmd), ...(why ? { why } : {}) },
     waits: false,
@@ -212,11 +212,14 @@ export function commandEntry(cmd: SlashCommandRecord, tags: string[], labels: Re
     duplicate: cmd.duplicateStatus,
     tags, tagKey: commandTagKey(cmd.id), source: cmd.sourceKind, event: "", transport: "",
     search: searchText([cmd.name, cmd.slashName, cmd.description, cmd.packId, cmd.relativePath, cmd.skillCollision?.skillName, cmd.skillCollision ? "collision collides" : "", cmd.duplicateStatus.status !== "unique" ? "duplicate" : ""], cmd.harnesses, labels, tags),
-    signature: JSON.stringify([cmd, tags]),
+    signature: JSON.stringify([cmd, tags, profilesUnread]),
   }
 }
 
-const followsProfiles = (inUse: boolean): RowControl => inUse
+// Undefined: the profiles could not be read.
+const followsProfiles = (inUse: boolean | undefined): RowControl => inUse === undefined
+  ? { type: "fixed", text: entityStateLabel("profiles-unread"), profilesUnread: true, why: ACTIVE_UNKNOWN }
+  : inUse
   ? { type: "fixed", text: "On in a profile", why: "A profile that is on holds it. It goes on and off with that profile." }
   : { type: "fixed", text: "Not in use", why: "It goes on and off with a profile that delivers it." }
 
@@ -230,12 +233,12 @@ export function tagValue(tag: string) {
   return id === "all" || id === "__untagged__" || id.startsWith("#") ? `#${id}` : id
 }
 
-const isOffState = (status: string) => status === "off-packdeck" || status === "off-external" || status === "quarantined" || status === "stashed"
+const isOffState = ({ status, knownOff }: { status: string; knownOff?: true }) => knownOff || status === "off-packdeck" || status === "off-external" || status === "quarantined" || status === "stashed"
 
 // A thing can be on for one agent and off for another, so a chosen agent answers for itself.
 export function hasStatus(entry: LibraryEntry, agent: string, status: string): boolean {
   if (status === "all") return true
-  const states = (entry.record.states as Array<{ harness: HarnessId; status: string }>).filter((s) => agent === "all" || s.harness === agent)
+  const states = (entry.record.states as Array<{ harness: HarnessId; status: string; knownOff?: true }>).filter((s) => agent === "all" || s.harness === agent)
   if (status === "duplicate" && entry.kind === "commands" && agent !== "all" && entry.duplicate?.status === "active-duplicate") {
     return Boolean(entry.duplicate.harnesses?.includes(agent))
   }
@@ -247,8 +250,8 @@ export function hasStatus(entry: LibraryEntry, agent: string, status: string): b
     if (quarantined && (status === "quarantined" || (status === "off" && agent === "all"))) return true
     // An agent that kept the skill has it, though the row's switch is off. An agent the active profile left out does not.
     if (status === "on") return states.some((s) => (isOnState(s.status) && ((entry.on && !entry.record.missingFor?.includes(s.harness)) || kept.includes(s.harness))) || (agent !== "all" && s.status === "on-elsewhere"))
-    if (status === "idle") return entry.control.type === "switch" && entry.control.idle
-    if (status === "off") return states.some((s) => isOffState(s.status)) || (agent === "all" && Boolean(entry.record.savedOff))
+    if (status === "idle") return entry.control.type === "switch" && entry.control.idle && !entry.control.profilesUnread
+    if (status === "off") return states.some(isOffState) || (agent === "all" && Boolean(entry.record.savedOff))
     return states.some((s) => s.status === (status === "external-off" ? "off-external" : "quarantined"))
   }
   if (entry.kind === "hooks" || entry.kind === "mcp") {
@@ -262,6 +265,7 @@ export function hasStatus(entry: LibraryEntry, agent: string, status: string): b
     if (status === "not-loaded") return entry.kind === "hooks" && states.some((s) => s.status === "not-loaded")
     if (entry.record.sourceKind === "library") return (status === "on") === (approval === "allowed" || approval === "still-active")
   }
+  if (entry.control.type === "fixed" && entry.control.profilesUnread && (status === "on" || status === "off")) return false
   if (entry.kind === "commands") {
     if (status === "collision") return Boolean(entry.record.skillCollision)
     if (status === "on" || status === "off") return commandIsOn(entry.record, agent) === (status === "on")
@@ -269,8 +273,8 @@ export function hasStatus(entry: LibraryEntry, agent: string, status: string): b
   if ((entry.kind === "agents" || entry.kind === "commands") && status === "quarantined") return entry.record.quarantined
   if (status === "on") return entry.on && (agent === "all" || entry.kind === "mcp" || states.some((s) => isOnState(s.status)) || !states.length)
   // An unreadable settings file leaves installed hooks and subagents read-only (unknown), never confirmed off.
-  if (entry.kind === "hooks" || (entry.kind === "agents" && entry.record.sourceKind !== "library")) return states.some((s) => isOffState(s.status))
-  return !entry.on || states.some((s) => isOffState(s.status))
+  if (entry.kind === "hooks" || (entry.kind === "agents" && entry.record.sourceKind !== "library")) return states.some(isOffState)
+  return !entry.on || states.some(isOffState)
 }
 
 const STATUSES: Record<LibraryKind, Array<[string, string]>> = {

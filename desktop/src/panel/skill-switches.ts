@@ -23,7 +23,7 @@ export type SwitchIndex = {
   keptPlugin: (pack: string, name: string, agent: HarnessId) => string | undefined
   // For a skill whose library Grok switch the engine leaves unwritten, Grok's settings holding the name off: by an entry
   // Packdeck wrote, which switching the skill on takes out, or by one it did not write, which stays.
-  grokSettingsOff: (pack: string, name: string) => "off-packdeck" | "off-external" | undefined
+  grokSettingsOff: (pack: string, name: string) => "off-packdeck" | "off-external" | "off-unknown" | undefined
   // Other skills whose saved switches hold this copy off, per agent: switching this copy on leaves those agents off.
   // cleared leaves out a saved switch the same action takes out for that agent.
   offElsewhere: (pack: string, name: string, relativePath?: string, cleared?: (holder: Holder, agent: HarnessId) => boolean) => SkillAgents[]
@@ -121,7 +121,7 @@ export function indexSkillSwitches(data: Snapshot | null, packs?: ReadonlyMap<st
   const grokReads = new Set<string>()
   for (const item of data?.installed ?? [])
     if (!item.quarantined && item.states.some((s) => s.harness === "grok")) grokReads.add(item.name).add(item.folderName)
-  const grokSettings = new Map((data?.grokSkillsOff ?? []).map((entry) => [entry.name, entry.packdeck]))
+  const grokSettings = new Map((data?.grokSkillsOff ?? []).map((entry) => [entry.name, entry.ownershipUnknown ? "unknown" as const : entry.packdeck]))
   // The skills whose switches hold each skill name, or for Antigravity each folder name, off.
   const offBy = { claude: new Map<string, Map<string, Holder>>(), grok: new Map<string, Map<string, Holder>>(), antigravity: new Map<string, Map<string, Holder>>() }
   const heldGrok = new Set<string>()
@@ -190,8 +190,11 @@ export function indexSkillSwitches(data: Snapshot | null, packs?: ReadonlyMap<st
     pack.startsWith("installed:") || copiesOff.has(identity(pack, name)) ? undefined : pluginKept.get(keptKey(pack, name, agent))
   const kept = (pack: string, name: string): HarnessId[] =>
     LIBRARY_AGENTS.filter((agent) => keptPlugin(pack, name, agent) !== undefined || (agent === "grok" && held(pack, name) && !grokSettings.has(name)))
-  const grokSettingsOff = (pack: string, name: string) =>
-    !settingsDecide(pack, name) || !grokSettings.has(name) ? undefined : grokSettings.get(name) ? "off-packdeck" as const : "off-external" as const
+  const grokSettingsOff = (pack: string, name: string) => {
+    if (!settingsDecide(pack, name) || !grokSettings.has(name)) return undefined
+    const entry = grokSettings.get(name)
+    return entry === "unknown" ? "off-unknown" as const : entry ? "off-packdeck" as const : "off-external" as const
+  }
 
   const lookup = (pack: string, name: string, harness?: HarnessId, relativePath?: string) => {
     const alone = readerless.get(identity(pack, relativePath ?? name))

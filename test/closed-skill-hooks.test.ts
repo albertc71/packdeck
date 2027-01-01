@@ -87,6 +87,29 @@ test("the settings row does not turn unique when a closed skill holds the previo
   assert.equal(status(), "active-duplicate");
 });
 
+// Without the profiles any approved pack hook may run, and opening a closed skill would not settle that. A withdrawn hook
+// counts only where a copy still holds it, so there the closed skill is what leaves it open.
+test("with a damaged profiles.json a closed skill marks only a withdrawn hook unchecked", { skip }, (t) => {
+  const { home, homes, engine } = agentFolders(t);
+  const plugin = skillHookProfile(t, engine, home, homes.claude, homes.packdeck, homes.codex);
+  saveApprovals(homes.packdeck, loadApprovals(homes.packdeck).filter(({ config }) => config !== "skills/ship/SKILL.md"));
+  fs.writeFileSync(path.join(homes.packdeck, "profiles.json"), "{}");
+  const read = (shut: string | undefined, ship: string) => {
+    const warnings: string[] = [];
+    const rows = engine.hooks({ event: "PostToolUse" }, undefined, undefined, (folder) => warnings.push(folder));
+    assert.deepEqual(warnings, shut ? [shut] : []);
+    for (const [name, status] of [["ship", ship], ["review", "possible-duplicate"], ["audit", "possible-duplicate"]]) {
+      const pair = rows.filter(({ command }) => command?.endsWith(` ${name} complete`)).map(({ duplicateStatus }) => duplicateStatus.status);
+      assert.deepEqual(pair, [status, status], `${name}, ${shut ?? "all open"}`);
+    }
+  };
+  read(undefined, "possible-duplicate");
+  for (const [folder, ship] of [["skills/audit", "possible-duplicate"], ["skills/ship", "check-incomplete"], ["skills", "check-incomplete"]]) {
+    const shut = path.join(plugin, folder);
+    closed([shut], () => read(shut, ship));
+  }
+});
+
 test("packdeck hooks warns once beside plain and filtered JSON results without hiding either start", { skip }, (t) => {
   const { home, homes, engine } = agentFolders(t);
   const folder = path.join(skillHookProfile(t, engine, home, homes.claude, homes.packdeck), "skills");

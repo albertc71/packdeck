@@ -51,6 +51,7 @@ export type HarnessSkillStateKind = "on" | "off-packdeck" | "off-external" | "cu
 export type HarnessSkillState = {
   harness: HarnessId
   status: HarnessSkillStateKind
+  knownOff?: true
   detail?: string
   canToggle: boolean
   mode?: "config" | "quarantine"
@@ -126,6 +127,10 @@ export type Snapshot = {
   unopenedWholeFolders?: Array<{ profile: string; packId: string; path: string; code: string }>
   bindings?: BindingView[]
   bindingsError?: string
+  // Why profiles is empty although profiles.json is there: the file could not be read as a list of profiles.
+  profilesError?: string
+  // Packdeck's record of the agent settings it changed could not be read, so it changes none of them.
+  stateError?: string
   switches: Array<{ packId: string; name: string; enabled: boolean; harness?: HarnessId; relativePath?: string }>
   // Why switches is empty although Packdeck's file of saved switches is there: the file could not be read as a list.
   switchesError?: string
@@ -145,7 +150,7 @@ export type Snapshot = {
   loadoutView?: "on" | "off"
   customSkillRoots?: CustomSkillRoot[]
   // The names Grok Build's settings switch off; packdeck is true for an entry switching a library skill on takes out.
-  grokSkillsOff?: Array<{ name: string; packdeck: boolean }>
+  grokSkillsOff?: Array<{ name: string; packdeck: boolean; ownershipUnknown?: boolean }>
   // Ids of the plugins switched off in the plugin list, so the panel hides a view or an agent that is off.
   pluginsOff?: string[]
 }
@@ -381,6 +386,7 @@ export type CatalogSkill = {
   isOn: boolean
   // The skill's saved switch is off and no agent was found whose state would show it.
   savedOff?: boolean
+  // Left out for a library skill while the profiles could not be read, which profiles null tells buildCatalogSkills.
   activeInProfile?: boolean
   omissions?: (SkillOmission & { profile: string })[]
   missingFor?: HarnessId[]
@@ -441,7 +447,7 @@ export function buildCatalogSkills(
   tagsMap: Record<string, string[]>,
   labels: Record<string, string> = HARNESS_LABELS,
   crew: Snapshot["crew"] = undefined,
-  profiles: Profile[] = [],
+  profiles: Profile[] | null = [],
 ): CatalogSkill[] {
   const out: CatalogSkill[] = []
   const packMap = new Map(packs.map((p) => [p.id, p]))
@@ -509,8 +515,9 @@ export function buildCatalogSkills(
         const settings = h === "grok" && !holders.length ? grokSettings : undefined
         return {
           harness: h,
-          status: pack.libraryOnly ? "read-only" : on ? "on" : settings ?? "off-packdeck",
+          status: pack.libraryOnly ? "read-only" : on ? "on" : settings === "off-unknown" ? "read-only" : settings ?? "off-packdeck",
           ...(!on && holders.length ? { detail: `Off by the switch of ${holders.join(", ")}: switching ${skill.name} on here leaves it off for ${HARNESS_LABELS[h]}` }
+            : !on && settings === "off-unknown" ? { knownOff: true as const, detail: `Off in ${HARNESS_LABELS[h]}'s settings; Packdeck could not read state.json to tell whether it wrote that entry` }
             : settings === "off-external" ? { detail: `Off in ${HARNESS_LABELS[h]}'s own settings, which Packdeck leaves as they are: switching ${skill.name} on here leaves it off` }
             : settings === "off-packdeck" ? { detail: `Off by an entry Packdeck wrote in ${HARNESS_LABELS[h]}'s settings, which switching ${skill.name} on here takes out` }
             : kept.includes(h) ? { detail: `Kept on: ${keptWhy(skill.name, HARNESS_LABELS[h], enabled.keptPlugin(pack.id, skill.name, h))}` }
@@ -539,7 +546,7 @@ export function buildCatalogSkills(
         isOn,
         // With every agent switched off in Plugins no switch is saved, so there is nothing to be off.
         savedOff: !pack.libraryOnly && !enabled.agents.length && enabled.active.length > 0 && !isOn,
-        ...(isOn ? profileActivity(profiles, skill) : { activeInProfile: false }),
+        ...(profiles ? (isOn ? profileActivity(profiles, skill) : { activeInProfile: false }) : { activeInProfile: undefined }),
         hasExternalOff: grokSettings === "off-external",
         tags: tagsMap[key] ?? [],
         copies: switchedCopies(pack, skill.name),

@@ -13,7 +13,7 @@ import { parseJsonOrJsonc } from "./hooks.ts";
 import { insideRoot, packFilesRoot, pluginSlug, resolveHarnessHomes } from "./paths.ts";
 import { packParts, PARTS_RECORD, shownEntries, targetEntry, type ExecPart, type Inventory } from "./plugin-parts.ts";
 import { resolveLinks } from "./resolve-links.ts";
-import { isWholePackMember, loadPacks, loadProfiles, packageRunnersAllowed, PackdeckError, settingsRead } from "./store.ts";
+import { isWholePackMember, loadPacks, packageRunnersAllowed, PackdeckError, readProfiles, settingsRead } from "./store.ts";
 import { findAssignments, formatTomlKey, parseTomlMcpServers, readTomlMcpServerTrees, tomlMcpServerDefinition } from "./toml-edit.ts";
 import { atomicWrite, atomicWriteSettings } from "./transaction.ts";
 import type {
@@ -24,6 +24,7 @@ import type {
   McpServerRecord,
   McpStorageKind,
   McpTransportKind,
+  Profile,
   StashedMcpEntry,
   UnreadPackFile,
 } from "./types.ts";
@@ -706,7 +707,7 @@ function jsonMcpSources(homes: Homes): JsonMcpSource[] {
   ];
 }
 
-function activeProfilesForServer(profiles: ReturnType<typeof loadProfiles>, part: ExecPart): string[] {
+function activeProfilesForServer(profiles: Profile[], part: ExecPart): string[] {
   return profiles
     .filter((p) => p.on)
     .filter((p) =>
@@ -735,7 +736,7 @@ function parseMcpServersMap(raw: string | null): Record<string, unknown> | null 
   return p && isRecord(p.value) && isRecord(p.value.mcpServers) ? (p.value.mcpServers as Record<string, unknown>) : null;
 }
 
-function buildGeneratedMcpIndex(home: string, homes: Homes, profiles: ReturnType<typeof loadProfiles>): GeneratedMcpIndex {
+function buildGeneratedMcpIndex(home: string, homes: Homes, profiles: Profile[]): GeneratedMcpIndex {
   const index: GeneratedMcpIndex = new Map();
   const resolved = resolveHarnessHomes(homes);
   for (const profile of profiles) {
@@ -784,7 +785,7 @@ function entryMatchesPart(emitted: Record<string, unknown>, part: ExecPart, targ
 
 function generatedProfilesForServer(
   index: GeneratedMcpIndex,
-  profiles: ReturnType<typeof loadProfiles>,
+  profiles: Profile[],
   part: ExecPart,
 ): { activeProfiles: string[]; compatibleHarnesses: HarnessId[] } {
   const activeProfiles: string[] = [];
@@ -821,7 +822,8 @@ function libraryServerRecord(
   approvals: ReturnType<typeof loadApprovals>,
   active: { id: string; where: string; claude?: true; reader?: HarnessId }[],
   native: { agent: string; pluginId: string }[],
-  profiles: ReturnType<typeof loadProfiles>,
+  profiles: Profile[],
+  profilesError: string | undefined,
 ): McpServerRecord {
   const agreed = approvals.some((approval) => approval.id === part.id);
   const { activeIn, activeFor, oldCopies } = placesOf(active, part.id);
@@ -889,6 +891,7 @@ function libraryServerRecord(
     ...(oldCopies.length > 0 ? { oldCopies } : {}),
     ...(activeInProfiles.length > 0 ? { activeInProfiles } : {}),
     effectiveActive,
+    ...(isApproved && !part.refused && profilesError !== undefined ? { profilesUnread: true as const } : {}),
     ...(part.inText ? { declaredIn: part.config } : {}),
     loadedBy: part.ignored ? [] : part.inText ? PACKDECK_WRITES_IN_TEXT : PACKDECK_WRITES.server,
     sourceFile: part.config,
@@ -930,12 +933,12 @@ function assignDuplicateStatuses(records: McpServerRecord[]): void {
         ? others.filter((other) => realPaths.get(other) === currentReal && other.rootId !== current.rootId)
         : [];
       const loading = loadingAgents(current);
-      // Only an unused pack previews potential clashes with other packs. Even a disabled installed
-      // server must not warn about a pack that its agent does not load.
+      // Installed servers ignore a pack known to be off. When the profiles cannot be read, its target
+      // agents can still share the name, but that alone never counts as a duplicate load.
       const unusedPack = current.sourceKind === "library" && !current.effectiveActive;
       const targets = current.effectiveActive ? loading : current.harnesses;
       const sharedAgents = (other: McpServerRecord) => {
-        const agents = unusedPack || other.sourceKind === "installed" ? other.harnesses : loadingAgents(other);
+        const agents = unusedPack || other.sourceKind === "installed" || other.profilesUnread ? other.harnesses : loadingAgents(other);
         return agents.filter((h) => targets.includes(h));
       };
       const overlappingOthers = others.filter((other) => sharedAgents(other).length > 0);
@@ -956,12 +959,14 @@ function assignDuplicateStatuses(records: McpServerRecord[]): void {
         };
       } else if (overlappingOthers.length > 0) {
         const approvedInactive = unusedPack && current.approvalStatus === "allowed";
+        const sources = overlappingOthers.map((o) => `${o.packId}/${o.relativePath}`).join(", ");
+        const unread = overlappingOthers.some((other) => other.profilesUnread);
         current.duplicateStatus = {
           status: "shadowed",
           harnesses: [...new Set(overlappingOthers.flatMap(sharedAgents))],
           detail: approvedInactive
-            ? `Approved in library (not active in any running profile); same name also appears in ${overlappingOthers.map((o) => `${o.packId}/${o.relativePath}`).join(", ")}`
-            : `Same server name also appears in ${overlappingOthers.map((o) => `${o.packId}/${o.relativePath}`).join(", ")}`,
+            ? `Approved in library (${current.profilesUnread ? "Packdeck could not read your profiles to tell whether it is active" : "not active in any running profile"}); same name also appears in ${sources}`
+            : `Same server name also appears in ${sources}${unread ? "; Packdeck could not read your profiles to tell whether the pack's server is active" : ""}`,
         };
       }
     }
@@ -992,7 +997,8 @@ export interface RedactedPartSummary {
 
 export interface McpAuditContext {
   packs: ReturnType<typeof loadPacks>;
-  profiles: ReturnType<typeof loadProfiles>;
+  profiles: Profile[];
+  profilesError?: string;
   approvals: ReturnType<typeof loadApprovals>;
   inventory: Inventory;
   audited: ReturnType<typeof activeCopies>;
@@ -1001,12 +1007,12 @@ export interface McpAuditContext {
 
 export function createMcpAuditContext(homes: Homes, home: string, readSettings?: SettingsReader): McpAuditContext {
   const packs = loadPacks(home);
-  const profiles = loadProfiles(home);
+  const { profiles, error: profilesError } = readProfiles(home);
   const approvals = loadApprovals(home);
   const inventory: Inventory = new Map();
   const audited = activeCopies(home, homes, approvals, inventory, undefined, readSettings);
   const takeovers = discoverTakeovers({ ...homes, inactiveAgents: [] }, packs, readSettings);
-  return { packs, profiles, approvals, inventory, audited, takeovers };
+  return { packs, profiles, profilesError, approvals, inventory, audited, takeovers };
 }
 
 type UnreadableMcpSettings = (file: string) => void;
@@ -1169,7 +1175,7 @@ export function scanMcpAndPartSummaries(
       const root = path.relative(filesRoot, parts.root).split(path.sep).join("/") || ".";
       for (const server of parts.servers) {
         listed.add(server.id);
-        const rec = libraryServerRecord(generatedIndex, server, audit.approvals, active, native, audit.profiles);
+        const rec = libraryServerRecord(generatedIndex, server, audit.approvals, active, native, audit.profiles, audit.profilesError);
         records.push(rec);
         if (includeSummaries) {
           partSummaries.push({
@@ -2524,7 +2530,7 @@ export function readMcpServerSource(homes: Homes, home: string, id: string): Mcp
   if (!mcp) {
     // Check library packs directly and return as soon as the matching server part is found (skipping installed config scans).
     const packs = loadPacks(home);
-    const profiles = loadProfiles(home);
+    const { profiles, error: profilesError } = readProfiles(home);
     const approvals = loadApprovals(home);
     const generatedIndex = buildGeneratedMcpIndex(home, homes, profiles);
     const inventory: Inventory = new Map();
@@ -2534,7 +2540,7 @@ export function readMcpServerSource(homes: Homes, home: string, id: string): Mcp
       for (const parts of packParts(filesRoot, pack, inventory, { allowPackageRunners })) {
         const found = parts.servers.find((s) => s.id === id);
         if (found) {
-          mcp = libraryServerRecord(generatedIndex, found, approvals, [], [], profiles);
+          mcp = libraryServerRecord(generatedIndex, found, approvals, [], [], profiles, profilesError);
           break outer;
         }
       }

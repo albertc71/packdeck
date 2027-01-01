@@ -110,7 +110,9 @@ function writeCopy(
   if (opts.hooksFile) write(path.join(copyDir, "hooks.json"), "{}\n");
 }
 
-test("bounded check: Antigravity copy of a renamed or deleted profile reports duplicate skills and subagents exactly while tied, enabled, and matched (32 states)", (t) => {
+// A damaged profiles.json or state.json is named and everything else still shows (README, Batch switching), so what an agent
+// loads twice does too.
+test("bounded check: Antigravity copy of a renamed or deleted profile reports duplicate skills and subagents exactly while tied, enabled, and matched, also while profiles.json or state.json is damaged (96 states)", (t) => {
   let checked = 0;
   for (const change of ["renamed", "deleted"] as const) {
     for (const hooksFile of [true, false]) {
@@ -127,54 +129,63 @@ test("bounded check: Antigravity copy of a renamed or deleted profile reports du
             if (personalSkill) write(path.join(personalSkillDir, "SKILL.md"), markdown("skill", SKILL));
             if (personalAgent) write(personalAgentFile, markdown("subagent", AGENT));
 
-            const snap = snapshot();
-            const dedupe = engine.dedupe({});
-            const label = JSON.stringify({ change, hooksFile, pluginOn, personalSkill, personalAgent });
+            for (const damaged of [undefined, "profiles.json", "state.json"]) {
+              const file = damaged && path.join(homes.packdeck, damaged);
+              const saved = file && fs.existsSync(file) ? fs.readFileSync(file, "utf8") : undefined;
+              if (file) write(file, "{}\n");
+              const snap = snapshot();
+              const dedupe = engine.dedupe({});
+              const label = JSON.stringify({ change, hooksFile, pluginOn, personalSkill, personalAgent, damaged });
 
-            const expectedKinds = [
-              ...(pluginOn && personalSkill ? ["skill"] : []),
-              ...(pluginOn && personalAgent ? ["agent"] : []),
-            ].sort();
-            const actualKinds = dedupe.activeDuplicates
-              .filter((item) => item.harness === "antigravity")
-              .map((item) => item.kind)
-              .sort();
-            assert.deepEqual(actualKinds, expectedKinds, label);
-            for (const dup of dedupe.activeDuplicates) assert.match(dup.detail, /pd-work/, label);
-            assert.deepEqual(
-              snap.dedupe.activeDuplicates.map(({ harness, kind, name, detail }) => ({ harness, kind, name, detail })),
-              dedupe.activeDuplicates.map(({ harness, kind, name, detail }) => ({ harness, kind, name, detail })),
-              label,
-            );
+              const expectedKinds = [
+                ...(pluginOn && personalSkill ? ["skill"] : []),
+                ...(pluginOn && personalAgent ? ["agent"] : []),
+              ].sort();
+              const actualKinds = dedupe.activeDuplicates
+                .filter((item) => item.harness === "antigravity")
+                .map((item) => item.kind)
+                .sort();
+              assert.deepEqual(actualKinds, expectedKinds, label);
+              for (const dup of dedupe.activeDuplicates) assert.match(dup.detail, /pd-work/, label);
+              assert.deepEqual(
+                snap.dedupe.activeDuplicates.map(({ harness, kind, name, detail }) => ({ harness, kind, name, detail })),
+                dedupe.activeDuplicates.map(({ harness, kind, name, detail }) => ({ harness, kind, name, detail })),
+                label,
+              );
 
-            const loaded = snap.skillsLoaded.antigravity ?? [];
-            assert.equal(loaded.includes(SKILL), pluginOn || personalSkill, `skillsLoaded ${label}`);
+              // Without the profiles the window leaves out what each agent loads, as it cannot tell what they wrote.
+              if (damaged === "profiles.json") assert.equal(snap.skillsLoaded, undefined, label);
+              else assert.equal((snap.skillsLoaded.antigravity ?? []).includes(SKILL), pluginOn || personalSkill, `skillsLoaded ${label}`);
 
-            const skillDup = buildSkillDuplicateMap(snap.dedupe, skillCatalog(), engine.status().profiles).get(`installed:gemini:${SKILL}`);
-            assert.equal(
-              skillDup?.status === "active-duplicate" && skillDup.harnesses?.includes("antigravity"),
-              pluginOn && personalSkill,
-              `skill duplicate ${label}`,
-            );
+              const skillDup = buildSkillDuplicateMap(snap.dedupe, skillCatalog(), engine.status().profiles).get(`installed:gemini:${SKILL}`);
+              assert.equal(
+                skillDup?.status === "active-duplicate" && skillDup.harnesses?.includes("antigravity"),
+                pluginOn && personalSkill,
+                `skill duplicate ${label}`,
+              );
 
-            const agentRow = snap.subagents.find((item) => item.sourceKind === "installed" && item.name === AGENT);
-            if (personalAgent) {
-              assert.ok(agentRow, `personal agent row missing ${label}`);
-              assert.equal(agentRow.duplicateStatus.status, pluginOn ? "active-duplicate" : "unique", `agent status ${label}`);
-              if (pluginOn) {
-                assert.deepEqual(agentRow.duplicateStatus.harnesses, ["antigravity"], label);
-                assert.match(agentRow.duplicateStatus.detail ?? "", /pd-work/, label);
+              const agentRow = snap.subagents.find((item) => item.sourceKind === "installed" && item.name === AGENT);
+              if (personalAgent) {
+                assert.ok(agentRow, `personal agent row missing ${label}`);
+                assert.equal(agentRow.duplicateStatus.status, pluginOn ? "active-duplicate" : "unique", `agent status ${label}`);
+                if (pluginOn) {
+                  assert.deepEqual(agentRow.duplicateStatus.harnesses, ["antigravity"], label);
+                  assert.match(agentRow.duplicateStatus.detail ?? "", /pd-work/, label);
+                }
+              } else {
+                assert.equal(agentRow, undefined, label);
               }
-            } else {
-              assert.equal(agentRow, undefined, label);
+              assert.deepEqual(dedupe.warnings.map((warning) => warning.path), file ? [file] : [], label);
+              if (file && saved === undefined) fs.rmSync(file);
+              else if (file) write(file, saved!);
+              checked++;
             }
-            checked++;
           }
         }
       }
     }
   }
-  assert.equal(checked, 32);
+  assert.equal(checked, 96);
 });
 
 test("deleted profile copy without hooks.json or parts record counts via generated plugin or symlinked install record, never lookalikes or plain files", (t) => {
