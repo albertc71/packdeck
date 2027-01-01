@@ -734,7 +734,7 @@ test("bounded check: Home offers Deduplicate exactly when running it changes a l
     // The panel normally indexes installed skills before the report. Only the forecast must leave that inventory alone.
     box.engine.installed();
     const original = contents(box.root);
-    const before = box.homeDedupe();
+    const { dedupe: before, hooks, subagents } = box.requests["packdeck.snapshot"]();
     assert.deepEqual(contents(box.root), original, `${name}: Home must not write or claim a command`);
     assert.ok(before.activeDuplicates.length > 0 || before.grokFallbacks.some((f) => f.leaked) || before.shadowed.length > 0 || before.warnings.length > 0, `${name}: setup must produce a finding`);
     const fix = () => box.engine.dedupe({ fix: true });
@@ -743,6 +743,7 @@ test("bounded check: Home offers Deduplicate exactly when running it changes a l
     const changed = changedListedLoad(before, box.homeDedupe());
     if (expected !== "observe") assert.equal(changed, expected, `${name}: expected change ${expected}`);
     assert.equal(offersDeduplicate(before), changed, `${name}: actual change must match offer`);
+    if (refusal) assert.ok(![...hooks, ...subagents].some(({ canDeduplicate }) => canDeduplicate), `${name}: an Inspector offers a refused fix`);
     return before;
   };
   for (const item of cases) {

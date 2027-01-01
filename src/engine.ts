@@ -10,11 +10,11 @@ import path from "node:path";
 import { setImmediate as yieldTurn } from "node:timers/promises";
 import { needsPreview, switchClashes } from "./profile-preview-rule.ts";
 import { forgetPreviewed, markPreviewed, previewedUnchanged, profileScope } from "./profile-previews.ts";
-import { GROK_EFFECT, publicationHome, publicationPacks, profileOmissions, savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, allProfileClashes, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, checkDedupeFix, clashes, codexSkillAvailability, dedupeCopyChange, switchOffCodexSkill, grokCopies, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, finishRestore, grokSkillsOff, keepStoppedWrite, settingsReloads, profileOutcome, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, refreshWithdrawnGrokCopies, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, watchAgentFolders, writeProfilePlugins, writtenSkillOffs, type ApplyOptions, type GrokPluginOverrides, type PluginWrites } from "./apply.ts";
+import { GROK_EFFECT, publicationHome, publicationPacks, profileOmissions, savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, allProfileClashes, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, clashes, codexSkillAvailability, dedupeCopyChange, draftDedupeFix, switchOffCodexSkill, grokCopies, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, finishRestore, grokSkillsOff, keepStoppedWrite, settingsReloads, profileOutcome, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, refreshWithdrawnGrokCopies, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, watchAgentFolders, writeProfilePlugins, writtenSkillOffs, type ApplyOptions, type GrokPluginOverrides, type PluginWrites } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { jobLauncher, launcherEnv, POWERSHELL_LIMITED, powershellLimitedNote } from "./windows-job.ts";
 import { isSavedCopy } from "./copy-switches.ts";
-import { assertPluginsOpen, closedSubagentFolders, runDedupeCheck, type DedupeReport, type UnopenedGrokFolder, type UnopenedPlugin } from "./dedupe.ts";
+import { assertPluginsOpen, closedSubagentFolders, runDedupeCheck, type DedupeReport, type UnopenedPlugin } from "./dedupe.ts";
 import {
   listBindingViews,
   prepareBindingProfileDelete,
@@ -3177,13 +3177,21 @@ export function openEngine(options: EngineOptions) {
         }
       });
     },
-    dedupe(opts?: { fix?: boolean; verifyGrok?: boolean; grokBin?: string; unopened?: UnopenedGrokFolder; unopenedPlugin?: UnopenedPlugin; homeActions?: boolean }): DedupeReport & { applied?: ApplyReport } {
+    dedupe(opts?: { fix?: boolean; verifyGrok?: boolean; grokBin?: string; unopened?: DiscoverOptions["unopened"]; unopenedPlugin?: UnopenedPlugin; forecastFix?: boolean }): DedupeReport & { applied?: ApplyReport; fixRefused?: boolean } {
+      let fix: ReturnType<typeof draftDedupeFix> | undefined;
+      if (opts?.forecastFix) {
+        try {
+          // The Library reads a file it cannot parse as an empty one, but the fix stops there.
+          fix = collectingSettingsErrors(undefined, () => leavingClosed(() => draftDedupeFix(options.home, { ...options, ...effectiveHomes() }), (drafted) => drafted));
+        } catch { /* Any refusal hides the button everywhere; a run of the fix is what names it. */ }
+      }
+      const copyChange = opts?.forecastFix ? dedupeCopyChange(options.home, fix) : undefined;
       const check = (homes: Homes) => runDedupeCheck(options.home, homes, {
         verifyGrok: opts?.verifyGrok,
         grokBin: opts?.grokBin,
         unopened: opts?.unopened,
         unopenedPlugin: opts?.unopenedPlugin,
-        copyChange: opts?.homeActions ? dedupeCopyChange(options.home, { ...options, homes }) : undefined,
+        copyChange,
       });
       // The desktop snapshot already names unopened folders and shares its scan with the rest of the Library.
       // A standalone report needs its own warnings, not a clean bill of health for a partial scan; runDedupeCheck leaves
@@ -3202,7 +3210,7 @@ export function openEngine(options: EngineOptions) {
           return { ...report, clean: false };
         }
       }
-      if (!opts?.fix) return check(registry().homes);
+      if (!opts?.fix) return { ...check(registry().homes), ...(opts?.forecastFix ? { fixRefused: !fix } : {}) };
       let left: ClosedFolder[] = [];
       const applied = locked(() => leavingClosed((closed) => {
         left = closed;
@@ -3212,15 +3220,6 @@ export function openEngine(options: EngineOptions) {
       // Only the folders the fix named are left out, so one that closed since then stops the check by name. The writer
       // can omit recorded duplicates for a closed agent, but the report cannot check what that agent currently loads.
       return { ...leavingOut(left, () => check(registry().homes)), applied };
-    },
-    dedupeFixRefused(): boolean {
-      try {
-        // The Library reads a file it cannot parse as an empty one, but the fix stops there.
-        collectingSettingsErrors(undefined, () => leavingClosed(() => checkDedupeFix(options.home, options), (checked) => checked));
-        return false;
-      } catch {
-        return true;
-      }
     },
     loadout(opts?: { workspaceDir?: string; pendingReloads?: string[] }): LoadoutReport {
       const expanded = auditWorkspace(opts?.workspaceDir, os.homedir());

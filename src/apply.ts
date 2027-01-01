@@ -1722,15 +1722,23 @@ export function profileSettingsChecker(home: string, base: ApplyOptions, switche
   };
 }
 
-// Throws where one of the duplicate fix's checks or agent settings edits would stop it, with nothing written. It does not
-// build the plugins apply() writes, so it misses a plugin folder that is read-only.
-export function checkDedupeFix(configured: string, base: ApplyOptions): void {
+// The agent settings the duplicate fix would write, with nothing written. Throws where one of its checks or settings edits
+// would stop it, which rolls the whole fix back and not only the part for that agent. It does not build the plugins
+// apply() writes, so it misses a plugin folder that is read-only.
+export function draftDedupeFix(configured: string, base: ApplyOptions) {
   const { base: home } = publicationHome(configured);
   const options = { ...base, homes: withPresentAgents(base.homes) };
+  const { homes } = options;
   const profiles = loadProfiles(home);
   const storedPacks = loadPacks(home);
   const packs = publicationPacks(home, configured, storedPacks);
-  const state = loadState(home);
+  const switches = loadSwitches(home);
+  const settings = loadSettings(home);
+  const grokMode: GrokDedupeMode = settings.grokDedupeMode ?? "smart-omission";
+  const singleSkillSwitch = settings.singleSkillSwitch === "on";
+  const before = loadState(home);
+  const state = structuredClone(before);
+  assertPluginsOpen(configured, base.homes);
   assertCommandsStopped(home, { readOnly: true });
   checkProfileOwnership(home, options, profiles, state);
   assertPlainGeneratedMarketplace(home, profiles);
@@ -1739,23 +1747,36 @@ export function checkDedupeFix(configured: string, base: ApplyOptions): void {
     const present = writable(profile, packs);
     describe(present.profile, present.packs);
   }
-  const { read, edit } = draftSettings(options);
-  const draft: EditAgentSettings = (file, mutate, confirm) => {
-    const place = edit(file, (text, at) => {
+  const marketplace = path.join(configured, "generated", "marketplace");
+  const gemini = placeKey(homes.gemini);
+  const mayChange = (slug: string) => foreignAntigravityCopy(homes.gemini, gemini, state, slug) === null;
+  const codexFile = path.join(homes.codex, "config.toml");
+  const { read, edit: draft } = draftSettings(options, new Map(), (file) => file === codexFile
+    ? readCodexSettings(settingsPlace(file, options.allowRoots), options.allowRoots).text : readIf(file));
+  const edit: EditAgentSettings = (file, mutate, confirm) => {
+    const place = draft(file, (text, at) => {
       const next = mutate(text, at);
-      if (next === text) return next;
-      assertPlainWritableSettingsTarget(at, fs.lstatSync(at, { throwIfNoEntry: false }));
-      // The write stages a changed file in the folder it is in.
-      if (isFolder(path.dirname(at))) fs.accessSync(path.dirname(at), fs.constants.W_OK);
+      // commitWrite leaves identical files alone. A creation or replacement needs room to stage beside the file,
+      // or to create the missing folders first, even when the file itself is writable.
+      const prior = fs.lstatSync(at, { throwIfNoEntry: false });
+      if (!prior || next !== text) {
+        assertPlainWritableSettingsTarget(at, prior);
+        let folder = path.dirname(at);
+        while (!prior && path.dirname(folder) !== folder && !fs.statSync(folder, { throwIfNoEntry: false })) folder = path.dirname(folder);
+        fs.accessSync(folder, fs.constants.W_OK | fs.constants.X_OK);
+      }
       return next;
     });
     confirm?.(place);
     return place;
   };
-  state.takeovers = discoverTakeovers(options.homes, packs, read, settingsEdit);
-  const gemini = placeKey(options.homes.gemini);
-  writeAgentSettings(home, draft, options, state, profiles, storedPacks, path.join(configured, "generated", "marketplace"), state.takeovers, loadSwitches(home),
-    loadSettings(home).singleSkillSwitch === "on", (slug) => foreignAntigravityCopy(options.homes.gemini, gemini, state, slug) === null);
+  const switched = new Set<string>();
+  state.takeovers = discoverTakeovers(homes, packs, read, settingsEdit);
+  const { codexPlace } = writeAgentSettings(home, edit, options, state, profiles, storedPacks, marketplace, state.takeovers, switches, singleSkillSwitch, mayChange,
+    undefined, [], undefined, grokMode, undefined, undefined, (place, id) => switched.add(`${place}\0${id}`));
+  const antigravityPlugins: unknown = homes.inactiveAgents?.includes("antigravity") ? undefined
+    : readAntigravitySettings(path.join(homes.gemini, "config.json"), read).plugins;
+  return { options, before, state, profiles, packs, switches, grokMode, singleSkillSwitch, marketplace, mayChange, read, switched, codexPlace, antigravityPlugins };
 }
 
 // A competing copy can sit inside a different member. Neither its text nor its helpers belong in that member's files.
@@ -5912,106 +5933,68 @@ function grokPreviewFiles(files: Map<string, Buffer>, skillFolders: Set<string>,
   return grokFiles;
 }
 
-// A refused settings edit rolls the whole operation back, not just the rows for that agent.
-export function dedupeCopyChange(home: string, base: ApplyOptions): DedupeCopyChange {
-  return ({ state: original, homes, profiles, packs, approvals, switches, grokMode, singleSkillSwitch }) => {
-    const options = { ...base, homes };
-    const state = structuredClone(original);
-    const marketplace = path.join(home, "generated", "marketplace");
-    const gemini = placeKey(homes.gemini);
-    const mayChange = (slug: string) => foreignAntigravityCopy(homes.gemini, gemini, state, slug) === null;
-    const codexFile = path.join(homes.codex, "config.toml");
-    const switched = new Set<string>();
-    const { read, edit: draft } = draftSettings(options, new Map(), (file) => file === codexFile
-      ? readCodexSettings(settingsPlace(file, options.allowRoots), options.allowRoots).text : readIf(file));
-    const edit: EditAgentSettings = (file, mutate, confirm) => {
-      const place = draft(file, (text, at) => {
-        const next = mutate(text, at);
-        // commitWrite leaves identical files alone. A creation or replacement needs room to stage beside the file,
-        // or to create the missing folders first, even when the file itself is writable.
-        const prior = fs.lstatSync(at, { throwIfNoEntry: false });
-        if (!prior || next !== text) {
-          assertPlainWritableSettingsTarget(at, prior);
-          let folder = path.dirname(at);
-          while (!prior && path.dirname(folder) !== folder && !fs.statSync(folder, { throwIfNoEntry: false })) folder = path.dirname(folder);
-          fs.accessSync(folder, fs.constants.W_OK | fs.constants.X_OK);
-        }
-        return next;
-      });
-      confirm?.(place);
-      return place;
-    };
-    let codexPlace: string;
-    let antigravityPlugins: unknown;
-    try {
-      assertPluginsOpen(home, base.homes);
-      assertCommandsStopped(home, { readOnly: true });
-      checkProfileOwnership(home, options, profiles, state);
-      assertPlainGeneratedMarketplace(home, profiles);
-      state.takeovers = discoverTakeovers(homes, packs, read, settingsEdit);
-      ({ codexPlace } = writeAgentSettings(home, edit, options, state, profiles, packs, marketplace, state.takeovers, switches, singleSkillSwitch, mayChange,
-        undefined, [], undefined, grokMode, undefined, undefined, (place, id) => switched.add(`${place}\0${id}`)));
-      if (!homes.inactiveAgents?.includes("antigravity")) antigravityPlugins = readAntigravitySettings(path.join(homes.gemini, "config.json"), read).plugins;
-    } catch {
-      return () => undefined;
+// What the drafted fix would do to one listed load. A refused fix changes none of them.
+export function dedupeCopyChange(home: string, fix: ReturnType<typeof draftDedupeFix> | undefined): DedupeCopyChange {
+  if (!fix) return () => undefined;
+  const { options, before, state, profiles, packs, switches, grokMode, singleSkillSwitch, marketplace, mayChange, read, switched, codexPlace, antigravityPlugins } = fix;
+  const { homes } = options;
+  const approvals = loadApprovals(home);
+  const grokReady = (slug?: string) => !homes.inactiveAgents?.includes("grok") && isFolder(homes.grok) &&
+    (slug === undefined || foreignGrokFolder(options, state, slug) === null);
+  const inventory: Inventory = new Map();
+  let plan: ReturnType<typeof buildApplyDedupePlan> | undefined;
+  const forSlug = (slug: string) => {
+    plan ??= buildApplyDedupePlan(home, homes, profiles, packs, approvals, inventory, switches, grokMode,
+      settingsAfterSwitches(home, options, before, packs, switches, grokMode));
+    return plan.bySlug.get(slug);
+  };
+  const previews = new Map<string, { files: Map<string, Buffer>; grok: Map<string, Buffer>; helpers: Map<string, RestoreHelper> }>();
+  const rendered = (profile: Profile, slug: string) => {
+    const known = previews.get(slug);
+    if (known) return known;
+    const files = new Map<string, Buffer>();
+    const folders = new Set<string>();
+    const overrides = new Map<string, GrokPluginOverrides>();
+    const helpers = new Map<string, RestoreHelper>();
+    writeProfilePlugin(home, profile, packs, approvals, inventory, files, undefined, folders, home, undefined, switches,
+      undefined, forSlug(slug), overrides, homes, options.allowRoots, { notices: [], places: [], helpers });
+    const result = { files, grok: grokPreviewFiles(files, folders, overrides.get(slug)), helpers };
+    previews.set(slug, result);
+    return result;
+  };
+  return (target) => {
+    if (target.kind === "grok-compat") return grokReady() ? "settings" : undefined;
+    if (target.kind === "grok-fallback") return grokReady(target.slug) ? "settings" : undefined;
+    const { harness, slug, profile, installedInCodex } = target;
+    if (harness === "antigravity") {
+      // A native plugin can replace even an active profile's copy. A refused entry invalidates every switch.
+      if (!profile || homes.inactiveAgents?.includes("antigravity")) return;
+      if (mayChange(slug) && !antigravityPluginEnabled(antigravityPlugins, slug)) return "disable";
+      return;
     }
-    const grokReady = (slug?: string) => !homes.inactiveAgents?.includes("grok") && isFolder(homes.grok) &&
-      (slug === undefined || foreignGrokFolder(options, state, slug) === null);
-    const inventory: Inventory = new Map();
-    let plan: ReturnType<typeof buildApplyDedupePlan> | undefined;
-    const forSlug = (slug: string) => {
-      plan ??= buildApplyDedupePlan(home, homes, profiles, packs, approvals, inventory, switches, grokMode,
-        settingsAfterSwitches(home, options, original, packs, switches, grokMode));
-      return plan.bySlug.get(slug);
-    };
-    const previews = new Map<string, { files: Map<string, Buffer>; grok: Map<string, Buffer>; helpers: Map<string, RestoreHelper> }>();
-    const rendered = (profile: Profile, slug: string) => {
-      const known = previews.get(slug);
-      if (known) return known;
-      const files = new Map<string, Buffer>();
-      const folders = new Set<string>();
-      const overrides = new Map<string, GrokPluginOverrides>();
-      const helpers = new Map<string, RestoreHelper>();
-      writeProfilePlugin(home, profile, packs, approvals, inventory, files, undefined, folders, home, undefined, switches,
-        undefined, forSlug(slug), overrides, homes, options.allowRoots, { notices: [], places: [], helpers });
-      const result = { files, grok: grokPreviewFiles(files, folders, overrides.get(slug)), helpers };
-      previews.set(slug, result);
-      return result;
-    };
-    return (target) => {
-      if (target.kind === "grok-compat") return grokReady() ? "settings" : undefined;
-      if (target.kind === "grok-fallback") return grokReady(target.slug) ? "settings" : undefined;
-      const { harness, slug, profile, installedInCodex } = target;
-      if (harness === "antigravity") {
-        // A native plugin can replace even an active profile's copy. A refused entry invalidates every switch.
-        if (!profile || homes.inactiveAgents?.includes("antigravity")) return;
-        if (mayChange(slug) && !antigravityPluginEnabled(antigravityPlugins, slug)) return "disable";
+    if (!profile || (harness === "grok" && !grokReady(slug))) return;
+    if (installedInCodex) {
+      if (!options.registerWithCli || !options.runner || !codexPlace || !isFolder(homes.codex)) return;
+      const id = `${slug}@packdeck`;
+      if (desiredPlugins("codex", profiles, state.takeovers, singleSkillSwitch).get(id) !== true) return;
+      const book = state.files[bookKey(codexPlace)];
+      if (!book || foreignCodexCopy(book, path.dirname(codexPlace), id)) return;
+      try {
+        if (!marketplaceAsWritten(read(codexPlace), marketplace)) return;
+        // Only a switch or a change to the generated files invalidates an otherwise current install.
+        if (!switched.has(`${codexPlace}\0${id}`) && codexInstallCurrent(home, codexPlace, book, id, marketplace, () => {
+          const preview: { unchangedManifest?: string } = {};
+          writeProfilePlugin(home, profile, packs, approvals, inventory, preview, undefined, undefined, home, undefined, switches, undefined, forSlug(slug), undefined, homes, options.allowRoots);
+          return preview.unchangedManifest;
+        })) return;
+      } catch {
         return;
       }
-      if (!profile || (harness === "grok" && !grokReady(slug))) return;
-      if (installedInCodex) {
-        if (!options.registerWithCli || !options.runner || !codexPlace || !isFolder(homes.codex)) return;
-        const id = `${slug}@packdeck`;
-        if (desiredPlugins("codex", profiles, state.takeovers, singleSkillSwitch).get(id) !== true) return;
-        const book = state.files[bookKey(codexPlace)];
-        if (!book || foreignCodexCopy(book, path.dirname(codexPlace), id)) return;
-        try {
-          if (!marketplaceAsWritten(read(codexPlace), marketplace)) return;
-          // Only a switch or a change to the generated files invalidates an otherwise current install.
-          if (!switched.has(`${codexPlace}\0${id}`) && codexInstallCurrent(home, codexPlace, book, id, marketplace, () => {
-            const preview: { unchangedManifest?: string } = {};
-            writeProfilePlugin(home, profile, packs, approvals, inventory, preview, undefined, undefined, home, undefined, switches, undefined, forSlug(slug), undefined, homes, options.allowRoots);
-            return preview.unchangedManifest;
-          })) return;
-        } catch {
-          return;
-        }
-      }
-      return { preview: () => {
-        const { files, grok, helpers } = rendered(profile, slug);
-        return { files: harness === "grok" ? grok : files, helpers, readHelper: (from, remaining) => readPackFile(from, { remaining })!.bytes };
-      } };
-    };
+    }
+    return { preview: () => {
+      const { files, grok, helpers } = rendered(profile, slug);
+      return { files: harness === "grok" ? grok : files, helpers, readHelper: (from, remaining) => readPackFile(from, { remaining })!.bytes };
+    } };
   };
 }
 
