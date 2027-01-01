@@ -5,25 +5,30 @@
 //   each switched-off file the record still tells how to put back. When that is not every one, it names the record and
 //   what is wrong with it, and leaves the rest of the record and the moved files as they were, so that Restore puts them
 //   back once the record is right. The list Restore shows first says the same, as README.md promises: it names "what it
-//   leaves as it is, with the reason", and a Restore held to that list goes through.
+//   leaves as it is, with the reason", and a Restore held to that list goes through. Restore for one agent, and for the
+//   switched-off items alone, does so for what it covers, and leaves the entries of files that others use too.
 // Bound: a record of a subagent, a slash command and a linked subagent as Packdeck saves it, with each value of an entry
 //   swapped for every other kind of JSON value and each field left out, in the entry's place and beside the whole one; an
 //   entry that is no object, at every place; entries Restore can use whose places or moved copies meet, in both orders; the
 //   whole file swapped the same way; texts that are no JSON; a file that cannot be read; a link that leads nowhere in
-//   place of the file or its folder; and a file in place of its folder.
+//   place of the file or its folder; and a file in place of its folder. Each for all agents, for Claude Code alone, whose
+//   slash command no other agent uses, and for the switched-off items alone.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
+import { agentReaders, agentReadersAt, type AgentSwitch } from "../src/agents.ts";
+import { commandReaders } from "../src/commands.ts";
 import { checkedMove, restoreAllQuarantinedEntities } from "../src/quarantine.ts";
-import { RestoreRun, type RestoreChange } from "../src/restore-plan.ts";
+import { RestoreRun, type RestoreChange, type RestoreScope } from "../src/restore-plan.ts";
 import type { EntityQuarantineEntry } from "../src/types.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
 import { except, hookedLibrary } from "./hooked-library.ts";
 
 const RECORD = "disabled/entities.json", ADVICE = "fix it or put back a working copy in the Packdeck folder";
 const LISTED = "switched-off hook, subagent and command files";
+const CLAUDE: RestoreScope = { kind: "agent", agent: "claude" };
 const keptIn = (changes: RestoreChange[]) => changes.filter((change) => change.group === "kept" && change.name === LISTED);
 const oneWrong = (entry: string) => `${RECORD} has an entry Packdeck cannot use (${entry}); fix it in the Packdeck folder`;
 const nowhere = (file: string) => `${file} is reached through a link that leads nowhere`;
@@ -65,6 +70,8 @@ function library(t: TestContext) {
   const agentsOwn = (found: Map<string, string>) => new Map([...found].filter(([file]) => !file.startsWith(homes.packdeck + path.sep))
     .map(([file, bytes]): [string, string] => [file, file === claudeSettings ? JSON.stringify(JSON.parse(Buffer.from(bytes, "base64").toString())) : bytes]));
   const agents = () => agentsOwn(files());
+  const readers = (entry: EntityQuarantineEntry) => entry.entityKind === "agent"
+    ? agentReadersAt(agentReaders(homes), entry.originalPath, entry.isDirectory) : commandReaders(homes)(entry.originalPath);
   const moved = () => new Map([...files()].filter(([file]) => file.startsWith(at("disabled") + path.sep) && file !== record));
   // The agents' files as they were before Packdeck first ran, which every Restore is held against, and the three written here.
   const settings = agentsOwn(untouched), now = files();
@@ -74,25 +81,40 @@ function library(t: TestContext) {
   switchFiles();
   engine.restore(true);
   assert.deepEqual([agents(), moved(), fs.existsSync(record)], [whole, new Map(), false]);
-  return { root, homes, engine, at, own, record, switchFiles, switchSettings, agents, whole, moved };
+  return { root, homes, engine, at, own, record, switchFiles, switchSettings, agents, readers, whole, moved };
 }
 
 test("bounded check: Restore puts the agents' settings back beside a record of switched-off files it cannot read, names that record and why, and puts the files back once it is right", (t) => {
   const { engine, at, own, record, switchFiles, switchSettings, agents, whole, moved } = library(t);
-  const settings = new Map([...whole].filter(([file]) => !Object.values(own).includes(file)));
+  const butOwn = (found: Map<string, string>) => new Map([...found].filter(([file]) => !Object.values(own).includes(file)));
+  const settings = butOwn(whole);
+  // What each narrower Restore puts back when no such file is switched off. The second starts from what the first left.
+  const narrower: RestoreScope[] = [{ kind: "switched-off" }, CLAUDE];
+  switchSettings();
+  const scopes: Array<[scope: RestoreScope | undefined, back: Map<string, string>]> = narrower.map((scope) => {
+    const before = agents();
+    engine.restore(true, { scope });
+    assert.notDeepEqual(agents(), before);
+    return [scope, butOwn(agents())];
+  });
+  scopes.push([undefined, settings]);
+  engine.restore(true);
+  assert.deepEqual(agents(), whole);
   const saved = switchFiles(), files = moved();
   const said = (lines: string[]) => lines.filter((line) => line.includes("switched-off"));
   const notJson = `${RECORD} is not valid JSON; ${ADVICE}`, notList = `${RECORD} is not a list of switched-off files; ${ADVICE}`;
   const check = (what: string, wrong: string, damage: () => () => void) => {
     switchSettings();
     assert.notDeepEqual(agents(), settings, what);
-    const repair = damage();
-    const list = engine.restorePlan();
-    assert.deepEqual(keptIn(list.changes), [{ group: "kept", name: LISTED, reason: wrong }], what);
-    const lines = engine.restore(true, { expect: list.sha256 });
-    repair();
-    assert.deepEqual(said(lines), [`Packdeck could not put back switched-off hook, subagent or command files: ${wrong}. Then run Restore again; until then what it moved and could not put back stays in ${at("disabled")}.`], what);
-    assert.deepEqual([agents(), moved()], [settings, files], what);
+    for (const [scope, back] of scopes) {
+      const repair = damage();
+      const list = engine.restorePlan(scope);
+      assert.deepEqual(keptIn(list.changes), [{ group: "kept", name: LISTED, reason: wrong }], what);
+      const lines = engine.restore(true, { expect: list.sha256, scope });
+      repair();
+      assert.deepEqual(said(lines), [`Packdeck could not put back switched-off hook, subagent or command files: ${wrong}. Then run Restore again; until then what it moved and could not put back stays in ${at("disabled")}.`], what);
+      assert.deepEqual([agents(), moved()], [back, files], what);
+    }
     assert.ok(engine.status().profiles.every((profile) => !profile.on), what);
   };
   const texts: Array<[what: string, text: string, wrong: string]> = [
@@ -121,10 +143,17 @@ test("bounded check: Restore puts the agents' settings back beside a record of s
     assert.deepEqual(said(engine.restore(true)), []);
     assert.deepEqual([agents(), moved(), fs.existsSync(record)], [whole, new Map(), false]);
   }
+  // What else the switches wrote into the agents' settings is not for these narrower scopes.
+  const back = () => new Map([...agents()].filter(([file]) => Object.values(own).includes(file)));
+  switchFiles();
+  engine.restore(true, { scope: CLAUDE });
+  assert.deepEqual(back(), new Map([[own.ship, whole.get(own.ship)!]]));
+  engine.restore(true, { scope: { kind: "switched-off" } });
+  assert.deepEqual([back(), moved(), fs.existsSync(record)], [new Map([...whole].filter(([file]) => Object.values(own).includes(file))), new Map(), false]);
 });
 
 test("bounded check: beside an entry Restore cannot use every other switched-off file goes back, and the record is named and keeps that entry", (t) => {
-  const { root, homes, at, own, record, switchFiles, agents, whole, moved } = library(t);
+  const { root, homes, at, own, record, switchFiles, agents, readers, whole, moved } = library(t);
   const saved = switchFiles(), entries = JSON.parse(saved) as EntityQuarantineEntry[], off = agents(), files = moved();
   const reviewer = entries.find((entry) => entry.name === "reviewer")!, elsewhere = path.join(path.dirname(reviewer.originalPath), "old", "reviewer.md");
   const backBut = (...names: string[]) => new Map([...off, ...Object.entries(own).filter(([name]) => !names.includes(name)).map(([, file]): [string, string] => [file, whole.get(file)!])]);
@@ -135,16 +164,17 @@ test("bounded check: beside an entry Restore cannot use every other switched-off
     fs.writeFileSync(record, saved);
     assert.deepEqual([agents(), moved()], [off, files]);
   };
-  const restore = () => { const { failed, unread } = restoreAllQuarantinedEntities(homes.packdeck, [root]); return [failed, unread]; };
-  const told = (dry: boolean) => {
-    const run = new RestoreRun(dry);
-    restoreAllQuarantinedEntities(homes.packdeck, [root], run);
+  const restore = () => { const { failed, unread } = restoreAllQuarantinedEntities(homes.packdeck, [root], undefined, readers); return [failed, unread]; };
+  const told = (dry: boolean, scope?: RestoreScope) => {
+    const run = new RestoreRun(dry, scope);
+    restoreAllQuarantinedEntities(homes.packdeck, [root], run, readers);
     return run.changes.map(({ group, name, reason }) => [group, name, reason]);
   };
   const listed = () => told(true);
   // The rest of an entry is what the lists show.
   const shown = ["harness", "rootId", "packId", "relativePath", "metadata"];
   const kindOf = (value: unknown) => Array.isArray(value) ? "a list" : { object: "an object", boolean: "true", string: "text" }[typeof value as string]!;
+  const claudes = (off: EntityQuarantineEntry[]) => off.filter((entry) => entry.entityKind === "command");
   const names = (off: EntityQuarantineEntry[]) => off.map((entry) => `${entry.entityKind} ${entry.name}`).reverse();
   const nameOf = (damaged: unknown, at: number) => {
     const { name } = Object(damaged) as { name?: unknown };
@@ -154,7 +184,8 @@ test("bounded check: beside an entry Restore cannot use every other switched-off
   const check = (what: string, rows: unknown[], damaged: unknown, back: EntityQuarantineEntry[]) => {
     switchedOff();
     fs.writeFileSync(record, JSON.stringify(rows));
-    assert.deepEqual([listed(), agents()], [[...names(back).map((name) => ["folder", name, undefined]), ["kept", LISTED, nameOf(damaged, rows.indexOf(damaged))]], off], what);
+    const list = (off: EntityQuarantineEntry[]) => [...names(off).map((name) => ["folder", name, undefined]), ["kept", LISTED, nameOf(damaged, rows.indexOf(damaged))]];
+    assert.deepEqual([listed(), told(true, CLAUDE), agents()], [list(back), list(claudes(back)), off], what);
     // Alone in the record by then, so its number is 1.
     assert.deepEqual(restore(), [[], nameOf(damaged, 0)], what);
     assert.deepEqual([agents(), JSON.parse(fs.readFileSync(record, "utf8"))], [backBut(...entries.filter((entry) => !back.includes(entry)).map((entry) => entry.name)), [damaged]], what);
@@ -169,7 +200,7 @@ test("bounded check: beside an entry Restore cannot use every other switched-off
         if (shown.includes(field) || (field === "harnesses" && change === "left out")) {
           switchedOff();
           fs.writeFileSync(record, JSON.stringify(entries.with(place, damaged as EntityQuarantineEntry)));
-          assert.deepEqual([listed(), agents()], [names(entries).map((name) => ["folder", name, undefined]), off], what);
+          assert.deepEqual([listed(), told(true, CLAUDE), agents()], [...[entries, claudes(entries)].map((back) => names(back).map((name) => ["folder", name, undefined])), off], what);
           assert.deepEqual([restore(), agents(), fs.existsSync(record)], [[[], undefined], backBut(), false], what);
           continue;
         }
@@ -193,6 +224,7 @@ test("bounded check: beside an entry Restore cannot use every other switched-off
   const inFolder = { ...ship, originalPath: elsewhere };
   // The same with a file of its own beside the reviewer's, and the digest of one or both.
   const notes = { ...folder, sha256: sha256(`${sha256("notes")}  notes.md`) }, both = { ...folder, sha256: sha256(`${sha256("notes")}  notes.md\n${reviewer.sha256}  reviewer.md`) };
+  const nowhereToGo = { ...reviewer, originalPath: "" };
   const missing = "quarantined copy is missing", taken = "something else is already there", mismatch = "quarantined copy no longer matches the recorded SHA-256 digest";
   const inNoFolder = `Cannot safely switch reviewer: parent path ${path.dirname(elsewhere)} is a link or not a plain directory`;
   const linked = entries.filter((entry) => entry.isSymlink).map((entry) => ({ ...entry, originalPath: path.dirname(elsewhere) }));
@@ -213,25 +245,34 @@ test("bounded check: beside an entry Restore cannot use every other switched-off
     [[both, reviewer], both, mismatch],
     [[reviewer, ...entries]],
     [[reviewer, sameCopy, reviewer], sameCopy, missing],
+    [[...entries, nowhereToGo], nowhereToGo, "refusing to restore outside allowed roots"],
   ];
   for (const [at, [rows, stays, why]] of cases.entries()) {
     const what = `case ${at + 1}`, back = rows.filter((entry) => entry !== stays);
-    switchedOff();
-    if (rows[0] === notes || rows[0] === both) fs.writeFileSync(path.join(copies, "notes.md"), "notes");
-    fs.writeFileSync(record, JSON.stringify(rows));
+    const layOut = () => {
+      switchedOff();
+      if (rows[0] === notes || rows[0] === both) fs.writeFileSync(path.join(copies, "notes.md"), "notes");
+      fs.writeFileSync(record, JSON.stringify(rows));
+    };
+    const left = () => (fs.existsSync(record) ? JSON.parse(fs.readFileSync(record, "utf8")) : []) as EntityQuarantineEntry[];
+    layOut();
+    const forClaude = told(true, CLAUDE);
+    assert.ok(forClaude.every(([, name]) => name === "command ship"), what);
+    assert.deepEqual([told(false, CLAUDE), left().filter((entry) => !claudes([entry]).length)], [forClaude, rows.filter((entry) => !claudes([entry]).length)], what);
+    layOut();
     const list = listed();
     assert.deepEqual(list.filter(([group]) => group === "kept"), stays ? [["kept", `${stays.entityKind} ${stays.name}`, why]] : [], what);
     assert.deepEqual([told(false), agents()], [list, new Map([...off, ...back.map((entry): [string, string] =>
       entry === folder ? [elsewhere, whole.get(own.reviewer)!]
       : entry === notes ? [path.join(path.dirname(elsewhere), "notes.md"), Buffer.from("notes").toString("base64")]
       : [entry.originalPath, whole.get(own[entry.name])!])])], what);
-    assert.deepEqual(fs.existsSync(record) ? JSON.parse(fs.readFileSync(record, "utf8")) : [], stays ? [stays] : [], what);
+    assert.deepEqual(left(), stays ? [stays] : [], what);
   }
 });
 
 // Intent: the list looked through the folder of moved files again after each of them, so 400 files took over a minute.
 test("the list Restore shows first looks at as much for each switched-off file, however many lie in one folder", (t) => {
-  const { root, homes, record, switchFiles } = library(t);
+  const { root, homes, record, switchFiles, readers } = library(t);
   const reviewer = (JSON.parse(switchFiles()) as EntityQuarantineEntry[]).find((entry) => entry.name === "reviewer")!;
   const copies = path.dirname(reviewer.quarantinePath);
   let looks = 0;
@@ -242,7 +283,7 @@ test("the list Restore shows first looks at as much for each switched-off file, 
     const rows = fs.readdirSync(copies).reverse().map((name) => ({ ...reviewer, name, originalPath: path.join(path.dirname(reviewer.originalPath), name), quarantinePath: path.join(copies, name) }));
     fs.writeFileSync(record, JSON.stringify(rows));
     looks = 0;
-    const { restored } = restoreAllQuarantinedEntities(homes.packdeck, [root], new RestoreRun(true));
+    const { restored } = restoreAllQuarantinedEntities(homes.packdeck, [root], new RestoreRun(true), readers);
     const seen = looks;
     assert.equal(restored.length, rows.length);
     return seen;
@@ -258,10 +299,10 @@ test("the list Restore shows first looks at as much for each switched-off file, 
 //   never drop another entry with the same id, which tells where a copy Packdeck could not match goes: VISION.md, "When a
 //   file cannot be read or matched to Packdeck's record, Packdeck leaves it alone and says so."
 // Bound: a subagent and a slash command, beside an entry with a path that is no text, before and after theirs, and beside
-//   one whose digest does not match; the switch of one file, and the one that several files and every hook file go through,
-//   each way and undone; and a linked subagent made again with another target. A subagent is not switched off beside an
-//   entry with every field Restore needs, whether or not that entry's own copy could go back, and a slash command beside
-//   neither: Packdeck shows that as a conflict until it is resolved.
+//   one whose digest does not match; the switch of one file, the Undo the window offers after a subagent's, and the switch
+//   that several files and every hook file go through, each way and undone; and a linked subagent made again with another
+//   target. A subagent is not switched off beside an entry with every field Restore needs, whether or not that entry's own
+//   copy could go back, and a slash command beside neither: Packdeck shows that as a conflict until it is resolved.
 test("bounded check: a switch and its undo move their own file beside another entry with the same id, and leave that entry", (t) => {
   const { root, homes, engine, own, record, switchFiles, whole } = library(t);
   const entries = JSON.parse(switchFiles()) as EntityQuarantineEntry[];
@@ -296,6 +337,12 @@ test("bounded check: a switch and its undo move their own file beside another en
         continue;
       }
       for (const on of [true, false]) { engine.toggleAgent(entry.id, on); isOn(on, `switched ${on ? "on" : "off"}`); }
+      const { undoKeys } = engine.toggleAgentsMany([{ id: entry.id, enabled: true }]);
+      isOn(true, "switched on with an Undo");
+      const undo: AgentSwitch & { expect?: string } = { id: entry.id, enabled: false, expect: undoKeys[entry.id] };
+      assert.ok(undo.expect);
+      engine.toggleAgentsMany([undo]);
+      isOn(false, "switched off by that Undo");
       const move = (on: boolean) => checkedMove(homes.packdeck, { ...entry, targetPath: file }, { enabled: on }, [root])!();
       for (const on of [true, false]) {
         move(on)!();

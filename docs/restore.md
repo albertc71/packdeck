@@ -20,7 +20,7 @@ It brings back what Packdeck moved or stashed:
 - inline hooks stashed in `~/.packdeck/disabled-hooks.json`
 - installed MCP server entries stashed or disabled in `~/.packdeck/disabled-mcp.json`
 
-`~/.packdeck/disabled/entities.json` records where each hook, agent and command file it moved belongs. If that file is damaged, Restore still does everything else. It names the file and what is wrong with it, and leaves the record and the moved files as they are. Fix the file or put back a working copy, then run Restore again. If only some of its entries are damaged, the files of the others go back and Restore names the entries to fix.
+`~/.packdeck/disabled/entities.json` records where each hook, agent and command file it moved belongs. If that file is damaged, Restore still does everything else in the scope you chose. It names the file and what is wrong with it, and leaves the record and the moved files as they are. Fix the file or put back a working copy, then run Restore again. If only some of its entries are damaged, the files of the others go back and Restore names the entries to fix.
 
 When Restore puts back an MCP server entry, it keeps your unrelated edits elsewhere in the config file. If the entry itself was changed, removed or replaced by hand, or its flag was changed, Restore reports the conflict and leaves both the entry and its stash in place.
 
