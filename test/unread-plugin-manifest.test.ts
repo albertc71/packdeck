@@ -168,15 +168,19 @@ test("the check counts what Antigravity loads from the plugin's usual folders wh
   }
 });
 
-test("the check names the manifest that stops Antigravity from loading the plugin, and none while its settings switch the plugin off", (t) => {
+test("the check names the manifest that stops Antigravity from loading the plugin, and none while settings it follows switch the plugin off", (t) => {
   const { at, reports } = daily(t, false);
   const preferred = at(`${ANTIGRAVITY}/.antigravity-plugin/plugin.json`);
   fs.mkdirSync(path.dirname(preferred));
   fs.writeFileSync(preferred, '{ "name": "pd-daily",');
   const named = () => Object.values(reports()).map((report) => [duplicatesIn(report), report.warnings.map((warning) => warning.path)]);
   assert.deepEqual(named(), [[[], [preferred]], [[], [preferred]]]);
-  fs.writeFileSync(at(".gemini/config/config.json"), JSON.stringify({ plugins: { "pd-daily": { enabled: false } } }));
+  const settings = (others: object) => fs.writeFileSync(at(".gemini/config/config.json"), JSON.stringify({ plugins: { "pd-daily": { enabled: false }, ...others } }));
+  settings({});
   assert.deepEqual(named(), [[[], []], [[], []]]);
+  // Antigravity ignores every plugin setting while one entry is invalid.
+  settings({ other: true });
+  assert.deepEqual(named(), [[[], [preferred]], [[], [preferred]]]);
 });
 
 test("without a plugin.json, or with one that lists nothing, the check counts what Claude Code loads from the plugin's usual folders", (t) => {

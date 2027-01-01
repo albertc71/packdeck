@@ -911,7 +911,7 @@ function antigravityPluginState(opts: {
   pluginsDirUnchecked?: boolean;
   installationUnknown?: boolean;
   loadedNames: Set<string>;
-}): { state: NativePluginState; detail: string; accepted: boolean } {
+}): { state: NativePluginState; detail: string; accepted: boolean; switchedOff: boolean } {
   const {
     pluginId, hasFolder, manifest, manifestStatus, entry, ignored, configUnread, configHasJson,
     pluginsDirUnchecked, installationUnknown, loadedNames,
@@ -960,7 +960,12 @@ function antigravityPluginState(opts: {
       loadedNames.add(loadedName);
     }
   }
-  return { state: stateKind, detail: stateDetail, accepted: manifestStatus === "checked" && manifest !== null && !fault };
+  return {
+    state: stateKind,
+    detail: stateDetail,
+    accepted: manifestStatus === "checked" && manifest !== null && !fault,
+    switchedOff: enabled === false,
+  };
 }
 
 function inspectCodexManifest(
@@ -2576,7 +2581,6 @@ function inspectAntigravityPluginFolders(
         const warnings = entry ? [...entry.warnings] : [];
         const rawEntry = Object.hasOwn(configPlugins, pluginId) ? configPlugins[pluginId] : undefined;
         const entryIgnored = ignored !== undefined && (rawEntry !== undefined || mapRepeated);
-        const enabled = !entryIgnored && isRecord(rawEntry) ? rawEntry.enabled : undefined;
         const installationUnknown = blockedPluginsDir || skippedPlugins.has(pluginId);
         if (!folder && rawEntry !== undefined && !installationUnknown) {
           warnings.push("Listed in config.json plugins without a folder in plugins/");
@@ -2591,7 +2595,7 @@ function inspectAntigravityPluginFolders(
         }
         const manifest = entry?.manifest ?? null;
         const manifestStatus = entry?.manifestStatus;
-        const { state, detail, accepted } = antigravityPluginState({
+        const { state, detail, accepted, switchedOff } = antigravityPluginState({
           pluginId,
           hasFolder: Boolean(folder),
           manifest,
@@ -2611,7 +2615,7 @@ function inspectAntigravityPluginFolders(
           manifestStatus,
           accepted,
           manifestFile: entry?.manifestFile,
-          unusableManifest: manifestStatus !== "checked" && enabled !== false ? entry?.manifestFile : undefined,
+          unusableManifest: manifestStatus !== "checked" && !switchedOff ? entry?.manifestFile : undefined,
           installationUnknown,
           state,
           stateDetail: detail,
