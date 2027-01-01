@@ -550,13 +550,16 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
         </Alert>
       ) : null}
 
-      <section className="grid grid-cols-2 gap-2">
-        <div className="flex flex-col gap-1">
+      {/* The 320-372 px panel cannot hold Dialect's longest agent name beside Timeout at narrow widths, so Timeout wraps
+          instead of clipping either menu; Event preset shows the bare event name because Dialect already names the agent. */}
+      <section className="flex flex-wrap gap-2">
+        <div className="flex grow flex-col gap-1">
           <label htmlFor="hook-dialect-select" className="text-[13px] text-muted-foreground">
             Dialect
           </label>
           <NativeSelect
             id="hook-dialect-select"
+            className="w-full"
             size="sm"
             aria-label="Hook dialect"
             value={activeDialect}
@@ -574,12 +577,13 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
           </NativeSelect>
         </div>
 
-        <div className="flex flex-col gap-1">
+        <div className="flex grow flex-col gap-1">
           <label htmlFor="hook-timeout-select" className="text-[13px] text-muted-foreground">
             Timeout
           </label>
           <NativeSelect
             id="hook-timeout-select"
+            className="w-full"
             size="sm"
             aria-label="Timeout seconds"
             value={timeoutSec === undefined ? "" : String(timeoutSec)}
@@ -599,13 +603,13 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
           </NativeSelect>
         </div>
 
-        <div className="col-span-2 flex flex-col gap-1">
+        <div className="flex w-full flex-col gap-1">
           <label htmlFor="hook-preset-select" className="text-[13px] text-muted-foreground">
             Event preset
           </label>
           <NativeSelect
             id="hook-preset-select"
-            className="max-w-full"
+            className="w-full"
             size="sm"
             aria-label="Event preset"
             value={activeEvent}
@@ -621,7 +625,7 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
             ) : null}
             {presets.length > 0
               ? presets.map((p) => (
-                <NativeSelectOption key={p.event} value={p.event}>{p.label}</NativeSelectOption>
+                <NativeSelectOption key={p.event} value={p.event}>{p.event}</NativeSelectOption>
               ))
               : <NativeSelectOption value={activeEvent}>{activeEvent}</NativeSelectOption>}
           </NativeSelect>

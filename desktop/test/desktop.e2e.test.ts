@@ -22,6 +22,7 @@ import fuses from "@electron/fuses";
 import fuseConstants from "@electron/fuses/dist/constants.js";
 import { chromium, type Browser, type Locator, type Page } from "playwright-core";
 import { agentName } from "../../src/harness-registry.ts";
+import { HOOK_DIALECTS } from "../../src/hook-runner.ts";
 import { LOCK_WAIT_MS, openAccounts } from "../../src/accounts.ts";
 import { findAgy } from "../../src/antigravity.ts";
 import { grokCustodyOf } from "../../src/apply.ts";
@@ -8423,6 +8424,167 @@ journey("profile switches name the invalid entry or repeated key that makes Anti
   assert.match(repeatStderr, keyToCorrect);
   cliFixture.expectSettings(true, valid);
   cliFixture.expectRepeated();
+});
+
+// Intent: in the Library hook panel, the closed Dialect and event menus of Try it show each agent and event name whole
+// at every window width.
+journey("Library hook panel Try it menus show every agent and event name whole at narrow and wide window widths", { timeout: 120_000 + QUIT_ROOM_MS }, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  const hookScript = path.join(env.PACKDECK_CLAUDE_HOME!, "hooks", "guard.mjs");
+  fs.mkdirSync(path.dirname(hookScript), { recursive: true });
+  fs.writeFileSync(hookScript, 'process.stdout.write(JSON.stringify({ continue: true }) + "\\n");\n', "utf8");
+  const claudeSettingsPath = path.join(env.PACKDECK_CLAUDE_HOME!, "settings.json");
+  const claudeSettings = JSON.parse(fs.readFileSync(claudeSettingsPath, "utf8"));
+  claudeSettings.hooks = {
+    PreToolUse: [
+      { matcher: "Bash", hooks: [{ type: "command", command: `${JSON.stringify(process.execPath)} ${JSON.stringify(hookScript)}`, timeout: 15 }] },
+    ],
+  };
+  fs.writeFileSync(claudeSettingsPath, JSON.stringify(claudeSettings, null, 2));
+
+  const { page } = await launch(root, env);
+  await page.locator('#nav [data-focus-key="nav:skills"]').click();
+  await page.locator('[data-focus-key="hub-tab:hooks"]').click();
+  await openItem(page, page.locator("[data-hook-id]", { hasText: "guard.mjs" }).first());
+  await openPart(page, "try");
+
+  const dialectCheck: Record<string, { has: string; lacks?: string }> = {
+    claude: { has: "PostToolUseFailure" },
+    grok: { has: "UserPromptSubmit", lacks: "PostToolUseFailure" },
+    antigravity: { has: "PreInvocation" },
+    codex: { has: "PostModelRequest" },
+    cursor: { has: "beforeShellExecution" },
+    copilot: { has: "userPromptSubmitted" },
+  };
+  const waitForPreview = async (dialect?: string) => {
+    const check = dialect ? dialectCheck[dialect] : undefined;
+    await page.waitForFunction(
+      ({ wantDialect, wantCheck }) => {
+        const hash = document.querySelector('[data-testid="hook-preview-hash"]');
+        const runBtn = document.querySelector<HTMLButtonElement>('[data-focus-key="hook-test-run"]');
+        const dialectSel = document.getElementById("hook-dialect-select");
+        const presetSel = document.getElementById("hook-preset-select");
+        if (!hash?.textContent?.trim() || !runBtn || runBtn.disabled) return false;
+        if (wantDialect && (!(dialectSel instanceof HTMLSelectElement) || dialectSel.value !== wantDialect)) return false;
+        if (wantCheck) {
+          if (!(presetSel instanceof HTMLSelectElement)) return false;
+          const values = [...presetSel.options].map((o) => o.value);
+          if (!values.includes(wantCheck.has)) return false;
+          if (wantCheck.lacks && values.includes(wantCheck.lacks)) return false;
+        }
+        return true;
+      },
+      { wantDialect: dialect, wantCheck: check },
+    );
+    await page.evaluate(() => document.fonts.ready);
+    await settled(page);
+  };
+
+  await waitForPreview();
+
+  const expectedDialectLabels = [
+    "Claude Code",
+    agentName("grok"),
+    "Antigravity",
+    "Codex",
+    agentName("cursor"),
+    "GitHub Copilot CLI",
+  ];
+  const actualDialectLabels = await page.locator("#hook-dialect-select option").allTextContents();
+  assert.deepEqual(actualDialectLabels, expectedDialectLabels, "Dialect menu lists every full agent name");
+
+  for (const size of [
+    { width: 760, height: 760 },
+    { width: 980, height: 760 },
+    { width: 1040, height: 760 },
+    { width: 1440, height: 900 },
+  ]) {
+    await page.setViewportSize(size);
+    await settled(page);
+    for (const dialect of HOOK_DIALECTS) {
+      await page.locator("#hook-dialect-select").selectOption(dialect);
+      await waitForPreview(dialect);
+
+      const result = await page.evaluate(() => {
+        const panel = document.querySelector("[data-item-panel]");
+        if (!panel) throw new Error("Missing [data-item-panel]");
+        const panelRect = panel.getBoundingClientRect();
+        const scroll = panel.querySelector(".doc-scroll");
+        const scrollRect = scroll?.getBoundingClientRect() ?? panelRect;
+        const maxRight = scroll ? scrollRect.left + scroll.clientWidth : panelRect.right;
+        const probe = document.createElement("span");
+        probe.style.cssText = "position:fixed;visibility:hidden;white-space:pre;pointer-events:none";
+        document.body.appendChild(probe);
+
+        const ids = ["hook-dialect-select", "hook-timeout-select", "hook-preset-select"] as const;
+        const clipped: string[] = [];
+        const outside: string[] = [];
+        const empty: string[] = [];
+        const rects: Record<string, DOMRect> = {};
+        let presetLabelsMatchValues = true;
+
+        try {
+          for (const id of ids) {
+            const el = document.getElementById(id);
+            if (!(el instanceof HTMLSelectElement)) throw new Error(`Missing #${id}`);
+            if (el.options.length < 5) empty.push(`${id} (${el.options.length} options)`);
+            const wrap = el.closest('[data-slot="native-select-wrapper"]') ?? el;
+            rects[id] = wrap.getBoundingClientRect();
+            const rect = el.getBoundingClientRect();
+            if (rect.left < panelRect.left - 0.5 || rect.right > maxRight + 0.5) {
+              outside.push(`${id} (${rect.left.toFixed(1)}..${rect.right.toFixed(1)} vs ${panelRect.left.toFixed(1)}..${maxRight.toFixed(1)})`);
+            }
+            const cs = getComputedStyle(el);
+            probe.style.font = cs.font;
+            probe.style.fontFamily = cs.fontFamily;
+            probe.style.fontSize = cs.fontSize;
+            probe.style.fontWeight = cs.fontWeight;
+            probe.style.letterSpacing = cs.letterSpacing;
+            const avail = el.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
+            for (const opt of [...el.options]) {
+              const text = opt.textContent ?? "";
+              if (id === "hook-preset-select" && text !== opt.value) presetLabelsMatchValues = false;
+              probe.textContent = text;
+              const width = probe.getBoundingClientRect().width;
+              if (width > avail) {
+                clipped.push(`${id} "${text}" (${width.toFixed(1)}px > ${avail.toFixed(1)}px)`);
+              }
+            }
+          }
+        } finally {
+          probe.remove();
+        }
+
+        const overlaps: string[] = [];
+        for (let i = 0; i < ids.length; i++) {
+          for (let j = i + 1; j < ids.length; j++) {
+            const a = rects[ids[i]], b = rects[ids[j]];
+            if (a.left < b.right - 0.5 && a.right > b.left + 0.5 && a.top < b.bottom - 0.5 && a.bottom > b.top + 0.5) {
+              overlaps.push(`${ids[i]} vs ${ids[j]}`);
+            }
+          }
+        }
+
+        return {
+          empty,
+          clipped,
+          outside,
+          overlaps,
+          presetLabelsMatchValues,
+          horizontalOverflow: document.documentElement.scrollWidth > window.innerWidth,
+        };
+      });
+
+      const label = `${size.width}x${size.height} ${dialect}`;
+      assert.deepEqual(result.empty, [], `${label}: every menu has its expected options`);
+      assert.deepEqual(result.clipped, [], `${label}: closed menus do not clip text`);
+      assert.equal(result.presetLabelsMatchValues, true, `${label}: event menu options show bare event names`);
+      assert.deepEqual(result.outside, [], `${label}: menus stay inside the side panel`);
+      assert.deepEqual(result.overlaps, [], `${label}: menus do not overlap`);
+      assert.equal(result.horizontalOverflow, false, `${label}: window does not scroll sideways`);
+    }
+  }
 });
 
 // Stays last: journey() refuses any journey declared after this reads its list.

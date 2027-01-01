@@ -184,7 +184,7 @@ console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: input.hook_eve
   const gDeny = await runHook(copilotDeny);
   assert.equal(gDeny.badge, "Deny · blocks action");
   assert.match(gDeny.text, /Reason:\s*CI deny\./);
-  assert.ok(gDeny.presets.includes("Copilot permissionRequest"));
+  assert.ok(gDeny.presets.includes("permissionRequest"));
   await closePanel(doc);
 });
 
