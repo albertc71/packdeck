@@ -1724,10 +1724,12 @@ export function profileSettingsChecker(home: string, base: ApplyOptions, switche
 
 // Throws where one of the duplicate fix's checks or agent settings edits would stop it, with nothing written. It does not
 // build the plugins apply() writes, so it misses a plugin folder that is read-only.
-export function checkDedupeFix(home: string, base: ApplyOptions): void {
+export function checkDedupeFix(configured: string, base: ApplyOptions): void {
+  const { base: home } = publicationHome(configured);
   const options = { ...base, homes: withPresentAgents(base.homes) };
   const profiles = loadProfiles(home);
-  const packs = loadPacks(home);
+  const storedPacks = loadPacks(home);
+  const packs = publicationPacks(home, configured, storedPacks);
   const state = loadState(home);
   assertCommandsStopped(home, { readOnly: true });
   checkProfileOwnership(home, options, profiles, state);
@@ -1752,7 +1754,7 @@ export function checkDedupeFix(home: string, base: ApplyOptions): void {
   };
   state.takeovers = discoverTakeovers(options.homes, packs, read, settingsEdit);
   const gemini = placeKey(options.homes.gemini);
-  writeAgentSettings(home, draft, options, state, profiles, packs, path.join(home, "generated", "marketplace"), state.takeovers, loadSwitches(home),
+  writeAgentSettings(home, draft, options, state, profiles, storedPacks, path.join(configured, "generated", "marketplace"), state.takeovers, loadSwitches(home),
     loadSettings(home).singleSkillSwitch === "on", (slug) => foreignAntigravityCopy(options.homes.gemini, gemini, state, slug) === null);
 }
 
