@@ -139,6 +139,21 @@ test("a direct Git update sees a change to a declared mod outside its skills", a
   const preview = await engine.update(pack.id);
   assert.equal(preview.changed, true);
   assert.deepEqual(preview.review?.warnings.filter((warning) => warning.message.startsWith("Changed: mod")).map((warning) => warning.file), ["hooks/watch.ts"]);
+
+  // A plugin beside the folder the pack was added from is not the pack's, and its mod is no update to it.
+  const plugin = (name: string, body: string) => ({
+    [`plugins/${name}/.claude-plugin/plugin.json`]: `{"name":"${name}","description":"A kit."}\n`,
+    [`plugins/${name}/skills/${name}-notes/SKILL.md`]: `---\nname: ${name}-notes\ndescription: Take notes.\n---\nWrite them down.\n`,
+    [`plugins/${name}/hooks/hooks.json`]: '{"modules":["./watch.ts"]}\n',
+    [`plugins/${name}/hooks/watch.ts`]: body,
+  });
+  commit({ ...plugin("kit", "export default () => {};\n"), ...plugin("other", "export default () => {};\n") });
+  runGit(repo, ["branch", "-M", "main"]);
+  const kit = engine.add("https://github.com/example/skills/tree/main/plugins/kit");
+  commit({ "plugins/other/hooks/watch.ts": "export default () => 1;\n" });
+  assert.equal((await engine.update(kit.id)).changed, false);
+  commit({ "plugins/kit/hooks/watch.ts": "export default () => 2;\n" });
+  assert.equal((await engine.update(kit.id)).changed, true);
 });
 
 // Direct folder updates must use the original folder, even if an alias in the path later moves.

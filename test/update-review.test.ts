@@ -129,7 +129,7 @@ test("an update's review warns of a mod it adds or changes, and not of one it le
   const { engine, pack, source, saved } = added(t, FIRST);
   const warned = async () => {
     const review = (await engine.update(pack.id)).review!;
-    const warnings = review.warnings.filter((warning) => /\bmod\b/.test(warning.message));
+    const warnings = review.warnings.filter((warning) => /\b(mod|modules entry)\b/.test(warning.message));
     assert.equal(review.modWarning, warnings.length > 0 ? MOD_WARNING : undefined);
     return { stamp: review.stamp, cut: review.warningsCut, warnings: warnings.map(({ message, file }) => [message, file]) };
   };
@@ -154,7 +154,12 @@ test("an update's review warns of a mod it adds or changes, and not of one it le
   modules("watch.ts", "second.ts");
   await engine.update(pack.id, (await warned()).stamp);
   modules("second.ts");
-  assert.deepEqual((await warned()).warnings, [["No longer a second entry: mod hooks/second.ts of the plugin guard-kit.", "hooks/second.ts"]]);
+  assert.deepEqual((await warned()).warnings, [["May now load: mod hooks/second.ts of the plugin guard-kit.", "hooks/second.ts"]]);
+  // A module that is not there is not said to load.
+  modules("watch.ts", "gone.ts");
+  await engine.update(pack.id, (await warned()).stamp);
+  modules("gone.ts");
+  assert.match((await warned()).warnings[0][0]!, /^Changed: modules entry "\.\/gone\.ts" .*which Packdeck cannot read/);
 
   // A long list stops at the checks' limit and says so.
   const many = Array.from({ length: 30 }, (_, index) => `mod-${index}.ts`);

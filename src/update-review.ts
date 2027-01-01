@@ -277,7 +277,7 @@ function modPlaces(mods: PackMod[]): Map<string, { mod: PackMod; second: boolean
 }
 
 // A mod is code Claude Code runs unsandboxed, and no check or part names it. It is new to the review when its
-// declaration is, and changed when its module's own file differs or it is no longer the refused second one. The
+// declaration is, changed when its module's own file differs, and may now load once it is no longer a second one. The
 // warnings share the checks' limits, counted for each declaring file.
 export function diffMods(before: Examined, after: Examined): { warnings: ReviewWarning[]; cut: boolean } {
   const had = modPlaces(before.mods);
@@ -289,7 +289,8 @@ export function diffMods(before: Examined, after: Examined): { warnings: ReviewW
     const file = mod.declaredIn === mod.root ? mod.root : path.posix.join(mod.root, mod.file ?? mod.declaredIn);
     const old = had.get(key);
     const change = !old ? "New"
-      : old.second && !second ? "No longer a second entry"
+      // A module Packdeck cannot read is not said to load.
+      : old.second && !second ? (mod.problem ? "Changed" : "May now load")
       : mod.file && before.files.get(file)?.digest !== after.files.get(file)?.digest ? "Changed" : null;
     if (!change) continue;
     const place = JSON.stringify([mod.root, mod.declaredIn]);

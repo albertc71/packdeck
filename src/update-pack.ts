@@ -8,7 +8,7 @@ import { matchesRecordedSource } from "./link-source.ts";
 import { treeMods } from "./mods.ts";
 import type { NetworkOptions } from "./net-guard.ts";
 import { insideSource, packDir, pathsOverlap, packFilesRoot } from "./paths.ts";
-import { packParts } from "./plugin-parts.ts";
+import { packParts, pluginRootOf } from "./plugin-parts.ts";
 import { replacePluginPath, withPluginWrites, writeDigest, treeDigests } from "./plugin-writes.ts";
 import { resolveLinks } from "./resolve-links.ts";
 import { addPack, assertProfilesCompatibleWithPack, checkImportSlot, checkPackSlot, ensureHome, gitSkillTrees, loadPack, loadProfiles, loadSettings, packageRunnersAllowed, packStorage, PackdeckError, parseSource, removeTree, savePack, type WholeFolderRoots } from "./store.ts";
@@ -93,8 +93,24 @@ async function checkLegacyGit(old: ReturnType<typeof current>, scratch: string, 
   if (JSON.stringify(contents(path.join(target, "files"))) === JSON.stringify(contents(packFilesRoot(pinned, pack.id)))) return baseline;
 }
 
+// The folders whose mods are the pack's own: from each chosen skill up to its plugin, or to the source folder when no
+// manifest marks one. A pack with no skills has its source folder.
+function ownsMod(root: string, pack: PackRecord): (folder: string) => boolean {
+  const top = path.join(root, pack.sourceSubpath ?? "");
+  if (pack.skills.length === 0) return (folder) => folder === top || folder.startsWith(top + path.sep);
+  const folders = new Set<string>();
+  for (const { directory } of pack.skills) {
+    const plugin = pluginRootOf(root, directory) ?? top;
+    for (let folder = path.resolve(directory); ; folder = path.dirname(folder)) {
+      folders.add(folder);
+      if (folder === plugin || folder === root) break;
+    }
+  }
+  return (folder) => folders.has(folder);
+}
+
 // A direct checkout can use plugin files from outside its selected skill folders. Compare the files
-// the engine reads for those parts and for the mods it names, not the rest of the checkout.
+// the engine reads for those parts and for the pack's own mods, not the rest of the checkout.
 function pluginFiles(root: string, pack: PackRecord) {
   const files = new Set<string>();
   for (const group of packParts(root, pack, undefined, { allowPackageRunners: true })) {
@@ -103,8 +119,9 @@ function pluginFiles(root: string, pack: PackRecord) {
       for (const file of part.support.keys()) files.add(path.join(group.root, file));
     }
   }
+  const owns = ownsMod(root, pack);
   for (const mod of treeMods(root, pack.id)) {
-    if (mod.unknown) continue;
+    if (mod.unknown || !owns(path.join(root, mod.root))) continue;
     files.add(path.join(root, mod.root, mod.declaredIn));
     if (!mod.problem) files.add(path.join(root, mod.root, mod.file!));
   }
