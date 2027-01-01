@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 import { assertCommandsStopped } from "./command-records.ts";
 import { libraryCommandId } from "./commands.ts";
 import { COPY_HARNESSES, givenHarnesses, isSavedCopy } from "./copy-switches.ts";
-import { antigravityPluginEnabled, assertPluginsOpen, buildApplyDedupePlan, cannotCheckPlugins, copiesAfterUndo, copiesOutOfSight, createSwitchReads, GROK_COMPAT_KEYS, GROK_COMPAT_SECTIONS, hasDottedGrokCompat, hookClashName, planGrokPdGuard, readClaudePdPlugins, streamPlainFile, tomlScalarParts, type ApplyDedupePlan, type DedupeApplyPreview, type DedupeCopyChange, type ProfilePluginDedupe } from "./dedupe.ts";
+import { antigravityPluginEnabled, assertPluginsOpen, buildApplyDedupePlan, cannotCheckPlugins, copiesAfterUndo, copiesOutOfSight, createSwitchReads, GROK_COMPAT_KEYS, GROK_COMPAT_SECTIONS, hasDottedGrokCompat, hookClashName, planGrokPdGuard, readClaudePdPlugins, streamPlainFile, tomlScalarParts, type ApplyDedupePlan, type DedupeApplyPreview, type DedupeCopyChange, type DedupeOmission, type ProfilePluginDedupe } from "./dedupe.ts";
 import { withPlannedPlugins, type PlannedFile, type PluginPlan } from "./planned-skills.ts";
 import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
@@ -284,6 +284,60 @@ export function applyAfterMove(home: string, options: ApplyOptions, agentsOff?: 
   } catch (error) {
     return { report: null, unwritten: `The switch went through, but Packdeck could not write the saved profiles again: ${errorMessage(error)}` };
   }
+}
+
+// What a terminal that loads one profile needs: the profile's generated plugin as it is with only that profile on, and
+// which plugins the agent turns on for it. It writes only Packdeck's own marketplace, never an agent's settings or
+// copies, and with write false nothing at all.
+export function windowPlugin(home: string, rawOptions: ApplyOptions, name: string, agent: "claude" | "codex", write: boolean): {
+  slug: string;
+  marketplace: string;
+  profile: Profile;
+  packs: PackRecord[];
+  enabled: Map<string, boolean>;
+  omissions: DedupeOmission[];
+  // Whether Codex holds the copy of this plugin that it would have to load; Claude Code loads the plugin where it is.
+  installed: boolean;
+  notices: string[];
+} {
+  const destination = publicationHome(home);
+  const base = destination.base;
+  assertCommandsStopped(base, { readOnly: !write });
+  const options: ApplyOptions = { ...rawOptions, homes: withPresentAgents(rawOptions.homes) };
+  const profiles = loadProfiles(base);
+  const variant = profiles.map((item) => ({ ...item, on: item.name === name }));
+  const profile = variant.find((item) => item.name === name);
+  if (!profile) throw new PackdeckError(`no profile ${name}`);
+  const packs = publicationPacks(base, home, loadPacks(base));
+  const state = loadState(base);
+  if (write) checkProfileOwnership(base, options, profiles, state);
+  const approvals = loadApprovals(base);
+  const switches = loadSwitches(base);
+  const inventory: Inventory = new Map();
+  const settings = loadSettings(base);
+  const dedupePlan = createSwitchReads().plan(() => buildApplyDedupePlan(base, options.homes, variant, packs, approvals, inventory, switches, settings.grokDedupeMode ?? "smart-omission"));
+  const slug = pluginSlug(profile.name);
+  // Agent settings name the configured marketplace; the files are written to the library it resolves to.
+  const marketplace = path.join(home, "generated", "marketplace");
+  if (write) {
+    destination.check();
+    assertPlainGeneratedMarketplace(base, [profile]);
+    writeMarketplace(base, profiles, packs);
+  }
+  const preview: { unchangedManifest?: string } | undefined = write ? undefined : {};
+  const notices = writeProfilePlugin(base, profile, packs, approvals, inventory, preview, undefined, undefined, destination, undefined, switches, undefined, dedupePlan.bySlug.get(slug), undefined, options.homes, options.allowRoots, undefined, true);
+  const takeovers = discoverTakeovers(options.homes, packs, readIf, settingsEdit);
+  const enabled = desiredPlugins(agent, variant, takeovers, settings.singleSkillSwitch === "on");
+  let installed = true;
+  const id = `${slug}@packdeck`;
+  if (agent === "codex" && enabled.get(id)) {
+    const place = placeIf(path.join(options.homes.codex, "config.toml"), options.allowRoots);
+    const book = place === null ? undefined : state.files[bookKey(place)];
+    // Codex's copy is current only when the published plugin is what a write would make now: an edit to a profile that
+    // is off, or to a pack's files, publishes nothing.
+    installed = !!book && codexCopyCurrent(place!, book, id, marketplace, () => preview?.unchangedManifest);
+  }
+  return { slug, marketplace, profile, packs, enabled, omissions: dedupePlan.omissions.filter((item) => item.slug === slug), installed, notices };
 }
 
 type SwitchedOffAgent = { id: string; name: string };
@@ -2760,7 +2814,7 @@ export function publishedCommandName(subRel: string): string {
 // when published; in modes, the permissions of each file it would write; and in switchedOff, by its place in the plugin,
 // each file made from a switched-off subagent or command, with its name. Only previewDedupeApply gives modes, and only
 // Restore gives nestedSkills and switchedOff.
-// With keepUnchanged given, which only apply() gives, a published plugin that already is what this write would make stays
+// With keepUnchanged given, which only apply() and windowPlugin() give, a published plugin that already is what this write would make stays
 // as it is, its record included. apply() runs for switches, yeses given or taken back and settings and profile edits.
 // subagentsOut, when given, receives the agents that load each of the person's own subagents the plugin holds.
 function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[], approvals: Approval[], inventory: Inventory = new Map(), preview?: Map<string, Buffer> | { unchangedManifest?: string }, kept?: Map<string, Buffer | string>, skillFolders?: Set<string>, destination: string | ReturnType<typeof publicationHome> = home, replacing?: { digest: string; node: string | null }, switches = loadSwitches(home), changedPlugins?: Set<string>, dedupe?: WriteDedupe, grokOverridesOut?: Map<string, GrokPluginOverrides>, homes?: Homes, allowRoots?: string[], unread?: { notices: string[]; places: string[]; switchedOff?: Map<string, string>; helpers?: Map<string, RestoreHelper>; nestedSkills?: Map<string, RestoreNestedSkill>; modes?: Map<string, number> }, keepUnchanged = false, subagentsOut?: SubagentReaders): string[] {
@@ -3506,10 +3560,8 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     // Codex keeps its own copy of a plugin and replaces it only for a new version, so the version follows the content.
     const codexManifest = (hash?: string) => JSON.stringify({ ...manifest, version: hash === undefined ? manifest.version : `0.0.0-h${hash.slice(0, 12)}`, skills: skillPaths("codex"), ...(writeCodexHooks ? { hooks: `./${CODEX_HOOKS}` } : {}), ...(servers.size > 0 ? { mcpServers: `./${CODEX_SERVERS}` } : {}) }, null, 2) + "\n";
     if (preview) {
-      if (preview instanceof Map) {
-        write(CODEX_MANIFEST, codexManifest());
-        leaveOutUnreadFiles();
-      } else {
+      if (preview instanceof Map) write(CODEX_MANIFEST, codexManifest());
+      else {
         let manifest: string | undefined;
         const same = alreadyPublished(output, targetRoot, name, entries, "install", (hash) => {
           manifest = codexManifest(hash);
@@ -3517,6 +3569,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
         });
         if (same) preview.unchangedManifest = manifest;
       }
+      leaveOutUnreadFiles();
       return notices;
     }
     const leftOut = [...omissions.values()];
@@ -8816,7 +8869,12 @@ function installedCodexCopy(book: FileJournal | undefined, codex: string, id: st
 }
 
 function codexInstallCurrent(home: string, place: string, book: FileJournal, id: string, marketplace: string, preview?: () => string | undefined): boolean {
-  if (!installsDone(home, place).has(id) || installedCodexCopy(book, path.dirname(place), id) === null) return false;
+  return installsDone(home, place).has(id) && codexCopyCurrent(place, book, id, marketplace, preview);
+}
+
+// Whether Codex's cache holds that version, whatever a later switch would install again.
+function codexCopyCurrent(place: string, book: FileJournal, id: string, marketplace: string, preview?: () => string | undefined): boolean {
+  if (installedCodexCopy(book, path.dirname(place), id) === null) return false;
   const manifest = preview?.();
   if (preview && !manifest) return false;
   try {

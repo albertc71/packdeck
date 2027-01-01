@@ -1,8 +1,7 @@
-// Lightweight "Test in terminal" quick-launch dialog for Skills and Agents.
-// Lets the user pick any of the 8 Infinitary harness CLIs and workspace directory,
-// preview and edit both the pre-filled test prompt and generated CLI command,
-// launch their native OS terminal (no embedded PTY, zero credential access),
-// or use the one-click Copy command fallback whenever a CLI or terminal is absent.
+// The terminal dialog: "Test in terminal" for a skill or agent, and "Open in terminal" for a profile.
+// Lets the user pick an agent CLI and workspace directory, preview and edit the prompt and the generated command,
+// launch their native OS terminal (no embedded PTY, zero credential access), or use the one-click Copy command
+// fallback whenever a CLI or terminal is absent. A profile offers only the agents that can load one for a single window.
 import * as React from "react"
 
 import { HarnessIcon } from "@/components/harness-icons"
@@ -32,6 +31,7 @@ import {
   buildHarnessArgv,
   formatCopyCommandWithCwd,
   formatShellCommand,
+  PROFILE_TERMINAL_HARNESS_IDS,
   TERMINAL_HARNESSES,
   type TerminalHarnessId,
   type TerminalLaunchPreview,
@@ -42,6 +42,7 @@ import { request } from "./model"
 import { usePanel } from "./panel-state"
 
 function targetKey(target: TerminalTestTarget): string {
+  if (target.kind === "profile") return `profile:${target.name}`
   return target.kind === "agent"
     ? `agent:${target.id}`
     : `skill:${target.packId}:${target.name}:${target.relativePath ?? ""}:${target.studioKey ?? ""}`
@@ -69,12 +70,14 @@ function previewInputSignature(parts: {
 export function TerminalLaunchDialog({ target }: { target: TerminalTestTarget }) {
   const { state, set, actions } = usePanel()
   const key = targetKey(target)
+  const forProfile = target.kind === "profile"
 
   const [preview, setPreview] = React.useState<TerminalLaunchPreview | null>(null)
   const [previewSig, setPreviewSig] = React.useState("")
   const [loading, setLoading] = React.useState(true)
   const [launching, setLaunching] = React.useState(false)
   const [error, setError] = React.useState("")
+  const [opened, setOpened] = React.useState<{ agent: string; terminal: string; cwd: string } | null>(null)
 
   const [harness, setHarness] = React.useState<TerminalHarnessId | "">("")
   const [cwd, setCwd] = React.useState(() => state.lastTerminalCwd)
@@ -106,6 +109,7 @@ export function TerminalLaunchDialog({ target }: { target: TerminalTestTarget })
     setPreviewSig("")
     setInitialized(false)
     setCommandCustomized(false)
+    setOpened(null)
     const initialCwd = state.lastTerminalCwd
     void request("packdeck.terminal.preview", {
       target,
@@ -185,20 +189,22 @@ export function TerminalLaunchDialog({ target }: { target: TerminalTestTarget })
     return () => window.clearTimeout(timer)
   }, [initialized, target, key, harness, cwd, terminalId, prompt, commandCustomized, command, currentSig, previewSig])
 
+  // A skill's or agent's command is plain enough to show at once. A profile's comes from the engine with the preview.
+  const showCommand = (agent: TerminalHarnessId, text: string) => {
+    if (preview && !forProfile) setCommand(formatShellCommand(buildHarnessArgv(agent, text), preview.platform))
+  }
+
   const selectHarness = (nextId: TerminalHarnessId) => {
     setHarness(nextId)
     setCommandCustomized(false)
     setError("")
-    if (preview) {
-      setCommand(formatShellCommand(buildHarnessArgv(nextId, prompt), preview.platform))
-    }
+    if (forProfile) setCommand("")
+    showCommand(nextId, prompt)
   }
 
   const updatePrompt = (nextPrompt: string) => {
     setPrompt(nextPrompt)
-    if (!commandCustomized && harness && preview) {
-      setCommand(formatShellCommand(buildHarnessArgv(harness, nextPrompt), preview.platform))
-    }
+    if (!commandCustomized && harness) showCommand(harness, nextPrompt)
   }
 
   const updateCommand = (nextCommand: string) => {
@@ -209,16 +215,13 @@ export function TerminalLaunchDialog({ target }: { target: TerminalTestTarget })
   const resetPrompt = () => {
     if (!preview) return
     setPrompt(preview.defaultPrompt)
-    if (!commandCustomized && harness) {
-      setCommand(formatShellCommand(buildHarnessArgv(harness, preview.defaultPrompt), preview.platform))
-    }
+    if (!commandCustomized && harness) showCommand(harness, preview.defaultPrompt)
   }
 
   const resetCommand = () => {
     setCommandCustomized(false)
-    if (harness && preview) {
-      setCommand(formatShellCommand(buildHarnessArgv(harness, prompt), preview.platform))
-    }
+    if (forProfile) setCommand(preview?.generatedCommand ?? "")
+    else if (harness) showCommand(harness, prompt)
   }
 
   const updateCwd = (nextCwd: string) => {
@@ -242,6 +245,15 @@ export function TerminalLaunchDialog({ target }: { target: TerminalTestTarget })
   const copyText = async (which: "cmd" | "cwd-cmd", value: string) => {
     if (!value.trim()) return
     const attempt = ++latestCopy.current
+    // A profile's command reads files Packdeck writes, so they are written before anyone can paste it.
+    if (target.kind === "profile") {
+      try {
+        await request("packdeck.terminal.prepare", { name: target.name, harness, cwd: preview?.cwd })
+      } catch (err) {
+        if (mounted.current && attempt === latestCopy.current) setError((err as Error)?.message || String(err))
+        return
+      }
+    }
     try {
       await navigator.clipboard.writeText(value)
       if (!mounted.current || attempt !== latestCopy.current) return
@@ -272,6 +284,12 @@ export function TerminalLaunchDialog({ target }: { target: TerminalTestTarget })
         previewHash: preview.previewHash,
       }) as TerminalLaunchResult
       if (!mounted.current) return
+      if (forProfile) {
+        set({ lastTerminalCwd: result.cwd })
+        setOpened({ agent: preview.harness.label, terminal: result.terminal.short, cwd: result.cwd })
+        setLaunching(false)
+        return
+      }
       set({
         terminalTarget: null,
         lastTerminalCwd: result.cwd,
@@ -284,7 +302,8 @@ export function TerminalLaunchDialog({ target }: { target: TerminalTestTarget })
     }
   }
 
-  const harnesses = preview?.harnesses ?? TERMINAL_HARNESSES.map((spec) => ({
+  const offered: readonly string[] = forProfile ? PROFILE_TERMINAL_HARNESS_IDS : TERMINAL_HARNESSES.map((spec) => spec.id)
+  const harnesses = preview?.harnesses ?? TERMINAL_HARNESSES.filter((spec) => offered.includes(spec.id)).map((spec) => ({
     id: spec.id,
     binary: spec.binary,
     label: spec.label,
@@ -301,10 +320,36 @@ export function TerminalLaunchDialog({ target }: { target: TerminalTestTarget })
   const promoteCopyFallback = cliAbsent || noTerminal
   const detectedCount = harnesses.filter((h) => h.detected).length
 
-  const targetTitle = preview?.target.name ?? (target.kind === "skill" ? target.name : target.id)
+  const targetTitle = preview?.target.name ?? (target.kind === "agent" ? target.id : target.name)
   const targetBadge = target.kind === "agent"
     ? (preview?.target.agentKind === "persona" ? "Persona" : "Agent")
-    : "Skill"
+    : target.kind === "profile" ? "Profile" : "Skill"
+  const title = forProfile ? "Open in terminal" : "Test in terminal"
+  const promptLabel = forProfile ? "First prompt" : "Test prompt"
+  const blocked = previewFresh ? (preview?.profile?.blocked ?? null) : null
+  // A profile's command is only worth copying once the engine has built it for what is chosen now.
+  const canCopy = Boolean(command.trim()) && (!forProfile || (previewFresh && !blocked))
+  const notices = preview?.profile?.notices.length ? (
+    <ul
+      data-testid="terminal-profile-notices"
+      className="flex flex-col gap-1 rounded-lg border border-warning-border bg-warning-soft px-3 py-2 text-xs text-warning-foreground"
+    >
+      {preview.profile.notices.map((notice) => <li key={notice} className="[overflow-wrap:anywhere]">{notice}</li>)}
+    </ul>
+  ) : null
+  const outside = preview?.profile?.outside.length ? (
+    <section className="flex flex-col gap-1.5" data-testid="terminal-outside-profile">
+      <h3 className="text-xs font-semibold">Also loaded from outside the profile</h3>
+      <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs max-[560px]:grid-cols-1">
+        {preview.profile.outside.map(({ label, names }) => (
+          <React.Fragment key={label}>
+            <dt className="text-muted-foreground">{label}</dt>
+            <dd className="min-w-0 [overflow-wrap:anywhere]">{names.join(", ")}</dd>
+          </React.Fragment>
+        ))}
+      </dl>
+    </section>
+  ) : null
   const launchButtonLabel = launching
     ? "Launching…"
     : preview?.terminal
@@ -316,21 +361,23 @@ export function TerminalLaunchDialog({ target }: { target: TerminalTestTarget })
   return (
     <Dialog open onOpenChange={(open) => { if (!open && !launching) actions.closeTerminalTest() }}>
       <DialogContent
-        aria-label="Test in terminal"
+        aria-label={title}
         data-testid="terminal-launch-dialog"
         className="terminal-launch-dialog flex max-h-[90vh] w-full max-w-[640px] flex-col gap-0 overflow-hidden p-0 sm:max-w-[640px]"
       >
         <DialogHeader className="border-b bg-surface px-5 py-3.5 pr-11">
           <div className="flex flex-wrap items-center gap-2">
             <TerminalIcon className="size-4 shrink-0 text-brand-foreground" />
-            <DialogTitle className="text-base font-semibold">Test in terminal</DialogTitle>
+            <DialogTitle className="text-base font-semibold">{title}</DialogTitle>
             <Badge variant="secondary" className="gap-1 text-xs">
               {target.kind === "agent" ? <BotIcon className="size-3" /> : <LibraryIcon className="size-3" />}
               {targetBadge}: {targetTitle}
             </Badge>
           </div>
           <DialogDescription className="text-xs">
-            Preview and edit the command, then open your native OS terminal. Packdeck embeds no PTY and never reads your CLI credentials.
+            {forProfile
+              ? "Only this window gets the profile. Other windows keep what is switched on now."
+              : "Preview and edit the command, then open your native OS terminal. Packdeck embeds no PTY and never reads your CLI credentials."}
           </DialogDescription>
         </DialogHeader>
 
@@ -341,14 +388,34 @@ export function TerminalLaunchDialog({ target }: { target: TerminalTestTarget })
             </div>
           ) : !initialized ? (
             <Alert variant="destructive" data-testid="terminal-launch-error">
-              <AlertDescription>{error || "Could not prepare a terminal test command for this item."}</AlertDescription>
+              <AlertDescription>{error || "Could not prepare a terminal command for this item."}</AlertDescription>
             </Alert>
+          ) : opened ? (
+            <>
+              <p role="status" data-testid="terminal-opened" className="flex items-start gap-2 text-xs">
+                <CheckCircle2Icon className="mt-px size-3.5 shrink-0 text-success" />
+                <span className="min-w-0 [overflow-wrap:anywhere]">Opened <strong>{targetTitle}</strong> in {opened.agent}, in a {opened.terminal} window at <span className="font-mono">{opened.cwd}</span></span>
+              </p>
+              {notices}
+              {outside}
+            </>
           ) : (
             <>
               {error ? (
                 <Alert variant="destructive" data-testid="terminal-launch-error">
                   <AlertDescription>{error}</AlertDescription>
                 </Alert>
+              ) : null}
+
+              {blocked ? (
+                <div
+                  role="status"
+                  data-testid="terminal-profile-blocked"
+                  className="flex items-start gap-2 rounded-lg border border-warning-border bg-warning-soft px-3 py-2 text-xs text-warning-foreground"
+                >
+                  <TriangleAlertIcon className="mt-0.5 size-3.5 shrink-0" />
+                  <span className="min-w-0 [overflow-wrap:anywhere]">{blocked}</span>
+                </div>
               ) : null}
 
               {activeHarness?.inactiveHint ? (
@@ -372,7 +439,7 @@ export function TerminalLaunchDialog({ target }: { target: TerminalTestTarget })
                 <div
                   role="radiogroup"
                   aria-label="Harness CLI"
-                  className="grid grid-cols-4 gap-1.5 max-[560px]:grid-cols-2"
+                  className={`grid gap-1.5 ${forProfile ? "grid-cols-2" : "grid-cols-4 max-[560px]:grid-cols-2"}`}
                 >
                   {harnesses.map((item) => {
                     const selected = item.id === harness
@@ -407,6 +474,12 @@ export function TerminalLaunchDialog({ target }: { target: TerminalTestTarget })
                     )
                   })}
                 </div>
+
+                {forProfile ? (
+                  <p data-testid="terminal-profile-left-out" className="text-xs text-muted-foreground">
+                    Grok Build is left out until Packdeck has tested it. Antigravity cannot take a profile for one window.
+                  </p>
+                ) : null}
 
                 {activeHarness ? (
                   activeHarness.detected ? (
@@ -512,7 +585,7 @@ export function TerminalLaunchDialog({ target }: { target: TerminalTestTarget })
 
               <section className="flex flex-col gap-1.5">
                 <div className="flex items-center justify-between gap-2">
-                  <Label htmlFor="terminal-prompt-input" className="text-xs font-semibold">Test prompt</Label>
+                  <Label htmlFor="terminal-prompt-input" className="text-xs font-semibold">{promptLabel}</Label>
                   {promptDirty ? (
                     <Button
                       type="button"
@@ -528,7 +601,7 @@ export function TerminalLaunchDialog({ target }: { target: TerminalTestTarget })
                 </div>
                 <Textarea
                   id="terminal-prompt-input"
-                  aria-label="Test prompt"
+                  aria-label={promptLabel}
                   data-testid="terminal-prompt-input"
                   rows={3}
                   className="min-h-[68px] resize-y text-xs leading-relaxed"
@@ -565,7 +638,7 @@ export function TerminalLaunchDialog({ target }: { target: TerminalTestTarget })
                         variant="ghost"
                         size="xs"
                         data-testid="terminal-copy-with-cwd"
-                        disabled={!command.trim()}
+                        disabled={!canCopy}
                         onClick={() => void copyText("cwd-cmd", formatCopyCommandWithCwd(command, cwd || preview.cwd, preview.platform))}
                         className="h-6 gap-1 px-1.5 text-xs text-muted-foreground"
                       >
@@ -586,10 +659,18 @@ export function TerminalLaunchDialog({ target }: { target: TerminalTestTarget })
                   onChange={(e) => updateCommand(e.target.value)}
                 />
               </section>
+
+              {notices}
+              {outside}
             </>
           )}
         </div>
 
+        {opened ? (
+          <DialogFooter className="mx-0 mb-0 items-center justify-end gap-2 rounded-none border-t bg-surface px-5 py-3 sm:justify-end">
+            <Button type="button" variant="brand" size="sm" data-testid="terminal-opened-done" onClick={actions.closeTerminalTest}>Done</Button>
+          </DialogFooter>
+        ) : (
         <DialogFooter className="mx-0 mb-0 items-center justify-between gap-2 rounded-none border-t bg-surface px-5 py-3 sm:justify-between">
           <Button
             type="button"
@@ -606,7 +687,7 @@ export function TerminalLaunchDialog({ target }: { target: TerminalTestTarget })
               variant={promoteCopyFallback ? "brand" : "outline"}
               size="sm"
               data-testid="terminal-copy-command"
-              disabled={!command.trim()}
+              disabled={!canCopy}
               onClick={() => void copyText("cmd", command)}
             >
               {copiedWhich === "cmd" ? <CheckIcon data-icon="inline-start" /> : <CopyIcon data-icon="inline-start" />}
@@ -626,6 +707,7 @@ export function TerminalLaunchDialog({ target }: { target: TerminalTestTarget })
             </Button>
           </div>
         </DialogFooter>
+        )}
       </DialogContent>
     </Dialog>
   )

@@ -1,5 +1,5 @@
 // Pure, browser-safe command generation, quoting, harness selection, and launch-gate rules
-// shared by the Packdeck engine, `packdeck launch-cmd` CLI, desktop Test in terminal dialog,
+// shared by the Packdeck engine, `packdeck launch-cmd` CLI, desktop terminal dialog,
 // and formal verification checks. Contains no Node built-ins and never reads credentials.
 
 import { HARNESSES } from "./harness-registry.ts";
@@ -76,10 +76,22 @@ export interface NativeTerminalInfo {
 
 export type TerminalTestTarget =
   | { kind: "skill"; packId: string; name: string; relativePath?: string; studioKey?: string }
-  | { kind: "agent"; id: string };
+  | { kind: "agent"; id: string }
+  // Opens an agent with only this saved profile.
+  | { kind: "profile"; name: string };
+
+// The agents a terminal can be opened in with one profile. Grok Build is untested, and Antigravity would need Packdeck
+// to change the command it runs.
+export const PROFILE_TERMINAL_HARNESS_IDS = ["claude", "codex"] as const;
+
+// Something a profile terminal loads although the profile does not hold it.
+export interface OutsideProfile {
+  label: string;
+  names: string[];
+}
 
 export interface TerminalTestTargetInfo {
-  kind: "skill" | "agent";
+  kind: "skill" | "agent" | "profile";
   name: string;
   id: string;
   packId?: string;
@@ -134,6 +146,8 @@ export interface TerminalLaunchPreview {
   launchUnavailableReason: string | null;
   warnings: string[];
   previewHash: string;
+  // Present for a profile target. blocked says why the agent cannot open with it, and notices name what it leaves out.
+  profile?: { name: string; outside: OutsideProfile[]; blocked: string | null; notices: string[] };
 }
 
 export interface TerminalLaunchResult {
@@ -178,6 +192,8 @@ function cleanPromptLabel(value: string): string {
 }
 
 export function defaultTestPrompt(target: Pick<TerminalTestTargetInfo, "kind" | "name" | "agentKind">): string {
+  // A profile terminal is for the person's own work, so it opens with nothing typed.
+  if (target.kind === "profile") return "";
   const safeName = cleanPromptLabel(target.name) || (target.kind === "agent" ? "agent" : "skill");
   if (target.kind === "agent") {
     const noun = target.agentKind === "persona" ? "persona" : "agent";
@@ -257,9 +273,10 @@ export function quotePowerShellArg(arg: string): string {
   return `${out}"`;
 }
 
-export function formatShellCommand(argv: readonly string[], platform: NodeJS.Platform): string {
+export function formatShellCommand(argv: readonly string[], platform: NodeJS.Platform, env: ReadonlyArray<readonly [string, string]> = []): string {
   const quote = platform === "win32" ? quotePowerShellArg : quotePosixArg;
-  return argv.map(quote).join(" ");
+  const variables = env.map(([name, value]) => (platform === "win32" ? `$env:${name} = ${quote(value)}; ` : `${name}=${quote(value)} `)).join("");
+  return variables + argv.map(quote).join(" ");
 }
 
 export function formatCopyCommandWithCwd(command: string, cwd: string, platform: NodeJS.Platform): string {

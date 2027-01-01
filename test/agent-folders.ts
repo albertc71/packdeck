@@ -43,6 +43,18 @@ export function emptied(folders: string[], check: () => void): void {
   }
 }
 
+// Leaves the empty folder a drive was mounted on, and returns how to put the files back, which fails if anything was
+// written there meanwhile.
+export function dropOut(folder: string): () => void {
+  const away = `${folder}.away`;
+  fs.renameSync(folder, away);
+  fs.mkdirSync(folder);
+  return () => {
+    fs.rmdirSync(folder);
+    fs.renameSync(away, folder);
+  };
+}
+
 // Every agent folder in a home folder, each with something of its own inside. A closed folder also closes those in it.
 export function agentFolders(t: TestContext, options?: Pick<EngineOptions, "beforeWrite" | "registerWithCli" | "runner">) {
   const home = scratchFolder(t, "packdeck-agent-folders-");
