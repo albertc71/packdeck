@@ -990,7 +990,7 @@ test("one-agent Restore leaves shared MCP settings and both ownership records fo
     homes.grok = alias ? `${homes.codex}-linked` : homes.codex;
     if (alias) fs.symlinkSync(homes.codex, homes.grok, "junction");
     const plan = open().restorePlan(scope);
-    assert.deepEqual(plan.changes.filter((row) => row.group === "kept").map((row) => row.name).sort(), ["tool server linear", "tool server sentry"]);
+    assert.deepEqual(plan.changes.filter((row) => row.group === "kept").map((row) => row.name).sort(), ["MCP server linear", "MCP server sentry"]);
     assert.ok(!plan.agents?.includes("codex"));
     const notices = open().restore(false, { scope, expect: plan.sha256 });
     for (const name of ["linear", "sentry"]) assert.ok(notices.some((notice) => notice.includes(name)));

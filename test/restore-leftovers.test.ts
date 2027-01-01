@@ -792,7 +792,7 @@ test("one-agent Restore names an old plugin copy without calling its approved pa
   assert.ok(leftovers);
   assert.deepEqual(leftovers.folders.map(({ folder, summary }) => ({ folder, summary })), [{
     folder: dailyCopy,
-    summary: "Claude Code kept this old plugin copy, still holding hooks or tool servers; you can remove this folder or delete the cache folder.",
+    summary: "Claude Code kept this old plugin copy, still holding hooks or MCP servers; you can remove this folder or delete the cache folder.",
   }]);
   const hook = `hook on PreToolUse is still in ${path.join(dailyCopy, "hooks", "hooks.json")}; remove that copy to take it out`;
   assert.ok(leftovers.details.includes(hook), leftovers.details.join("\n"));
