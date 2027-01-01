@@ -107,8 +107,9 @@ const Item = React.memo(function Item({ entry, tile, details, selected, open, po
   const id = React.useId()
   const testable = (entry.kind === "skills" && !entry.record.savedOnly) || entry.kind === "agents"
   const agents = entry.agents.map((agent) => ({ id: agent, display: labels[agent] ?? agent }))
-  // Faded logos say off. A hook Packdeck only reads may well be running, and so may a mod it cannot tell about or a part whose yes could not be read.
-  const faded = !entry.on && !(entry.kind === "hooks" && hookIsReadOnly(entry.record)) && !(entry.kind === "mods" && modState(entry.record) === "unknown") && !("approvalStatus" in entry.record && entry.record.approvalStatus === "unread")
+  // Faded logos and a grey name say off. A hook Packdeck only reads may well be running, and so may a mod it cannot tell about or a part whose yes could not be read.
+  const unread = "approvalStatus" in entry.record && entry.record.approvalStatus === "unread"
+  const faded = !entry.on && !(entry.kind === "hooks" && hookIsReadOnly(entry.record)) && !(entry.kind === "mods" && modState(entry.record) === "unknown") && !unread
   const tick = !canPick(entry) ? null : (
     <Checkbox
       checked={selected}
@@ -130,7 +131,7 @@ const Item = React.memo(function Item({ entry, tile, details, selected, open, po
         aria-expanded={open}
         data-focus-key={`${PREFIX[entry.kind]}-inspect:${entry.key}`}
         onClick={() => open ? latestActions.current.closeReader() : openEntry(latestActions.current, entry)}
-        className={`block max-w-full cursor-pointer truncate text-left text-sm outline-none after:absolute after:inset-0 after:rounded-[inherit] focus-visible:after:outline-2 focus-visible:after:-outline-offset-2 focus-visible:after:outline-ring ${entry.on ? "font-semibold" : "text-muted-foreground"} ${tile ? "pr-6" : ""}`}
+        className={`block max-w-full cursor-pointer truncate text-left text-sm outline-none after:absolute after:inset-0 after:rounded-[inherit] focus-visible:after:outline-2 focus-visible:after:-outline-offset-2 focus-visible:after:outline-ring ${entry.on || unread ? "font-semibold" : "text-muted-foreground"} ${tile ? "pr-6" : ""}`}
       >
         {entry.name}
       </button>

@@ -40,8 +40,8 @@ for (const [name, notice, what] of [["approvals.json", "approvals-error", "a lis
     const stop = `[data-hook-id="${hook("Stop").id}"]`, off = `[data-hook-id="${lint}"]`, server = `[data-mcp-id="${tickets.id}"]`;
     const names = [hookTitle(hook("Stop")), "tickets"];
     // What the window says of the pack's approved hook and tool server: in the lists, in their own panels, among the pack's
-    // contents and on the page of the profile that holds them; which of On and Off lists them, whether their agents are
-    // drawn as off, which buttons for a yes are offered, and whether the hook Packdeck switched off is listed.
+    // contents and on the page of the profile that holds them; which of On and Off lists them, whether their agents or
+    // names are drawn as off, which buttons for a yes are offered, and whether the hook Packdeck switched off is listed.
     const approvals = async () => {
       await open("skills", "code-review");
       const told: string[] = [], offered: string[] = [], filtered: string[] = [], faded: string[] = [];
@@ -52,6 +52,7 @@ for (const [name, notice, what] of [["approvals.json", "approvals-error", "a lis
         listed ||= Boolean(doc.querySelector(off));
         told.push(doc.querySelector(selector)!.textContent!);
         if (doc.querySelector(`${selector} [role="img"]`)!.classList.contains("grayscale")) faded.push(kind);
+        if (doc.querySelector(`${selector} [data-focus-key*="-inspect:"]`)!.classList.contains("text-muted-foreground")) faded.push(`${kind} name`);
         for (const status of ["on", "off"]) {
           await chooseFilter(doc, "Filter by status", status);
           if (doc.querySelector(selector)) filtered.push(`${kind} ${status}`);
@@ -73,7 +74,9 @@ for (const [name, notice, what] of [["approvals.json", "approvals-error", "a lis
       }
       await press('[data-focus-key="hub-tab:skills"]');
       await openProfile(doc, "Daily");
-      told.push(...[...doc.querySelectorAll('[data-testid="profile-page"] li')].map((row) => row.textContent!).filter((words) => names.some((item) => words.startsWith(item))));
+      const held = [...doc.querySelectorAll('[data-testid="profile-page"] li')].filter((row) => names.some((item) => row.textContent!.startsWith(item)));
+      told.push(...held.map((row) => row.textContent!));
+      faded.push(...held.filter((row) => row.querySelector("button span span")!.classList.contains("text-muted-foreground")).map(() => "profile's page"));
       await open("profiles", "Daily");
       return { told, listed, offered, filtered, faded };
     };
