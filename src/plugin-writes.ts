@@ -216,15 +216,16 @@ export function pluginExpectedDigest(file: string): string {
   throw new Error(`Packdeck did not track ${file} in this set`);
 }
 
-function save(home: string, pending: Pending): void {
-  saveRecord(home, pendingPath(home), pending);
+function save(home: string, pending: Pending, beforeRename?: () => void): void {
+  saveRecord(home, pendingPath(home), pending, beforeRename);
 }
 
-function saveRecord(home: string, file: string, record: unknown): void {
+function saveRecord(home: string, file: string, record: unknown, beforeRename?: () => void): void {
   checkWriteRoute(file);
   const temporary = path.join(home, `.plugin-write-${randomUUID()}.tmp`);
   try {
     fs.writeFileSync(temporary, JSON.stringify(record), { flag: "wx", mode: 0o600, flush: true });
+    beforeRename?.();
     fs.renameSync(temporary, file);
   } finally {
     fs.rmSync(temporary, { force: true });
@@ -1708,7 +1709,7 @@ function finishPending(home: string): boolean {
 }
 
 // The caller holds the library write lock for the entire transaction and recovery.
-export function withPluginWrites<T>(home: string, action: () => T, expected: Iterable<readonly [string, string]> = [], nativeFailure?: (error: unknown) => void): T {
+export function withPluginWrites<T>(home: string, action: () => T, expected: Iterable<readonly [string, string]> = [], nativeFailure?: (error: unknown) => void, beforeCommit?: () => void): T {
   if (current) throw new Error("a plugin write is already active");
   home = fs.realpathSync.native(home);
   recoverPluginWrites(home);
@@ -1723,7 +1724,7 @@ export function withPluginWrites<T>(home: string, action: () => T, expected: Ite
   let result: T;
   try {
     result = action();
-    save(home, { ...pending, phase: "committed" });
+    save(home, { ...pending, phase: "committed" }, beforeCommit);
   } catch (error) {
     // What recovery itself writes, such as the record of an edited file that waited, is no part of the set it undoes.
     current = undefined;

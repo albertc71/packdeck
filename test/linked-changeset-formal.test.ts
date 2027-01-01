@@ -266,7 +266,7 @@ test("Undo succeeds on a History entry recorded before ~/.packdeck became a syml
   assert.equal(fs.readFileSync(codexSettings, "utf8"), codexOriginal);
 });
 
-test("linked Packdeck home still refuses every symlink below resolved home, dangling home, and linked agent files", (t) => {
+test("linked Packdeck home still refuses every symlink below resolved home, dangling home, and linked agent files", async (t) => {
   const probeRoot = scratchFolder(t, "packdeck-link-probe-");
   const allowFileLinks = canLinkFiles(t, probeRoot);
 
@@ -503,6 +503,48 @@ test("linked Packdeck home still refuses every symlink below resolved home, dang
       assert.equal(writeDigest(movedProfiles), beforeMoved);
     }
   }
+
+  // 8. Linked staged-sets directory refused on stagedSets.decide (Apply) and stagedSets.undo without pruning or modifying outside target.
+  {
+    const { root, target, engine } = makeFixture(t, "linked home");
+    const set = { operations: [{ op: "switch" as const, id: "profile:Notes", enabled: true }] };
+    const staged = await engine.stagedSets.stage({ name: "notes.json", text: JSON.stringify(set) });
+    const checked = engine.stagedSets.check({ id: staged.id });
+    const outsideStaged = path.join(root, "outside-staged-apply");
+    fs.renameSync(path.join(target, "staged-sets"), outsideStaged);
+    const expired = path.join(outsideStaged, "00000000-0000-4000-8000-000000000001.json");
+    fs.writeFileSync(expired, "expired-garbage\n");
+    fs.utimesSync(expired, new Date(0), new Date(0));
+    const beforeOutside = writeDigest(outsideStaged);
+    fs.symlinkSync(outsideStaged, path.join(target, "staged-sets"), "junction");
+
+    assert.throws(
+      () => engine.stagedSets.decide({ id: staged.id, decision: "apply", digest: checked.digest, person: true }),
+      /not a plain directory/,
+    );
+    assert.equal(writeDigest(outsideStaged), beforeOutside, "linked staged-sets outside target untouched on staged Apply");
+    assert.equal(loadProfiles(target).find((p) => p.name === "Notes")?.on, false);
+  }
+  {
+    const { root, target, engine } = makeFixture(t, "linked home");
+    const set = { operations: [{ op: "switch" as const, id: "profile:Notes", enabled: true }] };
+    const staged = await engine.stagedSets.stage({ name: "notes.json", text: JSON.stringify(set) });
+    const checked = engine.stagedSets.check({ id: staged.id });
+    engine.stagedSets.decide({ id: staged.id, decision: "apply", digest: checked.digest, person: true });
+    assert.equal(loadProfiles(target).find((p) => p.name === "Notes")?.on, true);
+
+    const outsideStaged = path.join(root, "outside-staged-undo");
+    fs.renameSync(path.join(target, "staged-sets"), outsideStaged);
+    const expired = path.join(outsideStaged, "00000000-0000-4000-8000-000000000002.json");
+    fs.writeFileSync(expired, "expired-garbage\n");
+    fs.utimesSync(expired, new Date(0), new Date(0));
+    const beforeOutside = writeDigest(outsideStaged);
+    fs.symlinkSync(outsideStaged, path.join(target, "staged-sets"), "junction");
+
+    assert.throws(() => engine.stagedSets.undo({ id: staged.id }), /not a plain directory/);
+    assert.equal(writeDigest(outsideStaged), beforeOutside, "linked staged-sets outside target untouched on staged Undo");
+    assert.equal(loadProfiles(target).find((p) => p.name === "Notes")?.on, true);
+  }
 });
 
 test("copying a linked Packdeck library and repointing ~/.packdeck keeps Undo inside the copied library", (t) => {
@@ -544,6 +586,27 @@ test("copying a linked Packdeck library and repointing ~/.packdeck keeps Undo in
   assert.equal(copiedEngine.plugins.history().sets.length, 0);
   assert.equal(fs.readFileSync(claudeSettings, "utf8"), claudeOriginal);
   assert.equal(fs.readFileSync(codexSettings, "utf8"), codexOriginal);
+
+  // Copying a library with a profile-only (unmarked targets) History entry recorded under a DIFFERENT PACKDECK_HOME
+  // spelling and opening the copy through linked ~/.packdeck must refuse Undo rather than restoring the unlocked original.
+  {
+    const orig = makeFixture(t, "plain");
+    const profileOnly = { operations: [{ op: "add" as const, id: "profile:ForeignOnly" }] };
+    const origApplied = orig.engine.plugins.apply(profileOnly, orig.engine.plugins.check(profileOnly).digest);
+    const beforeOrig = writeDigest(orig.target);
+
+    const otherRoot = scratchFolder(t, "packdeck-foreign-copy-");
+    const otherHomes = defaultHomes(otherRoot);
+    const copiedLib = path.join(otherRoot, "copied-packdeck");
+    fs.cpSync(orig.target, copiedLib, { recursive: true, verbatimSymlinks: true });
+    fs.symlinkSync(copiedLib, otherHomes.packdeck, "junction");
+    const beforeCopied = writeDigest(copiedLib);
+
+    const otherEngine = openEngine({ home: otherHomes.packdeck, homes: otherHomes, allowRoots: entityAllowRoots(otherHomes), registerWithCli: false });
+    assert.throws(() => otherEngine.plugins.undo(origApplied.id), /does not belong to this Packdeck library/);
+    assert.equal(writeDigest(orig.target), beforeOrig, "original library untouched when copied History has another configured spelling");
+    assert.equal(writeDigest(copiedLib), beforeCopied, "copied library History not consumed when Undo refuses foreign targets");
+  }
 });
 
 test("redirecting ~/.packdeck after acquiring .write-lock or mid-Apply/mid-Undo refuses without touching the unowned library", async (t) => {
@@ -772,6 +835,73 @@ test("redirecting ~/.packdeck after acquiring .write-lock or mid-Apply/mid-Undo 
     assert.equal(fs.readFileSync(libA.codexSettings, "utf8"), codexApplied);
     assert.ok(fs.existsSync(path.join(libA.target, "plugin-history.json")));
   }
+
+  // 4a. Redirect during Apply AFTER plugin-history.json is published, right before .plugin-write.json commits durably.
+  {
+    const libA = makeFixture(t, "linked home");
+    const libB = makeFixture(t, "plain");
+    fs.writeFileSync(path.join(libB.target, "sentinel.txt"), "libB-untouched\n");
+    const beforeB = writeDigest(libB.target);
+
+    const set = { operations: [{ op: "switch" as const, id: "profile:Notes", enabled: true }] };
+    const checked = libA.engine.plugins.check(set);
+
+    const realRename = fs.renameSync;
+    let redirected = false;
+    const mock = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+      realRename(from, to);
+      if (!redirected && String(to) === path.join(libA.target, "plugin-history.json")) {
+        redirected = true;
+        fs.unlinkSync(libA.homes.packdeck);
+        fs.symlinkSync(libB.target, libA.homes.packdeck, "junction");
+      }
+    });
+
+    assert.throws(() => libA.engine.plugins.apply(set, checked.digest), /moved while Packdeck was writing it/);
+    mock.mock.restore();
+    assert.equal(redirected, true);
+    assert.equal(writeDigest(libB.target), beforeB, "libB untouched on Apply redirect after History publish");
+    assert.equal(loadProfiles(libA.target).find((p) => p.name === "Notes")?.on, false, "libA profile rolled back");
+    assert.equal(fs.existsSync(path.join(libA.target, "plugin-history.json")), false, "libA History rolled back");
+    assert.equal(fs.readFileSync(libA.claudeSettings, "utf8"), libA.claudeOriginal);
+    assert.equal(fs.readFileSync(libA.codexSettings, "utf8"), libA.codexOriginal);
+  }
+
+  // 4b. Redirect during Undo AFTER plugin-history.json is published, right before .plugin-write.json commits durably.
+  {
+    const libA = makeFixture(t, "linked home");
+    const libB = makeFixture(t, "plain");
+    fs.writeFileSync(path.join(libB.target, "sentinel.txt"), "libB-untouched\n");
+    const beforeB = writeDigest(libB.target);
+
+    const set1 = { operations: [{ op: "add" as const, id: "profile:First" }] };
+    const set2 = { operations: [{ op: "switch" as const, id: "profile:Notes", enabled: true }] };
+    libA.engine.plugins.apply(set1, libA.engine.plugins.check(set1).digest);
+    const applied2 = libA.engine.plugins.apply(set2, libA.engine.plugins.check(set2).digest);
+    const claudeApplied = fs.readFileSync(libA.claudeSettings, "utf8");
+    const codexApplied = fs.readFileSync(libA.codexSettings, "utf8");
+
+    const realRename = fs.renameSync;
+    let redirected = false;
+    const mock = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+      realRename(from, to);
+      if (!redirected && String(to) === path.join(libA.target, "plugin-history.json")) {
+        redirected = true;
+        fs.unlinkSync(libA.homes.packdeck);
+        fs.symlinkSync(libB.target, libA.homes.packdeck, "junction");
+      }
+    });
+
+    assert.throws(() => libA.engine.plugins.undo(applied2.id), /moved while Packdeck was writing it/);
+    mock.mock.restore();
+    assert.equal(redirected, true);
+    assert.equal(writeDigest(libB.target), beforeB, "libB untouched on Undo redirect after History publish");
+    assert.equal(loadProfiles(libA.target).find((p) => p.name === "Notes")?.on, true, "libA Undo rolled back");
+    assert.equal(fs.readFileSync(libA.claudeSettings, "utf8"), claudeApplied);
+    assert.equal(fs.readFileSync(libA.codexSettings, "utf8"), codexApplied);
+    const histAfter = JSON.parse(fs.readFileSync(path.join(libA.target, "plugin-history.json"), "utf8")) as { sets: unknown[] };
+    assert.equal(histAfter.sets.length, 2, "libA History restored to both sets after Undo rollback");
+  }
 });
 
 test("approval withdrawal through a linked home after an interrupted change set rebuilds plugins without restoring the withdrawn part", (t) => {
@@ -830,7 +960,17 @@ test("approval withdrawal through a linked home after an interrupted change set 
   assert.equal(fs.existsSync(path.join(target, ".plugin-write.json")), false);
   assert.equal(fs.existsSync(path.join(target, ".write-lock")), false);
   assert.ok(loadProfiles(target).some((p) => p.name === "AfterCrash"));
+  assert.equal(loadProfiles(target).find((p) => p.name === "Notes")?.on, true, "interrupted Notes-off switch was rolled back");
   assert.deepEqual(loadApprovals(target), []);
+
+  // Verify recovery rebuilt both plugins with unaffected fixture content while omitting the withdrawn server.
+  assert.ok(fs.lstatSync(path.join(target, "generated", "published", "pd-notes.json")).isFile(), "rebuilt publishing record kept");
+  assert.ok(fs.existsSync(path.join(pluginDir, ".claude-plugin", "plugin.json")), "rebuilt generated plugin manifest kept");
+  assert.match(fs.readFileSync(path.join(pluginDir, "skills", "summarize", "SKILL.md"), "utf8"), /Use the original notes\./);
+  assert.match(fs.readFileSync(path.join(pluginDir, "commands", "draft-notes.md"), "utf8"), /Draft release notes/);
+  assert.ok(fs.existsSync(path.join(grokPluginDir, "plugin.json")), "rebuilt Grok Build plugin manifest kept");
+  assert.match(fs.readFileSync(path.join(grokPluginDir, "skills", "summarize", "SKILL.md"), "utf8"), /Use the original notes\./);
+  assert.match(fs.readFileSync(path.join(grokPluginDir, "commands", "draft-notes.md"), "utf8"), /Draft release notes/);
   assert.equal(fs.existsSync(path.join(pluginDir, ".mcp.json")), false, "withdrawn server stripped from generated plugin");
   assert.equal(fs.existsSync(path.join(grokPluginDir, ".mcp.json")), false, "withdrawn server stripped from Grok copy");
 });

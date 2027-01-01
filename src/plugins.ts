@@ -1097,7 +1097,7 @@ export function applyChangeSet(configuredHome: string, host: Host, set: ChangeSe
     destination.check();
     withPluginWrites(home, () => writeSet(saved), saved.map((item) => [item.path, item.before] as const), (error) => {
       effects.add(`Apply committed, but agent registration stopped: ${error instanceof Error ? error.message : String(error)}`);
-    });
+    }, () => destination.check());
     for (const report of reports) {
       for (const line of report.effects) effects.add(line);
       commands.push(...report.commands);
@@ -1661,6 +1661,20 @@ function restoreJournal(copy: string | null, native: ReturnType<Host["undoOwners
   return JSON.stringify(state) === before ? undefined : JSON.stringify(state, null, 2) + "\n";
 }
 
+const LIBRARY_TARGET_NAMES = new Set([
+  PLUGINS_FILE, "profiles.json", "held-names.json", "approvals.json",
+  "switches.json", "harness-switches.json", "state.json",
+]);
+
+function isKnownLibraryTarget(item: Saved): boolean {
+  if (item.journal || item.backups || item.consent || item.pack !== undefined) return true;
+  const base = path.basename(item.path);
+  if (LIBRARY_TARGET_NAMES.has(base)) return true;
+  const parent = path.basename(path.dirname(item.path));
+  if (parent === "disabled" || parent === "drafts") return true;
+  return base === "logo" && path.basename(path.dirname(path.dirname(item.path))) === "agents";
+}
+
 export function undoNewest(configuredHome: string, host: Host, expected?: string, destination = publicationHome(configuredHome, lockedWriteHome())): { id: string; steps: string[]; effects: string[]; commands: ApplyReport["commands"] } {
   destination.check();
   const home = destination.base;
@@ -1673,8 +1687,17 @@ export function undoNewest(configuredHome: string, host: Host, expected?: string
   if (!newest) throw new PackdeckError("there is no set to undo", "NOT_FOUND");
   const entry = structuredClone(newest);
   for (const item of entry.targets) {
-    item.path = mapHome(item.path);
-    if ((item.journal || item.backups || item.consent || item.pack !== undefined) && underResolved(home, home, item.path) === null) {
+    const mapped = underResolved(configuredHome, home, item.path);
+    if (mapped !== null) {
+      item.path = mapped;
+      continue;
+    }
+    if (underResolved(home, home, item.path) !== null) continue;
+    // Any target outside both the configured home and the pinned library is allowed only when it is an explicit
+    // external target or a legacy pre-settingsFile agent settings entry, never an unmarked library file from another home.
+    const explicitExternal = Boolean(item.settingsFile || item.agentSettings !== undefined || item.grokCopy || item.allowsLink !== undefined);
+    const legacyExternalSettings = entry.touchesSettings && !isKnownLibraryTarget(item) && isSettingsTarget(item, home);
+    if (!explicitExternal && !legacyExternalSettings) {
       throw new PackdeckError(`Undo is refused and nothing changed: ${item.path} does not belong to this Packdeck library`, "REFUSED");
     }
   }
@@ -2001,7 +2024,7 @@ export function undoNewest(configuredHome: string, host: Host, expected?: string
       const unchanged = JSON.stringify(usable) === JSON.stringify(file.sets);
       atomicWrite(historyPath, unchanged ? earlier : JSON.stringify({ ...file, sets: usable }, null, 2) + "\n", guardHistory);
     }
-  }, entry.targets.filter((item) => reverted(item) || item.addedRoot || item.releasedRoot).map((item) => [item.path, item.after!] as const));
+  }, entry.targets.filter((item) => reverted(item) || item.addedRoot || item.releasedRoot).map((item) => [item.path, item.after!] as const), undefined, () => destination.check());
   if (pluginRecoveryPending(home)) effects.push("Undo finished; the next Packdeck write will retry recovery cleanup.");
   else try {
     removeTree(folder, true);
