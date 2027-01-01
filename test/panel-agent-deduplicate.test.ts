@@ -118,6 +118,11 @@ function refusalBox(t: TestContext) {
     fs.mkdirSync(path.join(folder, "skills/notes"), { recursive: true });
     fs.writeFileSync(path.join(folder, "skills/notes/SKILL.md"), "---\nname: notes\ndescription: Compares notes.\n---\n");
   }
+  if (profilesOff) {
+    engine.on("Other");
+    // Packdeck keeps its record of a plugin it could not take away, so the fix does not look for it in the closed folder.
+    closed([path.join(homes.grok, "plugins")], () => engine.allProfilesOff());
+  }
   saveSettings(homes.packdeck, { ...loadSettings(homes.packdeck), grokDedupeMode: "disable-compat" });
   return { root, homes, open, settings, id, pack: packDir(homes.packdeck, id), generated: path.join(homes.packdeck, "generated/marketplace") };
 }
@@ -134,7 +139,7 @@ test("bounded check: neither Home nor any panel offers Deduplicate where a check
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, "{ nope");
   };
-  type State = { name: string; refusal?: RegExp; commands?: true; arrange?: (box: RefusalBox) => void; shut?: (box: RefusalBox) => string; deny?: typeof denyRead; withoutGrok?: true };
+  type State = { name: string; refusal?: RegExp; commands?: true; arrange?: (box: RefusalBox) => void; shut?: (box: RefusalBox) => string; deny?: typeof denyRead; withoutGrok?: true; profilesOff?: true };
   const states: State[] = [
     { name: "nothing in the way" },
     { name: "Packdeck's own folder behind a link", arrange: ({ root, homes }) => moveBehindLink(homes.packdeck, root, "junction") },
@@ -166,6 +171,7 @@ test("bounded check: neither Home nor any panel offers Deduplicate where a check
     ] : []),
     ...(readsEverything || passesThrough ? [] : [
       { name: "Grok Build's plugins folder closed", shut: ({ homes }: RefusalBox) => path.join(homes.grok, "plugins"), refusal: /and changed nothing/ },
+      { name: "Grok Build's plugins folder closed, with every profile off", profilesOff: true, shut: ({ homes }: RefusalBox) => path.join(homes.grok, "plugins") },
       { name: "a profile's plugin closed in Antigravity", arrange: antigravityCopy, shut: ({ homes }: RefusalBox) => path.join(homes.gemini, "plugins/pd-work"), refusal: /and changed nothing/ },
       { name: "a folder that hides which manifest Antigravity follows", arrange: (box: RefusalBox) => {
         antigravityCopy(box);
@@ -186,8 +192,8 @@ test("bounded check: neither Home nor any panel offers Deduplicate where a check
       { name: "Antigravity's folder closed, which the fix leaves out", shut: ({ homes }: RefusalBox) => homes.gemini },
     ]),
   ];
-  for (const { name, refusal, commands, arrange, shut, deny, withoutGrok } of states) {
-    const box = refusalBox(t);
+  for (const { name, refusal, commands, arrange, shut, deny, withoutGrok, profilesOff } of states) {
+    const box = refusalBox(t, profilesOff);
     arrange?.(box);
     closed(shut ? [shut(box)] : [], () => {
       const { subagents, hooks, dedupe } = createPanelRequests(box.open(commands))["packdeck.snapshot"]();

@@ -3180,8 +3180,10 @@ export function cannotCheckPlugins(harness: HarnessId, folder: ClosedFolder, out
   return Object.assign(new PackdeckError(message), { code: folder.error.code });
 }
 
-const stopAt = (harness: HarnessId, outcome?: string): NonNullable<DiscoverOptions["unopened"]> => (folder, error) => {
-  throw cannotCheckPlugins(harness, { path: folder, error }, outcome);
+// While only showing, a folder can also be reported that the fix would leave alone, such as the one that hides a recorded
+// plugin of a profile that is off.
+const stopAt = (harness: HarnessId, outcome?: string): UnopenedGrokFolder => (folder, error, blocksFix) => {
+  if (blocksFix) throw cannotCheckPlugins(harness, { path: folder, error }, outcome);
 };
 
 function resolveGrokPluginsDir(grokHome: string): string {

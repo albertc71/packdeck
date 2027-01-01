@@ -11,6 +11,7 @@ import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { grokCustodyOf, stillActive } from "../src/apply.ts";
 import { computeBlindSpots } from "../src/blind-spots.ts";
+import { whileShowing } from "../src/closed-folders.ts";
 import { agentName } from "../src/harness-registry.ts";
 import { computeLoadout } from "../src/loadout.ts";
 import { openEngine } from "../src/engine.ts";
@@ -160,6 +161,7 @@ for (const on of [true, false]) test(`with a profile ${on ? "on" : "off"} and an
         const paths = computeBlindSpots(homes, homes.packdeck).warnings.map((warning) => warning.path);
         assert.equal(paths.filter((item) => item === at(folder)).length, 1, `blind-spots names it once, ${label}`);
       }
+      assert.equal(whileShowing(() => engine.dedupeFixRefused()), refuses(folder, how), `the app's trial of the fix, ${label}`);
       deduplicates(label, stop?.agent);
     }, (closing) => {
       const open = deny(closing);

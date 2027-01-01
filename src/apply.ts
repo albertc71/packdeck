@@ -7421,6 +7421,8 @@ function confirmGrokFolders(options: ApplyOptions, state: StateFile, enabled: Ma
 function draftGrokEnabled(options: ApplyOptions, state: StateFile, profiles: Profile[], claudePdSlugs: ReadonlySet<string> = new Set()): Map<string, boolean> {
   const checked = grokPluginsFolder(options);
   if ("refusal" in checked) return new Map();
+  // With every profile off, syncGrokPlugins passes a closed folder by instead of stopping there.
+  if (!profiles.some((profile) => profile.on) && outermostClosed(checked.folder)) return new Map();
   const foreignSlugs: string[] = [];
   const recordedSlugs: string[] = [];
   for (const recorded of Object.keys(state.grokPlugins ?? {})) {
