@@ -186,9 +186,19 @@ function manifestVersion(root: string, under: string): string | null {
   return null;
 }
 
+// A pack's skill folders as the disk spells them. On a case-insensitive volume a folder can be chosen in other letter
+// case, and the readers match names as they are listed.
+export function spelledOnDisk(root: string, pack: PackRecord): PackRecord {
+  const base = fs.realpathSync.native(root);
+  const skills = pack.skills.map((skill) => fs.existsSync(skill.directory)
+    ? { ...skill, directory: path.join(root, path.relative(base, fs.realpathSync.native(skill.directory))) } : skill);
+  return { ...pack, skills };
+}
+
 // The same checks and the same reading of hooks and tool servers for a saved copy and a fetched one, however the pack was
 // added. pack's skill folders lie under root.
-export function examine(root: string, pack: PackRecord, allowPackageRunners: boolean): Examined {
+export function examine(root: string, saved: PackRecord, allowPackageRunners: boolean): Examined {
+  const pack = spelledOnDisk(root, saved);
   const skills = pack.skills.map((skill) => {
     const folder = posix(path.relative(root, skill.directory));
     // scanTree counts a skill's size only under a key that is not empty.

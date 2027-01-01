@@ -13,7 +13,7 @@ import { replacePluginPath, withPluginWrites, writeDigest, treeDigests } from ".
 import { resolveLinks } from "./resolve-links.ts";
 import { addPack, assertProfilesCompatibleWithPack, checkImportSlot, checkPackSlot, ensureHome, gitSkillTrees, loadPack, loadProfiles, loadSettings, packageRunnersAllowed, packStorage, PackdeckError, parseSource, removeTree, savePack, type WholeFolderRoots } from "./store.ts";
 import type { PackRecord } from "./types.ts";
-import { contentDigest, examine, reviewUpdate, treeFiles, type UpdateReview } from "./update-review.ts";
+import { contentDigest, examine, reviewUpdate, spelledOnDisk, treeFiles, type UpdateReview } from "./update-review.ts";
 
 type CheckSource = (source: string, kind: "github" | "folder" | "link") => void;
 
@@ -95,23 +95,27 @@ async function checkLegacyGit(old: ReturnType<typeof current>, scratch: string, 
 
 // The folders whose mods are the pack's own: from each chosen skill up to its plugin, or to the source folder when no
 // manifest marks one. A pack with no skills has its source folder.
-function ownsMod(root: string, pack: PackRecord): (folder: string) => boolean {
+// The library home may be relative, so folders are compared as absolute paths.
+function ownsMod(files: string, pack: PackRecord): (modRoot: string) => boolean {
+  const root = path.resolve(files);
+  const within = (folder: string, parent: string) => folder === parent || folder.startsWith(parent + path.sep);
   const top = path.join(root, pack.sourceSubpath ?? "");
-  if (pack.skills.length === 0) return (folder) => folder === top || folder.startsWith(top + path.sep);
+  if (pack.skills.length === 0) return (modRoot) => within(path.join(root, modRoot), top);
   const folders = new Set<string>();
   for (const { directory } of pack.skills) {
     const plugin = pluginRootOf(root, directory) ?? top;
-    for (let folder = path.resolve(directory); ; folder = path.dirname(folder)) {
+    for (let folder = path.resolve(directory); within(folder, root); folder = path.dirname(folder)) {
       folders.add(folder);
-      if (folder === plugin || folder === root) break;
+      if (folder === plugin) break;
     }
   }
-  return (folder) => folders.has(folder);
+  return (modRoot) => folders.has(path.join(root, modRoot));
 }
 
 // A direct checkout can use plugin files from outside its selected skill folders. Compare the files
 // the engine reads for those parts and for the pack's own mods, not the rest of the checkout.
-function pluginFiles(root: string, pack: PackRecord) {
+function pluginFiles(root: string, saved: PackRecord) {
+  const pack = spelledOnDisk(root, saved);
   const files = new Set<string>();
   for (const group of packParts(root, pack, undefined, { allowPackageRunners: true })) {
     for (const file of group.declarations) files.add(path.join(group.root, file));
@@ -121,7 +125,7 @@ function pluginFiles(root: string, pack: PackRecord) {
   }
   const owns = ownsMod(root, pack);
   for (const mod of treeMods(root, pack.id)) {
-    if (mod.unknown || !owns(path.join(root, mod.root))) continue;
+    if (mod.unknown || !owns(mod.root)) continue;
     files.add(path.join(root, mod.root, mod.declaredIn));
     if (!mod.problem) files.add(path.join(root, mod.root, mod.file!));
   }

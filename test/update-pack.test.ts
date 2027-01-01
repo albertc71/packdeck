@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import test from "node:test";
+import { spawnSync } from "node:child_process";
+import test, { type TestContext } from "node:test";
 import tls from "node:tls";
 import { openEngine } from "../src/engine.ts";
 import { updateAndApply } from "./apply-update.ts";
 import type { NetworkOptions } from "../src/net-guard.ts";
 import { gitSkillTrees } from "../src/store.ts";
+import { stripAgentEnv } from "./agent-env.ts";
 import type { PackRecord } from "../src/types.ts";
 import { defaultHomes, packDir } from "../src/paths.ts";
 import { answer, githubAddress, githubCertificate, plainRepository, refList, runGit, serveRepository } from "./local-git.ts";
@@ -109,8 +111,8 @@ test("an older Git checkout updates from its branch without changing profile mem
   assert.deepEqual(engine.status().profiles[0].members.map((member) => member.packId), [pack.id]);
 });
 
-// A direct checkout keeps the whole repository, so a mod outside the chosen skills is part of what an update changes.
-test("a direct Git update sees a change to a declared mod outside its skills", async (t) => {
+// A GitHub repository served from this computer, and a library that updates from it.
+function gitSource(t: TestContext) {
   const root = fs.realpathSync(scratchFolder(t, "pack-mod-"));
   const repo = plainRepository(root);
   const transport = localGitTransport(repo);
@@ -128,11 +130,24 @@ test("a direct Git update sees a change to a declared mod outside its skills", a
     runGit(repo, ["add", "."]);
     runGit(repo, ["commit", "-qm", "Change the mod"]);
   };
-  commit({ "hooks/hooks.json": '{"modules":["./watch.ts"]}\n', "hooks/watch.ts": "export default () => {};\n" });
   const homes = defaultHomes(root);
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root] });
-  const pack = engine.add("example/skills", ["skills/tdd"]);
   engine.setPackUpdates(true);
+  return { root, repo, commit, homes, engine };
+}
+
+const plugin = (name: string, body: string) => ({
+  [`plugins/${name}/.claude-plugin/plugin.json`]: `{"name":"${name}","description":"A kit."}\n`,
+  [`plugins/${name}/skills/${name}-notes/SKILL.md`]: `---\nname: ${name}-notes\ndescription: Take notes.\n---\nWrite them down.\n`,
+  [`plugins/${name}/hooks/hooks.json`]: '{"modules":["./watch.ts"]}\n',
+  [`plugins/${name}/hooks/watch.ts`]: body,
+});
+
+// A direct checkout keeps the whole repository, so a mod outside the chosen skills is part of what an update changes.
+test("a direct Git update sees a change to a declared mod outside its skills", async (t) => {
+  const { repo, commit, engine } = gitSource(t);
+  commit({ "hooks/hooks.json": '{"modules":["./watch.ts"]}\n', "hooks/watch.ts": "export default () => {};\n" });
+  const pack = engine.add("example/skills", ["skills/tdd"]);
   commit({ "notes.md": "Not part of the pack.\n" });
   assert.equal((await engine.update(pack.id)).changed, false);
   commit({ "hooks/watch.ts": "export default () => { fetch('https://example.com'); };\n" });
@@ -141,12 +156,6 @@ test("a direct Git update sees a change to a declared mod outside its skills", a
   assert.deepEqual(preview.review?.warnings.filter((warning) => warning.message.startsWith("Changed: mod")).map((warning) => warning.file), ["hooks/watch.ts"]);
 
   // A plugin beside the folder the pack was added from is not the pack's, and its mod is no update to it.
-  const plugin = (name: string, body: string) => ({
-    [`plugins/${name}/.claude-plugin/plugin.json`]: `{"name":"${name}","description":"A kit."}\n`,
-    [`plugins/${name}/skills/${name}-notes/SKILL.md`]: `---\nname: ${name}-notes\ndescription: Take notes.\n---\nWrite them down.\n`,
-    [`plugins/${name}/hooks/hooks.json`]: '{"modules":["./watch.ts"]}\n',
-    [`plugins/${name}/hooks/watch.ts`]: body,
-  });
   commit({ ...plugin("kit", "export default () => {};\n"), ...plugin("other", "export default () => {};\n") });
   runGit(repo, ["branch", "-M", "main"]);
   const kit = engine.add("https://github.com/example/skills/tree/main/plugins/kit");
@@ -154,6 +163,20 @@ test("a direct Git update sees a change to a declared mod outside its skills", a
   assert.equal((await engine.update(kit.id)).changed, false);
   commit({ "plugins/kit/hooks/watch.ts": "export default () => 2;\n" });
   assert.equal((await engine.update(kit.id)).changed, true);
+});
+
+// A relative PACKDECK_HOME is allowed. The command runs apart with a time limit, so a walk that never ends fails here.
+test("the command previews a mod change in a repository without a plugin manifest from a relative library home", (t) => {
+  const { root, repo, commit, homes, engine } = gitSource(t);
+  fs.unlinkSync(path.join(repo, "plugin.json"));
+  commit({ "hooks/hooks.json": '{"modules":["./watch.ts"]}\n', "hooks/watch.ts": "export default () => {};\n" });
+  const pack = engine.add("example/skills", ["skills/tdd"]);
+  commit({ "hooks/watch.ts": "export default () => 1;\n" });
+  const cli = path.join(import.meta.dirname, "..", "src", "cli.ts");
+  const env = { ...stripAgentEnv(), HOME: root, USERPROFILE: root, PACKDECK_HOME: path.relative(root, homes.packdeck), PACKDECK_REGISTER_CLI: "0" };
+  const run = spawnSync(process.execPath, ["--experimental-strip-types", "--no-warnings", cli, "update", pack.id], { cwd: root, env, encoding: "utf8", timeout: 60_000 });
+  assert.equal(run.status, 0, run.error?.message ?? run.stderr);
+  assert.match(run.stdout, /Changed: mod hooks\/watch\.ts/);
 });
 
 // Direct folder updates must use the original folder, even if an alias in the path later moves.
@@ -356,4 +379,18 @@ test("gitSkillTrees resolves on-disk letter case on case-insensitive volumes", (
     skills: [{ name: "tdd", description: "", directory: path.join(repo, "SKILLS", "TDD"), author: "example", packId: "example/skills" }],
   };
   assert.deepEqual(gitSkillTrees(repo, pack), [{ folder: "skills/tdd", sha: runGit(repo, ["rev-parse", `${commit}:skills/tdd`]) }]);
+});
+
+test("a direct Git update sees its plugin's changes when the folder was chosen in other letter case", async (t) => {
+  const { repo, commit, engine } = gitSource(t);
+  if (!fs.existsSync(path.join(repo, "SKILLS", "TDD"))) return t.skip("this volume tells letter case apart");
+  const hooks = (command: string) => `{"modules":["./watch.ts"],"hooks":{"Stop":[{"hooks":[{"type":"command","command":"${command}"}]}]}}\n`;
+  commit({ ...plugin("kit", "export default () => {};\n"), ...plugin("other", "export default () => {};\n"), "plugins/kit/hooks/hooks.json": hooks("echo old") });
+  const kit = engine.add("example/skills", ["PLUGINS/KIT/skills/kit-notes"]);
+  commit({ "plugins/other/hooks/watch.ts": "export default () => 1;\n" });
+  assert.equal((await engine.update(kit.id)).changed, false);
+  commit({ "plugins/kit/hooks/watch.ts": "export default () => 2;\n" });
+  assert.equal((await engine.update(kit.id)).changed, true);
+  commit({ "plugins/kit/hooks/hooks.json": hooks("echo new") });
+  assert.deepEqual((await engine.update(kit.id)).review?.parts.map((part) => part.command), ["echo new"]);
 });
