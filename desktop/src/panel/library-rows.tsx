@@ -7,7 +7,7 @@ import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 
 import { AgentStack } from "./home-parts"
-import { firstToggleableAgentHarness, firstToggleableHookHarness } from "./hub-shared"
+import { firstToggleableHookHarness } from "./hub-shared"
 import { EntryFacts } from "./library-facts"
 import { tileHeight, useLibraryColumns, useVisibleLines } from "./library-lines"
 import { libraryLines, typeLabel, type LibraryEntry, type LibraryKind } from "./library-model"
@@ -38,7 +38,7 @@ export function switchEntry(actions: Actions, entry: LibraryEntry) {
     if (entry.record.installed) actions.toggleInstalled(entry.packId, entry.record.installed.relativePath, next)
     else actions.toggleSkill(entry.packId, entry.name, entry.record.relativePath)
   } else if (entry.kind === "hooks") actions.toggleHook(entry.key, next, firstToggleableHookHarness(entry.record))
-  else if (entry.kind === "agents") actions.toggleAgentEntity(entry.key, next, firstToggleableAgentHarness(entry.record))
+  else if (entry.kind === "agents") actions.toggleAgentEntity(entry.key, next)
   else if (entry.kind === "mcp") actions.toggleMcp(entry.key, next)
   else actions.toggleCommand(entry.key, next)
 }

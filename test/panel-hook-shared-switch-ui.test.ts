@@ -561,21 +561,17 @@ test("Two-bundle Pi fallback completes through the shared-switch question with c
 // Intent: a switch beside a folder Packdeck cannot open goes on for the rest and names that folder. The confirmation
 // comes before anything is written, so its count and its words must already leave the hook in that folder out.
 test("the shared hook confirmation counts only the hooks that will switch and names a closed folder that keeps one out", { skip: readsEverything || passesThrough }, async (t) => {
-  const { at, doc, dom, idle, findCard, waitDialog, waitNoDialog, clickButton } = await setupHookPanel(t, { withCursorHook: true });
-  doc.querySelector<HTMLButtonElement>("button[data-filters-trigger]")!.click();
-  await waitForDom(doc, "hook harness filter", () => doc.querySelector('select[aria-label="Filter hooks by agent"]'));
-  const harnessSelect = doc.querySelector<HTMLSelectElement>('select[aria-label="Filter hooks by agent"]')!;
-  harnessSelect.value = "grok";
-  harnessSelect.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+  const { at, doc, idle, findRow, waitDialog, waitNoDialog, clickButton } = await setupHookPanel(t, { withCursorHook: true });
+  await chooseFilter(doc, "Filter by agent", "grok");
   await idle();
-  findCard("echo cursor").querySelector<HTMLElement>('[role="checkbox"]')!.click();
-  findCard("echo guard").querySelector<HTMLElement>('[role="checkbox"]')!.click();
+  findRow("echo cursor").querySelector<HTMLElement>('[role="checkbox"]')!.click();
+  findRow("echo guard").querySelector<HTMLElement>('[role="checkbox"]')!.click();
   await waitForDom(doc, "batch toolbar", () => doc.querySelector(".batch-toolbar"));
   const cursorFile = fs.readFileSync(at(".cursor/hooks.json"), "utf8");
 
   const reopen = denyRead(at(".cursor"));
   try {
-    clickButton(doc.querySelector<HTMLElement>(".batch-toolbar")!, "Disable");
+    clickButton(doc.querySelector<HTMLElement>(".batch-toolbar")!, "Turn off");
     const asked = await waitDialog();
     assert.match(asked.textContent!, /You asked to switch 2 hooks off for Grok Build terminal only\. One of them is read/);
     assert.ok(asked.textContent!.includes(`1 selected hook will not switch: Packdeck could not open ${at(".cursor")} (EACCES).`), asked.textContent!);

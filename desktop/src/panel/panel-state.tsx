@@ -1151,34 +1151,6 @@ function usePanelState() {
     )
   }
 
-  const runSharedHookSwitch = (
-    send: () => Promise<unknown>,
-    activity: string,
-    opts: {
-      enabled: boolean
-      requestedHarness?: HarnessId
-      batchTargets?: Array<{ id: string; enabled: boolean; harness?: HarnessId }>
-      confirming?: boolean
-    },
-  ) =>
-    void run(send, activity, undefined, undefined, ({ value, error }) => {
-      if (error) return opts.confirming ? { confirmSharedHook: null } : undefined
-      const raw = (value as { needsConfirmation?: HookSharedReaders | HookSharedReaders[] } | undefined)?.needsConfirmation
-      const items = Array.isArray(raw) ? raw : raw ? [raw] : []
-      if (items.length && (opts.requestedHarness || items[0]?.requestedHarness)) {
-        return {
-          confirmSharedHook: {
-            enabled: opts.enabled,
-            requestedHarness: opts.requestedHarness ?? items[0]!.requestedHarness,
-            items,
-            ...(opts.batchTargets ? { batch: { targets: opts.batchTargets } } : {}),
-            ...(opts.confirming ? { readersChanged: true } : {}),
-          },
-        }
-      }
-      return opts.confirming ? { confirmSharedHook: null } : undefined
-    })
-
   // Where the keyboard goes back to when the panel closes. An item opened from inside the panel keeps the first place.
   const rememberTrigger = () => {
     const from = document.activeElement
@@ -1201,13 +1173,13 @@ function usePanelState() {
       }))
     },
     // The panel holds one item of the type on screen, so it closes with it.
-    setHubTab: (hubTab: HubTab) => set((s) => ({ ...openType(s, hubTab), confirmPack: "", confirmSharedHook: null, ...(hubTab === s.hubTab ? {} : { reader: null }) })),
+    setHubTab: (hubTab: HubTab) => set((s) => ({ ...openType(s, hubTab), confirmPack: "", sharedSwitch: null, ...(hubTab === s.hubTab ? {} : { reader: null }) })),
     // Opens the Library at one pack's heading. Whatever narrows the list could hide that pack, so it is cleared.
     showPack: (pack: string, also: Partial<State> = {}) => {
       librarySearch.set("")
       set((s) => ({
         view: "skills", hubTab: "skills", ...NOT_PICKING, skillsMode: "packs", skillsLayout: s.skillsLayout === "matrix" ? "list" : s.skillsLayout,
-        filters: NO_FILTERS, filtersOpen: false, onlyOn: false, packAim: pack, confirmPack: "", confirmSharedHook: null, reader: null, ...also,
+        filters: NO_FILTERS, filtersOpen: false, onlyOn: false, packAim: pack, confirmPack: "", sharedSwitch: null, reader: null, ...also,
       }))
     },
     // Opens the Library to pick skills for one profile, from all there are.
@@ -1215,7 +1187,7 @@ function usePanelState() {
       librarySearch.set("")
       set((s) => ({
         view: "skills", ...openType(s, "skills"), skillsMode: "packs", skillsLayout: s.skillsLayout === "matrix" ? "list" : s.skillsLayout,
-        filters: NO_FILTERS, filtersOpen: false, onlyOn: false, target: profile, addTo: profile, picking: true, confirmPack: "", confirmSharedHook: null, reader: null,
+        filters: NO_FILTERS, filtersOpen: false, onlyOn: false, target: profile, addTo: profile, picking: true, confirmPack: "", sharedSwitch: null, reader: null,
       }))
     },
     setShowDetails: (showDetails: boolean) => {
@@ -1260,7 +1232,7 @@ function usePanelState() {
       const change: ChangeSet = { operations: switches.map((item) => ({ op: "switch", id: `profile:${item.name}`, enabled: item.enabled })) }
       void run(() => applyChecked(change).catch(actions.refreshAfterSwitchRefusal), "Undoing the switch", undoOf("Undone", back.profiles))
     },
-    openProfile: (name: string) => set({ view: "profiles", profileOpen: name, selected: name, target: name, reader: null, create: false, confirmPack: "", confirmSharedHook: null }),
+    openProfile: (name: string) => set({ view: "profiles", profileOpen: name, selected: name, target: name, reader: null, create: false, confirmPack: "", sharedSwitch: null }),
     addMember: (name: string, pack: string, skill: string, relativePath?: string) => {
       void run(
         () => request("packdeck.profile.add", { name, pack, skill, ...(relativePath ? { relativePath } : {}) }),

@@ -1423,7 +1423,7 @@ journey("an agent's own folder the app cannot open is named while every other ag
 
     await tab(page, "Installed");
     await page.locator('[data-focus-key="hub-tab:hooks"]').click();
-    await page.locator(".hook-card").filter({ hasText: "npm run format" }).getByRole("switch", { name: /^Toggle hook/ }).click();
+    await page.locator("[data-hook-id]").filter({ hasText: "npm run format" }).getByRole("switch", { name: /^Toggle hook/ }).click();
     await settled(page);
     await shot(page, "closed-agent-folder-hook");
     await goesOn("changed", "a hook switch");

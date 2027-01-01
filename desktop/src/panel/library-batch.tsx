@@ -121,10 +121,8 @@ function batchOf(kind: LibraryKind, picked: LibraryEntry[], all: LibraryEntry[],
     const agents = records(kind)
     const fromPacks = agents.filter((agent) => agent.sourceKind === "library").length
     return {
-      ...bySwitch(agents.flatMap((agent) => {
-        const harness = firstToggleableAgentHarness(agent, only)
-        return harness ? [{ id: agent.id, harness }] : []
-      }), actions.toggleAgentsBatch),
+      ...bySwitch(agents.filter((agent) => firstToggleableAgentHarness(agent, only))
+        .map((agent) => ({ id: agent.id, ...(only ? { harness: only } : {}) })), actions.toggleAgentsBatch),
       notes: fromPacks ? [{ quiet: true, text: `${count(fromPacks, "subagent from a pack", "subagents from packs")} go on and off with their profile.` }] : [],
       members: () => agents.filter(canAddAgentToProfile).map((agent) => member("agent", agent)),
     }
