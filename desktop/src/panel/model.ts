@@ -121,6 +121,7 @@ export type Snapshot = {
   crew?: { state: CrewState; source: CrewSource; badges: Record<string, CrewBadge> }
   profiles: Profile[]
   goneNames?: Array<{ profile: string; packId: string; name: string }>
+  unopenedWholeFolders?: Array<{ profile: string; packId: string; path: string; code: string }>
   bindings?: BindingView[]
   bindingsError?: string
   switches: Array<{ packId: string; name: string; enabled: boolean; harness?: HarnessId; relativePath?: string }>

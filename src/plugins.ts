@@ -580,7 +580,7 @@ function inspectChangeSet(
       if (op.op === "add-member") {
         if (profile.members.some((member) => isSkillMember(member) && member.packId === pack && (member.skillName === undefined || member.skillName === op.skill))) return refuse(n, `${op.profile} already holds ${what}`);
         const member: ProfileMember = { packId: pack, ...(op.skill === undefined ? {} : { skillName: op.skill, ...(op.relativePath === undefined ? {} : { relativePath: op.relativePath }) }) };
-        const trouble = profileTrouble(() => assertCanAdd(profile, [member], [...world.packs.values()], heldNames));
+        const trouble = profileTrouble(() => assertCanAdd(profile, [member], [...world.packs.values()], heldNames, registry().homes));
         if (trouble) {
           const skillName = op.skill;
           const missing = skillName !== undefined && !packRecord.skills.some((skill) => skill.name === skillName && (!op.relativePath || skill.relativePath === op.relativePath));

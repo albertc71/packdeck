@@ -12,10 +12,14 @@ import {
   PackdeckError,
   assertUniqueNames,
   availableMembers,
-  goneHeldNames,
+  missingHeldNames,
   loadHeldNames,
+  tagWholeFolderSkills,
+  wholeFolderUnopenedMap,
   type HeldNames,
   type NamedSkill,
+  type WholeFolderCache,
+  type WholeFolderRoots,
   loadPacks,
   loadProfiles,
   loadTags,
@@ -897,13 +901,22 @@ function resolvableSkillClashError(
   members: ProfileMember[],
   localPackMap: ReadonlyMap<string, PackRecord>,
   held: HeldNames[],
+  folderRoots?: WholeFolderRoots,
 ): string | null {
   const packs = [...localPackMap.values()];
-  // A whole folder with no library record keeps its names without calling them gone, since only the record is missing.
+  const profileStub: Profile = { name: profileName, members, on: false };
+  const cache: WholeFolderCache = new Map();
+  const unopenedWhole = wholeFolderUnopenedMap(profileStub, packs, folderRoots, cache);
+  // A whole folder with no library record keeps its names without calling them gone, since only the record is missing;
+  // an unopened whole folder keeps its names while naming the folder Packdeck could not open.
   const keptByPack = new Map<string, NamedSkill[]>();
-  for (const skill of goneHeldNames({ name: profileName, members, on: false }, packs, held)) {
+  for (const skill of missingHeldNames(profileStub, packs, held, folderRoots, cache)) {
     const list = keptByPack.get(skill.packId) ?? [];
-    list.push(localPackMap.has(skill.packId) ? skill : { name: skill.name, packId: skill.packId });
+    list.push(skill.unopened
+      ? { name: skill.name, packId: skill.packId, unopened: skill.unopened }
+      : localPackMap.has(skill.packId)
+        ? { name: skill.name, packId: skill.packId, folder: skill.folder }
+        : { name: skill.name, packId: skill.packId });
     keptByPack.set(skill.packId, list);
   }
   const skills: NamedSkill[] = [];
@@ -914,7 +927,7 @@ function resolvableSkillClashError(
     // An added Agent's folder marked libraryOnly still lists the safe skills it can read.
     const readablePack = pack && (!pack.libraryOnly || Boolean(pack.manifestHome)) ? pack : undefined;
     if (member.skillName === undefined) {
-      if (readablePack) skills.push(...readablePack.skills);
+      if (readablePack) skills.push(...tagWholeFolderSkills(readablePack.skills, packs, unopenedWhole, folderRoots));
       // Emit kept names where the profile's whole folder sits so clash messages name the profile's existing spelling first.
       if (installed) {
         const kept = keptByPack.get(member.packId);
@@ -1734,6 +1747,7 @@ function computeImportPreview(
   bundle: PortableProfileBundle,
   mode: ImportMode,
   reading?: ImportReading,
+  folderRoots?: WholeFolderRoots,
 ): ProfileImportPreview {
   const digest = bundleDigest(bundle);
   const localPacks = loadPacks(home);
@@ -2115,7 +2129,7 @@ function computeImportPreview(
       reading?.kept.set(incoming.name, asked.keep);
       reading?.keys.set(incoming.name, asked.keys);
     }
-    const clash = action === "update" ? resolvableSkillClashError(incoming.name, merged.next, localPackMap, held) : null;
+    const clash = action === "update" ? resolvableSkillClashError(incoming.name, merged.next, localPackMap, held, folderRoots) : null;
     const isActiveUpdate = existing.on && action === "update";
     const blockReason: ProfileImportEntryPreview["blockReason"] = isActiveUpdate ? "active" : clash ? "clash" : undefined;
     const blockDetail = isActiveUpdate
@@ -2221,11 +2235,11 @@ function computeImportPreview(
 export function previewPortableProfileImport(
   home: string,
   input: string | unknown,
-  options: { mode?: ImportMode } = {},
+  options: { mode?: ImportMode; homes?: WholeFolderRoots } = {},
 ): ProfileImportPreview {
   const mode: ImportMode = options.mode === "replace" ? "replace" : "merge";
   const bundle = parsePortableProfileBundle(input);
-  return computeImportPreview(home, bundle, mode);
+  return computeImportPreview(home, bundle, mode, undefined, options.homes);
 }
 
 // Imports only profile memberships (always off for newly created profiles) and normalized tags.
@@ -2233,12 +2247,12 @@ export function previewPortableProfileImport(
 export function applyPortableProfileImport(
   home: string,
   input: string | unknown,
-  options: { mode?: ImportMode; digest?: string; picks?: Record<string, string> } = {},
+  options: { mode?: ImportMode; digest?: string; picks?: Record<string, string>; homes?: WholeFolderRoots } = {},
 ): ImportProfilesResult {
   const mode: ImportMode = options.mode === "replace" ? "replace" : "merge";
   const bundle = parsePortableProfileBundle(input);
   const reading: ImportReading = { kept: new Map(), keys: new Map() };
-  const preview = computeImportPreview(home, bundle, mode, reading);
+  const preview = computeImportPreview(home, bundle, mode, reading, options.homes);
 
   if (options.digest !== undefined && options.digest !== preview.digest) {
     throw new PackdeckError("profile import bundle changed since the preview was shown; preview it again");
