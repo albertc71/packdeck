@@ -35,6 +35,8 @@ After it has put the settings back, `packdeck restore` runs `claude plugin unins
 
 Packdeck then reads Claude Code's list again rather than trust the command's answer. It names every plugin from its marketplace that is still listed, with the exact command that removes it, and for one installed for a project, the folder to run it in. That includes the plugins an earlier Restore left, because Packdeck's record of them is gone by then.
 
+While Packdeck cannot open Claude Code's `plugins` folder, it can read neither that list nor the marketplace list. Restore then names the folder once and changes nothing in it; run it again once Packdeck can open the folder.
+
 A failed uninstall never stops the Restore. Packdeck stops at the first one that fails, since each could take the whole time limit, and names the rest.
 
 Restore deletes no copy in Claude Code's `plugins/cache/packdeck`. Claude Code marks a copy when its plugin is uninstalled and clears it about two weeks later, but only while some plugin is installed. When none is installed, Restore names the cache folder. You can delete it if it contains only old Packdeck plugin copies. If Packdeck cannot check the contents or finds unrelated files or folders, keep the cache. The Restore window marks the earlier deletion advice in Full details as no longer applicable.

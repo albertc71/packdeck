@@ -638,6 +638,11 @@ function closedCodexRestoreNotice(folder: ClosedFolder): string {
   return `Packdeck could not open ${folder.path}${code}, so it changed nothing there and left the unchecked profile copies' Codex settings and records as they are; any copy there may still hold hooks or tool servers, and a later packdeck restore removes them only once Packdeck can open that folder and each copy is still the one Packdeck installed`;
 }
 
+function closedClaudeRestoreNotice(folder: ClosedFolder): string {
+  const code = folder.error.code ? ` (${folder.error.code})` : "";
+  return `Packdeck could not open ${folder.path}${code}, so it changed nothing there and could not check Claude Code's plugin copies; Claude Code may still list Packdeck's plugins or marketplace; run packdeck restore again once Packdeck can open that folder`;
+}
+
 function closedActiveLine(item: { where: string; closed: ClosedPluginNotice }): string {
   const code = item.closed.code ? ` (${item.closed.code})` : "";
   if (item.closed.listing) {
@@ -1452,6 +1457,15 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
   for (const claude of [...declaring(), ...recordedClaudePlugins(state).keys()]) claudeHomes.delete(claude);
   for (const claude of claudeHomes) {
     if (isLeftOut(claude)) continue;
+    // Both of Claude Code's lists and its copies are in this folder, so while it is closed one line stands for all three.
+    const shut = closedOnRoute(path.join(claude, "plugins"), claude);
+    if (shut) {
+      const notice = closedClaudeRestoreNotice(shut);
+      noteClosed(shut.path, notice);
+      run?.note("kept", "Claude Code's plugins folder", shut.path, notice);
+      run?.leftover({ kind: "unverified", folder: shut.path }, notice);
+      continue;
+    }
     // Before the marketplace entry goes, since that entry is what shows the plugins came from this library's folder.
     notices.push(...uninstallClaudePlugins(home, options, claude, claudePlugins.get(claude) ?? new Set(), run));
     const notice = unlistClaudeMarketplace(home, options, claude, run);
@@ -1630,7 +1644,14 @@ function uninstallClaudePlugins(home: string, options: ApplyOptions, claude: str
       return [line];
     }
     const copies = path.join(claude, "plugins", "cache", "packdeck");
-    if (listed.size > 0 || !isFolder(copies) || fs.readdirSync(copies).length === 0) return [];
+    if (listed.size > 0) return [];
+    try {
+      if (!isFolder(copies) || fs.readdirSync(copies).length === 0) return [];
+    } catch (error) {
+      // The check of the agents' copies names a cache folder that is closed or cannot be listed.
+      if (["EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")) return [];
+      throw error;
+    }
     const line = `Claude Code clears old plugin copies only while it has a plugin installed, and it has none, so Packdeck's copies stay in ${copies}; you can delete that folder`;
     run?.leftover({ kind: "claude-cache", folder: copies, advice: line }, line);
     return [line];

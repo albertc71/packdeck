@@ -1253,6 +1253,47 @@ test("Undo, Restore with recorded Codex installs and closed Claude plugins folde
   }
 });
 
+// Intent: Restore reads Claude Code's own plugin and marketplace lists beside the copies, all in one folder, so closing that
+// folder, or one above the copies, is one plain line too, and the lists are dealt with once the folder opens again.
+test("Restore beside Claude Code's closed plugins or cache folder names it once in plain words and finishes its lists once it opens", { skip }, (t) => {
+  const plugins = ".claude/plugins";
+  for (const [folder, deny, lists] of [
+    [plugins, denyRead, true],
+    [plugins, denyEntry, true],
+    [`${plugins}/cache`, denyRead, false],
+    [`${plugins}/cache/packdeck`, denyRead, false],
+    [`${plugins}/cache/packdeck`, denyList, false],
+  ] as const) {
+    const world = daily(t, true, release);
+    const target = world.at(folder);
+    const marketplaces = world.at(`${plugins}/known_marketplaces.json`);
+    fs.mkdirSync(world.at(`${plugins}/cache/packdeck/pd-daily/0.0.0`), { recursive: true });
+    fs.writeFileSync(marketplaces, JSON.stringify({ packdeck: { source: { source: "directory", path: path.join(world.homes.packdeck, "generated", "marketplace") } } }));
+    // Claude Code clears old copies by itself while it lists a plugin, so the copies matter only when it lists none.
+    fs.writeFileSync(world.at(`${plugins}/installed_plugins.json`), JSON.stringify({ version: 2, plugins: lists ? { "pd-daily@packdeck": [{ scope: "user" }] } : {} }));
+    const label = `${folder}, ${deny.name}`;
+    let preview = "";
+    let lines: string[] = [];
+    let left: { folders: { folder: string; removable: boolean }[] } | undefined;
+    closed([target], () => {
+      preview = JSON.stringify(world.engine.restorePlan().changes);
+      lines = world.engine.restore(false, { leftovers: (detail) => { left = detail; } });
+    }, deny);
+    const said = lines.join("\n");
+    const hits = lines.filter((line) => line.includes(world.at(plugins)));
+    assert.equal(hits.length, 1, `${label}: ${said}`);
+    assert.ok(hits[0].startsWith(`Packdeck could not ${deny === denyList ? "list" : "open"} ${target} (EACCES), so `), hits[0]);
+    assert.doesNotMatch(`${said}\n${preview}`, /permission denied|repair that file/, label);
+    assert.deepEqual(left?.folders.filter((row) => row.folder.startsWith(world.at(plugins))).map((row) => [row.folder, row.removable]), [[target, false]], `${label}: ${JSON.stringify(left)}`);
+    if (!lists) continue;
+    assert.equal(preview.split(JSON.stringify(target).slice(1, -1)).length - 1, 1, `${label}: ${preview}`);
+    assert.match(hits[0], /may still list Packdeck's plugins or marketplace; run packdeck restore again once Packdeck can open that folder$/);
+    const again = world.engine.restore().join("\n");
+    assert.match(again, /Claude Code still lists pd-daily@packdeck/, label);
+    assert.deepEqual(JSON.parse(fs.readFileSync(marketplaces, "utf8")), {}, label);
+  }
+});
+
 // Intent: packdeck parts and packdeck parts <profile> must still list whole closed Antigravity, Codex and Claude Code
 // plugins/cache folders (while scoping a single profile's closed copy folder to that profile alone), and linked Codex or
 // Claude Code plugin caches must keep their per-cache and per-plugin lines unchanged.
