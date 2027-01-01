@@ -114,6 +114,10 @@ function refusalBox(t: TestContext) {
   writeJson(settings, { ...readJson(settings), hooks });
   fs.writeFileSync(path.join(homes.grok, "agents/left.md"), "Compare notes");
   fs.writeFileSync(path.join(homes.cursor!, "agents/right.md"), "Compare notes");
+  for (const folder of [homes.grok, homes.claude]) {
+    fs.mkdirSync(path.join(folder, "skills/notes"), { recursive: true });
+    fs.writeFileSync(path.join(folder, "skills/notes/SKILL.md"), "---\nname: notes\ndescription: Compares notes.\n---\n");
+  }
   saveSettings(homes.packdeck, { ...loadSettings(homes.packdeck), grokDedupeMode: "disable-compat" });
   return { root, homes, open, settings, id, pack: packDir(homes.packdeck, id), generated: path.join(homes.packdeck, "generated/marketplace") };
 }
@@ -182,9 +186,9 @@ test("bounded check: neither Home nor any panel offers Deduplicate where a check
         subagents: pair,
         hooks: hooks.some(({ canDeduplicate }) => canDeduplicate),
         home: [...dedupe.activeDuplicates, ...dedupe.grokFallbacks, ...dedupe.warnings].some(({ fixable }) => fixable),
-        skills: !dedupe.fixRefused,
+        skills: [...dedupe.activeDuplicates, ...dedupe.shadowed].filter(({ harness, kind }) => harness === "grok" && kind === "skill").map(({ removable }) => Boolean(removable)),
       };
-      assert.deepEqual(offered, { subagents: withoutGrok ? [] : [!refusal, !refusal], hooks: !refusal, home: !refusal, skills: !refusal }, name);
+      assert.deepEqual(offered, { subagents: withoutGrok ? [] : [!refusal, !refusal], hooks: !refusal, home: !refusal, skills: withoutGrok ? [] : [!refusal] }, name);
       const config = path.join(box.homes.grok, "config.toml");
       const text = () => fs.existsSync(config) ? fs.readFileSync(config, "utf8") : "";
       const waiting = text();

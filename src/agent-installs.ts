@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { readRegularText } from "./paths.ts";
 
 const place = (home: string) => path.join(home, "agent-installs.json");
 
@@ -12,7 +13,7 @@ const place = (home: string) => path.join(home, "agent-installs.json");
 // byte for byte.
 function done(home: string): Map<string, string[]> {
   try {
-    const value: unknown = JSON.parse(fs.readFileSync(place(home), "utf8"));
+    const value: unknown = JSON.parse(readRegularText(place(home)));
     if (!isObject(value)) return new Map();
     return new Map(Object.entries(value).map(([settings, ids]) => [settings, Array.isArray(ids) ? ids.filter((id) => typeof id === "string") : []]));
   } catch {
