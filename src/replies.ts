@@ -34,7 +34,7 @@ export interface CompatibilityNote {
 }
 
 function fail(message: string): never {
-  throw new PackdeckError(`invalid reply: ${message}`);
+  throw new PackdeckError(`invalid reply: ${message}`, "INVALID_USAGE");
 }
 
 function object(value: unknown, where: string, keys: string[], required: string[]): Record<string, unknown> {
@@ -91,7 +91,17 @@ export function reviewReply(raw: unknown): unknown {
 
 // Reads at most one byte past the cap, so a file that grows or is huge is refused without reading all of it.
 export function readReplyFile(file: string, maxBytes: number): Buffer {
-  const handle = fileStep("open the reply file", () => fs.openSync(file, "r"));
+  let handle: number;
+  try {
+    handle = fs.openSync(file, "r");
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (error instanceof PackdeckError || typeof code !== "string") throw error;
+    throw new PackdeckError(
+      `this computer cannot open the reply file${/^[A-Z0-9_]+$/.test(code) ? ` (${code})` : ""}`,
+      { cause: error, code: code === "ENOENT" ? "NOT_FOUND" : "RUNTIME_ERROR" },
+    );
+  }
   try {
     const buffer = Buffer.alloc(maxBytes + 1);
     let length = 0;

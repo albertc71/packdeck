@@ -7118,6 +7118,13 @@ journey("Settings packdeck command installs a working headless shim, runs built-
   await section.waitFor();
   assert.equal(await section.locator('[data-testid="cli-shim-badge"]').textContent(), "Not installed");
 
+  // One-click Agent tools pack install in calm Settings -> Command line (no framed cards or pills).
+  const toolsRow = section.locator('[data-testid="settings-agent-tools"]');
+  await toolsRow.waitFor();
+  await toolsRow.getByRole("button", { name: "Install" }).click();
+  await toolsRow.locator('[data-testid="agent-tools-status"]', { hasText: "Installed" }).waitFor();
+  await toolsRow.getByRole("button", { name: "Show in Library" }).waitFor();
+
   await section.getByRole("button", { name: "Install command" }).click();
   await section.locator('[data-testid="cli-shim-badge"]', { hasText: "Installed" }).waitFor();
   await section.getByRole("button", { name: "Remove command" }).waitFor();
@@ -7189,12 +7196,27 @@ journey("Settings packdeck command installs a working headless shim, runs built-
     });
   });
 
-  // Refused command must exit nonzero without creating PACKDECK_HOME.
+  // Discovery flags and refused commands must respect semantic exit codes without creating PACKDECK_HOME.
   const absentHome = path.join(root, "absent-packdeck-home");
-  const refused = await runShim(["account", "connect", "antigravity"], { PACKDECK_HOME: absentHome });
+  const verRes = await runShim(["--version"], { PACKDECK_HOME: absentHome });
+  assert.equal(verRes.status, 0, verRes.stderr);
+  assert.match(verRes.stdout, /^packdeck \d+\.\d+\.\d+/);
+  const schemaRes = await runShim(["schema", "--json"], { PACKDECK_HOME: absentHome });
+  assert.equal(schemaRes.status, 0, schemaRes.stderr);
+  assert.deepEqual((JSON.parse(schemaRes.stdout) as { exitCodes: Array<{ code: number }> }).exitCodes.map((e) => e.code), [0, 1, 2, 3, 4, 5, 64]);
+  const refused = await runShim(["account", "connect", "antigravity", "--json"], { PACKDECK_HOME: absentHome });
   assert.equal(refused.signal, null);
-  assert.notEqual(refused.status, 0);
-  assert.match(refused.stderr, /Antigravity/);
+  assert.equal(refused.status, 4);
+  assert.equal(refused.stdout, "");
+  let refusedJson: { ok?: boolean; error?: { code?: string; message?: string } };
+  try {
+    refusedJson = JSON.parse(refused.stderr);
+  } catch (error) {
+    assert.fail(`expected JSON error on stderr, got: ${JSON.stringify(refused.stderr)} (${error})`);
+  }
+  assert.equal(refusedJson.ok, false);
+  assert.equal(refusedJson.error?.code, "REFUSED");
+  assert.match(refusedJson.error?.message ?? "", /Antigravity/);
   assert.equal(fs.existsSync(absentHome), false);
 
   // packdeck-build flow through only the installed shim.
@@ -7222,6 +7244,19 @@ journey("Settings packdeck command installs a working headless shim, runs built-
   const inspected = await runShim(["inspect", draftId, "--json"]);
   assert.equal(inspected.status, 0, inspected.stderr);
   assert.equal((JSON.parse(inspected.stdout) as { id: string }).id, draftId);
+
+  // CLI parity through the headless desktop shim: drafts list/read, tags, and organize audit.
+  const draftsList = await runShim(["drafts", "list", "--kind", "build", "--json"]);
+  assert.equal(draftsList.status, 0, draftsList.stderr);
+  assert.ok((JSON.parse(draftsList.stdout) as Array<{ id: string }>).some((d) => d.id === draftId));
+
+  const tagsSet = await runShim(["tags", "set", "builtin:packdeck-tools:packdeck-build", "agent-tools", "--json"]);
+  assert.equal(tagsSet.status, 0, tagsSet.stderr);
+  assert.deepEqual((JSON.parse(tagsSet.stdout) as { tags: string[] }).tags, ["agent-tools"]);
+
+  const organizeAudit = await runShim(["organize", "audit", "--json"]);
+  assert.equal(organizeAudit.status, 0, organizeAudit.stderr);
+  assert.ok((JSON.parse(organizeAudit.stdout) as { skills: number }).skills >= 2);
 
   // packdeck-change flow through only the installed shim.
   const pluginsList = await runShim(["plugins", "list", "--json"]);

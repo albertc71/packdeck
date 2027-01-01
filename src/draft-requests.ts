@@ -476,7 +476,7 @@ export function maskedPath(relative: string): string {
 }
 
 export function assertNoCredential(text: string, what: string): void {
-  if (credentialIn(text)) throw new PackdeckError(`${what} looks like it holds a credential, such as a token or private key; remove it first`);
+  if (credentialIn(text)) throw new PackdeckError(`${what} looks like it holds a credential, such as a token or private key; remove it first`, "REFUSED");
 }
 
 // The BOM belongs to the saved bytes but not to the first settings key.
@@ -1439,7 +1439,7 @@ export function finishRequest(
     : value && typeof value === "object" ? Object.entries(value).flatMap(([key, item]) => [key, ...strings(item)])
     : [];
   const raw = Object.entries(values).flatMap(([key, value]) => (JSON_VALUES.has(key) ? strings(JSON.parse(value)) : [value]));
-  if (raw.some(ambiguousPathIn)) throw new PackdeckError(`the request ${AMBIGUOUS_PATH}`);
+  if (raw.some(ambiguousPathIn)) throw new PackdeckError(`the request ${AMBIGUOUS_PATH}`, "REFUSED");
   const local = (value: string) => withoutLocalPaths(value, home, folders);
   // Paths are cleaned in each value before it is placed, and in each string of a JSON value before it is written
   // as JSON: in JSON text a line break is \n, which a Windows path pattern would read as one more folder.

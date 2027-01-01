@@ -16,16 +16,17 @@ import type { PackRecord } from "./types.ts";
 type CheckSource = (source: string, kind: "github" | "folder" | "link") => void;
 
 function current(home: string, id: string, roots: () => Iterable<string>, check: CheckSource) {
-  if (loadSettings(home).packUpdates !== "on") throw new PackdeckError("Turn on Allow pack updates in Settings or run packdeck setting pack-updates on first");
+  if (loadSettings(home).packUpdates !== "on") throw new PackdeckError("Turn on Allow pack updates in Settings or run packdeck setting pack-updates on first", "REFUSED");
   const pack = loadPack(home, id);
-  if (!pack || packStorage(home, pack) !== "copy" || pack.manifestHome || pack.builtWithAi || pack.source === BUILTIN_SOURCE || pack.disabledOnSave) {
-    throw new PackdeckError("Choose a library pack added from a link or folder");
+  if (!pack) throw new PackdeckError("Choose a library pack added from a link or folder", "NOT_FOUND");
+  if (packStorage(home, pack) !== "copy" || pack.manifestHome || pack.builtWithAi || pack.source === BUILTIN_SOURCE || pack.disabledOnSave) {
+    throw new PackdeckError("Choose a library pack added from a link or folder", "REFUSED");
   }
   checkImportSlot(home, id, roots, "locked");
   checkPackSlot(home, id, false);
   const target = packDir(home, id);
-  if (fs.readdirSync(target).sort().join("/") !== "files/pack.json" || !fs.lstatSync(path.join(target, "files")).isDirectory()) throw new PackdeckError(`${id} has unexpected files or folders`);
-  if (pack.refresh?.kind === "parser") throw new PackdeckError("Review the source parser and its destination again through Add link or folder");
+  if (fs.readdirSync(target).sort().join("/") !== "files/pack.json" || !fs.lstatSync(path.join(target, "files")).isDirectory()) throw new PackdeckError(`${id} has unexpected files or folders`, "REFUSED");
+  if (pack.refresh?.kind === "parser") throw new PackdeckError("Review the source parser and its destination again through Add link or folder", "REFUSED");
   const local = path.isAbsolute(pack.source);
   const staged = pack.refresh ? pack.refresh.kind === "import" : pack.libraryOnly !== undefined;
   const entry = pack.refresh?.entry;
@@ -33,19 +34,19 @@ function current(home: string, id: string, roots: () => Iterable<string>, check:
   check(source, local ? "folder" : staged ? "link" : "github");
   if (local) {
     if (!fs.lstatSync(source, { throwIfNoEntry: false })?.isDirectory() || pathsOverlap(source, home) || resolveLinks(source) !== source) {
-      throw new PackdeckError(`Cannot read the original folder for ${id} as a plain folder outside the library`);
+      throw new PackdeckError(`Cannot read the original folder for ${id} as a plain folder outside the library`, "REFUSED");
     }
   }
-  if (!local && !staged && (!pack.commit || !parseSource(source, { remoteOnly: true }).git)) throw new PackdeckError("Cannot identify the original repository");
+  if (!local && !staged && (!pack.commit || !parseSource(source, { remoteOnly: true }).git)) throw new PackdeckError("Cannot identify the original repository", "REFUSED");
   const active = loadProfiles(home).find((profile) => profile.on && profile.members.some((member) => member.packId === id));
-  if (active) throw new PackdeckError(`Turn off ${active.name} before updating ${id}`);
-  if (loadApprovals(home).some((approval) => approval.packId === id)) throw new PackdeckError(`Take back the yeses for ${id} before updating it`);
+  if (active) throw new PackdeckError(`Turn off ${active.name} before updating ${id}`, "REFUSED");
+  if (loadApprovals(home).some((approval) => approval.packId === id)) throw new PackdeckError(`Take back the yeses for ${id} before updating it`, "REFUSED");
   return { pack, target, local, staged, source, entry };
 }
 
 function selected(pack: PackRecord, root: string) {
   return pack.skills.map(({ directory, name }) => {
-    if (!insideSource(directory, root)) throw new PackdeckError("A skill is outside the pack");
+    if (!insideSource(directory, root)) throw new PackdeckError("A skill is outside the pack", "REFUSED");
     return { name, folder: path.relative(root, directory).split(path.sep).join("/") };
   });
 }
@@ -59,10 +60,10 @@ async function fetchCopy(scratch: string, old: ReturnType<typeof current>, netwo
     return addPack(scratch, source, folders, undefined, local ? undefined : { remoteOnly: true });
   }
   const draft = local ? stageFolder(scratch, source) : await stageImport(scratch, source, undefined, { network, entry, recorded: true });
-  if (draft.kind !== "import" || draft.packId !== pack.id) throw new PackdeckError("The source no longer identifies the same pack");
+  if (draft.kind !== "import" || draft.packId !== pack.id) throw new PackdeckError("The source no longer identifies the same pack", "CONFLICT");
   const selection = skills.map(({ name, folder }) => {
     const choice = draft.choices.find((item) => item.folder === folder && item.name === name);
-    if (!choice) throw new PackdeckError(`The source no longer has ${name} in its saved folder`);
+    if (!choice) throw new PackdeckError(`The source no longer has ${name} in its saved folder`, "CONFLICT");
     return choice.code;
   });
   validateImport(scratch, draft.id, { selection });
@@ -120,7 +121,7 @@ export async function updatePack(home: string, id: string, locked: <T>(run: () =
   const old = locked(() => {
     const state = current(home, id, roots, check);
     const { whole: expected, below: [digest] } = treeDigests(state.target, [["files"]]);
-    if (state.pack.refresh && state.pack.refresh.digest !== digest) throw new PackdeckError(`${id} was edited locally; the library copy was left alone`);
+    if (state.pack.refresh && state.pack.refresh.digest !== digest) throw new PackdeckError(`${id} was edited locally; the library copy was left alone`, "REFUSED");
     return { ...state, expected, digest };
   });
   const { target, pack, expected, digest } = old;
@@ -128,16 +129,16 @@ export async function updatePack(home: string, id: string, locked: <T>(run: () =
   try {
     const next = await fetchCopy(scratch, old, network);
     if (next.id !== id || !matchesRecordedSource(pack, next.source) || (next.sourceSubpath ?? "") !== (pack.sourceSubpath ?? "") ||
-        (pack.branch && pack.branch !== pack.defaultBranch && next.branch !== pack.branch)) throw new PackdeckError("The source changed repository, branch or folder");
+        (pack.branch && pack.branch !== pack.defaultBranch && next.branch !== pack.branch)) throw new PackdeckError("The source changed repository, branch or folder", "CONFLICT");
     const from = packDir(scratch, id);
     const choices = selected(next, path.join(from, "files"));
     for (const skill of selected(pack, path.join(target, "files"))) {
-      if (!choices.some(({ name, folder }) => name === skill.name && folder === skill.folder)) throw new PackdeckError(`The source moved or removed ${skill.name}; the pack was left alone`);
+      if (!choices.some(({ name, folder }) => name === skill.name && folder === skill.folder)) throw new PackdeckError(`The source moved or removed ${skill.name}; the pack was left alone`, "CONFLICT");
     }
     const fresh = writeDigest(packFilesRoot(scratch, id));
-    if (next.refresh?.digest !== fresh) throw new PackdeckError("The fetched copy changed before it could be saved");
+    if (next.refresh?.digest !== fresh) throw new PackdeckError("The fetched copy changed before it could be saved", "CONFLICT");
     const legacy = !pack.refresh && fresh !== digest ? await checkLegacyGit(old, scratch, network) : undefined;
-    if (!pack.refresh && fresh !== digest && !legacy) throw new PackdeckError(`Cannot verify the old files of ${id}; keep your edits and import it again`);
+    if (!pack.refresh && fresh !== digest && !legacy) throw new PackdeckError(`Cannot verify the old files of ${id}; keep your edits and import it again`, "REFUSED");
     const before = pack.commit ?? digest.slice(2);
     const after = next.commit ?? fresh.slice(2);
     const beforeRoot = legacy ? packFilesRoot(path.join(scratch, "pinned"), id) : path.join(target, "files");
@@ -151,7 +152,7 @@ export async function updatePack(home: string, id: string, locked: <T>(run: () =
     const prepared = writeDigest(from);
     return locked(() => {
       current(home, id, roots, check);
-      if (writeDigest(target) !== expected) throw new PackdeckError(`${id} changed during the update; try again`);
+      if (writeDigest(target) !== expected) throw new PackdeckError(`${id} changed during the update; try again`, "CONFLICT");
       if (changed || !pack.refresh) {
         assertProfilesCompatibleWithPack(home, next, folderRoots?.());
         // Old Git metadata was never fingerprinted. Keep it with the original checkout rather than discarding it.

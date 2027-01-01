@@ -12,7 +12,7 @@ import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
 import { approvedNow, loadApprovals, loadRefusals, saveApprovals, dropRefusals, type Approval, type Refusal } from "./approvals.ts";
 import { blockedByPlainFile, configHarnessesForRoot, entityAllowRoots, insideRoot, installedAgentPlace, installedCommandPlace, isPluginSlug, linkedTargets, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, readPlain, readRegularText, resolvedPlace, resolveHarnessHomes, routeLeaf, type RouteWatch, indexFolderSpellings, sameFolderSpelledPlainly, skillLinkName, skillNameKey } from "./paths.ts";
 import { HARNESSES, reloadLine, type HarnessSpec } from "./harness-registry.ts";
-import { closedBy, couldNotOpen, emptiedAgentFolders, foldersToLeaveOut, isLeftOut, leavingOut, leftOutAt, placesBesideJournals, refuseLeftOut, unopenedParent, whileShowing, type ClosedFolder } from "./closed-folders.ts";
+import { closedBy, closedFolderCliCode, couldNotOpen, emptiedAgentFolders, foldersToLeaveOut, isLeftOut, leavingOut, leftOutAt, placesBesideJournals, refuseLeftOut, unopenedParent, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { absentAgents, blockedSettingsAgents, isFolder, readersOfRoot, withPresentAgents } from "./harnesses.ts";
 import { antigravityConfigFaults, antigravityRepeatedKeyLabels, normalizePath, parseAntigravityConfig, readAntigravitySettings, readGrokDisabled, type SettingsReader } from "./harness-state.ts";
 import { modLeftOut, modsBesideParts } from "./mods.ts";
@@ -309,7 +309,7 @@ export function windowPlugin(home: string, rawOptions: ApplyOptions, name: strin
   const profiles = loadProfiles(base);
   const variant = profiles.map((item) => ({ ...item, on: item.name === name }));
   const profile = variant.find((item) => item.name === name);
-  if (!profile) throw new PackdeckError(`no profile ${name}`);
+  if (!profile) throw new PackdeckError(`no profile ${name}`, "NOT_FOUND");
   const packs = publicationPacks(base, home, loadPacks(base));
   const state = loadState(base);
   if (write) checkProfileOwnership(base, options, profiles, state);
@@ -352,10 +352,10 @@ export type PluginWrites = { base?: string; changed?: Set<string>; only?: Readon
 // Agent settings name the configured marketplace. All writes, including rollback of earlier profiles, belong to
 // the same physical library even if that name is redirected between two writes.
 export function publicationHome(configured: string, base = resolvedPlace(configured)) {
-  if (base === null) throw new PackdeckError(`${configured} is reached through a link or could not be checked`);
+  if (base === null) throw new PackdeckError(`${configured} is reached through a link or could not be checked`, "REFUSED");
   const current = () => resolvedPlace(configured) === base;
   const check = () => {
-    if (!current()) throw new PackdeckError(`${configured} is reached through a link or moved while Packdeck was writing it`);
+    if (!current()) throw new PackdeckError(`${configured} is reached through a link or moved while Packdeck was writing it`, "REFUSED");
   };
   // A completed switch still needs its result after a refusal, but never from the replacement library.
   const forRead = () => current() ? configured : base;
@@ -389,7 +389,7 @@ export function apply(
     const expected = new Set(pending.checkedHomes.inactiveAgents ?? []);
     const actual = new Set(withPresentAgents(rawOptions.homes).inactiveAgents ?? []);
     if (HARNESSES.some((spec) => spec.settings && expected.has(spec.id) !== actual.has(spec.id))) {
-      throw new PackdeckError("the installed agent folders changed during Apply; review this set again");
+      throw new PackdeckError("the installed agent folders changed during Apply; review this set again", "CONFLICT");
     }
   };
   assertCheckedAgents();
@@ -412,7 +412,7 @@ export function apply(
   // A switch leaves a folder it found emptied out before it comes here. Any other change stops, as at a closed folder, and so
   // does a switch whose folder was emptied since.
   const emptied = emptiedAgentFolders(home, options.homes).find((folder) => !isLeftOut(folder.path));
-  if (emptied) throw new PackdeckError(`${couldNotOpen(emptied)}, so it stopped and kept its record of what it wrote there. Try again once its files are back. If you emptied it yourself, put any file in it first`);
+  if (emptied) throw new PackdeckError(`${couldNotOpen(emptied)}, so it stopped and kept its record of what it wrote there. Try again once its files are back. If you emptied it yourself, put any file in it first`, closedFolderCliCode(emptied));
   checkProfileOwnership(home, options, profiles, state);
   rememberHomes(state, options.homes);
   // The yeses to write with are passed here by a switch, which has already saved them: a yes given is on record before
@@ -613,7 +613,7 @@ export function apply(
     let expected = `f:${digest(JSON.stringify(state, null, 2) + "\n")}`;
     const guard = () => {
       checkWriteRoute(journal);
-      if (writeDigest(journal) !== expected) throw new PackdeckError("the settings journal changed outside Packdeck during agent registration");
+      if (writeDigest(journal) !== expected) throw new PackdeckError("the settings journal changed outside Packdeck during agent registration", "CONFLICT");
     };
     const save = () => {
       const text = JSON.stringify(state, null, 2) + "\n";
@@ -881,12 +881,12 @@ export function copyDigest(from: string, to: string, budget: { bytes: number }, 
   const chunk = Buffer.alloc(1 << 16);
   let over = false;
   const named = readingSource(() => fs.lstatSync(from, { bigint: true }));
-  if (!named.isFile()) throw new PackdeckError(`${from} is not a plain file, so Packdeck did not copy it`);
+  if (!named.isFile()) throw new PackdeckError(`${from} is not a plain file, so Packdeck did not copy it`, "REFUSED");
   const input = readingSource(() => fs.openSync(from, OPEN_PLAIN));
   const next = () => readingSource(() => fs.readSync(input, chunk, 0, chunk.length, null));
   try {
     const opened = fs.fstatSync(input, { bigint: true });
-    if (!opened.isFile() || opened.ino !== named.ino || opened.dev !== named.dev) throw new PackdeckError(`${from} changed while it was opened, so Packdeck did not copy it`);
+    if (!opened.isFile() || opened.ino !== named.ino || opened.dev !== named.dev) throw new PackdeckError(`${from} changed while it was opened, so Packdeck did not copy it`, "CONFLICT");
     beforeOpen?.();
     const output = create ? create() : fs.openSync(to, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | (fs.constants.O_NOFOLLOW ?? 0), 0o666);
     try {
@@ -1059,8 +1059,8 @@ function cleanAfterWithdrawal(home: string, homePlace: string, optionsFor: (sett
       rewritten = true;
     }
     if (Object.values(state.files).filter(inScope).some((journal) => journal.entries.some((entry) => entry.pointer.startsWith("tarray:")))) {
-      if (listing) throw new PackdeckError("Grok settings restore is unavailable until it can protect concurrent edits, so Restore would put no settings back");
-      if (scopedAgent !== null) throw new PackdeckError("Grok settings restore is unavailable until it can protect concurrent edits; no settings were restored");
+      if (listing) throw new PackdeckError("Grok settings restore is unavailable until it can protect concurrent edits, so Restore would put no settings back", "REFUSED");
+      if (scopedAgent !== null) throw new PackdeckError("Grok settings restore is unavailable until it can protect concurrent edits; no settings were restored", "REFUSED");
       const base = "Grok settings restore is unavailable until it can protect concurrent edits; no settings were restored, while every yes was taken back";
       const error = new PackdeckError(`${base}${unrouted.length > 0 ? `; ${unrouted.join("; ")}` : " and Packdeck's generated plugins hold no hooks or tool servers"}`);
       throw unrouted.length > 0 ? withRestoreDetail(error, run?.leftovers(unrouted, base)) : error;
@@ -1926,7 +1926,7 @@ function unlistClaudeMarketplace(home: string, options: ApplyOptions, claude: st
     atomicWriteSettings(place, setJsonKey(text, [], "packdeck", undefined), {
       confirm: () => {
         samePlace(file, place, options);
-        if (fs.readFileSync(place, "utf8") !== text) throw new PackdeckError("it changed while Packdeck was reading it");
+        if (fs.readFileSync(place, "utf8") !== text) throw new PackdeckError("it changed while Packdeck was reading it", "CONFLICT");
       },
     });
     run?.note("removed", "packdeck marketplace", file);
@@ -2154,7 +2154,7 @@ export function previewDedupeApply(configured: string, base: ApplyOptions, fix: 
       const result = collectingSettingsErrors(undefined, () => leavingOut(closed, () => {
         const shared = ensurePlan();
         const profile = profiles.find((p) => pluginSlug(p.name) === slug);
-        if (!profile) throw new PackdeckError(`unknown profile ${slug}`);
+        if (!profile) throw new PackdeckError(`unknown profile ${slug}`, "NOT_FOUND");
         const dry = new Map<string, Buffer>();
         const unread = { notices: [] as string[], places: [] as string[], helpers: new Map<string, RestoreHelper>(), modes: new Map<string, number>() };
         writeProfilePlugin(
@@ -2518,7 +2518,7 @@ export function assertGrokSettingsProtected(options: ApplyOptions, files: string
         } catch (linkError) {
           if ((linkError as NodeJS.ErrnoException).code !== "ENOENT") throw linkError;
         }
-        if (existing?.isSymbolicLink()) throw new PackdeckError("Grok settings are protected; an agent settings link cannot be resolved");
+        if (existing?.isSymbolicLink()) throw new PackdeckError("Grok settings are protected; an agent settings link cannot be resolved", "REFUSED");
         if (existing || path.dirname(current) === current) throw error;
         rest.unshift(path.basename(current));
         current = path.dirname(current);
@@ -2539,7 +2539,7 @@ export function assertGrokSettingsProtected(options: ApplyOptions, files: string
   if (leftOutGrok) {
     for (const file of files) {
       identity(file);
-      if ((stat(file)?.nlink ?? 1n) > 1n) throw new PackdeckError(`Grok settings are protected; ${file} has a second name on disk. ${couldNotOpen(leftOutGrok)}, so it cannot check that it is not Grok's settings file`);
+      if ((stat(file)?.nlink ?? 1n) > 1n) throw new PackdeckError(`Grok settings are protected; ${file} has a second name on disk. ${couldNotOpen(leftOutGrok)}, so it cannot check that it is not Grok's settings file`, "REFUSED");
     }
     return;
   }
@@ -2566,7 +2566,7 @@ export function assertGrokSettingsProtected(options: ApplyOptions, files: string
     if (grokStat.ino === 0n || other.ino === 0n) throw new PackdeckError("Cannot verify Grok settings file identity");
     return grokStat.dev === other.dev && grokStat.ino === other.ino;
   })) {
-    throw new PackdeckError("Grok settings are protected; another agent uses the same settings file");
+    throw new PackdeckError("Grok settings are protected; another agent uses the same settings file", "REFUSED");
   }
 }
 
@@ -2593,10 +2593,10 @@ function settingsTransaction<T>(home: string, options: ApplyOptions, action: (wr
       }
       try {
         const checkRollback = () => {
-          if (placeIf(write.file, options.allowRoots) !== write.file) throw new PackdeckError(`${path.basename(write.file)} is no longer at ${path.dirname(write.file)}, so it was not put back`);
+          if (placeIf(write.file, options.allowRoots) !== write.file) throw new PackdeckError(`${path.basename(write.file)} is no longer at ${path.dirname(write.file)}, so it was not put back`, "CONFLICT");
           write.confirm?.();
           const current = fs.existsSync(write.file) ? fs.readFileSync(write.file, "utf8") : null;
-          if (current !== write.after) throw new PackdeckError(`${path.basename(write.file)} changed before rollback`);
+          if (current !== write.after) throw new PackdeckError(`${path.basename(write.file)} changed before rollback`, "CONFLICT");
         };
         if (write.before === null) {
           checkRollback();
@@ -3023,7 +3023,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     const partSources = candidatePackIds
       .map((packId) => {
         const pack = packs.find((item) => item.id === packId);
-        if (!pack && profile.on) throw new PackdeckError(`unknown pack ${packId}`);
+        if (!pack && profile.on) throw new PackdeckError(`unknown pack ${packId}`, "NOT_FOUND");
         return pack;
       })
       .filter((pack): pack is PackRecord => Boolean(pack))
@@ -3828,7 +3828,7 @@ function readPackFile(from: string, compare?: CompareHelper): PackFile | null {
   try {
     const opened = readingSource(() => fs.fstatSync(fd, { bigint: true }));
     if (!named.isFile() || !opened.isFile() || opened.ino !== named.ino || opened.dev !== named.dev) {
-      const error = new PackdeckError(`${from} is not a plain file`);
+      const error = new PackdeckError(`${from} is not a plain file`, "REFUSED");
       throw compare ? new SourceUnread(error) : error;
     }
     const mode = Number(opened.mode & 0o7777n);
@@ -3838,11 +3838,11 @@ function readPackFile(from: string, compare?: CompareHelper): PackFile | null {
     const read = (buffer: Buffer, hash?: ReturnType<typeof createHash>) => readingSource(() => {
       for (let at = 0; at < length; ) {
         const n = fs.readSync(fd, buffer, hash ? 0 : at, Math.min(buffer.length, length - at), at);
-        if (!n) throw new PackdeckError(`${from} changed while it was read`);
+        if (!n) throw new PackdeckError(`${from} changed while it was read`, "CONFLICT");
         hash?.update(buffer.subarray(0, n));
         at += n;
       }
-      if (mark(fs.fstatSync(fd, { bigint: true })) !== mark(opened)) throw new PackdeckError(`${from} changed while it was read`);
+      if (mark(fs.fstatSync(fd, { bigint: true })) !== mark(opened)) throw new PackdeckError(`${from} changed while it was read`, "CONFLICT");
     });
     if (compare.published?.len === length && compare.mode === permissionsOf(mode)) {
       const hash = createHash("sha256");
@@ -4439,16 +4439,16 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
 // publication, rather than losing both agents when the other one's file has changed.
 export function publishedPluginReader(home: string, slug: string) {
   const base = resolvedPlace(home);
-  if (base === null) throw new PackdeckError(`${home} is reached through a link or could not be checked`);
+  if (base === null) throw new PackdeckError(`${home} is reached through a link or could not be checked`, "REFUSED");
   const folder = path.join(base, "generated", "marketplace", "plugins", slug);
   const checkBase = plainUnder(base);
   const check = (place: string) => {
-    if (resolvedPlace(home) !== base) throw new PackdeckError(`${home} is reached through a link or could not be checked`);
+    if (resolvedPlace(home) !== base) throw new PackdeckError(`${home} is reached through a link or could not be checked`, "REFUSED");
     checkBase(place);
   };
   const record = loadPublished(base, slug, check);
   const stat = routeLeaf(folder, base);
-  if (resolvedPlace(home) !== base) throw new PackdeckError(`${home} is reached through a link or could not be checked`);
+  if (resolvedPlace(home) !== base) throw new PackdeckError(`${home} is reached through a link or could not be checked`, "REFUSED");
   if (!record || !stat || !sameInstance(record.instance, stat)) throw new PackdeckError(`Cannot verify the published plugin ${slug}`);
   return (file: string): Buffer | undefined => {
     const versions = record.files.get(file);
@@ -5119,7 +5119,7 @@ export function refreshUndoPlugins(home: string, output: string, managedOnly = f
   const outputBase = resolvedPlace(output);
   const plugins = path.join(outputBase ?? output, "generated", "marketplace", "plugins");
   if (outputBase === null) {
-    const error = new PackdeckError(`${plugins} is reached through a link or could not be checked`);
+    const error = new PackdeckError(`${plugins} is reached through a link or could not be checked`, "REFUSED");
     if (!managedOnly) throw error;
     return [`Packdeck left ${plugins} as it is: ${errorMessage(error)}`];
   }
@@ -5985,7 +5985,7 @@ const sameInstance = (instance: Instance | null, stat: fs.BigIntStats) =>
 function plainUnder(home: string): (place: string) => void {
   const base = resolvedPlace(home);
   return (place) => {
-    if (base === null || !(missingPlainly(place, base) || routeLeaf(place, base) !== null)) throw new PackdeckError(`${place} is reached through a link or could not be checked`);
+    if (base === null || !(missingPlainly(place, base) || routeLeaf(place, base) !== null)) throw new PackdeckError(`${place} is reached through a link or could not be checked`, "REFUSED");
   };
 }
 
@@ -6367,7 +6367,7 @@ function checkPublished(directory: string, record: Published, check: (place: str
           if (!record.files.get(name)?.some((one) => one !== null)) throw new PackdeckError(`${place} is not a file Packdeck wrote there`);
           observed.set(place, mark(stat));
           found.push({ name, place, stat });
-        } else throw new PackdeckError(`${place} is a link or not a plain file`);
+        } else throw new PackdeckError(`${place} is a link or not a plain file`, "REFUSED");
       }
     } finally {
       stream.closeSync();
@@ -6418,7 +6418,7 @@ function checkPublished(directory: string, record: Published, check: (place: str
       check(place);
       const version = mark(opened);
       const after = fs.lstatSync(place, { bigint: true });
-      if (mark(fs.fstatSync(fd, { bigint: true })) !== version || !after.isFile() || !isMade(wrote.made, after) || mark(after) !== version) throw new PackdeckError(`${place} changed while it was read`);
+      if (mark(fs.fstatSync(fd, { bigint: true })) !== version || !after.isFile() || !isMade(wrote.made, after) || mark(after) !== version) throw new PackdeckError(`${place} changed while it was read`, "CONFLICT");
       observed.set(place, version);
       actual.set(name, wrote);
       fileModes?.set(name, opened.mode & 0o7777n);
@@ -6445,7 +6445,7 @@ function contentHash(directory: string): string {
         const name = relative === "" ? entry.name : `${relative}/${entry.name}`;
         if (stat.isDirectory()) list(place, name);
         else if (stat.isFile()) files.push({ name, identity: `${stat.dev}:${stat.ino}` });
-        else throw new PackdeckError(`${place} is a link or not a plain file, so the plugin's version was not read`);
+        else throw new PackdeckError(`${place} is a link or not a plain file, so the plugin's version was not read`, "REFUSED");
       }
     } finally {
       stream.closeSync();
@@ -6587,7 +6587,7 @@ function copyPlainTree(from: string, to: string): void {
     const source = path.join(from, entry.name);
     if (entry.isDirectory()) copyPlainTree(source, path.join(to, entry.name));
     else if (entry.isFile()) fs.copyFileSync(source, path.join(to, entry.name));
-    else throw new PackdeckError(`${source} is not a plain file or folder, so it was not copied`);
+    else throw new PackdeckError(`${source} is not a plain file or folder, so it was not copied`, "REFUSED");
   }
 }
 
@@ -6950,8 +6950,8 @@ export function grokPluginTargets(options: ApplyOptions, state: StateFile, profi
 // that very folder with those very contents.
 function assertGrokDest(options: ApplyOptions, dest: string, expect?: Custody): void {
   const checked = grokPluginsFolder(options);
-  if ("refusal" in checked || path.dirname(dest) !== checked.folder) throw new PackdeckError(`${GROK_NAME}'s plugins folder changed while ${dest} was being switched`);
-  if (expect !== undefined && !sameCustody(antigravityCopy(dest), expect)) throw new PackdeckError(`${dest} changed while it was being switched for ${GROK_NAME}`);
+  if ("refusal" in checked || path.dirname(dest) !== checked.folder) throw new PackdeckError(`${GROK_NAME}'s plugins folder changed while ${dest} was being switched`, "CONFLICT");
+  if (expect !== undefined && !sameCustody(antigravityCopy(dest), expect)) throw new PackdeckError(`${dest} changed while it was being switched for ${GROK_NAME}`, "CONFLICT");
 }
 
 // Grok Build prefers root plugin.json over .claude-plugin/plugin.json when both exist, so both manifests
@@ -7031,7 +7031,7 @@ function copyTreeInto(from: string, to: string, grok?: GrokProjection, relative 
         fs.copyFileSync(source, path.join(to, entry.name));
       }
       grok?.made?.add(child);
-    } else throw new PackdeckError(`${source} is not a plain file or folder, so it was not copied`);
+    } else throw new PackdeckError(`${source} is not a plain file or folder, so it was not copied`, "REFUSED");
   }
   for (const extra of grokExtraEntriesIn(relative, grok?.overrides?.extraFiles)) {
     if (seenNames.has(extra.name)) continue;
@@ -7108,7 +7108,7 @@ function publishGrokPlugin(home: string, options: ApplyOptions, state: StateFile
     if (replaceOnly) return `Packdeck did not refresh ${slug} for ${GROK_NAME}: ${dest} is no longer there`;
     assertHeld(options, "grok", changes.held ?? [], key);
   }
-  if (!isPluginTracked(dest)) throw new PackdeckError(`${dest} was not captured for this change set; review this set again`);
+  if (!isPluginTracked(dest)) throw new PackdeckError(`${dest} was not captured for this change set; review this set again`, "CONFLICT");
   if (!isFolder(options.homes.grok)) return `Packdeck did not publish ${slug} for ${GROK_NAME}: ${options.homes.grok} is no longer a folder`;
   try {
     if (!isFolder(folder)) {
@@ -7265,7 +7265,7 @@ function removeGrokPlugin(options: ApplyOptions, state: StateFile, dest: string,
   }
   assertGrokDest(options, dest, recorded);
   if (rehearse) return { gone: true };
-  if (changes && !isPluginTracked(dest)) throw new PackdeckError(`${dest} was not captured for this change set; review this set again`);
+  if (changes && !isPluginTracked(dest)) throw new PackdeckError(`${dest} was not captured for this change set; review this set again`, "CONFLICT");
   if (changes && pluginWriteActive()) {
     replacePluginPath(dest, undefined, { expected: writeDigest(dest) });
     changes.changed = true;
@@ -7583,11 +7583,11 @@ function grokSettings(
 function confirmGrokRestore(options: ApplyOptions, state: StateFile, slugs: string[]): void {
   if (slugs.length === 0) return;
   const checked = grokPluginsFolder(options);
-  if ("refusal" in checked) throw new PackdeckError(`${GROK_NAME}'s plugins folder changed while its settings were being restored: ${checked.refusal}`);
+  if ("refusal" in checked) throw new PackdeckError(`${GROK_NAME}'s plugins folder changed while its settings were being restored: ${checked.refusal}`, "CONFLICT");
   for (const slug of new Set(slugs)) {
     const dest = path.join(checked.folder, slug);
     if (pathExists(dest) && !sameCustody(antigravityCopy(dest), state.grokPlugins?.[copyKey(dest)] ?? null)) {
-      throw new PackdeckError(`${dest} changed while ${GROK_NAME}'s settings were being restored, so they were not changed`);
+      throw new PackdeckError(`${dest} changed while ${GROK_NAME}'s settings were being restored, so they were not changed`, "CONFLICT");
     }
   }
 }
@@ -7595,11 +7595,11 @@ function confirmGrokRestore(options: ApplyOptions, state: StateFile, slugs: stri
 function confirmGrokFolders(options: ApplyOptions, state: StateFile, enabled: Map<string, boolean>): void {
   if (enabled.size === 0) return;
   const checked = grokPluginsFolder(options);
-  if ("refusal" in checked) throw new PackdeckError(`${GROK_NAME}'s plugins folder changed while its settings were being written: ${checked.refusal}`);
+  if ("refusal" in checked) throw new PackdeckError(`${GROK_NAME}'s plugins folder changed while its settings were being written: ${checked.refusal}`, "CONFLICT");
   for (const [slug, on] of enabled) {
     const dest = path.join(checked.folder, slug);
     const ok = on ? sameCustody(antigravityCopy(dest), state.grokPlugins?.[copyKey(dest)] ?? null) : !pathExists(dest);
-    if (!ok) throw new PackdeckError(`${dest} changed while ${GROK_NAME}'s settings were being written, so they were not changed`);
+    if (!ok) throw new PackdeckError(`${dest} changed while ${GROK_NAME}'s settings were being written, so they were not changed`, "CONFLICT");
   }
 }
 
@@ -8004,10 +8004,10 @@ function editOwned(
   const hadDir = isFolder(dir);
   const checkPresent = () => {
     if ((agent && absentAgents(options.homes).has(agent)) || (hadDir && !isFolder(dir))) {
-      throw new PackdeckError(`${path.basename(place)} was not written because ${dir} is no longer there`);
+      throw new PackdeckError(`${path.basename(place)} was not written because ${dir} is no longer there`, "CONFLICT");
     }
     if (!isPluginTracked(place)) {
-      throw new PackdeckError(`${path.basename(place)} was not captured for this change set; review this set again`);
+      throw new PackdeckError(`${path.basename(place)} was not captured for this change set; review this set again`, "CONFLICT");
     }
     if (agent && held) assertHeld(options, agent, held, file);
   };
@@ -8075,10 +8075,10 @@ export function settingsPlace(file: string, roots: string[]): string {
   const folder = resolvedPlace(path.dirname(file));
   if (folder === null) throw new PackdeckError(`${file} cannot be reached, since a folder on the way to it is a link that leads nowhere or cannot be read`);
   const place = path.join(folder, path.basename(file));
-  if (!insideRoot(place, roots.map(placeKey))) throw new PackdeckError(`refusing to write outside Packdeck's homes: ${file}`);
+  if (!insideRoot(place, roots.map(placeKey))) throw new PackdeckError(`refusing to write outside Packdeck's homes: ${file}`, "REFUSED");
   const existing = fs.lstatSync(place, { throwIfNoEntry: false });
-  if (existing?.isSymbolicLink()) throw new PackdeckError(`${place} is a link, and Packdeck writes no agent settings through a link`);
-  if (existing && !existing.isFile()) throw new PackdeckError(`${place} is not a plain settings file`);
+  if (existing?.isSymbolicLink()) throw new PackdeckError(`${place} is a link, and Packdeck writes no agent settings through a link`, "REFUSED");
+  if (existing && !existing.isFile()) throw new PackdeckError(`${place} is not a plain settings file`, "REFUSED");
   return place;
 }
 
@@ -8092,7 +8092,7 @@ function placeIf(file: string, roots: string[]): string | null {
 
 // Checked again just before each write, removal and undo, after the work since the place was first found.
 function samePlace(file: string, place: string, options: ApplyOptions): void {
-  if (placeIf(file, options.allowRoots) !== place) throw new PackdeckError(`${path.basename(place)} is no longer at ${path.dirname(place)}; nothing was written there`);
+  if (placeIf(file, options.allowRoots) !== place) throw new PackdeckError(`${path.basename(place)} is no longer at ${path.dirname(place)}; nothing was written there`, "CONFLICT");
 }
 
 function backupFirst(home: string, state: StateFile, given: string, original: string, options: ApplyOptions): void {
@@ -8102,7 +8102,7 @@ function backupFirst(home: string, state: StateFile, given: string, original: st
     const backup = path.join(home, "backups", `${path.basename(file)}.${createHash("sha256").update(file).digest("hex")}`);
     // A switch pins its backup to the physical library, but its allowed roots can still name the configured link.
     if (!insideRoot(backup, options.allowRoots) && !insideRoot(backup, options.allowRoots.map(placeKey))) {
-      throw new PackdeckError(`refusing to write outside Packdeck's homes: ${backup}`);
+      throw new PackdeckError(`refusing to write outside Packdeck's homes: ${backup}`, "REFUSED");
     }
     ensurePluginDirectory(path.dirname(backup));
     if (!fs.existsSync(backup)) {
@@ -8135,7 +8135,7 @@ function commitRemove(
     samePlace(file, place, options);
     checkPresent?.();
     const current = fs.existsSync(place) ? fs.readFileSync(place, "utf8") : null;
-    if (current !== read) throw new PackdeckError(`${path.basename(file)} changed while Packdeck was reading it; ${path.basename(file)} was not removed`);
+    if (current !== read) throw new PackdeckError(`${path.basename(file)} changed while Packdeck was reading it; ${path.basename(file)} was not removed`, "CONFLICT");
     finalConfirm?.();
   };
   const access = atomicRemoveSettings(place, { confirm: checkRead, owner });
@@ -8169,7 +8169,7 @@ function commitWrite(
     samePlace(file, place, options);
     checkPresent?.();
     const before = fs.existsSync(place) ? fs.readFileSync(place, "utf8") : null;
-    if (before !== read) throw new PackdeckError(`${path.basename(file)} changed while Packdeck was reading it; ${path.basename(file)} was not written`);
+    if (before !== read) throw new PackdeckError(`${path.basename(file)} changed while Packdeck was reading it; ${path.basename(file)} was not written`, "CONFLICT");
   };
   checkRead();
   if (read === text) return undefined;
@@ -8768,7 +8768,7 @@ function antigravityHomeFault(configured: string, place: string): string | null 
 function confirmAntigravity(geminiHome: string, state: StateFile, slugs: string[]): void {
   const refusal = slugs.map((slug) => foreignAntigravityCopy(geminiHome, geminiHome, state, slug)).find((item) => item !== null);
   if (refusal) {
-    throw new PackdeckError(`${refusal.notice}; Antigravity's settings were not written`);
+    throw new PackdeckError(`${refusal.notice}; Antigravity's settings were not written`, "REFUSED");
   }
 }
 
@@ -8923,7 +8923,7 @@ function settingsVersion(stat: fs.BigIntStats): string {
 
 // The settings place, confirmed, and the version of the plain file it holds now, or null when nothing is there.
 function codexSettingsVersion(place: string, roots: string[]): string | null {
-  if (placeIf(place, roots) !== place) throw new PackdeckError(`${path.basename(place)} is no longer at ${path.dirname(place)}; nothing was read there`);
+  if (placeIf(place, roots) !== place) throw new PackdeckError(`${path.basename(place)} is no longer at ${path.dirname(place)}; nothing was read there`, "CONFLICT");
   let named: fs.BigIntStats;
   try {
     named = fs.lstatSync(place, { bigint: true });
@@ -8931,7 +8931,7 @@ function codexSettingsVersion(place: string, roots: string[]): string | null {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw error;
   }
-  if (!named.isFile()) throw new PackdeckError(`${place} is not a plain file; nothing was read there`);
+  if (!named.isFile()) throw new PackdeckError(`${place} is not a plain file; nothing was read there`, "REFUSED");
   return settingsVersion(named);
 }
 
@@ -8947,7 +8947,7 @@ function readCodexSettings(place: string, roots: string[]): CodexSettings {
   try {
     const opened = fs.fstatSync(descriptor, { bigint: true });
     const version = settingsVersion(opened);
-    if (!opened.isFile() || version.split(":").slice(0, 2).join(":") !== found.split(":").slice(0, 2).join(":")) throw new PackdeckError(`${place} was replaced as Packdeck opened it; nothing was read there`);
+    if (!opened.isFile() || version.split(":").slice(0, 2).join(":") !== found.split(":").slice(0, 2).join(":")) throw new PackdeckError(`${place} was replaced as Packdeck opened it; nothing was read there`, "CONFLICT");
     return { text: fs.readFileSync(descriptor, "utf8"), version };
   } finally {
     fs.closeSync(descriptor);
@@ -9046,7 +9046,7 @@ function registerCodex(
       whileLinksSettle([place], [fs.lstatSync(place, { bigint: true, throwIfNoEntry: false })], () => {
         const last = reading();
         lastProblem = codexCopyProblem(book, verified, id);
-        if (!lastProblem && (last === null || !marketplaceAsWritten(last.text, marketplace) || codexSettingsVersion(place, roots) !== last.version)) throw new PackdeckError(`${place} changed`);
+        if (!lastProblem && (last === null || !marketplaceAsWritten(last.text, marketplace) || codexSettingsVersion(place, roots) !== last.version)) throw new PackdeckError(`${place} changed`, "CONFLICT");
       });
     } catch {
       unchanged = false;
@@ -9122,7 +9122,7 @@ function codexChoices(codex: string, id: string): string {
 // named once in notices, while other unchecked installs are named individually.
 function restoreCodex(home: string, options: ApplyOptions, state: StateFile, book: StateFile["files"][string], notices: string[], run: RestoreRun | undefined, closedReported: Set<string>): string[] {
   if (placeIf(book.path, options.allowRoots) !== book.path || book.path !== copyKey(path.join(options.homes.codex, "config.toml"))) {
-    throw new PackdeckError("restore needs the Codex home Packdeck installed into");
+    throw new PackdeckError("restore needs the Codex home Packdeck installed into", "REFUSED");
   }
   const codex = path.dirname(book.path);
   const installs = book.codexInstalls ?? [];
@@ -9163,7 +9163,7 @@ function restoreCodex(home: string, options: ApplyOptions, state: StateFile, boo
     const original = book.codexCopies?.[id];
     if (original && copy === original) {
       if (!options.registerWithCli || !options.runner) {
-        throw new PackdeckError("restore needs plugin commands to remove installed Codex plugins");
+        throw new PackdeckError("restore needs plugin commands to remove installed Codex plugins", "REFUSED");
       }
       const header = `[plugins."${id}"]`;
       const current = run?.held(book.path) ?? readCodexSettings(book.path, options.allowRoots).text;
@@ -9171,7 +9171,7 @@ function restoreCodex(home: string, options: ApplyOptions, state: StateFile, boo
       const hasChildTable = [...tomlTableHeaders(current)].some((name) => name.startsWith(childPrefix) || name.startsWith(`[${childPrefix}`));
       // Codex's uninstall removes the entire plugin table, not just Packdeck's enabled flag.
       if (hasChildTable || !tableIsEmpty(removeAssignment(current, header, "enabled"), header)) {
-        throw new PackdeckError(`restore would remove other Codex settings for ${id}`);
+        throw new PackdeckError(`restore would remove other Codex settings for ${id}`, "REFUSED");
       }
       if (run?.dry) {
         run.note("removed", `Codex plugin ${id}`, book.path);
@@ -9197,9 +9197,9 @@ function restoreCodex(home: string, options: ApplyOptions, state: StateFile, boo
       try {
         whileLinksSettle([book.path], [fs.lstatSync(book.path, { bigint: true, throwIfNoEntry: false })], () => {
           const last = readCodexSettings(book.path, options.allowRoots);
-          if (last.text !== current) throw new PackdeckError(`config.toml changed while Packdeck was reading it; Codex's copy of ${id} was not removed`);
-          if (codexVersions(codex, slug) !== original) throw new PackdeckError(`Codex's copy of ${id} changed while Packdeck was checking it; it was not removed`);
-          if (codexSettingsVersion(book.path, options.allowRoots) !== last.version) throw new PackdeckError(`config.toml changed while Packdeck was reading it; Codex's copy of ${id} was not removed`);
+          if (last.text !== current) throw new PackdeckError(`config.toml changed while Packdeck was reading it; Codex's copy of ${id} was not removed`, "CONFLICT");
+          if (codexVersions(codex, slug) !== original) throw new PackdeckError(`Codex's copy of ${id} changed while Packdeck was checking it; it was not removed`, "CONFLICT");
+          if (codexSettingsVersion(book.path, options.allowRoots) !== last.version) throw new PackdeckError(`config.toml changed while Packdeck was reading it; Codex's copy of ${id} was not removed`, "CONFLICT");
           samePlace(book.path, book.path, options);
         });
       } catch (error) {
@@ -9697,7 +9697,7 @@ export function checkGrokSubagentToggle(agentName: string, text?: string): void 
     throw new PackdeckError(`invalid Grok subagent name: ${agentName}`);
   }
   if (text && hasDottedTableConflict(text, ["subagents", "toggle"])) {
-    throw new PackdeckError(`${GROK_NAME} config.toml defines [subagents.toggle] in a form Packdeck cannot safely edit; edit config.toml manually`);
+    throw new PackdeckError(`${GROK_NAME} config.toml defines [subagents.toggle] in a form Packdeck cannot safely edit; edit config.toml manually`, "REFUSED");
   }
 }
 

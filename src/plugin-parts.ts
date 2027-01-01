@@ -3,6 +3,7 @@ import { AGENT_PLUGIN_MCP_FILE, agentPluginMcpSchema } from "./agent-plugin-form
 import fs from "node:fs";
 import path from "node:path";
 import { checkOptInRunner, commandLine, hookWords, launchOf, LIMITS, OPT_IN_RUNNERS, programKind, setsRunnerEnv, setsStartupEnv } from "./checks.ts";
+import { PackdeckError } from "./errors.ts";
 import { frontMatterText, readFrontMatter } from "./front-matter.ts";
 import { shellHome } from "./hook-home.ts";
 import { HOOK_MATCHER_MAX } from "./hook-trigger-preview.ts";
@@ -835,17 +836,17 @@ export function reviewInstalledServerLaunch(words: string[], env: Record<string,
   const reader = new PackReader(process.cwd());
   const context: RootContext = { packId: "", root: reader.filesRoot, rootName: ".", alias: "", reader, seen: new Set(), bytes: 0, listings: new Map(), digests: new Map(), sets: new Map(), keeps: KEEP_ALL, allowPackageRunners, unlisted: [] };
   const checked = judgeLaunch(words, context, env);
-  if (checked.refused || !checked.program) throw new Error(checked.refused ?? "the server does not name an installed program");
+  if (checked.refused || !checked.program) throw new PackdeckError(checked.refused ?? "the server does not name an installed program", "REFUSED");
   const file = fs.realpathSync.native(checked.program);
   if (checked.packageRunner) {
     // bun acts as bunx only when started by that name, so settings keep the runner's name; a link from that name to a
     // shell, env or interpreter is not the runner, whatever it is called.
-    if (!RUNNER_PROGRAMS.get(checked.packageRunner)?.includes(programName(file))) throw new Error(`it starts ${words[0]}, which is ${file}, not the package runner ${checked.packageRunner}`);
+    if (!RUNNER_PROGRAMS.get(checked.packageRunner)?.includes(programName(file))) throw new PackdeckError(`it starts ${words[0]}, which is ${file}, not the package runner ${checked.packageRunner}`, "REFUSED");
     return { path: checked.program, file };
   }
   // Judge the real name too: an alias must not turn a blocked interpreter or wrapper into an installed server.
   const resolved = judgeLaunch([file, ...words.slice(1)], context, env);
-  if (resolved.refused) throw new Error(resolved.refused);
+  if (resolved.refused) throw new PackdeckError(resolved.refused, "REFUSED");
   return { path: file, file };
 }
 

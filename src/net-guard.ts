@@ -109,13 +109,13 @@ export function checkLink(value: string | URL): URL {
   try {
     url = typeof value === "string" ? new URL(value) : value;
   } catch {
-    throw new PackdeckError("enter a public https link");
+    throw new PackdeckError("enter a public https link", "INVALID_USAGE");
   }
-  if (url.protocol !== "https:") throw new PackdeckError(`${url.protocol.replace(/:$/, "")} links are refused; use a public https link`);
-  if (url.username || url.password) throw new PackdeckError("links with credentials are refused");
+  if (url.protocol !== "https:") throw new PackdeckError(`${url.protocol.replace(/:$/, "")} links are refused; use a public https link`, "REFUSED");
+  if (url.username || url.password) throw new PackdeckError("links with credentials are refused", "REFUSED");
   const host = url.hostname.replace(/^\[|\]$/g, "");
-  if (!host || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal")) throw new PackdeckError("private and loopback addresses are refused");
-  if (net.isIP(host) && !isPublicAddress(host)) throw new PackdeckError("private and loopback addresses are refused");
+  if (!host || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal")) throw new PackdeckError("private and loopback addresses are refused", "REFUSED");
+  if (net.isIP(host) && !isPublicAddress(host)) throw new PackdeckError("private and loopback addresses are refused", "REFUSED");
   return url;
 }
 
@@ -148,7 +148,7 @@ export async function resolvePublic(url: URL, network: NetworkOptions = {}, sign
   }
   if (addresses.length === 0) throw new PackdeckError(`${host} could not be found`);
   // Every answer must be public: a name that also points at a private address is refused outright.
-  if (addresses.some((entry) => !isPublicAddress(entry.address))) throw new PackdeckError(`${host} points at a private or loopback address`);
+  if (addresses.some((entry) => !isPublicAddress(entry.address))) throw new PackdeckError(`${host} points at a private or loopback address`, "REFUSED");
   return addresses[0];
 }
 
@@ -339,7 +339,7 @@ export async function fetchPublic(link: string | URL, network: NetworkOptions = 
   const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
   let url = checkLink(link);
   for (let hop = 0; ; hop++) {
-    if (options.sameOrigin !== undefined && url.origin !== options.sameOrigin) throw new PackdeckError(`${url.host} is not the site the download must stay on`);
+    if (options.sameOrigin !== undefined && url.origin !== options.sameOrigin) throw new PackdeckError(`${url.host} is not the site the download must stay on`, "REFUSED");
     const address = await resolvePublic(url, network, signal);
     if (signal.aborted) throw stopReason(signal);
     let response: TransportResponse;
@@ -364,7 +364,7 @@ export async function fetchPublic(link: string | URL, network: NetworkOptions = 
     }
     if (response.status === 401 || response.status === 407 || (response.status === 403 && response.headers["www-authenticate"])) {
       response.close();
-      throw new PackdeckError("this link needs a sign-in; only public links are supported");
+      throw new PackdeckError("this link needs a sign-in; only public links are supported", "REFUSED");
     }
     if (response.status < 200 || response.status >= 300) {
       response.close();
@@ -377,7 +377,7 @@ export async function fetchPublic(link: string | URL, network: NetworkOptions = 
     const declared = Number(response.headers["content-length"]);
     if (Number.isFinite(declared) && declared > maxBytes) {
       response.close();
-      throw new PackdeckError("download is too large");
+      throw new PackdeckError("download is too large", "REFUSED");
     }
     const chunks: Buffer[] = [];
     let size = 0;
@@ -392,7 +392,7 @@ export async function fetchPublic(link: string | URL, network: NetworkOptions = 
       for await (const chunk of response.body) {
         if (signal.aborted) throw stopReason(signal);
         size += chunk.length;
-        if (size > maxBytes) throw new PackdeckError("download is too large");
+        if (size > maxBytes) throw new PackdeckError("download is too large", "REFUSED");
         chunks.push(chunk);
       }
       if (signal.aborted) throw stopReason(signal);

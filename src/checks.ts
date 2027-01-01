@@ -1640,6 +1640,6 @@ export function attachReview(report: CheckReport, review: "security" | "compatib
   const value = reviewReply(reply);
   const parsed = review === "security" ? { ...parseSecurityReply(value, prompt.version), agents: null } : parseCompatibilityReply(value, prompt.version);
   const aiFindings = [...report.aiFindings, ...parsed.findings];
-  if (aiFindings.length > AI_FINDINGS_LIMIT) throw new PackdeckError(`a draft keeps at most ${AI_FINDINGS_LIMIT} AI findings; stage it again`);
+  if (aiFindings.length > AI_FINDINGS_LIMIT) throw new PackdeckError(`a draft keeps at most ${AI_FINDINGS_LIMIT} AI findings; stage it again`, "REFUSED");
   return { ...report, aiFindings, aiCompatibility: parsed.agents ?? report.aiCompatibility };
 }

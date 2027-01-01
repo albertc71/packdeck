@@ -39,7 +39,7 @@ export interface GitSource {
 const segment = /^[A-Za-z0-9_.-]+$/;
 
 export function githubRepo(owner: string, repo: string, extra: Partial<GitSource> = {}): GitSource {
-  if (!segment.test(owner) || !segment.test(repo) || [owner, repo].some((part) => part === "." || part === "..")) throw new PackdeckError("invalid GitHub repository");
+  if (!segment.test(owner) || !segment.test(repo) || [owner, repo].some((part) => part === "." || part === "..")) throw new PackdeckError("invalid GitHub repository", "INVALID_USAGE");
   const name = repo.replace(/\.git$/, "");
   return { kind: "git", remote: `https://github.com/${owner}/${name}.git`, packBase: `${owner}/${name}`, author: owner, ...extra };
 }
@@ -72,7 +72,7 @@ function splitAt(value: string): { base: string; at?: string } {
   const index = value.lastIndexOf("@");
   if (index <= 0) return { base: value };
   const at = value.slice(index + 1);
-  if (!at || !/^[A-Za-z0-9_.:/-]+$/.test(at)) throw new PackdeckError("invalid ref or skill after @");
+  if (!at || !/^[A-Za-z0-9_.:/-]+$/.test(at)) throw new PackdeckError("invalid ref or skill after @", "INVALID_USAGE");
   return { base: value.slice(0, index), at };
 }
 
@@ -101,23 +101,23 @@ export function parseLink(input: string): LinkSource {
   const source = input.trim();
   const { link, part } = splitLinkPart(source);
   const version = part === undefined ? {} : { version: versionInPart(part) };
-  if (/^git@|^[^/:@\s]+@[^/:\s]+:/.test(source)) throw new PackdeckError("ssh links are refused; use a public https link");
+  if (/^git@|^[^/:@\s]+@[^/:\s]+:/.test(source)) throw new PackdeckError("ssh links are refused; use a public https link", "REFUSED");
   const shorthand = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+(?:@[^\s]+)?)$/.exec(link);
   if (shorthand && !/^[A-Za-z][A-Za-z0-9+.-]*:/.test(source)) {
     const { base, at } = splitAt(shorthand[2]);
     return githubRepo(shorthand[1], base, at ? { at } : version);
   }
-  if (!/^[A-Za-z][A-Za-z0-9+.-]*:/.test(source)) throw new PackdeckError("enter a public https link or owner/repo");
+  if (!/^[A-Za-z][A-Za-z0-9+.-]*:/.test(source)) throw new PackdeckError("enter a public https link or owner/repo", "INVALID_USAGE");
   const url = checkLink(source);
-  if (url.search) throw new PackdeckError("links with a query are refused; remove the part after ?");
+  if (url.search) throw new PackdeckError("links with a query are refused; remove the part after ?", "REFUSED");
   const host = url.hostname.toLowerCase();
   const parts = url.pathname.split("/").filter(Boolean).map((part) => {
-    try { return decodeURIComponent(part); } catch { throw new PackdeckError("invalid link"); }
+    try { return decodeURIComponent(part); } catch { throw new PackdeckError("invalid link", "INVALID_USAGE"); }
   });
   const base = parts.at(-1)?.toLowerCase() ?? "";
   const fragment = url.hash.slice(1);
   if (host === "skills.sh" || host === "www.skills.sh") {
-    if (parts.length !== 3 || !parts.every((part) => segment.test(part))) throw new PackdeckError("a skills.sh link must name an owner, a repository and a skill");
+    if (parts.length !== 3 || !parts.every((part) => segment.test(part))) throw new PackdeckError("a skills.sh link must name an owner, a repository and a skill", "INVALID_USAGE");
     return { kind: "skills-sh", url, owner: parts[0], repo: parts[1], skill: parts[2] };
   }
   if (/\.(zip|tar\.gz|tgz)$/i.test(url.pathname)) {
@@ -127,7 +127,7 @@ export function parseLink(input: string): LinkSource {
       const pin = /^sha256[=:]([0-9a-fA-F]{64})$/.exec(piece);
       if (pin && sha256 === undefined) sha256 = pin[1].toLowerCase();
       else if (!pin && /^@[A-Za-z0-9_.:-]+$/.test(piece) && skill === undefined) skill = piece.slice(1);
-      else throw new PackdeckError("an archive link may end with one #sha256=<64 hex characters> and one @<skill>, joined by &");
+      else throw new PackdeckError("an archive link may end with one #sha256=<64 hex characters> and one @<skill>, joined by &", "INVALID_USAGE");
     }
     url.hash = "";
     return { kind: "archive", url, sha256, skill };
@@ -135,28 +135,28 @@ export function parseLink(input: string): LinkSource {
   const wellKnown = /\/\.well-known\/(agent-)?skills\/index\.json$/.test(url.pathname);
   if (wellKnown || ((url.pathname === "/" || url.pathname === "") && host !== "github.com")) {
     const skill = /^@[A-Za-z0-9_.:-]+$/.test(fragment) ? fragment.slice(1) : undefined;
-    if (fragment && !skill) throw new PackdeckError("a site link may end with #@<skill>");
+    if (fragment && !skill) throw new PackdeckError("a site link may end with #@<skill>", "INVALID_USAGE");
     const index = new URL(wellKnown ? url.pathname : "/.well-known/agent-skills/index.json", url.origin);
     return { kind: "well-known", url: index, skill };
   }
   url.hash = "";
   if (base === "marketplace.json") return { kind: "marketplace", url };
   if (host === "github.com") {
-    if (parts.length < 2) throw new PackdeckError("enter a public GitHub repository link");
+    if (parts.length < 2) throw new PackdeckError("enter a public GitHub repository link", "INVALID_USAGE");
     const kind = parts[2];
     if (parts.length === 2) {
       const { base: repo, at } = splitAt(parts[1]);
       return githubRepo(parts[0], repo, at ? { at } : version);
     }
     if ((kind === "tree" || kind === "blob") && parts.length > 3) return githubRepo(parts[0], parts[1], { refpath: parts.slice(3).join("/"), blob: kind === "blob" });
-    throw new PackdeckError("enter a GitHub repository, folder or SKILL.md link");
+    throw new PackdeckError("enter a GitHub repository, folder or SKILL.md link", "INVALID_USAGE");
   }
   if (base === "skill.md") return { kind: "skill-file", url };
   // Any other https link is read as a Git repository. GitLab-style "/-/tree/<ref>/<path>" links
   // name a folder at a revision; everything before "/-/" is the repository.
   const marker = parts.indexOf("-");
   const repoParts = marker >= 0 ? parts.slice(0, marker) : parts;
-  if (repoParts.length === 0) throw new PackdeckError("enter a Git repository link");
+  if (repoParts.length === 0) throw new PackdeckError("enter a Git repository link", "INVALID_USAGE");
   const last = splitAt(repoParts.at(-1)!);
   const cleanParts = [...repoParts.slice(0, -1), last.base];
   for (const part of cleanParts) safeSegments(part);
@@ -167,7 +167,7 @@ export function parseLink(input: string): LinkSource {
   if (last.at) result.at = last.at;
   if (marker >= 0) {
     const kind = parts[marker + 1];
-    if ((kind !== "tree" && kind !== "blob") || parts.length <= marker + 2) throw new PackdeckError("enter a Git repository, folder or SKILL.md link");
+    if ((kind !== "tree" && kind !== "blob") || parts.length <= marker + 2) throw new PackdeckError("enter a Git repository, folder or SKILL.md link", "INVALID_USAGE");
     result.refpath = parts.slice(marker + 2).join("/");
     result.blob = kind === "blob";
   }
@@ -300,25 +300,25 @@ export function marketplaceEntries(url: URL, value: unknown): MarketplaceEntry[]
     try {
       if (type === "github" && typeof object.repo === "string") {
         const [owner, repo, ...extra] = object.repo.split("/");
-        if (extra.length) throw new PackdeckError("invalid repository");
+        if (extra.length) throw new PackdeckError("invalid repository", "INVALID_USAGE");
         const subpath = typeof object.path === "string" ? object.path.replace(/^\.\//, "") : "";
         if (subpath) safeSegments(subpath);
         return { name, description, source: `github ${object.repo}${label}`, stage: githubRepo(owner, repo, { ...pins, ...(subpath ? { subpath } : {}) }), refused: null };
       }
       if ((type === "url" || type === "git" || type === "git-subdir") && typeof object.url === "string") {
         const parsed = parseLink(object.url);
-        if (parsed.kind !== "git") throw new PackdeckError("entry url is not a Git repository");
-        if (parsed.refpath !== undefined || parsed.at !== undefined || splitLinkPart(object.url).part !== undefined) throw new PackdeckError("entry url must name the repository only, with ref, sha and path given separately");
+        if (parsed.kind !== "git") throw new PackdeckError("entry url is not a Git repository", "INVALID_USAGE");
+        if (parsed.refpath !== undefined || parsed.at !== undefined || splitLinkPart(object.url).part !== undefined) throw new PackdeckError("entry url must name the repository only, with ref, sha and path given separately", "INVALID_USAGE");
         const subpath = typeof object.path === "string" ? object.path.replace(/^\.\//, "") : "";
         if (subpath) safeSegments(subpath);
         return { name, description, source: `${type} ${object.url}${label}`, stage: { ...parsed, ...pins, ...(subpath ? { subpath } : {}) }, refused: null };
       }
       if (type === "archive" && typeof object.url === "string") {
         const parsed = parseLink(object.url);
-        if (parsed.kind !== "archive") throw new PackdeckError("entry url is not a zip or tar.gz archive");
-        if (object.sha256 !== undefined && (typeof object.sha256 !== "string" || !/^[0-9a-fA-F]{64}$/.test(object.sha256))) throw new PackdeckError("entry sha256 is invalid");
+        if (parsed.kind !== "archive") throw new PackdeckError("entry url is not a zip or tar.gz archive", "INVALID_USAGE");
+        if (object.sha256 !== undefined && (typeof object.sha256 !== "string" || !/^[0-9a-fA-F]{64}$/.test(object.sha256))) throw new PackdeckError("entry sha256 is invalid", "INVALID_USAGE");
         const sha256 = typeof object.sha256 === "string" ? object.sha256.toLowerCase() : parsed.sha256;
-        if (parsed.sha256 && sha256 !== parsed.sha256) throw new PackdeckError("entry sha256 and its link pin differ");
+        if (parsed.sha256 && sha256 !== parsed.sha256) throw new PackdeckError("entry sha256 and its link pin differ", "INVALID_USAGE");
         return { name, description, source: `archive ${object.url}`, stage: { ...parsed, sha256 }, refused: null };
       }
     } catch (error) {

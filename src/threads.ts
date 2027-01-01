@@ -67,7 +67,7 @@ function latestByRoute(uses: Iterable<RouteUse>): RouteUse[] {
 const ID = /^[0-9a-f-]{36}$/;
 
 function threadFile(home: string, id: string): string {
-  if (!ID.test(id)) throw new PackdeckError("invalid draft id");
+  if (!ID.test(id)) throw new PackdeckError("invalid draft id", "INVALID_USAGE");
   return path.join(home, "threads", `${id}.json`);
 }
 

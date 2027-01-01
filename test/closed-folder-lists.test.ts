@@ -261,22 +261,32 @@ async function checkListsAndReads(
 
   if (shut.includes(".claude")) {
     const hiddenHook = await packdeck("hooks", "read", refs.claudeHookId, "--json");
-    assert.equal(hiddenHook.status, 1, `hidden hooks read exits 1, ${label}`);
+    assert.equal(hiddenHook.status, 3, `hidden hooks read exits 3, ${label}`);
     assert.equal(hiddenHook.stdout, "", `hidden hooks read leaves stdout empty, ${label}`);
-    assert.match(hiddenHook.stderr, /no hook found with id/);
-    for (const notice of expectedStderr) assert.ok(hiddenHook.stderr.includes(notice), `hidden hooks read names omitted folder, ${label}`);
+    const hookErr = JSON.parse(hiddenHook.stderr) as { ok: boolean; error: { code: string; exitCode: number; message: string; notices?: string[] } };
+    assert.equal(hookErr.ok, false);
+    assert.equal(hookErr.error.code, "NOT_FOUND");
+    assert.equal(hookErr.error.exitCode, 3);
+    assert.match(hookErr.error.message, /no hook found with id/);
+    assert.deepEqual([...(hookErr.error.notices ?? [])].sort(), expectedStderr, `hidden hooks read names omitted folder, ${label}`);
 
     const hiddenGuardrails = await packdeck("hooks", "test", refs.claudeScriptHookId, "--list-cases", "--json");
-    assert.equal(hiddenGuardrails.status, 1, `hidden hooks test --list-cases exits 1, ${label}`);
+    assert.equal(hiddenGuardrails.status, 3, `hidden hooks test --list-cases exits 3, ${label}`);
     assert.equal(hiddenGuardrails.stdout, "", `hidden hooks test --list-cases leaves stdout empty, ${label}`);
-    assert.match(hiddenGuardrails.stderr, /Could not match this hook/);
-    for (const notice of expectedStderr) assert.ok(hiddenGuardrails.stderr.includes(notice), `hidden hooks test --list-cases names omitted folder, ${label}`);
+    const guardrailErr = JSON.parse(hiddenGuardrails.stderr) as { ok: boolean; error: { code: string; exitCode: number; message: string; notices?: string[] } };
+    assert.equal(guardrailErr.ok, false);
+    assert.equal(guardrailErr.error.code, "NOT_FOUND");
+    assert.match(guardrailErr.error.message, /Could not match this hook/);
+    assert.deepEqual([...(guardrailErr.error.notices ?? [])].sort(), expectedStderr, `hidden hooks test --list-cases names omitted folder, ${label}`);
 
     const hiddenAgent = await packdeck("agents", "read", refs.claudeAgentId, "--json");
-    assert.equal(hiddenAgent.status, 1, `hidden agents read exits 1, ${label}`);
+    assert.equal(hiddenAgent.status, 3, `hidden agents read exits 3, ${label}`);
     assert.equal(hiddenAgent.stdout, "", `hidden agents read leaves stdout empty, ${label}`);
-    assert.match(hiddenAgent.stderr, /no agent found with id/);
-    for (const notice of expectedStderr) assert.ok(hiddenAgent.stderr.includes(notice), `hidden agents read names omitted folder, ${label}`);
+    const agentErr = JSON.parse(hiddenAgent.stderr) as { ok: boolean; error: { code: string; exitCode: number; message: string; notices?: string[] } };
+    assert.equal(agentErr.ok, false);
+    assert.equal(agentErr.error.code, "NOT_FOUND");
+    assert.match(agentErr.error.message, /no agent found with id/);
+    assert.deepEqual([...(agentErr.error.notices ?? [])].sort(), expectedStderr, `hidden agents read names omitted folder, ${label}`);
   }
 }
 
@@ -511,9 +521,11 @@ test("bounded check: closed hook, subagent, command and skill subfolders are nam
       }
       if (hiddenId) {
         const hiddenAgent = await packdeck("agents", "read", hiddenId, "--json");
-        assert.equal(hiddenAgent.status, 1);
-        assert.match(hiddenAgent.stderr, /no agent found with id/);
-        assert.ok(hiddenAgent.stderr.includes(CLOSED_LINE(at(rel))), `hidden agents read names ${rel}`);
+        assert.equal(hiddenAgent.status, 3);
+        const agentErr = JSON.parse(hiddenAgent.stderr) as { error: { code: string; message: string; notices?: string[] } };
+        assert.equal(agentErr.error.code, "NOT_FOUND");
+        assert.match(agentErr.error.message, /no agent found with id/);
+        assert.ok(agentErr.error.notices?.includes(CLOSED_LINE(at(rel))), `hidden agents read names ${rel}`);
       }
     });
   }
@@ -521,9 +533,11 @@ test("bounded check: closed hook, subagent, command and skill subfolders are nam
   // Hidden hook inside a closed hook subfolder names that subfolder on stderr when hooks read fails.
   await withClosed([at(".grok/hooks")], async () => {
     const hiddenHook = await packdeck("hooks", "read", grokDeployHookId, "--json");
-    assert.equal(hiddenHook.status, 1);
-    assert.match(hiddenHook.stderr, /no hook found with id/);
-    assert.ok(hiddenHook.stderr.includes(CLOSED_LINE(at(".grok/hooks"))));
+    assert.equal(hiddenHook.status, 3);
+    const hookErr = JSON.parse(hiddenHook.stderr) as { error: { code: string; message: string; notices?: string[] } };
+    assert.equal(hookErr.error.code, "NOT_FOUND");
+    assert.match(hookErr.error.message, /no hook found with id/);
+    assert.ok(hookErr.error.notices?.includes(CLOSED_LINE(at(".grok/hooks"))));
   });
 
   // Closing only ~/.claude/commands is named by commands list and not by unrelated commands that do not scan commands.
@@ -613,13 +627,13 @@ test("real packdeck CLI lists ids usable for hooks off and mcp off beside closed
     assert.deepEqual(stderrLines(readHook.stderr), [CLOSED_LINE(claude)]);
 
     const hiddenHook = spawnPackdeck(home, ["hooks", "read", claudeHookId]);
-    assert.equal(hiddenHook.status, 1);
+    assert.equal(hiddenHook.status, 3);
     assert.equal(hiddenHook.stdout, "");
     assert.match(hiddenHook.stderr, /no hook found with id/);
     assert.ok(hiddenHook.stderr.includes(CLOSED_LINE(claude)));
 
     const hiddenAgent = spawnPackdeck(home, ["agents", "read", claudeAgentId]);
-    assert.equal(hiddenAgent.status, 1);
+    assert.equal(hiddenAgent.status, 3);
     assert.equal(hiddenAgent.stdout, "");
     assert.match(hiddenAgent.stderr, /no agent found with id/);
     assert.ok(hiddenAgent.stderr.includes(CLOSED_LINE(claude)));

@@ -6,6 +6,7 @@ import { insideSource, packDir, packFilesRoot, readPlain, routeLeaf, sameFolderS
 import { packParts } from "./plugin-parts.ts";
 import { pluginWriteActive, replacePluginPath, watchPluginCopy, withPluginWrites, writeDigest, writeNode } from "./plugin-writes.ts";
 import { isGone } from "./skills.ts";
+import { cliCodeOf } from "./errors.ts";
 import { checkLibrary, checkPackFolder, checkPackSlot, loadPacks, packStorage, PackdeckError } from "./store.ts";
 import type { GitRefKind, PackRecord } from "./types.ts";
 
@@ -153,10 +154,10 @@ export function inspectCopyFiles(home: string, existing: PackRecord): CopyFilesS
 }
 
 export function copyFilesProblem(id: string, state: Exclude<CopyFilesState, { kind: "present" | "gone" }>): PackdeckError {
-  if (state.kind === "invalid") return new PackdeckError(state.reason);
-  if (state.kind === "unreadable") return new PackdeckError(`Packdeck could not read ${id}'s files folder (${state.code}); it left the library copy alone`);
-  if (state.kind === "unexpected") return new PackdeckError(`${id}'s files are gone, but its library folder holds unexpected entries beside pack.json; Packdeck did not replace it`);
-  return new PackdeckError(`${id} is missing files for ${state.missing.join(", ")} in the library, while other files remain in its files folder; Packdeck did not overwrite them`);
+  if (state.kind === "invalid") return new PackdeckError(state.reason, "REFUSED");
+  if (state.kind === "unreadable") return new PackdeckError(`Packdeck could not read ${id}'s files folder (${state.code}); it left the library copy alone`, "RUNTIME_ERROR");
+  if (state.kind === "unexpected") return new PackdeckError(`${id}'s files are gone, but its library folder holds unexpected entries beside pack.json; Packdeck did not replace it`, "REFUSED");
+  return new PackdeckError(`${id} is missing files for ${state.missing.join(", ")} in the library, while other files remain in its files folder; Packdeck did not overwrite them`, "REFUSED");
 }
 
 // Compares a recorded canonical folder path against an incoming canonical folder without blind whole-path
@@ -246,7 +247,7 @@ function describeIncomingGitRef(refKind: GitRefKind, label: string | null, commi
 }
 
 function gitRefMismatch(existing: PackRecord, source: string, incomingDesc: string): PackdeckError {
-  return new PackdeckError(`${existing.id} is already in the library from ${existing.source} (${describeRecordedGitRef(existing)}), and its files are gone; ${source} resolves to ${incomingDesc}, so Packdeck did not replace it`);
+  return new PackdeckError(`${existing.id} is already in the library from ${existing.source} (${describeRecordedGitRef(existing)}), and its files are gone; ${source} resolves to ${incomingDesc}, so Packdeck did not replace it`, "CONFLICT");
 }
 
 function checkGitRefMatch(
@@ -273,7 +274,7 @@ function checkGitRefMatch(
     if (incoming.refKind !== existing.refKind) throw gitRefMismatch(existing, source, incomingDesc);
   } else if (incoming.refAmbiguous) {
     const shared = incoming.label ?? existing.branch ?? "that ref";
-    throw new PackdeckError(`${existing.id} is already in the library from ${existing.source} (${existing.branch ?? "unknown"}), and its files are gone; the remote has both a branch and a tag named ${shared} and the saved record does not say which one it used, so Packdeck did not replace it`);
+    throw new PackdeckError(`${existing.id} is already in the library from ${existing.source} (${existing.branch ?? "unknown"}), and its files are gone; the remote has both a branch and a tag named ${shared} and the saved record does not say which one it used, so Packdeck did not replace it`, "CONFLICT");
   }
   if (incoming.label !== null) {
     if (incoming.label !== existing.branch) throw gitRefMismatch(existing, source, incomingDesc);
@@ -302,51 +303,51 @@ export function assertRecoveredGitRef(
 // parsers), and validation/confirmation of recovery drafts.
 export function assertCanRecoverPack(existing: PackRecord, target: RecoverySource): void {
   if (existing.builtWithAi) {
-    throw new PackdeckError(`${existing.id} was built with AI and its files are gone; Packdeck cannot put them back from ${target.source}`);
+    throw new PackdeckError(`${existing.id} was built with AI and its files are gone; Packdeck cannot put them back from ${target.source}`, "REFUSED");
   }
   if (existing.source === BUILTIN_SOURCE) {
-    throw new PackdeckError(`${existing.id} is a built-in pack and its files are gone; run packdeck add ${existing.id} to put them back`);
+    throw new PackdeckError(`${existing.id} is a built-in pack and its files are gone; run packdeck add ${existing.id} to put them back`, "REFUSED");
   }
   if (existing.manifestHome) {
-    throw new PackdeckError(`${existing.id} is already in the library from ${existing.source}, and its files are gone; Packdeck did not replace it from a different source`);
+    throw new PackdeckError(`${existing.id} is already in the library from ${existing.source}, and its files are gone; Packdeck did not replace it from a different source`, "CONFLICT");
   }
   if (target.kind === "folder") {
     if (!sameLocalSource(existing, target.source)) {
-      throw new PackdeckError(`${existing.id} is already in the library from ${existing.source}, and its files are gone; Packdeck did not replace it from a different source`);
+      throw new PackdeckError(`${existing.id} is already in the library from ${existing.source}, and its files are gone; Packdeck did not replace it from a different source`, "CONFLICT");
     }
     if (target.route === "add" && isReviewedImport(existing)) {
-      throw new PackdeckError(`${existing.id} was added through Add link or folder from ${existing.source}, and its files are gone; add it again from that same source through Add link or folder`);
+      throw new PackdeckError(`${existing.id} was added through Add link or folder from ${existing.source}, and its files are gone; add it again from that same source through Add link or folder`, "REFUSED");
     }
     return;
   }
   const exactSource = matchesRecordedSource(existing, target.source);
   if (target.kind === "link") {
     if (target.parser !== (existing.refresh?.kind === "parser") || (target.entry ?? undefined) !== (existing.refresh?.entry ?? undefined) || !exactSource) {
-      throw new PackdeckError(`${existing.id} is already in the library from ${existing.source}, and its files are gone; Packdeck did not replace it from a different source`);
+      throw new PackdeckError(`${existing.id} is already in the library from ${existing.source}, and its files are gone; Packdeck did not replace it from a different source`, "CONFLICT");
     }
     return;
   }
   const prev = existingGitRemote(existing.source);
   const sameRepo = Boolean(prev && sameGitRemote(prev.remote, target.remote));
   if (target.route === "add" && (exactSource || sameRepo) && isReviewedImport(existing)) {
-    throw new PackdeckError(`${existing.id} was added through Add link or folder from ${existing.source}, and its files are gone; add it again from that same source through Add link or folder`);
+    throw new PackdeckError(`${existing.id} was added through Add link or folder from ${existing.source}, and its files are gone; add it again from that same source through Add link or folder`, "REFUSED");
   }
   if (target.parser !== (existing.refresh?.kind === "parser") || (target.entry ?? undefined) !== (existing.refresh?.entry ?? undefined)) {
-    throw new PackdeckError(`${existing.id} is already in the library from ${existing.source}, and its files are gone; Packdeck did not replace it from a different source`);
+    throw new PackdeckError(`${existing.id} is already in the library from ${existing.source}, and its files are gone; Packdeck did not replace it from a different source`, "CONFLICT");
   }
   if (!exactSource) {
     if (target.parser || target.skillFilter || !sameRepo || /#@/.test(existing.source) || /^https?:\/\/(?:www\.)?skills\.sh\//i.test(existing.source)) {
-      throw new PackdeckError(`${existing.id} is already in the library from ${existing.source}, and its files are gone; Packdeck did not replace it from a different source`);
+      throw new PackdeckError(`${existing.id} is already in the library from ${existing.source}, and its files are gone; Packdeck did not replace it from a different source`, "CONFLICT");
     }
     if (prev?.hasSkillFilter) {
       const suffix = existing.source.trim().slice(existing.source.trim().lastIndexOf("@") + 1).replace(/^refs\/(?:heads|tags)\//, "");
       if (suffix !== existing.branch && suffix !== existing.commit) {
-        throw new PackdeckError(`${existing.id} is already in the library from ${existing.source}, and its files are gone; Packdeck did not replace it from a different source`);
+        throw new PackdeckError(`${existing.id} is already in the library from ${existing.source}, and its files are gone; Packdeck did not replace it from a different source`, "CONFLICT");
       }
     }
   }
   if (existing.sourceSubpath !== undefined && existing.sourceSubpath !== target.subpath) {
-    throw new PackdeckError(`${existing.id} is already in the library from ${existing.source}, and its files are gone; Packdeck did not replace it from a different source`);
+    throw new PackdeckError(`${existing.id} is already in the library from ${existing.source}, and its files are gone; Packdeck did not replace it from a different source`, "CONFLICT");
   }
   checkGitRefMatch(existing, target.source, target);
 }
@@ -357,9 +358,9 @@ export function assertCanRecoverPack(existing: PackRecord, target: RecoverySourc
 export function checkRecoveryCandidate(home: string, packId: string, target: RecoverySource): PackRecord | null {
   const existing = loadPacks(home).find((pack) => pack.id === packId);
   if (!existing) return null;
-  if (packStorage(home, existing) !== "copy") throw new PackdeckError("pack already exists");
+  if (packStorage(home, existing) !== "copy") throw new PackdeckError("pack already exists", "CONFLICT");
   const state = inspectCopyFiles(home, existing);
-  if (state.kind === "present") throw new PackdeckError("pack already exists");
+  if (state.kind === "present") throw new PackdeckError("pack already exists", "CONFLICT");
   if (state.kind !== "gone") throw copyFilesProblem(existing.id, state);
   assertCanRecoverPack(existing, target);
   return existing;
@@ -385,14 +386,14 @@ export function assertRestoredSkills(
         throw new PackdeckError(`Packdeck could not read ${existing.id}'s source files (${tree.unreadable}); it left the library copy alone`);
       }
       if (tree !== "has-files") {
-        throw new PackdeckError(`${existing.id} cannot be restored because the source has no files to put back; Packdeck left the library copy alone`);
+        throw new PackdeckError(`${existing.id} cannot be restored because the source has no files to put back; Packdeck left the library copy alone`, "REFUSED");
       }
       const exactMatch = existing.refresh?.digest !== undefined && writeDigest(candidateFilesDir) === existing.refresh.digest;
       if (!exactMatch) {
         const parts = packParts(candidateFilesDir, { ...existing, skills: [] }, undefined, { allowPackageRunners: true });
         const hasPayload = parts.some((group) => group.commands.length > 0 || group.agents.length > 0 || group.hooks.length > 0 || group.servers.length > 0);
         if (!hasPayload) {
-          throw new PackdeckError(`${existing.id} cannot be restored because the source no longer holds any verifiable commands, subagents, hooks or tool servers; Packdeck left the library copy alone`);
+          throw new PackdeckError(`${existing.id} cannot be restored because the source no longer holds any verifiable commands, subagents, hooks or tool servers; Packdeck left the library copy alone`, "REFUSED");
         }
       }
     }
@@ -405,7 +406,7 @@ export function assertRestoredSkills(
   for (const skill of existing.skills) {
     const rel = skillRelFolder(existingFiles, skill.directory);
     if (rel === null) {
-      throw new PackdeckError(`${existing.id} records a skill path outside its files folder; Packdeck left the library copy alone`);
+      throw new PackdeckError(`${existing.id} records a skill path outside its files folder; Packdeck left the library copy alone`, "REFUSED");
     }
     const key = `${skill.name}\0${rel}`;
     if (have.has(key)) continue;
@@ -416,10 +417,10 @@ export function assertRestoredSkills(
     }
   }
   if (missing.length > 0) {
-    throw new PackdeckError(`${existing.id} cannot be restored because the source no longer has ${missing.join(", ")} in its recorded folder; Packdeck left the library copy alone`);
+    throw new PackdeckError(`${existing.id} cannot be restored because the source no longer has ${missing.join(", ")} in its recorded folder; Packdeck left the library copy alone`, "REFUSED");
   }
   if (unselected.length > 0) {
-    throw new PackdeckError(`cannot restore ${existing.id} without its recorded skill${unselected.length === 1 ? "" : "s"} ${unselected.join(", ")}; select ${unselected.length === 1 ? "it" : "them"} or remove ${existing.id} first`);
+    throw new PackdeckError(`cannot restore ${existing.id} without its recorded skill${unselected.length === 1 ? "" : "s"} ${unselected.join(", ")}; select ${unselected.length === 1 ? "it" : "them"} or remove ${existing.id} first`, "REFUSED");
   }
 }
 
@@ -433,17 +434,17 @@ export function bindLostCopySlot(home: string, existing: PackRecord): PackSlotBi
   const expectedNode = writeNode(target);
   const recordFile = path.join(target, "pack.json");
   const leaf = routeLeaf(recordFile, target);
-  if (!leaf || !leaf.isFile()) throw new PackdeckError(`${existing.id} is not a plain pack folder`);
+  if (!leaf || !leaf.isFile()) throw new PackdeckError(`${existing.id} is not a plain pack folder`, "REFUSED");
   const checked = JSON.parse(readPlain(recordFile, target, leaf, (fd) => fs.readFileSync(fd, "utf8"))) as PackRecord;
   if (JSON.stringify(checked) !== JSON.stringify(existing)) {
-    throw new PackdeckError(`${existing.id} changed before Packdeck could restore it; try again`);
+    throw new PackdeckError(`${existing.id} changed before Packdeck could restore it; try again`, "CONFLICT");
   }
   const state = inspectCopyFiles(home, checked);
   if (state.kind !== "gone") {
-    throw state.kind === "present" ? new PackdeckError(`${existing.id} already exists`) : copyFilesProblem(existing.id, state);
+    throw state.kind === "present" ? new PackdeckError(`${existing.id} already exists`, "CONFLICT") : copyFilesProblem(existing.id, state);
   }
   if (writeDigest(target) !== expected || writeNode(target) !== expectedNode) {
-    throw new PackdeckError(`${existing.id} changed while Packdeck checked it; try again`);
+    throw new PackdeckError(`${existing.id} changed while Packdeck checked it; try again`, "CONFLICT");
   }
   return { expected, expectedNode, record: checked };
 }
@@ -459,16 +460,16 @@ export function commitRecoveredPack(
   beforeSwap?: () => void,
 ): void {
   const latest = loadPacks(home).find((item) => item.id === id);
-  if (!latest) throw new PackdeckError(`${id} changed while staging; try again`);
+  if (!latest) throw new PackdeckError(`${id} changed while staging; try again`, "CONFLICT");
   const again = inspectCopyFiles(home, latest);
   if (again.kind !== "gone") {
-    throw again.kind === "present" ? new PackdeckError(`${id} already exists`) : copyFilesProblem(id, again);
+    throw again.kind === "present" ? new PackdeckError(`${id} already exists`, "CONFLICT") : copyFilesProblem(id, again);
   }
   beforeSwap?.();
   const target = packDir(home, id);
   checkPackSlot(home, id);
   if (writeDigest(target) !== binding.expected || writeNode(target) !== binding.expectedNode) {
-    throw new PackdeckError(`${id} changed while staging; try again`);
+    throw new PackdeckError(`${id} changed while staging; try again`, "CONFLICT");
   }
   const prepared = writeDigest(stagedDir);
   const swap = () => replacePluginPath(target, stagedDir, {
@@ -478,7 +479,7 @@ export function commitRecoveredPack(
     afterPark: () => {
       checkPackSlot(home, id);
       if (fs.lstatSync(target, { throwIfNoEntry: false }) !== undefined) {
-        throw new PackdeckError(`${id} changed while Packdeck replaced it`);
+        throw new PackdeckError(`${id} changed while Packdeck replaced it`, "CONFLICT");
       }
     },
   });
@@ -491,6 +492,6 @@ export function commitRecoveredPack(
     }
   } catch (error) {
     if (error instanceof PackdeckError) throw error;
-    throw new PackdeckError(error instanceof Error ? error.message : String(error));
+    throw new PackdeckError(error instanceof Error ? error.message : String(error), { cause: error, code: cliCodeOf(error) });
   }
 }

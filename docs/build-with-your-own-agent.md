@@ -5,7 +5,7 @@ Packdeck comes with a built-in pack, `builtin:packdeck-tools`. It has two skills
 - `packdeck-build` builds a skill or plugin as a Packdeck build draft.
 - `packdeck-change` turns what you ask for into a change set and stages it for you to apply in the desktop app, as [Change Packdeck from your agent](#change-packdeck-from-your-agent) describes.
 
-The text of the pack is part of Packdeck's own code, so adding it uses no network and no package manager.
+The text of the pack is part of Packdeck's own code, so adding it uses no network and no package manager. In the desktop app, you can install or update it in one click from **Settings → Advanced → Command line → Agent tools pack** (adding it to your library without changing agent settings), or from the terminal:
 
 ```text
 packdeck add builtin:packdeck-tools

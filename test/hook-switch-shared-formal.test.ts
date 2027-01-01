@@ -268,7 +268,7 @@ for (const [title, layout] of Object.entries(LAYOUTS)) {
               counts.switched += 1;
               continue;
             }
-            assert.deepEqual([status, stdout, now], [1, "", start], context);
+            assert.deepEqual([status, stdout, now], [4, "", start], context);
           }
         }
       }
@@ -307,7 +307,7 @@ test("hooks switched off before ~/.grok is emptied still refuse --harness on for
               : `${empty}, so it cannot switch hooks for Grok Build terminal`)
           : `hook ${hook.id} comes from ${hook.sourceFile}, which Grok Build terminal may also read (${empty}), so it cannot be switched for ${agent} alone; ${nothing}`;
         assert.equal(stderr, expected);
-        assert.deepEqual([status, stdout, seen()], [1, "", start]);
+        assert.deepEqual([status, stdout, seen()], [4, "", start]);
       }
     }
   }
@@ -393,7 +393,7 @@ test("another definite reader still governs beside emptied ~/.grok without blami
       const { status, stdout, stderr } = await packdeck("hooks", "off", ...ids, "--harness", "cursor");
       const nothing = ids.length > 1 ? "nothing was switched" : "nothing was changed";
       assert.equal(stderr, `hook ${hook.id} comes from ${hook.sourceFile}, which codex and cursor read, so it cannot be switched for cursor alone; ${nothing}`);
-      assert.deepEqual([status, stdout, seen()], [1, "", start]);
+      assert.deepEqual([status, stdout, seen()], [4, "", start]);
     }
   }
   assert.deepEqual(fs.readdirSync(at(".grok")), []);

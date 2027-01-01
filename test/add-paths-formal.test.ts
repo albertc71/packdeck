@@ -95,7 +95,7 @@ test("add refuses a committed link before classifying a GitHub subpath as a file
   };
   const refuses = (kind: string, entry: string) => {
     const result = add(kind, entry);
-    assert.equal(result.status, 1, result.stderr || result.stdout);
+    assert.equal(result.status, 4, result.stderr || result.stdout);
     assert.match(result.stderr, /link/);
     assert.ok(result.stderr.includes(path.basename(entry)), result.stderr);
   };

@@ -572,7 +572,7 @@ test("CLI packdeck mcp on and packdeck restore recover a switched-off server whe
   assert.equal((await cli.packdeck("mcp", "off", "claude-settings:mcp:docs")).status, 0);
   cli.write(".claude/settings.json", dropped);
   const wrongHarness = await cli.packdeck("mcp", "on", "claude-settings:mcp:docs", "--harness", "codex");
-  assert.equal(wrongHarness.status, 1);
+  assert.equal(wrongHarness.status, 4);
   assert.equal(fs.readFileSync(settings, "utf8"), dropped);
   const onRes = await cli.packdeck("mcp", "on", "claude-settings:mcp:docs");
   assert.equal(onRes.status, 0, onRes.stderr);

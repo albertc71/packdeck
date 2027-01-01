@@ -768,7 +768,7 @@ test("a command-line restore refuses while an agent command runs, and goes ahead
   assert.ok(alive(writer), "the command's program ran when the restore started");
   const refused = restore();
   assert.ok(alive(writer), "the command's program still ran when the restore ended");
-  assert.equal(refused.status, 1, refused.stderr);
+  assert.equal(refused.status, 4, refused.stderr);
   assert.match(refused.stderr, /may still be running/);
   assert.equal(claude(), before, "the refused restore changed no settings");
 

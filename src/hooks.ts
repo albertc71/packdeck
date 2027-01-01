@@ -21,7 +21,7 @@ import {
 import { programKind } from "./checks.ts";
 import { codexAcceptsHooksJson } from "./codex-hooks.ts";
 import { publicHookRecord } from "./hook-env.ts";
-import { closedBy, couldNotOpen, folderEntries, isLeftOut, isShowing, leftOutAt, leftOutItem, leftOutSwitch, outermostClosed, refuseLeftOut, reportClosedEntry, type ClosedFolder } from "./closed-folders.ts";
+import { closedBy, closedFolderCliCode, couldNotOpen, folderEntries, isLeftOut, isShowing, leftOutAt, leftOutItem, leftOutSwitch, outermostClosed, refuseLeftOut, reportClosedEntry, type ClosedFolder } from "./closed-folders.ts";
 import { parseHookBackground, parseHookOnFailure } from "./hook-blocking.ts";
 import { COPY_HARNESSES } from "./copy-switches.ts";
 import {
@@ -72,7 +72,7 @@ import { checkedMove, runAllOrNone, type QuarantineEntityInput, type SwitchStep 
 import { resolveLinks } from "./resolve-links.ts";
 import { scriptWordIndex } from "./script-word.ts";
 import { isGone, type DiscoverOptions } from "./skills.ts";
-import { isWholePackMember, loadEntityQuarantine, loadPacks, nothingSwitched, packageRunnersAllowed, PackdeckError, readingLibrary, readProfiles, readState, settingsRead, unreadInLibrary, unreadSetting, visible } from "./store.ts";
+import { cliCodeOf, combineCliErrorCodes, isWholePackMember, loadEntityQuarantine, loadPacks, nothingSwitched, packageRunnersAllowed, PackdeckError, readingLibrary, readProfiles, readState, settingsRead, unreadInLibrary, unreadSetting, visible, type CliErrorCode } from "./store.ts";
 import { extractTomlHookDeclaration, parseTomlHookLayout, parseTomlHooks, readTomlTopLevel, reinsertStashedTomlHook, removeParsedTomlHook, stashedTomlHookText, tomlStatements, type ParsedTomlHook, type RemovedTomlHook } from "./toml-edit.ts";
 import { assertPlainWritableSettingsTarget } from "./settings-access.ts";
 import { atomicWrite, atomicWriteSettings } from "./transaction.ts";
@@ -297,15 +297,28 @@ export function isRefusedCodexHook(hook: HookRecord): boolean {
   return refusedCodexHooks.has(hook);
 }
 
-function missingHookMessage(hooks: readonly HookRecord[], id: string): string {
+const hookStateErrorCodes = new WeakMap<HarnessEntityState, CliErrorCode>();
+
+function markHookState(state: HarnessEntityState, code: CliErrorCode): HarnessEntityState {
+  hookStateErrorCodes.set(state, code);
+  return state;
+}
+
+function missingHookError(hooks: readonly HookRecord[], id: string): PackdeckError {
   const displaced = hooks.filter((item) => legacyHookRefs.get(item)?.legacyId === id);
   if (displaced.length === 1) {
-    return `hook ${id} changed ID to ${displaced[0].id} after its group matcher was restored; refresh the hook list and use ${displaced[0].id}`;
+    return new PackdeckError(
+      `hook ${id} changed ID to ${displaced[0].id} after its group matcher was restored; refresh the hook list and use ${displaced[0].id}`,
+      "CONFLICT",
+    );
   }
   if (displaced.length > 1) {
-    return `hook ${id} is an old ID whose group matcher changed; refresh the hook list and select the intended hook`;
+    return new PackdeckError(
+      `hook ${id} is an old ID whose group matcher changed; refresh the hook list and select the intended hook`,
+      "CONFLICT",
+    );
   }
-  return `no hook found with id ${id}`;
+  return new PackdeckError(`no hook found with id ${id}`, "NOT_FOUND");
 }
 
 function makeStableInlineId(
@@ -551,7 +564,7 @@ function readStashedHooksStrict(home: string): StashedHookEntry[] {
   }
   if (!stat) return [];
   if (stat.isSymbolicLink() || !stat.isFile()) {
-    throw new PackdeckError(`${file} is not a regular file; refusing to overwrite stashed hooks`);
+    throw new PackdeckError(`${file} is not a regular file; refusing to overwrite stashed hooks`, "REFUSED");
   }
   let text: string;
   try {
@@ -598,16 +611,16 @@ function removeInlineJsonHook(
     throw new PackdeckError(`${sourceFile} is not a valid JSON object; Packdeck did not edit it`);
   }
   if (parsed.hasComments) {
-    throw new PackdeckError(`${sourceFile} contains JSONC comments that Packdeck will not overwrite; edit it manually`);
+    throw new PackdeckError(`${sourceFile} contains JSONC comments that Packdeck will not overwrite; edit it manually`, "REFUSED");
   }
   const doc = structuredClone(parsed.value) as Record<string, unknown>;
   if (!isRecord(doc.hooks)) {
-    throw new PackdeckError(`${sourceFile} has no hooks object; rescan hooks and try again`);
+    throw new PackdeckError(`${sourceFile} has no hooks object; rescan hooks and try again`, "CONFLICT");
   }
   const rawEvent = hook.rawEvent ?? hook.event;
   const eventList = doc.hooks[rawEvent];
   if (!Array.isArray(eventList)) {
-    throw new PackdeckError(`${sourceFile} no longer contains hook event ${rawEvent}; rescan hooks and try again`);
+    throw new PackdeckError(`${sourceFile} no longer contains hook event ${rawEvent}; rescan hooks and try again`, "CONFLICT");
   }
   const groupIndex = hook.groupIndex ?? 0;
   const hookIndex = hook.hookIndex ?? 0;
@@ -620,7 +633,7 @@ function removeInlineJsonHook(
   if (hook.flatEntry) {
     const target = eventList[groupIndex];
     if (!isRecord(target)) {
-      throw new PackdeckError(`${sourceFile} changed before Packdeck could disable ${hook.name}; rescan hooks and try again`);
+      throw new PackdeckError(`${sourceFile} changed before Packdeck could disable ${hook.name}; rescan hooks and try again`, "CONFLICT");
     }
     entryJson = structuredClone(target);
     if (hook.rootId === "claude") groupConditions = collectGroupHookConditions(target, true);
@@ -629,11 +642,11 @@ function removeInlineJsonHook(
   } else {
     const group = eventList[groupIndex];
     if (!isRecord(group) || !Array.isArray(group.hooks)) {
-      throw new PackdeckError(`${sourceFile} changed before Packdeck could disable ${hook.name}; rescan hooks and try again`);
+      throw new PackdeckError(`${sourceFile} changed before Packdeck could disable ${hook.name}; rescan hooks and try again`, "CONFLICT");
     }
     const target = group.hooks[hookIndex];
     if (!isRecord(target)) {
-      throw new PackdeckError(`${sourceFile} changed before Packdeck could disable ${hook.name}; rescan hooks and try again`);
+      throw new PackdeckError(`${sourceFile} changed before Packdeck could disable ${hook.name}; rescan hooks and try again`, "CONFLICT");
     }
     entryJson = structuredClone(target);
     if (hook.rootId === "claude") groupConditions = collectGroupHookConditions(group, false);
@@ -674,7 +687,7 @@ function reinsertInlineJsonHook(currentText: string, entry: StashedHookEntry): {
     throw new PackdeckError(`${entry.sourceFile} is not valid JSON, so Packdeck could not restore ${entry.id}`);
   }
   if (parsed.hasComments) {
-    throw new PackdeckError(`${entry.sourceFile} contains JSONC comments that Packdeck cannot rewrite losslessly; edit the file by hand to restore ${entry.id}`);
+    throw new PackdeckError(`${entry.sourceFile} contains JSONC comments that Packdeck cannot rewrite losslessly; edit the file by hand to restore ${entry.id}`, "REFUSED");
   }
   const doc = structuredClone(parsed.value) as Record<string, unknown>;
   if (doc.hooks === undefined) doc.hooks = {};
@@ -753,10 +766,10 @@ function removeInlineTomlHook(beforeText: string, hook: HookRecord): RemovedToml
       (item.command ?? item.url ?? "") === (hook.command ?? hook.url ?? ""),
   );
   if (!target) {
-    throw new PackdeckError(`${hook.sourceFile} no longer contains TOML hook ${hook.name}; rescan hooks and try again`);
+    throw new PackdeckError(`${hook.sourceFile} no longer contains TOML hook ${hook.name}; rescan hooks and try again`, "CONFLICT");
   }
   if (!target.canSpliceBlock) {
-    throw new PackdeckError(`${hook.sourceFile} defines ${hook.name} in a TOML form that cannot be spliced safely`);
+    throw new PackdeckError(`${hook.sourceFile} defines ${hook.name} in a TOML form that cannot be spliced safely`, "REFUSED");
   }
   return removeParsedTomlHook(beforeText, target);
 }
@@ -798,6 +811,7 @@ function assertNoPartedGroupRejoined(beforeText: string, afterText: string, muta
     if (!staysParted) {
       throw new PackdeckError(
         `switching off this hook would rejoin the separated Grok Build ${item.event} (${item.matcher}) hook to its group header and change saved hook IDs; edit ${place} by hand`,
+        "REFUSED",
       );
     }
   }
@@ -806,7 +820,7 @@ function assertNoPartedGroupRejoined(beforeText: string, afterText: string, muta
 // The text of a settings file without one hook, and the record that can put it back. place is the file's resolved path.
 function takeHookOut(hook: HookRecord, place: string, beforeText: string): { text: string; entry: StashedHookEntry; mutation: HookPositionMutation } {
   if (hook.storage !== "inline-json" && hook.storage !== "inline-toml") {
-    throw new PackdeckError(`hook ${hook.id} is not an inline JSON or TOML hook`);
+    throw new PackdeckError(`hook ${hook.id} is not an inline JSON or TOML hook`, "REFUSED");
   }
   const json = hook.storage === "inline-json" ? removeInlineJsonHook(beforeText, place, hook) : null;
   const toml = json ? null : removeInlineTomlHook(beforeText, hook);
@@ -1124,7 +1138,7 @@ function assertEntryNotAlreadyLive(
     maxExpected = Math.max(maxExpected, entryExpectedCount(other, sig));
   }
   if (liveCount >= maxExpected) {
-    throw new PackdeckError(`${entry.sourceFile} already contains ${entry.hookSnapshot.name}; refusing to insert a duplicate copy`);
+    throw new PackdeckError(`${entry.sourceFile} already contains ${entry.hookSnapshot.name}; refusing to insert a duplicate copy`, "CONFLICT");
   }
   // When live plus stashed copies exceed maxExpected, at least one stashed entry is a stale copy of an already-live
   // occurrence (e.g. after a failed stash drop or unreadable undo). Allow genuinely missing sibling slots while
@@ -1136,11 +1150,11 @@ function assertEntryNotAlreadyLive(
     const matchesBefore = (item: StashedHookEntry) =>
       item.beforeFileText !== undefined && (item.beforeFileText === currentText || item.beforeFileText.trim() === trimmedCurrent);
     if (matchesBefore(entry) && sameSigOthers.some((other) => !matchesBefore(other))) {
-      throw new PackdeckError(`${entry.sourceFile} already contains ${entry.hookSnapshot.name}; refusing to insert a duplicate copy`);
+      throw new PackdeckError(`${entry.sourceFile} already contains ${entry.hookSnapshot.name}; refusing to insert a duplicate copy`, "CONFLICT");
     }
     const livePosKeys = new Set(liveMatches.map((o) => o.posKey));
     if (livePosKeys.has(entryPositionKey(entry)) && sameSigOthers.some((other) => !livePosKeys.has(entryPositionKey(other)))) {
-      throw new PackdeckError(`${entry.sourceFile} already contains ${entry.hookSnapshot.name}; refusing to insert a duplicate copy`);
+      throw new PackdeckError(`${entry.sourceFile} already contains ${entry.hookSnapshot.name}; refusing to insert a duplicate copy`, "CONFLICT");
     }
   }
 }
@@ -1362,7 +1376,7 @@ function writeStashSwitch(home: string, { sourceFile, place, text, entries, enab
     for (const want of expected) {
       const got = byId.get(want.id);
       if (!got || canonicalJsonValue(got) !== canonicalJsonValue(want)) {
-        throw new PackdeckError(`${file} no longer holds the saved recovery record for ${want.id}; nothing was written`);
+        throw new PackdeckError(`${file} no longer holds the saved recovery record for ${want.id}; nothing was written`, "CONFLICT");
       }
     }
   };
@@ -1379,7 +1393,7 @@ function writeStashSwitch(home: string, { sourceFile, place, text, entries, enab
     const live = readStashedHooksStrict(home);
     // Undoing an enable can reclaim only the slots it emptied. Compensation after a failed drop still owns its backup.
     if (enabled && !alreadyInStash && (ownOriginal.length !== entries.length || live.some(({ id }) => entryIds.has(id)))) {
-      throw new PackdeckError(`${file} changed while Packdeck was switching hooks; cannot safely undo ${path.basename(place)}`);
+      throw new PackdeckError(`${file} changed while Packdeck was switching hooks; cannot safely undo ${path.basename(place)}`, "CONFLICT");
     }
     const base = live.filter((item) => !entryIds.has(item.id));
     const toInsert = expectedRecoveryEntries(covered, onlyIds);
@@ -1477,13 +1491,13 @@ function writeStashSwitch(home: string, { sourceFile, place, text, entries, enab
         throw new PackdeckError(`could not inspect ${dir}: ${error instanceof Error ? error.message : String(error)}; ${place} was left untouched`);
       }
       if (!identity) {
-        throw new PackdeckError(`could not verify ${dir} is the directory Packdeck created; ${place} was left untouched`);
+        throw new PackdeckError(`could not verify ${dir} is the directory Packdeck created; ${place} was left untouched`, "CONFLICT");
       }
       if (!stat) {
-        throw new PackdeckError(`${dir} is no longer present after Packdeck created it; ${place} was left untouched`);
+        throw new PackdeckError(`${dir} is no longer present after Packdeck created it; ${place} was left untouched`, "CONFLICT");
       }
       if (createdEntryIdentity(stat, "dir") !== identity) {
-        throw new PackdeckError(`${dir} was replaced after Packdeck created it; ${place} was left untouched`);
+        throw new PackdeckError(`${dir} was replaced after Packdeck created it; ${place} was left untouched`, "CONFLICT");
       }
     }
     if (publishedFile) {
@@ -1495,13 +1509,13 @@ function writeStashSwitch(home: string, { sourceFile, place, text, entries, enab
         throw new PackdeckError(`could not inspect ${publishedFile.path}: ${error instanceof Error ? error.message : String(error)}; it was left untouched`);
       }
       if (!publishedFile.identity) {
-        throw new PackdeckError(`could not verify ${publishedFile.path} is the file Packdeck ${verb}; it was left untouched`);
+        throw new PackdeckError(`could not verify ${publishedFile.path} is the file Packdeck ${verb}; it was left untouched`, "CONFLICT");
       }
       if (!stat) {
-        throw new PackdeckError(`${publishedFile.path} is no longer present after Packdeck ${verb} it; it was left untouched`);
+        throw new PackdeckError(`${publishedFile.path} is no longer present after Packdeck ${verb} it; it was left untouched`, "CONFLICT");
       }
       if (!sameSavedFile(publishedFile.identity, createdEntryIdentity(stat, "file"))) {
-        throw new PackdeckError(`${publishedFile.path} was replaced after Packdeck ${verb} it; it was left untouched`);
+        throw new PackdeckError(`${publishedFile.path} was replaced after Packdeck ${verb} it; it was left untouched`, "CONFLICT");
       }
     }
   };
@@ -1509,11 +1523,11 @@ function writeStashSwitch(home: string, { sourceFile, place, text, entries, enab
   const assertSourceUnchanged = (expectedBefore: string | null, isRollback: boolean) => {
     if (isRollback) assertPublishedOwned();
     if (settingsPlace(sourceFile, allowRoots) !== place) {
-      throw new PackdeckError(`${path.basename(place)} moved while Packdeck was reading it; nothing was written`);
+      throw new PackdeckError(`${path.basename(place)} moved while Packdeck was reading it; nothing was written`, "CONFLICT");
     }
     const now = fs.existsSync(place) ? fs.readFileSync(place, "utf8") : null;
     if (now !== expectedBefore) {
-      throw new PackdeckError(`${path.basename(place)} changed while Packdeck was reading it; nothing was written`);
+      throw new PackdeckError(`${path.basename(place)} changed while Packdeck was reading it; nothing was written`, "CONFLICT");
     }
   };
 
@@ -2568,7 +2582,7 @@ function grokNativeCollisionReason(
     readerStates?: GrokReaderStates;
     ownRealPath?: string;
   },
-): string | null {
+): { message: string; code: CliErrorCode } | null {
   const prefix = `global/${stem}:`;
   const createdPlaces = plannedCreatedPlaces(opts?.planned);
   const overlay = buildVirtualRestoreOverlay(createdPlaces);
@@ -2588,26 +2602,37 @@ function grokNativeCollisionReason(
       if (checkedReaders.has(dedupeKey)) continue;
       checkedReaders.add(dedupeKey);
 
-      const formatCollision = () => (
+      const formatCollision = (unreadable: boolean): { message: string; code: CliErrorCode } => (
         compatHooks.unreadable
-          ? `${compatHooks.unreadable}, so Packdeck cannot tell whether ${grokHookName} in ~/.grok/disabled-hooks also matches a hook in ${reader.file}; edit ~/.grok/disabled-hooks by hand to avoid changing both`
-          : `Disabled by ${grokHookName} in ~/.grok/disabled-hooks, which also matches a hook in ${reader.file}; edit ~/.grok/disabled-hooks by hand to avoid changing both`
+          ? {
+              message: `${compatHooks.unreadable}, so Packdeck cannot tell whether ${grokHookName} in ~/.grok/disabled-hooks also matches a hook in ${reader.file}; edit ~/.grok/disabled-hooks by hand to avoid changing both`,
+              code: "RUNTIME_ERROR",
+            }
+          : {
+              message: `Disabled by ${grokHookName} in ~/.grok/disabled-hooks, which also matches a hook in ${reader.file}; edit ~/.grok/disabled-hooks by hand to avoid changing both`,
+              code: unreadable ? "RUNTIME_ERROR" : "REFUSED",
+            }
       );
       if (opts?.planned?.has(reader.realPath)) {
         const after = opts.planned.get(reader.realPath)!.after;
         if (after === null) continue;
         const slots = extractGrokReaderSlots(reader, after);
-        if (slots === null || slots.some((s) => s.grokName === grokHookName)) return formatCollision();
+        if (slots === null) return formatCollision(true);
+        if (slots.some((s) => s.grokName === grokHookName)) return formatCollision(false);
         continue;
       }
       const text = safeReadText(reader.file);
-      if (text === null) return formatCollision();
+      if (text === null) return formatCollision(true);
       const slots = extractGrokReaderSlots(reader, text);
-      if (slots === null || slots.some((s) => s.grokName === grokHookName)) return formatCollision();
+      if (slots === null) return formatCollision(true);
+      if (slots.some((s) => s.grokName === grokHookName)) return formatCollision(false);
     }
     for (const err of table.jsonErrors) {
       if (err.prefixFilter === "global/" || err.prefixFilter === prefix) {
-        return `${err.message}, so Packdeck cannot tell whether ${grokHookName} in ~/.grok/disabled-hooks also matches a hook in ${err.file}; edit ~/.grok/disabled-hooks by hand to avoid changing both`;
+        return {
+          message: `${err.message}, so Packdeck cannot tell whether ${grokHookName} in ~/.grok/disabled-hooks also matches a hook in ${err.file}; edit ~/.grok/disabled-hooks by hand to avoid changing both`,
+          code: "RUNTIME_ERROR",
+        };
       }
     }
   }
@@ -2624,7 +2649,7 @@ function grokDisabledLineSafetyReason(
     planned?: ReadonlyMap<string, PlannedStashEdit>;
     expectedSourceText?: string | null;
   },
-): string | null {
+): { message: string; code: CliErrorCode } | null {
   const compatHooks = readGrokCompatHooksState(homes);
   const hookLabel = hook.command ?? hook.url ?? hook.name;
 
@@ -2633,11 +2658,11 @@ function grokDisabledLineSafetyReason(
     try {
       info = fs.lstatSync(hook.sourceFile, { throwIfNoEntry: false });
     } catch {
-      return `${hook.sourceFile} could not be read, so Packdeck cannot check whether removing ${grokHookName} from ~/.grok/disabled-hooks would change another hook`;
+      return { message: `${hook.sourceFile} could not be read, so Packdeck cannot check whether removing ${grokHookName} from ~/.grok/disabled-hooks would change another hook`, code: "RUNTIME_ERROR" };
     }
     const currentText = info ? safeReadText(hook.sourceFile) : null;
     if (currentText !== opts.expectedSourceText) {
-      return `${hook.sourceFile} changed while Packdeck was preparing to update ~/.grok/disabled-hooks; rescan hooks and try again`;
+      return { message: `${hook.sourceFile} changed while Packdeck was preparing to update ~/.grok/disabled-hooks; rescan hooks and try again`, code: "CONFLICT" };
     }
   }
 
@@ -2652,10 +2677,10 @@ function grokDisabledLineSafetyReason(
   const createdPlaces = plannedCreatedPlaces(opts?.planned);
   const ownRes = resolveGrokPath(hook.sourceFile, buildVirtualRestoreOverlay(createdPlaces));
   if (ownRes.status === "missing") {
-    return `${grokHookName} in ~/.grok/disabled-hooks no longer matches ${hookLabel} in ${hook.sourceFile}; rescan hooks and try again`;
+    return { message: `${grokHookName} in ~/.grok/disabled-hooks no longer matches ${hookLabel} in ${hook.sourceFile}; rescan hooks and try again`, code: "CONFLICT" };
   }
   if (ownRes.status === "unreadable") {
-    return `${ownRes.error}, so Packdeck cannot check whether removing ${grokHookName} from ~/.grok/disabled-hooks would change another hook`;
+    return { message: `${ownRes.error}, so Packdeck cannot check whether removing ${grokHookName} from ~/.grok/disabled-hooks would change another hook`, code: "RUNTIME_ERROR" };
   }
 
   const plannedEdit = opts?.planned?.get(ownRes.realPath);
@@ -2674,20 +2699,20 @@ function grokDisabledLineSafetyReason(
       }
     }
     if (gi !== hook.groupIndex || hi !== startHi) {
-      return `${grokHookName} in ~/.grok/disabled-hooks would no longer match ${hookLabel} in ${hook.sourceFile} after this batch's edit; switch them separately or edit ~/.grok/disabled-hooks by hand`;
+      return { message: `${grokHookName} in ~/.grok/disabled-hooks would no longer match ${hookLabel} in ${hook.sourceFile} after this batch's edit; switch them separately or edit ~/.grok/disabled-hooks by hand`, code: "REFUSED" };
     }
   }
 
   let ownText: string | null;
   if (plannedEdit) {
     if (plannedEdit.after === null) {
-      return `${grokHookName} in ~/.grok/disabled-hooks no longer matches ${hookLabel} in ${hook.sourceFile}; rescan hooks and try again`;
+      return { message: `${grokHookName} in ~/.grok/disabled-hooks no longer matches ${hookLabel} in ${hook.sourceFile}; rescan hooks and try again`, code: "CONFLICT" };
     }
     ownText = plannedEdit.after;
   } else {
     ownText = safeReadText(hook.sourceFile);
     if (ownText === null) {
-      return `${hook.sourceFile} could not be read, so Packdeck cannot check whether removing ${grokHookName} from ~/.grok/disabled-hooks would change another hook`;
+      return { message: `${hook.sourceFile} could not be read, so Packdeck cannot check whether removing ${grokHookName} from ~/.grok/disabled-hooks would change another hook`, code: "RUNTIME_ERROR" };
     }
   }
 
@@ -2697,17 +2722,17 @@ function grokDisabledLineSafetyReason(
     ownText,
   );
   if (slots === null) {
-    return `${hook.sourceFile} could not be parsed, so Packdeck cannot check whether removing ${grokHookName} from ~/.grok/disabled-hooks would change another hook`;
+    return { message: `${hook.sourceFile} could not be parsed, so Packdeck cannot check whether removing ${grokHookName} from ~/.grok/disabled-hooks would change another hook`, code: "RUNTIME_ERROR" };
   }
   const occupants = slots.filter((s) => s.grokName === grokHookName);
   if (occupants.length > 1) {
-    return `Disabled by ${grokHookName} in ~/.grok/disabled-hooks, which also matches another hook in ${hook.sourceFile}; edit ~/.grok/disabled-hooks by hand to avoid changing both`;
+    return { message: `Disabled by ${grokHookName} in ~/.grok/disabled-hooks, which also matches another hook in ${hook.sourceFile}; edit ~/.grok/disabled-hooks by hand to avoid changing both`, code: "REFUSED" };
   }
   if (occupants.length === 0) {
-    return `${grokHookName} in ~/.grok/disabled-hooks no longer matches ${hookLabel} in ${hook.sourceFile}; rescan hooks and try again`;
+    return { message: `${grokHookName} in ~/.grok/disabled-hooks no longer matches ${hookLabel} in ${hook.sourceFile}; rescan hooks and try again`, code: "CONFLICT" };
   }
   if (!sameGrokHookSlot(occupants[0], hook)) {
-    return `${grokHookName} in ~/.grok/disabled-hooks now matches ${occupants[0].label} in ${hook.sourceFile} instead of ${hookLabel}; rescan hooks and try again`;
+    return { message: `${grokHookName} in ~/.grok/disabled-hooks now matches ${occupants[0].label} in ${hook.sourceFile} instead of ${hookLabel}; rescan hooks and try again`, code: "CONFLICT" };
   }
 
   if (!isJson) return null;
@@ -2881,7 +2906,7 @@ function assertRestoreDoesNotRedirectOtherReaders(
           const prevKeys = new Set((prevSlots ?? []).map((s) => `${s.rawEvent}\0${s.groupIndex}\0${s.hookIndex}\0${grokSlotOccurrenceKey(s)}`));
           const changedAfterMkdir = [...unmasked, ...newlyDisabled].some(({ pos, occKey }) => !prevKeys.has(`${pos}\0${occKey}`));
           if (changedAfterMkdir) {
-            throw new PackdeckError(`${rp} changed while Packdeck was staging ${sourceFile}, so Packdeck cannot confirm its Grok Build disabled hooks; nothing was written`);
+            throw new PackdeckError(`${rp} changed while Packdeck was staging ${sourceFile}, so Packdeck cannot confirm its Grok Build disabled hooks; nothing was written`, "CONFLICT");
           }
         }
         const affected = [...new Set([...unmasked, ...newlyDisabled].map(({ grokName }) => grokName))];
@@ -2899,7 +2924,7 @@ function assertRestoreDoesNotRedirectOtherReaders(
               ? `kept ${sourceFile} so the disabled hook stays off in Grok Build`
               : `kept ${sourceFile} so another hook does not go off in Grok Build`)
           : `leave ${pronoun} in ${disabledFile} and keep the hook stashed to keep the disabled hook off in Grok Build`;
-        throw new PackdeckError(`${disabledFile} holds ${affected.length === 1 ? "entry" : "entries"} ${affected.join(", ")}, and ${action} ${sourceFile} would change ${rp} from ${beforeReader?.prefix ?? "unloaded"} to ${afterReader?.prefix ?? "unloaded"}, ${shiftDetail}; ${advice}`);
+        throw new PackdeckError(`${disabledFile} holds ${affected.length === 1 ? "entry" : "entries"} ${affected.join(", ")}, and ${action} ${sourceFile} would change ${rp} from ${beforeReader?.prefix ?? "unloaded"} to ${afterReader?.prefix ?? "unloaded"}, ${shiftDetail}; ${advice}`, "REFUSED");
       }
     }
 
@@ -2963,7 +2988,7 @@ function assertRestoreDoesNotRedirectOtherReaders(
               const prevKeys = new Set((prevSlots ?? []).map((s) => `${s.rawEvent}\0${s.groupIndex}\0${s.hookIndex}\0${grokSlotOccurrenceKey(s)}`));
               const changedAfterMkdir = hits.some((s) => !prevKeys.has(`${s.rawEvent}\0${s.groupIndex}\0${s.hookIndex}\0${grokSlotOccurrenceKey(s)}`));
               if (changedAfterMkdir) {
-                throw new PackdeckError(`${rp} changed while Packdeck was staging ${sourceFile}, so Packdeck cannot confirm its Grok Build disabled hooks; nothing was written`);
+                throw new PackdeckError(`${rp} changed while Packdeck was staging ${sourceFile}, so Packdeck cannot confirm its Grok Build disabled hooks; nothing was written`, "CONFLICT");
               }
             }
             const affected = [...new Set(hits.map((s) => s.grokName))];
@@ -2974,7 +2999,7 @@ function assertRestoreDoesNotRedirectOtherReaders(
                   ? `kept ${sourceFile} so another hook does not go off in Grok Build`
                   : `kept ${sourceFile} so the disabled hook stays off in Grok Build`)
               : `leave ${pronoun} in ${disabledFile} and keep the hook stashed to keep the disabled hook off in Grok Build`;
-            throw new PackdeckError(`${disabledFile} holds ${affected.length === 1 ? "entry" : "entries"} ${affected.join(", ")}, and ${action} ${sourceFile} would change ${reader.prefix} on ${rp} affecting ${labels.join(", ")}; ${advice}`);
+            throw new PackdeckError(`${disabledFile} holds ${affected.length === 1 ? "entry" : "entries"} ${affected.join(", ")}, and ${action} ${sourceFile} would change ${reader.prefix} on ${rp} affecting ${labels.join(", ")}; ${advice}`, "REFUSED");
           }
         }
       }
@@ -3130,7 +3155,7 @@ function confirmGrokGuardUnchanged(
   let plannedStatesNow: GrokReaderStates | undefined;
   if ((createdPlaces && createdPlaces.size > 0) || (excludedPlaces && excludedPlaces.size > 0)) {
     if (compatDiffers(snapshot.compatHooks)) {
-      throw new PackdeckError(`config.toml changed while Packdeck was reading it; nothing was written`);
+      throw new PackdeckError(`config.toml changed while Packdeck was reading it; nothing was written`, "CONFLICT");
     }
     plannedStatesNow = discoverGrokReaderStates(snapshot.homes, compatNow, createdPlaces);
     const beforeStates = snapshot.beforeStates ?? discoverGrokReaderStates(snapshot.homes, compatNow);
@@ -3169,9 +3194,9 @@ function confirmGrokGuardUnchanged(
     }
     if (grokTargetKey(resolvedNow.target) !== grokTargetKey(expectedTarget)) {
       if (compatDiffers(guard.compatHooks)) {
-        throw new PackdeckError(`config.toml changed while Packdeck was reading it; nothing was written`);
+        throw new PackdeckError(`config.toml changed while Packdeck was reading it; nothing was written`, "CONFLICT");
       }
-      throw new PackdeckError(`${path.basename(guard.sourceFile)} readers changed while Packdeck was reading it; nothing was written`);
+      throw new PackdeckError(`${path.basename(guard.sourceFile)} readers changed while Packdeck was reading it; nothing was written`, "CONFLICT");
     }
     const outgoingTarget = preMkdirStates
       ? lookupGrokGuardTarget(guard.homes, guard.sourceFile, compatNow, undefined, preMkdirStates).target
@@ -3197,7 +3222,7 @@ function confirmGrokGuardUnchanged(
       .filter((name) => prefixes.some((p) => name.startsWith(p)) || trackedSet.has(name))
       .sort();
     if (linesNow.length !== linesAtPreflight.length || linesNow.some((line, index) => line !== linesAtPreflight[index])) {
-      throw new PackdeckError(`${path.basename(guard.disabledFile)} changed while Packdeck was reading it; nothing was written`);
+      throw new PackdeckError(`${path.basename(guard.disabledFile)} changed while Packdeck was reading it; nothing was written`, "CONFLICT");
     }
   }
 }
@@ -3282,7 +3307,7 @@ function assertGrokDisabledHooksUnshifted(
           ? `shift off ${unmaskedLabels.join(", ")}`
           : `shift onto ${neighborLabels.join(", ")}`;
     const pronoun = affected.length === 1 ? "it" : "them";
-    throw new PackdeckError(`${disabledFile} holds positional ${affected.length === 1 ? "entry" : "entries"} ${affected.join(", ")}, which editing ${sourceFile} would ${shiftDetail}; leave ${pronoun} in ${disabledFile} to keep the disabled hook off in Grok Build, or remove ${pronoun} first only if you want any hook covered by ${pronoun} enabled in Grok Build`);
+    throw new PackdeckError(`${disabledFile} holds positional ${affected.length === 1 ? "entry" : "entries"} ${affected.join(", ")}, which editing ${sourceFile} would ${shiftDetail}; leave ${pronoun} in ${disabledFile} to keep the disabled hook off in Grok Build, or remove ${pronoun} first only if you want any hook covered by ${pronoun} enabled in Grok Build`, "REFUSED");
   }
 
   if (enabled && !mutation.flatEntry) {
@@ -3293,13 +3318,13 @@ function assertGrokDisabledHooksUnshifted(
       if (restoredByPrefix.has(savedPrefix)) {
         const restoredName = restoredByPrefix.get(savedPrefix)!;
         if (!disabledNames.has(restoredName)) {
-          throw new PackdeckError(`${disabledFile} still holds ${savedLine}, which kept this hook off in Grok Build, but restoring it to ${sourceFile} would place it at ${restoredName} where Grok Build would run it; leave it stashed and keep ${savedLine} in ${disabledFile} to keep it off in Grok Build, or remove ${savedLine} first only if you want any hook covered by it enabled in Grok Build`);
+          throw new PackdeckError(`${disabledFile} still holds ${savedLine}, which kept this hook off in Grok Build, but restoring it to ${sourceFile} would place it at ${restoredName} where Grok Build would run it; leave it stashed and keep ${savedLine} in ${disabledFile} to keep it off in Grok Build, or remove ${savedLine} first only if you want any hook covered by it enabled in Grok Build`, "REFUSED");
         }
         coveredPrefixes.add(savedPrefix);
       } else {
         const uncovered = [...restoredByPrefix.values()].find((name) => !disabledNames.has(name));
         if (restoredByPrefix.size === 0 || uncovered) {
-          throw new PackdeckError(`${disabledFile} still holds ${savedLine}, which kept this hook off in Grok Build, but restoring it to ${sourceFile} would place it at ${uncovered ?? "another position"} where Grok Build would run it; leave it stashed and keep ${savedLine} in ${disabledFile} to keep it off in Grok Build, or remove ${savedLine} first only if you want any hook covered by it enabled in Grok Build`);
+          throw new PackdeckError(`${disabledFile} still holds ${savedLine}, which kept this hook off in Grok Build, but restoring it to ${sourceFile} would place it at ${uncovered ?? "another position"} where Grok Build would run it; leave it stashed and keep ${savedLine} in ${disabledFile} to keep it off in Grok Build, or remove ${savedLine} first only if you want any hook covered by it enabled in Grok Build`, "REFUSED");
         }
         for (const prefix of restoredByPrefix.keys()) coveredPrefixes.add(prefix);
       }
@@ -3309,7 +3334,7 @@ function assertGrokDisabledHooksUnshifted(
       .map(([, name]) => name);
     if (unexpectedOff.length > 0) {
       const pronoun = unexpectedOff.length === 1 ? "it" : "them";
-      throw new PackdeckError(`${disabledFile} holds ${unexpectedOff.join(", ")}, which would keep the restored hook disabled in ${sourceFile}; leave ${unexpectedOff.join(", ")} in ${disabledFile} to keep anything sharing that line off in Grok Build, or remove ${pronoun} first only if you want any hook covered by ${pronoun} enabled in Grok Build`);
+      throw new PackdeckError(`${disabledFile} holds ${unexpectedOff.join(", ")}, which would keep the restored hook disabled in ${sourceFile}; leave ${unexpectedOff.join(", ")} in ${disabledFile} to keep anything sharing that line off in Grok Build, or remove ${pronoun} first only if you want any hook covered by ${pronoun} enabled in Grok Build`, "REFUSED");
     }
   }
 
@@ -3325,7 +3350,7 @@ function stashInlineHookWithUndo(
 ): { entry: StashedHookEntry; undo: HookUndo } {
   const place = settingsPlace(hook.sourceFile, allowRoots);
   if (!fs.existsSync(place)) {
-    throw new PackdeckError(`${hook.sourceFile} no longer exists; rescan hooks and try again`);
+    throw new PackdeckError(`${hook.sourceFile} no longer exists; rescan hooks and try again`, "CONFLICT");
   }
   const beforeText = fs.readFileSync(place, "utf8");
   const existingStash = readStashedHooksStrict(home);
@@ -3374,7 +3399,7 @@ function unstashInlineHookWithUndo(
 ): { entry: StashedHookEntry; undo: HookUndo } {
   const allStashed = readStashedHooksStrict(home);
   const entry = allStashed.find((item) => item.id === id);
-  if (!entry) throw new PackdeckError(`no stashed hook found for ${id}`);
+  if (!entry) throw new PackdeckError(`no stashed hook found for ${id}`, "NOT_FOUND");
 
   refuseLeftOut(entry.sourceFile);
   const place = settingsPlace(entry.sourceFile, allowRoots);
@@ -3468,7 +3493,7 @@ export function restoreAllStashedHooks(
 }
 
 function unknownPolicy(): HarnessEntityState {
-  return { harness: "grok", status: "read-only", canToggle: false, mode: "read-only", detail: "Packdeck could not read the hook policy." };
+  return markHookState({ harness: "grok", status: "read-only", canToggle: false, mode: "read-only", detail: "Packdeck could not read the hook policy." }, "RUNTIME_ERROR");
 }
 
 function scanStandardJsonHookFile(
@@ -3560,25 +3585,25 @@ function scanStandardJsonHookFile(
               };
             }
             if (opts.grokDisabledState?.unreadable) {
-              return {
+              return markHookState({
                 harness,
                 status: "read-only",
                 detail: `${opts.grokDisabledFile} could not be read (${opts.grokDisabledState.unreadable}), so Packdeck cannot tell which hooks are off`,
                 canToggle: false,
                 mode: "read-only",
-              };
+              }, "RUNTIME_ERROR");
             }
             const disabledByExact = Boolean(grokHookName && opts.grokDisabledState?.names.has(grokHookName));
             if (disabledByExact && grokHookName) {
               if (opts.stateError) {
-                return {
+                return markHookState({
                   harness,
                   status: "read-only",
                   knownOff: true,
                   detail: `Disabled by ${grokHookName} in ~/.grok/disabled-hooks; Packdeck cannot tell whether it switched this hook off: ${opts.stateError}`,
                   canToggle: false,
                   mode: "read-only",
-                };
+                }, "RUNTIME_ERROR");
               }
               const byPackdeck = opts.grokDisabledFile
                 ? journalHasPointer(opts.state, opts.grokDisabledFile, `line:${encodeURIComponent(grokHookName)}`, "present")
@@ -3591,15 +3616,15 @@ function scanStandardJsonHookFile(
                   })
                 : null;
               if (sharedInFile || collision) {
-                return {
+                return markHookState({
                   harness,
                   status,
                   detail: sharedInFile
                     ? `Disabled by ${grokHookName} in ~/.grok/disabled-hooks, which also matches another hook in ${filePath}; edit ~/.grok/disabled-hooks by hand to avoid changing both`
-                    : collision!,
+                    : collision!.message,
                   canToggle: false,
                   mode: "read-only",
-                };
+                }, sharedInFile ? "REFUSED" : collision!.code);
               }
               return {
                 harness,
@@ -3817,7 +3842,7 @@ function scanAntigravityHooksJson(
         relativePath: relPath,
         harnesses: ["antigravity"],
         states: [
-          {
+          markHookState({
             harness: "antigravity",
             status,
             ...(unknownOwner
@@ -3825,7 +3850,7 @@ function scanAntigravityHooksJson(
               : parsed.hasComments
                 ? { detail: "JSONC file has comments; edit by hand to preserve them", canToggle: false, mode: "read-only" as const }
                 : { canToggle: true, mode: "config" as const }),
-          },
+          }, unknownOwner ? "RUNTIME_ERROR" : "REFUSED"),
         ],
         sha256: identity.sha256,
         duplicateStatus: { status: "unique" },
@@ -3963,23 +3988,23 @@ function scanTomlHookFile(
         mode: "read-only",
       };
     } else if (opts.grokDisabledPrefix && opts.grokDisabledState?.unreadable) {
-      state = {
+      state = markHookState({
         harness: opts.harness,
         status: "read-only",
         detail: `${opts.grokDisabledFile} could not be read (${opts.grokDisabledState.unreadable}), so Packdeck cannot tell which hooks are off`,
         canToggle: false,
         mode: "read-only",
-      };
+      }, "RUNTIME_ERROR");
     } else if (grokHookName && opts.grokDisabledState?.names.has(grokHookName)) {
       if (opts.stateError) {
-        state = {
+        state = markHookState({
           harness: opts.harness,
           status: "read-only",
           knownOff: true,
           detail: `Disabled by ${grokHookName} in ~/.grok/disabled-hooks; Packdeck cannot tell whether it switched this hook off: ${opts.stateError}`,
           canToggle: false,
           mode: "read-only",
-        };
+        }, "RUNTIME_ERROR");
       } else {
         const byPackdeck = opts.grokDisabledFile
           ? journalHasPointer(opts.state, opts.grokDisabledFile, `line:${encodeURIComponent(grokHookName)}`, "present")
@@ -4201,9 +4226,9 @@ function scanPiExtensions(piHome: string, state: StateFile, records: HookRecord[
       relativePath: path.relative(piHome, targetPath).split(path.sep).join("/"),
       harnesses: ["pi"],
       states: [unreadInLibrary(piSettingsFile)
-        ? { harness: "pi", status: "read-only", canToggle: false, mode: "config", detail: "Packdeck could not read this agent’s settings." }
+        ? markHookState({ harness: "pi", status: "read-only", canToggle: false, mode: "config", detail: "Packdeck could not read this agent’s settings." }, "RUNTIME_ERROR")
         : unknownOwner
-          ? { harness: "pi", status: "read-only", knownOff: true, canToggle: false, mode: "config", detail: `Disabled in settings.json; Packdeck cannot tell whether it switched this extension off: ${stateError}` }
+          ? markHookState({ harness: "pi", status: "read-only", knownOff: true, canToggle: false, mode: "config", detail: `Disabled in settings.json; Packdeck cannot tell whether it switched this extension off: ${stateError}` }, "RUNTIME_ERROR")
           : { harness: "pi", status, canToggle: true, mode: "config" }],
       sha256: sha256Buffer(bytes),
       duplicateStatus: { status: "unique" },
@@ -5801,7 +5826,7 @@ function nativeHook(hook: HookRecord, harness: HarnessId): NativeHook {
   if (hook.groupName && harness === "antigravity") return { agent: harness, name: hook.groupName };
   if (hook.grokHookName && harness === "grok") return { agent: harness, name: hook.grokHookName };
   if (harness === "pi" && hook.storage === "extension") return { agent: harness, name: hook.sourceFile };
-  throw new PackdeckError(`unsupported native toggle for hook ${hook.id}`);
+  throw new PackdeckError(`unsupported native toggle for hook ${hook.id}`, "REFUSED");
 }
 
 function hookMove(hook: HookRecord): QuarantineEntityInput {
@@ -5851,14 +5876,15 @@ function switchHook(
   const home = destination.configured;
   const readBack = () => scanHooks(options.homes, destination.forRead()).find((item) => item.id === id);
   const closed = leftOutSwitch(options.homes, id, harness);
-  if (closed) throw new PackdeckError(`${couldNotOpen(closed)}, so it cannot switch ${leftOutItem(options.homes, id) ? "the hooks in it" : `hooks for ${agentName("grok")}`}`);
+  if (closed) throw new PackdeckError(`${couldNotOpen(closed)}, so it cannot switch ${leftOutItem(options.homes, id) ? "the hooks in it" : `hooks for ${agentName("grok")}`}`, closedFolderCliCode(closed));
   const hooks = scanHooks(options.homes, home);
   const hook = hooks.find((item) => item.id === id);
-  if (!hook) throw new PackdeckError(missingHookMessage(hooks, id));
+  if (!hook) throw missingHookError(hooks, id);
 
   if (hook.enforced) {
     throw new PackdeckError(
       hook.policyReason ?? `hook ${hook.name} is enforced by policy and cannot be toggled`,
+      "REFUSED",
     );
   }
 
@@ -5866,21 +5892,22 @@ function switchHook(
   if (hook.sourceKind === "library") {
     // A library hook has one hash-bound yes across all agents; passing over a named agent would change every agent.
     if (harness !== undefined) {
-      throw new PackdeckError(`${libraryHookHarness(hook.id, harness)}; nothing was changed`);
+      throw new PackdeckError(`${libraryHookHarness(hook.id, harness)}; nothing was changed`, "REFUSED");
     }
     if (enabled) {
       if (hook.refused) {
-        throw new PackdeckError(`the ${hook.name} cannot be switched on: ${hook.refused}`);
+        throw new PackdeckError(`the ${hook.name} cannot be switched on: ${hook.refused}`, "REFUSED");
       }
       if (hook.approvalStatus === "allowed") {
         return { hook, changed: false, effects: [], notices: [] };
       }
       if (!libraryOps?.approvalHash) {
-        throw new PackdeckError(libraryHookNeedsYes(hook));
+        throw new PackdeckError(libraryHookNeedsYes(hook), "REFUSED");
       }
       if (libraryOps.approvalHash !== hook.approvalHash) {
         throw new PackdeckError(
           `library hook ${hook.id} hash mismatch (expected ${hook.approvalHash}); list hooks again before approving`,
+          "CONFLICT",
         );
       }
       const res = libraryOps.allowPart(hook.id, libraryOps.approvalHash);
@@ -5892,7 +5919,7 @@ function switchHook(
       return { hook, changed: false, effects: [], notices: [] };
     }
     if (!libraryOps) {
-      throw new PackdeckError(`cannot revoke library hook ${hook.id} without library approval handler`);
+      throw new PackdeckError(`cannot revoke library hook ${hook.id} without library approval handler`, "REFUSED");
     }
     const res = libraryOps.denyPart(hook.id);
     const refreshed = readBack() ?? hook;
@@ -5903,18 +5930,19 @@ function switchHook(
     ? hook.states.find((s) => s.harness === harness)
     : hook.states[0];
   if (!targetState) {
-    throw new PackdeckError(`hook ${hook.id} does not apply to harness ${harness}`);
+    throw new PackdeckError(`hook ${hook.id} does not apply to harness ${harness}`, "REFUSED");
   }
   if (!targetState.canToggle || targetState.mode === "read-only") {
     throw new PackdeckError(
       targetState.detail ?? `hook ${hook.name} cannot be toggled for ${targetState.harness}`,
+      hookStateErrorCodes.get(targetState) ?? "REFUSED",
     );
   }
   if (harness && mode) {
     const readBy = hookReaders(options.homes, home);
     if (mode === "named") {
       const shared = sharedHookHarness(readBy, hook, enabled, harness);
-      if (shared) throw new PackdeckError(`${shared}; nothing was changed`);
+      if (shared) throw new PackdeckError(`${shared}; nothing was changed`, "REFUSED");
     } else {
       const readers = sharedHookReaders(readBy, hook, enabled, harness);
       if (readers) {
@@ -5945,7 +5973,7 @@ function switchHook(
       ? (agent: NativeHook["agent"]) => {
           if (agent !== "grok") return;
           const unsafe = grokDisabledLineSafetyReason(options.homes, hook, own.name, { expectedSourceText });
-          if (unsafe) throw new PackdeckError(unsafe);
+          if (unsafe) throw new PackdeckError(unsafe.message, unsafe.code);
         }
       : undefined;
     ({ changed, effects } = switchNativeHooks(home, options, [own], enabled, confirmNative));
@@ -6056,7 +6084,7 @@ export function toggleHooksMany(
       if (item.harness === undefined) continue;
       const hook = hooks.find((candidate) => candidate.id === item.id);
       if (hook?.sourceKind === "library") {
-        throw new PackdeckError(`${libraryHookHarness(hook.id, item.harness)}; nothing was changed`);
+        throw new PackdeckError(`${libraryHookHarness(hook.id, item.harness)}; nothing was changed`, "REFUSED");
       }
     }
     // Check shared readers across the whole batch before mutating any earlier single-agent item. With every item left out
@@ -6127,6 +6155,7 @@ export function toggleHooksMany(
           const names = hookAgentList.format(res.needsConfirmation.readers);
           throw new PackdeckError(
             `Stopped before switching ${res.needsConfirmation.name} (${res.needsConfirmation.sourceFile}) because ${names} now read${res.needsConfirmation.readers.length === 1 ? "s" : ""} it; could not safely undo earlier switch${stuck.length === 1 ? "" : "es"}: ${stuck.reverse().join("; ")}`,
+            "CONFLICT",
           );
         }
         const restored = scanHooks(options.homes, destination.forRead());
@@ -6229,7 +6258,7 @@ function stashSwitchOf(
     for (const hook of [...hooks].sort(order)) {
       try {
         const same = taken.get(at(hook));
-        if (same) throw new PackdeckError(`it is the same entry of ${place} as ${same}; name only one of them`);
+        if (same) throw new PackdeckError(`it is the same entry of ${place} as ${same}; name only one of them`, "REFUSED");
         taken.set(at(hook), hook.id);
         if (guardError) throw guardError;
         const out = takeHookOut(hook, place, next ?? "");
@@ -6274,49 +6303,59 @@ export function switchNamedHooks(
   const approvals = loadApprovals(destination.base);
   const { allowRoots } = options;
   const reasons: string[] = [];
+  const codes: Array<CliErrorCode | undefined> = [];
   const moves: SwitchStep[] = [];
   const native: Array<{ id: string; hook: NativeHook; record: HookRecord; expectedSourceText?: string | null }> = [];
   const inline = new Map<string, { text: string | null; hooks: HookRecord[] }>();
   const withdrawn = new Set<string>();
   const moved: HookRecord[] = [];
   const readBy = harness ? hookReaders(options.homes, home) : [];
-  const refuse = (id: string, error: unknown) => {
+  const refuse = (id: string, error: unknown, fallback?: CliErrorCode) => {
     reasons.push(`${id} cannot be switched${harness ? ` for ${harness}` : ""}: ${error instanceof Error ? error.message : String(error)}`);
+    codes.push(cliCodeOf(error) ?? fallback);
   };
   for (const id of new Set(ids)) {
     const closed = leftOutSwitch(options.homes, id, harness);
     if (closed) {
-      refuse(id, couldNotOpen(closed));
+      refuse(id, couldNotOpen(closed), closedFolderCliCode(closed));
       continue;
     }
     const hook = hooks.find((item) => item.id === id);
     if (!hook) {
-      reasons.push(missingHookMessage(hooks, id));
+      const missing = missingHookError(hooks, id);
+      reasons.push(missing.message);
+      codes.push(missing.cliCode);
       continue;
     }
     if (hook.sourceKind === "library") {
       // A pack's hook is switched by its yes, and a command here never gives one: that takes the hash the person was shown.
-      if (harness) reasons.push(libraryHookHarness(id, harness));
-      else if (enabled && hook.refused) refuse(id, hook.refused);
-      else if (enabled && hook.approvalStatus !== "allowed") reasons.push(libraryHookNeedsYes(hook));
-      else if (!enabled && approvals.some((approval) => approval.id === id)) withdrawn.add(id);
-      else if (!enabled && hook.approvalStatus === "still-active") refuse(id, `no yes recorded for ${id}`);
+      if (harness) {
+        reasons.push(libraryHookHarness(id, harness));
+        codes.push("REFUSED");
+      } else if (enabled && hook.refused) refuse(id, hook.refused, "REFUSED");
+      else if (enabled && hook.approvalStatus !== "allowed") {
+        reasons.push(libraryHookNeedsYes(hook));
+        codes.push("REFUSED");
+      } else if (!enabled && approvals.some((approval) => approval.id === id)) withdrawn.add(id);
+      else if (!enabled && hook.approvalStatus === "still-active") refuse(id, `no yes recorded for ${id}`, "REFUSED");
       continue;
     }
     const state = harness ? hook.states.find((item) => item.harness === harness) : hook.states[0];
     if (!state) {
       reasons.push(harness ? `${id} is not loaded by ${harness}` : `no agent Packdeck found on this computer reads ${id}`);
+      codes.push("REFUSED");
       continue;
     }
     try {
       const on = state.status === "on";
       if (!state.canToggle || state.mode === "read-only") {
         if (enabled ? on : state.status === "off-external" || state.status === "off-packdeck") continue;
-        throw new PackdeckError(state.detail ?? "Packdeck cannot switch it");
+        throw new PackdeckError(state.detail ?? "Packdeck cannot switch it", hookStateErrorCodes.get(state) ?? "REFUSED");
       }
       const shared = harness && sharedHookHarness(readBy, hook, enabled, harness);
       if (shared) {
         reasons.push(shared);
+        codes.push("REFUSED");
         continue;
       }
       if (state.mode === "quarantine") {
@@ -6329,7 +6368,7 @@ export function switchNamedHooks(
         if (enabled) refuseLeftOut(hook.sourceFile);
         const place = settingsPlace(hook.sourceFile, allowRoots);
         const info = fs.lstatSync(place, { throwIfNoEntry: false });
-        if (!info && !enabled) throw new PackdeckError(`${hook.sourceFile} no longer exists; rescan hooks and try again`);
+        if (!info && !enabled) throw new PackdeckError(`${hook.sourceFile} no longer exists; rescan hooks and try again`, "CONFLICT");
         assertPlainWritableSettingsTarget(place, info);
         const file = inline.get(place) ?? { text: info ? fs.readFileSync(place, "utf8") : null, hooks: [] };
         file.hooks.push(hook);
@@ -6471,7 +6510,7 @@ export function switchNamedHooks(
           const blockedIds = remaining.flatMap((file) => file.entries.map(({ id }) => id));
           refuse(
             blockedIds.join(", "),
-            new PackdeckError("restoring these hooks depends on each other's missing folders in a cycle, so Packdeck cannot publish them one at a time without temporarily changing which Grok Build hooks are off; create the missing parent folders first or keep the hooks stashed to keep them off in Grok Build"),
+            new PackdeckError("restoring these hooks depends on each other's missing folders in a cycle, so Packdeck cannot publish them one at a time without temporarily changing which Grok Build hooks are off; create the missing parent folders first or keep the hooks stashed to keep them off in Grok Build", "REFUSED"),
           );
           cycleBlocked = true;
           break;
@@ -6538,10 +6577,10 @@ export function switchNamedHooks(
     for (const item of native) {
       if (item.hook.agent !== "grok") continue;
       const unsafe = grokDisabledLineSafetyReason(options.homes, item.record, item.hook.name, { planned });
-      if (unsafe) refuse(item.id, unsafe);
+      if (unsafe) refuse(item.id, unsafe.message, unsafe.code);
     }
   }
-  if (reasons.length) throw new PackdeckError(nothingSwitched(reasons));
+  if (reasons.length) throw new PackdeckError(nothingSwitched(reasons), combineCliErrorCodes(codes));
 
   const restored = moved.filter((hook) => legacySharedRestore(hook, enabled));
   const effects = new Set(moved.filter((hook) => !legacySharedRestore(hook, enabled)).flatMap((hook) => hook.harnesses.map(harnessReloadLine)).filter((line) => line !== null));
@@ -6556,7 +6595,7 @@ export function switchNamedHooks(
             ? planned.get(ownRes.realPath)!.after
             : item.expectedSourceText;
           const unsafe = grokDisabledLineSafetyReason(options.homes, item.record, item.hook.name, { expectedSourceText });
-          if (unsafe) throw new PackdeckError(unsafe);
+          if (unsafe) throw new PackdeckError(unsafe.message, unsafe.code);
         }
       }
     : undefined;
@@ -6864,7 +6903,7 @@ export function isCodexConfigTomlHook(hook: Pick<HookRecord, "storage" | "rootId
 export function readHookSource(homes: Homes, home: string, id: string, unopened?: DiscoverOptions["unopened"]): HookSourceRead {
   const hooks = scanHooks(homes, home, { unopened });
   const hook = hooks.find((item) => item.id === id);
-  if (!hook) throw new PackdeckError(missingHookMessage(hooks, id));
+  if (!hook) throw missingHookError(hooks, id);
 
   if (hook.stashed) {
     const entry = loadStashedHooks(home).find((item) => item.id === id);
@@ -6891,18 +6930,18 @@ export function readHookSource(homes: Homes, home: string, id: string, unopened?
 
   const resolved = safeRealPath(targetFile);
   if (!resolved || !insideRoot(resolved, allowRoots)) {
-    throw new PackdeckError(`refusing to read hook source outside allowed folders: ${targetFile}`);
+    throw new PackdeckError(`refusing to read hook source outside allowed folders: ${targetFile}`, "REFUSED");
   }
   const stat = fs.statSync(resolved, { bigint: true });
   if (stat.isDirectory()) {
     const idx = ["index.ts", "index.js"].map((f) => path.join(resolved, f)).find((f) => fs.existsSync(f));
-    if (!idx) throw new PackdeckError(`hook folder ${targetFile} has no readable index file`);
+    if (!idx) throw new PackdeckError(`hook folder ${targetFile} has no readable index file`, "NOT_FOUND");
     const idxStat = fs.statSync(idx);
-    if (idxStat.size > SOURCE_LIMITS.bytes) throw new PackdeckError(`hook source exceeds size limit: ${idx}`);
+    if (idxStat.size > SOURCE_LIMITS.bytes) throw new PackdeckError(`hook source exceeds size limit: ${idx}`, "REFUSED");
     return { hook, content: fs.readFileSync(idx, "utf8") };
   }
   if (!stat.isFile() || stat.size > BigInt(SOURCE_LIMITS.bytes)) {
-    throw new PackdeckError(`hook source is unreadable or exceeds size limit: ${targetFile}`);
+    throw new PackdeckError(`hook source is unreadable or exceeds size limit: ${targetFile}`, "REFUSED");
   }
   const rawContent = fs.readFileSync(resolved, "utf8");
   const isCodexConfigToml = isCodexConfigTomlHook(hook);
@@ -6916,7 +6955,7 @@ export function readHookSource(homes: Homes, home: string, id: string, unopened?
       url: hook.url,
     });
     if (extracted === null) {
-      throw new PackdeckError(`${targetFile} no longer contains hook ${hook.name}; rescan hooks and try again`);
+      throw new PackdeckError(`${targetFile} no longer contains hook ${hook.name}; rescan hooks and try again`, "CONFLICT");
     }
     content = extracted;
   }

@@ -37,7 +37,7 @@ function setup(t: TestContext) {
 // takes, so finding --harness somewhere in it would not show that -harness or --harness=codex was named.
 const UNKNOWN: Record<string, RegExp> = {
   "--agent": / does not take --agent;/,
-  "--help": / does not take --help;/,
+  "--unknown": / does not take --unknown;/,
   "-harness": / does not take -harness;/,
   "--harness=codex": /^--harness takes its value as the next argument/,
 };
@@ -61,7 +61,7 @@ test("packdeck skill on or off refuses a flag it does not know wherever it stand
       for (const which of ["on", "off"]) {
         const result = await packdeck("skill", which, ...line);
         const said = `packdeck skill ${which} ${line.join(" ")}`;
-        assert.equal(result.status, 1, said);
+        assert.equal(result.status, 64, said);
         assert.match(result.stderr, UNKNOWN[unknown], said);
         assert.equal(result.stdout, "", said);
         refused += 1;
@@ -78,7 +78,7 @@ test("packdeck skill refuses a flag it does not know, or one without its value, 
   assert.match((await packdeck("skill", "off", "tidy", "--agent", "codex")).stderr, UNKNOWN["--agent"]);
   for (const words of [["--harness"], ["--harness", ""], ["--harness", "--pack", "installed:agents"], ["--harness", "--anyway"]]) {
     const result = await packdeck("skill", "off", "tidy", ...words);
-    assert.equal(result.status, 1, words.join(" "));
+    assert.equal(result.status, 64, words.join(" "));
     assert.equal(result.stderr, "--harness needs a value", words.join(" "));
   }
   assert.equal(fs.existsSync(path.join(home, ".packdeck")), false);
@@ -174,7 +174,10 @@ test("packdeck skill on or off names every name or agent that matches nothing an
       assert.deepEqual(off(), { claude: switched("claude", "name"), codex: switched("codex", "folder"), grok: switched("grok", "name") }, said);
       continue;
     }
-    assert.equal(result.status, 1, said);
+    const unknownAgent = Boolean(agent && (agent === "codx" || agent === "gemini-cli" || agent === "opencode"));
+    const pureNotFound = !(agent && agent in NO_SWITCH)
+      && result.stderr.replace(/; nothing was switched$/, "").split("; ").every((clause) => /^no skill /.test(clause));
+    assert.equal(result.status, unknownAgent ? 64 : pureNotFound ? 3 : 4, said);
     assert.equal(result.stdout, "", said);
     assert.deepEqual(files(), before, said);
   }
@@ -243,7 +246,8 @@ test("packdeck skill on or off with several names says which skill it would leav
       // One name that no agent can switch names every kept-on agent and the reason, as it does without --harness all.
       const alone = line.length === 1 && stops[0].startsWith("bundle cannot be switched");
       assert.equal(result.stderr, alone ? "bundle was not switched for GitHub Copilot CLI: Contains nested skills; cannot quarantine" : `${stops.join("; ")}; nothing was switched`, said);
-      assert.equal(result.status, 1, said);
+      const pureNotFound = !alone && stops.every((clause) => /^no skill /.test(clause));
+      assert.equal(result.status, pureNotFound ? 3 : 4, said);
       assert.equal(result.stdout, "", said);
       assert.deepEqual(files(), before, said);
       continue;
@@ -274,7 +278,7 @@ test("packdeck skill off with several names stops at a skill a link locks and at
   let before = files();
   const locked = await packdeck("skill", "off", "tidy", "base", "--harness", "copilot");
   assert.match(locked.stderr, /^base cannot be switched for copilot: Targeted by linked skill \(.+\)[^;]*; nothing was switched$/);
-  assert.equal(locked.status, 1);
+  assert.equal(locked.status, 4);
   assert.deepEqual(files(), before);
 
   assert.equal((await packdeck("skill", "off", "sys")).status, 0);
@@ -339,7 +343,7 @@ test("packdeck skill off with several names offers --anyway only where it lets t
   const offered = await packdeck("skill", "off", "suite", "lint", "--harness", "cursor");
   assert.ok(offered.stderr.startsWith(`suite cannot be switched for cursor: ${kept}; nothing was switched. Switching suite off anyway moves its folder until you switch it on again.`), offered.stderr);
   assert.ok(offered.stderr.endsWith("To do that, run the same command with --anyway."), offered.stderr);
-  assert.equal(offered.status, 1);
+  assert.equal(offered.status, 4);
   const nested = "bundle cannot be switched for cursor: Contains nested skills; cannot quarantine; nothing was switched";
   for (const [words, said] of [
     [["suite", "bundle", "--harness", "cursor"], `suite cannot be switched for cursor: ${kept}; ${nested}`],
@@ -347,7 +351,7 @@ test("packdeck skill off with several names offers --anyway only where it lets t
   ] as Array<[string[], string]>) {
     const result = await packdeck("skill", "off", ...words);
     assert.equal(result.stderr, said);
-    assert.equal(result.status, 1);
+    assert.equal(result.status, 4);
   }
   assert.deepEqual(files(), before);
   // Grok Build reads the folder too and has a setting for a skill, so with no agent named the folder stays only for Cursor.
@@ -377,10 +381,10 @@ test("packdeck skill off does not offer --anyway while a library copy of the sam
   for (const words of [["suite", "lint"], ["suite", "--harness", "all"]]) {
     const refused = await packdeck("skill", "off", ...words);
     assert.equal(refused.stderr, `suite cannot be switched: suite links to another skill (lint), so Packdeck leaves its folder in place; ${library}`);
-    assert.equal(refused.status, 1);
+    assert.equal(refused.status, 4);
     const anyway = await packdeck("skill", "off", ...words, "--anyway");
     assert.equal(anyway.stderr, library);
-    assert.equal(anyway.status, 1);
+    assert.equal(anyway.status, 4);
   }
   assert.deepEqual(files(), before);
   const installed = await packdeck("skill", "off", "suite", "lint", "--pack", "installed:copilot");
@@ -393,14 +397,14 @@ test("packdeck skill names a flag typed with a long dash, an agent beside one na
   const { packdeck, files } = setup(t);
   assert.equal((await packdeck("scan")).status, 0);
   const before = files();
-  for (const [words, said] of [
-    [["tidy", "—harness", "codex"], "no skill —harness; no skill codex; nothing was switched"],
-    [["tidy", "--harness", "Codex"], "no agent Packdeck can switch skills for is called Codex; agents here: claude, codex, grok"],
-    [["tidy", ""], "skill needs a name"],
-  ] as Array<[string[], string]>) {
+  for (const [words, said, code] of [
+    [["tidy", "—harness", "codex"], "no skill —harness; no skill codex; nothing was switched", 3],
+    [["tidy", "--harness", "Codex"], "no agent Packdeck can switch skills for is called Codex; agents here: claude, codex, grok", 64],
+    [["tidy", ""], "skill needs a name", 64],
+  ] as Array<[string[], string, number]>) {
     const result = await packdeck("skill", "off", ...words);
     assert.equal(result.stderr, said);
-    assert.equal(result.status, 1, said);
+    assert.equal(result.status, code, said);
   }
   assert.deepEqual(files(), before);
 });
@@ -422,19 +426,19 @@ test("packdeck skill names the closed folder a name it cannot match may be in an
     try { return await packdeck(...words); } finally { open(); }
   };
   const unopened = `Packdeck could not open ${claude} (EACCES)`;
-  for (const [words, said] of [
-    [["tidy", "code-review", "review"], `no skill code-review; ${unopened}; nothing was switched`],
-    [["tidy", "code-review", "--pack", "installed:claude"], `${unopened}, so it cannot switch the skills in it`],
-    [["code-review"], `no skill code-review; ${unopened}`],
-    [["code-review", "--pack", "installed:claude"], `${unopened}, so it cannot switch the skills in it`],
+  for (const [words, said, expectedCode] of [
+    [["tidy", "code-review", "review"], `no skill code-review; ${unopened}; nothing was switched`, 1],
+    [["tidy", "code-review", "--pack", "installed:claude"], `${unopened}, so it cannot switch the skills in it`, 1],
+    [["code-review"], `no skill code-review; ${unopened}`, 1],
+    [["code-review", "--pack", "installed:claude"], `${unopened}, so it cannot switch the skills in it`, 1],
     // Both Grok Build apps read ~/.claude/skills too, so a copy of deploy may be there for it.
-    [["deploy", "--harness", "grok"], `deploy is not loaded by grok; ${unopened}`],
+    [["deploy", "--harness", "grok"], `deploy is not loaded by grok; ${unopened}`, 1],
     // The closed folder is not why this one stays on, so it is not named.
-    [["tidy", "sys"], "sys is a system skill, switched off only by itself or with --harness; nothing was switched"],
-  ] as Array<[string[], string]>) {
+    [["tidy", "sys"], "sys is a system skill, switched off only by itself or with --harness; nothing was switched", 4],
+  ] as Array<[string[], string, number]>) {
     const refused = await whileClosed("skill", "off", ...words);
     assert.equal(refused.stderr, said);
-    assert.equal(refused.status, 1, said);
+    assert.equal(refused.status, expectedCode, said);
   }
   assert.deepEqual(kept(), before);
 
@@ -482,6 +486,6 @@ test("packdeck skill off names a skill no agent found here reads, though on stil
   const before = files();
   const refused = await packdeck("skill", "off", "notes", "kept");
   assert.equal(refused.stderr, "no agent Packdeck found on this computer reads notes; nothing was switched");
-  assert.equal(refused.status, 1);
+  assert.equal(refused.status, 4);
   assert.deepEqual(files(), before);
 });

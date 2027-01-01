@@ -11,6 +11,7 @@ import { homesFromEnv } from "../src/paths.ts";
 import { agents } from "./agent-commands.ts";
 import { dropOut, filesOf } from "./agent-folders.ts";
 import { commandHome } from "./command-home.ts";
+import { denyRead, readsEverything } from "./deny-read.ts";
 
 // With linked, the Packdeck folder is a link to the folder that holds the library.
 function setup(t: TestContext, { linked = false } = {}) {
@@ -85,7 +86,7 @@ test("packdeck opens a profile in Codex through a profile file it owns, and Rest
 
   // Codex loads only a plugin it has installed, so without one nothing is written.
   const refused = await open("codex");
-  assert.equal(refused.status, 1);
+  assert.equal(refused.status, 4);
   assert.match(refused.stderr, /Turn writing on once/);
   assert.equal(fs.existsSync(codexFile), false);
 
@@ -154,7 +155,7 @@ test("Codex is refused while its copy is older than the profile, and opens once 
   engine.off("writing");
   const refused = async (change: string) => {
     const { status, stderr } = await open("codex");
-    assert.equal(status, 1, change);
+    assert.equal(status, 4, change);
     assert.match(stderr, /Turn writing on once/, change);
     assert.equal(fs.existsSync(codexFile), false, change);
   };
@@ -183,7 +184,7 @@ test("packdeck leaves a Codex profile file it did not write", async (t) => {
   fs.writeFileSync(codexFile, theirs);
 
   const { status, stderr } = await open("codex");
-  assert.equal(status, 1);
+  assert.equal(status, 4);
   assert.match(stderr, /Packdeck did not write/);
   engine.restore();
   assert.equal(fs.readFileSync(codexFile, "utf8"), theirs);
@@ -264,7 +265,7 @@ test("an emptied Codex folder gets no window and keeps its profile file on recor
   const folder = path.join(home, ".codex");
   const putBack = dropOut(folder);
   const window = await open("codex");
-  assert.equal(window.status, 1);
+  assert.equal(window.status, 4);
   assert.match(window.stderr, /Packdeck found .*\.codex empty, so it opened no window there/);
   assert.match(engine.restore().join("\n"), /Packdeck found .*\.codex empty, so it restored nothing there/);
   assert.deepEqual(fs.readdirSync(folder), []);
@@ -340,7 +341,6 @@ test("a window opens beside a Gemini CLI settings file that cannot be read", asy
     assert.equal(status, 0, `${agent}: ${stderr}`);
   }
 });
-
 // Codex 0.180.0 loads no hook from a ~/.codex/hooks.json it cannot parse as a whole, so the profile window
 // leaves those hooks out of "Also loaded from outside the profile" while keeping valid files and ~/.codex/hooks/*.json.
 test("a Codex window omits hooks from a refused ~/.codex/hooks.json while keeping valid files and hooks/ controls", async (t) => {
@@ -372,4 +372,70 @@ test("a Codex window omits hooks from a refused ~/.codex/hooks.json while keepin
   write(".codex/hooks.json", JSON.stringify({ $schema: "https://example.com/hooks.json", hooks: { PreToolUse: [g("echo codex-guard")] } }));
   write(".codex/hooks/extra.json", JSON.stringify({ hooks: { PreToolUse: [g("echo codex-extra")] } }));
   assert.deepEqual(await outsideHooks(), ["PreToolUse:Bash:echo codex-extra"]);
+});
+
+test("an unreadable agent folder exits 1 for both printed launch-cmd --profile and --launch", { skip: readsEverything }, async (t) => {
+  const { home, project, engine, packdeck } = setup(t);
+  const before = engine.previewTerminalLaunch({
+    target: { kind: "profile", name: "writing" },
+    harness: "claude",
+    cwd: project,
+    prompt: "Read the notes",
+  });
+  const claudeDir = path.join(home, ".claude");
+  const reopen = denyRead(claudeDir);
+  try {
+    const printedPlain = await packdeck("launch-cmd", "--profile", "writing", "--harness", "claude", "--cwd", project);
+    assert.equal(printedPlain.status, 1, printedPlain.stderr);
+    assert.equal(printedPlain.stdout, "");
+    assert.match(printedPlain.stderr, /Packdeck could not open .*\.claude/);
+
+    const printedJson = await packdeck("launch-cmd", "--profile", "writing", "--harness", "claude", "--cwd", project, "--json");
+    assert.equal(printedJson.status, 1, printedJson.stderr);
+    assert.equal(printedJson.stdout, "");
+    const printedErr = JSON.parse(printedJson.stderr) as { ok: boolean; error: { code: string; exitCode: number; message: string } };
+    assert.equal(printedErr.ok, false);
+    assert.equal(printedErr.error.code, "RUNTIME_ERROR");
+    assert.equal(printedErr.error.exitCode, 1);
+    assert.equal(printedErr.error.message, printedPlain.stderr);
+
+    const launchPlain = await packdeck(
+      "launch-cmd",
+      "--profile",
+      "writing",
+      "--harness",
+      "claude",
+      "--cwd",
+      project,
+      "--launch",
+      "--preview-hash",
+      before.previewHash,
+    );
+    assert.equal(launchPlain.status, 1, launchPlain.stderr);
+    assert.equal(launchPlain.stdout, "");
+    assert.match(launchPlain.stderr, /Packdeck could not open .*\.claude/);
+
+    const launchJson = await packdeck(
+      "launch-cmd",
+      "--profile",
+      "writing",
+      "--harness",
+      "claude",
+      "--cwd",
+      project,
+      "--launch",
+      "--preview-hash",
+      before.previewHash,
+      "--json",
+    );
+    assert.equal(launchJson.status, 1, launchJson.stderr);
+    assert.equal(launchJson.stdout, "");
+    const launchErr = JSON.parse(launchJson.stderr) as { ok: boolean; error: { code: string; exitCode: number; message: string } };
+    assert.equal(launchErr.ok, false);
+    assert.equal(launchErr.error.code, "RUNTIME_ERROR");
+    assert.equal(launchErr.error.exitCode, 1);
+    assert.equal(launchErr.error.message, launchPlain.stderr);
+  } finally {
+    reopen();
+  }
 });

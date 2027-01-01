@@ -338,7 +338,7 @@ export function listPrompts(copies: PromptCopies = {}): Omit<BuiltInPrompt, "tex
 
 export function getPrompt(id: string, copies: PromptCopies = {}): BuiltInPrompt {
   const prompt = PROMPTS.find((item) => item.id === id);
-  if (!prompt) throw new PackdeckError(`no built-in prompt ${id}; prompts: ${PROMPTS.map((item) => item.id).join(", ")}`);
+  if (!prompt) throw new PackdeckError(`no built-in prompt ${id}; prompts: ${PROMPTS.map((item) => item.id).join(", ")}`, "NOT_FOUND");
   const mine = copies[id];
   return mine ? { ...prompt, text: mine.text, version: mine.version } : prompt;
 }
@@ -356,7 +356,7 @@ export function promptVersions(ids: PromptId[], copies: PromptCopies = {}): Reco
 export function renderPrompt(id: PromptId, values: Record<string, string>, copies: PromptCopies = {}): { id: PromptId; version: number; text: string } {
   const prompt = getPrompt(id, copies);
   const text = prompt.text.replace(/\{\{(\w+)\}\}/g, (_match, key: string) => {
-    if (!(key in values)) throw new PackdeckError(`prompt ${id} needs ${key}`);
+    if (!(key in values)) throw new PackdeckError(`prompt ${id} needs ${key}`, "INVALID_USAGE");
     return values[key].replace(/\b(BEGIN|END) DATA\b/g, "$1_DATA");
   });
   return { id, version: prompt.version, text };

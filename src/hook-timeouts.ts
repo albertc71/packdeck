@@ -127,12 +127,12 @@ export function resolveTimeoutMs(
   let fromHook = false;
   if (options.timeoutMs !== undefined) {
     if (typeof options.timeoutMs !== "number" || !Number.isFinite(options.timeoutMs) || options.timeoutMs <= 0) {
-      throw new PackdeckError("timeoutMs must be a positive finite number");
+      throw new PackdeckError("timeoutMs must be a positive finite number", "INVALID_USAGE");
     }
     requested = Math.round(options.timeoutMs);
   } else if (options.timeoutSec !== undefined) {
     if (typeof options.timeoutSec !== "number" || !Number.isFinite(options.timeoutSec) || options.timeoutSec <= 0) {
-      throw new PackdeckError("timeout must be a positive number of seconds");
+      throw new PackdeckError("timeout must be a positive number of seconds", "INVALID_USAGE");
     }
     requested = Math.round(options.timeoutSec * 1000);
   } else if (typeof hookTimeoutSec === "number" && Number.isFinite(hookTimeoutSec) && hookTimeoutSec > 0) {

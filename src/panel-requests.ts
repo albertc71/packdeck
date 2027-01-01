@@ -519,6 +519,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
         : engine.allClashes(status.profiles, status.switches);
       return {
         packs,
+        agentTools: engine.agentToolsStatus(packs),
         installed,
         unopenedFolders: [...unopened.values()],
         unreadPackFiles,
