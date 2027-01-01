@@ -63,6 +63,8 @@ export function entrySwitchLabel(entry: LibraryEntry) {
 }
 
 const above = "relative z-10"
+// What its fill or ring says, with a high contrast theme. Wider than the keyboard's outline, so both show on one item.
+const marked = "forced-colors:outline-4 forced-colors:-outline-offset-4 forced-colors:outline-[Highlight]"
 // Hidden by opacity alone, so the space stays, Tab still reaches the control and a screen reader still names it.
 // Without a pointer that hovers, such as a touch screen, there is no way to ask, so it always shows.
 const onRequest = "opacity-0 group-hover/item:opacity-100 group-has-focus-visible/item:opacity-100 [@media(hover:none)]:opacity-100"
@@ -159,7 +161,7 @@ const Item = React.memo(function Item({ entry, tile, details, selected, open, po
   const place = { [ITEM_ATTRIBUTE[entry.kind]]: entry.key, "data-item": entry.key, "aria-setsize": size, "aria-posinset": position }
   return tile ? (
     <div role="listitem" {...place} style={{ height: tileHeight(details, entry.kind) }}
-      className={`group/item relative flex min-w-0 flex-col rounded-xl bg-muted p-3.5 ${open || selected ? "ring-2 ring-brand-border ring-inset" : "hover:ring-1 hover:ring-input hover:ring-inset"}`}>
+      className={`group/item relative flex min-w-0 flex-col rounded-xl bg-muted p-3.5 ${open || selected ? `ring-2 ring-brand-border ring-inset ${marked}` : "hover:ring-1 hover:ring-input hover:ring-inset"}`}>
       {tick}
       {name}
       <span className="flex min-h-8 min-w-0 items-center gap-2">
@@ -169,7 +171,7 @@ const Item = React.memo(function Item({ entry, tile, details, selected, open, po
     </div>
   ) : (
     <div role="listitem" {...place}
-      className={`group/item relative flex h-full items-center gap-3.5 rounded-lg px-2.5 transition-colors duration-120 max-[900px]:px-1.5 ${open || selected ? "bg-muted" : "hover:bg-muted hover:[--control:var(--background)]"}`}>
+      className={`group/item relative flex h-full items-center gap-3.5 rounded-lg px-2.5 transition-colors duration-120 max-[900px]:px-1.5 ${open || selected ? `bg-muted ${marked}` : "hover:bg-muted hover:[--control:var(--background)]"}`}>
       {tick}
       {name}
       {trouble}{test}

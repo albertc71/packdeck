@@ -108,6 +108,8 @@ Write the colour names as Tailwind classes, such as `bg-background`, `text-muted
 
 The `-soft` names are fills, the `-border` names are outlines, and the `-foreground` names are text on those fills.
 
+A high contrast theme drops every colour but the system's own, so a fill, a tint or a coloured ring alone says nothing there. Give a chosen control the attribute that says so to a screen reader, such as `aria-pressed`, `aria-current` or `aria-checked`, and `globals.css` fills it with the theme's highlight. An outline is kept for the keyboard: remove a control's own with `outline-none`, since `outline-hidden` draws one in such a theme, and add it back under `focus-visible:`. Give a dot whose colour says something the class `mark-dot`, which takes the colour of the words around it.
+
 Home, a profile's page, the Library and the panel beside it are set in 22, 16, 14, 13 and 12 px, at weight 400 or 560. Corners are 8 px on controls, 12 px on cards and the page's sheet, and 16 px on dialogs. Body text is 13 px. Text is set in Geist (Latin and Latin Extended, about 46 KB, under the SIL Open Font License) so Linux does not fall back to a wider font. The packaged app carries it in `dist/panel/fonts`. Code is set in the system's monospace font.
 
 ### Build

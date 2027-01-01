@@ -429,6 +429,7 @@ export function Loadout() {
               <Button
                 type="button"
                 variant={kindFilter === "all" ? "secondary" : "outline"}
+                aria-pressed={kindFilter === "all"}
                 size="xs"
                 className="h-7 gap-1 text-xs"
                 onClick={() => setKindFilter("all")}
@@ -445,6 +446,7 @@ export function Loadout() {
                     key={kind}
                     type="button"
                     variant={kindFilter === kind ? "secondary" : "outline"}
+                    aria-pressed={kindFilter === kind}
                     size="xs"
                     data-testid={`loadout-kind-filter:${kind}`}
                     className={`h-7 gap-1.5 text-xs ${totalKnown === 0 ? "opacity-60" : ""}`}
@@ -556,6 +558,7 @@ export function Loadout() {
                     key={id}
                     type="button"
                     variant={statusFilter === id ? "secondary" : "ghost"}
+                    aria-pressed={statusFilter === id}
                     size="xs"
                     className="h-7 text-xs"
                     onClick={() => setStatusFilter(id)}

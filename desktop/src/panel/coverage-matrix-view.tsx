@@ -78,7 +78,7 @@ function CellGlyph({ state }: { state: Exclude<MatrixCellState, "not-applicable"
   if (state === "needs-approval") return <ShieldAlertIcon className="size-3 shrink-0" />
   if (state === "enforced" || state === "read-only") return <LockIcon className="size-3 shrink-0" />
   if (state === "refused") return <ShieldAlertIcon className="size-3 shrink-0" />
-  return <i aria-hidden="true" className={`size-1.5 shrink-0 rounded-full ${state === "on" ? "bg-success" : "bg-muted-foreground/50"}`} />
+  return <i aria-hidden="true" className={`size-1.5 shrink-0 rounded-full mark-dot ${state === "on" ? "bg-success" : "bg-muted-foreground/50"}`} />
 }
 
 function MatrixCellView({

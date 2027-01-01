@@ -103,7 +103,7 @@ export function PanelSidebar() {
                   </SidebarMenuButton>
                   {waiting ? <SidebarMenuBadge aria-hidden="true" data-testid="needs-count">{waiting}</SidebarMenuBadge> : null}
                   {/* The icon rail has no room for the words, so the mark sits over the button's corner. */}
-                  {id === "studio" && sendMark ? <i role="img" aria-label={sendMark} className="pointer-events-none absolute top-1 right-1 hidden size-2 rounded-full bg-brand group-data-[collapsible=icon]:block" /> : null}
+                  {id === "studio" && sendMark ? <i role="img" aria-label={sendMark} className="pointer-events-none absolute top-1 right-1 hidden size-2 rounded-full bg-brand mark-dot forced-colors:outline-2 forced-colors:outline-[Canvas] group-data-[collapsible=icon]:block" /> : null}
                 </SidebarMenuItem>
               )
             })}
@@ -121,7 +121,7 @@ export function PanelSidebar() {
               >
                 <span className="relative">
                   <HarnessIcon harness={leftOut[0].those[0].id} className="size-[18px]" />
-                  <i aria-hidden="true" className="absolute -top-1 -right-1.5 size-2 rounded-full bg-warning ring-2 ring-sidebar" />
+                  <i aria-hidden="true" className="absolute -top-1 -right-1.5 size-2 rounded-full bg-warning ring-2 ring-sidebar mark-dot" />
                 </span>
                 {leftOut.map(({ says }, index) => <SidebarMenuName key={says} className={`text-center whitespace-normal ${index ? "mt-1" : ""}`}>{says}</SidebarMenuName>)}
               </SidebarMenuButton>
