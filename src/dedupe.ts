@@ -24,7 +24,7 @@ import { profileOwnFile } from "./quarantine.ts";
 import { resolveLinks } from "./resolve-links.ts";
 import { DISK, type FolderView } from "./returned-skills.ts";
 import { discoverSkills, isGone, linksBefore, type DiscoverOptions } from "./skills.ts";
-import { collectingSettingsErrors, type inventorySkills, entrySettingsText, isWholePackMember, loadEntityQuarantine, loadPacks, loadProfiles, loadSettings, loadState, packageRunnersAllowed, PackdeckError, pluginSkills, readableQuarantine, readingLibrary, readSwitches, settingsRead, unreadInLibrary, unreadSetting, SWITCHES_FILE, PROFILES_FILE, readProfiles, readState, STATE_FILE } from "./store.ts";
+import { collectingSettingsErrors, type inventorySkills, entrySettingsText, isPlace, isWholePackMember, loadEntityQuarantine, loadPacks, loadProfiles, loadSettings, loadState, packageRunnersAllowed, PackdeckError, pluginSkills, readableQuarantine, readingLibrary, readSwitches, settingsRead, unreadInLibrary, unreadSetting, SWITCHES_FILE, PROFILES_FILE, readProfiles, readState, STATE_FILE } from "./store.ts";
 import { inStorePackage, spawnSyncOutsidePackage } from "./store-package.ts";
 import { assignmentValue, hasDottedTableConflict, parseTomlHookLayout, readTomlTableBooleans, tomlStringArrayItems, type TomlHookLayout } from "./toml-edit.ts";
 import type { EntityQuarantineEntry, GrokDedupeMode, HarnessId, Homes, InstalledCopy, PackRecord, Profile, QuarantineEntry, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
@@ -2555,7 +2555,7 @@ function movedAway(home: string): string[] {
     // A damaged record must not stop Restore, as with the record of skills.
   }
   // Nor must an entry whose path is damaged.
-  return [...readableQuarantine(home), ...subagents].map((entry) => entry.originalPath).filter((place) => typeof place === "string");
+  return [...readableQuarantine(home), ...subagents].map((entry) => entry.originalPath).filter(isPlace);
 }
 
 // What still counts of the copies on record: each copy that is out of sight and that Packdeck has not moved away since,

@@ -331,11 +331,14 @@ function isStateFile(value: unknown): value is StateFile {
     && missingOr((homes) => isObject(homes) && [homes.codex, homes.gemini, homes.grok, homes.claude].every(missingOr(isListOf(isText))))(value.agentHomes);
 }
 
+// Node.js takes an empty path for the folder Packdeck runs in.
+export const isPlace = (value: unknown): value is string => isText(value) && value !== "";
+
 // Only the fields Restore uses, so an entry wrong elsewhere still goes back.
 export function isRestorable(value: unknown): value is EntityQuarantineEntry {
-  return isObject(value) && [value.entityKind, value.id, value.name, value.originalPath, value.quarantinePath, value.sha256].every(isText)
+  return isObject(value) && [value.entityKind, value.id, value.name, value.sha256].every(isText) && [value.originalPath, value.quarantinePath].every(isPlace)
     && [value.isDirectory, value.isSymlink].every((flag) => typeof flag === "boolean")
-    && (value.isSymlink ? isText : missingOr(isText))(value.symlinkTarget) && missingOr(isListOf(isText))(value.harnesses);
+    && (value.isSymlink ? isPlace : missingOr(isText))(value.symlinkTarget) && missingOr(isListOf(isText))(value.harnesses);
 }
 
 // For readers that have always taken a file holding null as nothing saved: saving over it loses nothing.

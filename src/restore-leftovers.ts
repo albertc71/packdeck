@@ -62,8 +62,7 @@ function isSep(ch: string | undefined, sep: "/" | "\\"): boolean {
 // The list and summary show an item's name and path beside its reason, so the reason repeats neither.
 export function briefly(reason: string, file: string | undefined, sep: "/" | "\\" = "/"): string {
   const said = reason.replace(/^(?:Cannot restore|Packdeck could not restore|Packdeck did not change|Packdeck left)\b[^,;]*?: /, "");
-  // A record can name an empty place, which is in every text and leaves nothing after the reason's colon.
-  if (!file) return said.replace(/: $/, "");
+  if (file === undefined) return said;
   if (said === `${file} already exists`) return "something else is already there";
   // A path inside the file's folder names something else, so it stays whole.
   return said.replace(`: ${file}`, "").split(file).reduce((text, after) => text + (isSep(after[0], sep) ? file : "it") + after);
