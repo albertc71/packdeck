@@ -219,7 +219,7 @@ const ownWork = (file: string, packdeck: string) =>
 // What the panel asks for after a change: the snapshot, the draft list, the tray menu's small answer, and what a screen
 // that is open asks for again each time a snapshot arrives.
 const REFRESH = [
-  "packdeck.snapshot", "packdeck.draft.list", "packdeck.tray.state", "packdeck.instructions.list", "packdeck.nativePlugins.list",
+  "packdeck.snapshot", "packdeck.draft.list", "packdeck.tray.state", "packdeck.instructions.list", "packdeck.nativePlugins.list", "packdeck.mods.list",
   "packdeck.plugins.list", "packdeck.plugins.history", "packdeck.switch.receipts", "packdeck.plugins.staged", "packdeck.loadout",
 ] as const;
 

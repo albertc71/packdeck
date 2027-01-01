@@ -7,6 +7,7 @@ import { Badge } from "@/components/ui/badge"
 import { agentStatusLabel, commandDuplicateState, commandStatusLabel, entityStateLabel, hookStatusLabel, mcpStatusLabel } from "./hub-shared"
 import type { LibraryEntry } from "./library-model"
 import { agentStatusText, followsSwitch, NO_READER_NOTE, packName, readerless, skillSwitchText, tagBadgeClass, type HarnessSkillState } from "./model"
+import { modPluginLabel } from "./mods-model"
 import { usePanel } from "./panel-state"
 import { builtLabel, builtTitle, SharedSwitchBadge } from "./parts"
 
@@ -18,6 +19,7 @@ function Fact({ text, why, warn }: { text: string; why?: string; warn?: boolean 
 
 function statusText(entry: LibraryEntry) {
   if (entry.kind === "skills") return skillSwitchText(entry.record)
+  if (entry.kind === "mods") return modPluginLabel(entry.record)
   if (entry.control.type !== "switch") return ""
   return entry.kind === "hooks" ? hookStatusLabel(entry.record) : entry.kind === "agents" ? agentStatusLabel(entry.record) : entry.kind === "mcp" ? mcpStatusLabel(entry.record) : commandStatusLabel(entry.record)
 }

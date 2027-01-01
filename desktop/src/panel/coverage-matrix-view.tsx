@@ -32,8 +32,10 @@ import {
 } from "./coverage-matrix"
 import { COLUMN } from "./home-parts"
 import { typeLabel, type LibraryKind } from "./library-model"
+import { ModsUnread } from "./mod-inspector"
 import { count, SHARED_FOLDER_WARNING } from "./model"
-import { usePanel } from "./panel-state"
+import { modCounts } from "./mods-model"
+import { useMods, usePanel } from "./panel-state"
 import { ClearFilters, FilterSelect } from "./skill-filters"
 
 const PAGE_SIZE = 120
@@ -202,10 +204,13 @@ export function CoverageMatrixView({
 
   const catalog = getCatalog()
   const skillDuplicates = getSkillDuplicates()
+  const modsRead = useMods()
+  const mods = modsRead?.list
   const allRows = React.useMemo(
     () => buildMatrixRows({
       catalog,
       hooks,
+      mods,
       subagents,
       mcpServers,
       commands,
@@ -213,7 +218,7 @@ export function CoverageMatrixView({
       drift: state.data?.drift,
       labels,
     }),
-    [catalog, hooks, subagents, mcpServers, commands, skillDuplicates, state.data?.drift, labels],
+    [catalog, hooks, mods, subagents, mcpServers, commands, skillDuplicates, state.data?.drift, labels],
   )
 
   const columns = React.useMemo(
@@ -227,6 +232,7 @@ export function CoverageMatrixView({
   )
 
   const visible = filtered.slice(0, limit)
+  const filteredMods = filtered.flatMap((row) => row.mod ? [row.mod] : [])
   const activeFilters = Boolean(search.trim() || statusFilter !== "all")
   const clearFilters = () => {
     setSearch("")
@@ -239,6 +245,7 @@ export function CoverageMatrixView({
     else if (target.kind === "hook") actions.openHookInspector(target.hookId)
     else if (target.kind === "agent") actions.openAgentInspector(target.agentId)
     else if (target.kind === "mcp") actions.openMcpInspector(target.mcpId)
+    else if (target.kind === "mod") actions.openModInspector(target.modId)
     else actions.openCommandInspector(target.commandId)
   }
 
@@ -274,11 +281,14 @@ export function CoverageMatrixView({
             </Toggle>
           ) : null}
           <div className="ml-auto flex items-center gap-1.5 text-[13px] text-muted-foreground">
-            <span role="status" className="tabular-nums">{`${filtered.length} ${everyType ? "of every type" : typeLabel(kind).toLowerCase()} · ${count(columns.length, "agent")}`}</span>
+            <span role="status" className="tabular-nums">{(everyType ? [`${filtered.length} of every type`] : [`${filtered.length - filteredMods.length} ${typeLabel(kind).toLowerCase()}`, ...modCounts(filteredMods)]).concat(count(columns.length, "agent")).join(" · ")}</span>
             {activeFilters ? <ClearFilters onClear={clearFilters} /> : null}
           </div>
         </div>
       </div>
+
+      {/* The Library says this above the list of hooks, whatever its layout. */}
+      {everyType && kind !== "hooks" ? <ModsUnread mods={modsRead} className={`${COLUMN} shrink-0 pb-3`} /> : null}
 
       {columns.length === 0 ? (
         <Empty className="m-auto max-w-md flex-none">
@@ -357,7 +367,7 @@ export function CoverageMatrixView({
                             >
                               {row.name}
                             </button>
-                            <div className="truncate text-xs text-muted-foreground">{row.subtitle}</div>
+                            <div title={row.subtitle} className={`text-xs text-muted-foreground ${row.mod ? "line-clamp-5 [overflow-wrap:anywhere]" : "truncate"}`}>{row.subtitle}</div>
                           </div>
                         </div>
                       </th>

@@ -18,22 +18,26 @@ import { agentTagKey, commandTagKey, hookTagKey, mcpForAgent, mcpTagKey, unreadP
 import { InstructionsView } from "./instructions-view"
 import { SelectionBar } from "./library-batch"
 import {
-  agentEntry, anyFilter, commandEntry, filterOptions, hookEntry, isLibraryKind, NO_FILTERS, serverEntry, shownEntries, skillEntry, typeButtons, typeLabel, waitsForYes,
+  agentEntry, anyFilter, canPick, commandEntry, filterOptions, hookEntry, isLibraryKind, modEntry, NO_FILTERS, serverEntry, shownEntries, skillEntry, typeButtons, typeLabel, waitsForYes,
   type LibraryEntry, type LibraryFilters, type LibraryKind,
 } from "./library-model"
 import { LibraryList } from "./library-rows"
 import { packSearchHaystack, packSwitchState, request } from "./model"
+import { ModsUnread } from "./mod-inspector"
+import { modCounts, type ModRecord } from "./mods-model"
 import { PackHeading } from "./pack-care"
-import { NOT_PICKING, usePanel, type HubTab, type SkillsLayout, type State } from "./panel-state"
+import { NOT_PICKING, useMods, usePanel, type HubTab, type SkillsLayout, type State } from "./panel-state"
 import { ClearFilters, FilterSelect } from "./skill-filters"
 import { ThirdPartyPluginsView } from "./third-party-plugins-view"
 import { ClosedAgentFolders, UnreadNotices, UnreadPackNotices } from "./unread-notices"
 
 const focusSoon = (selector: string) => setTimeout(() => document.querySelector<HTMLElement>(selector)?.focus())
 
+const NO_MODS: ModRecord[] = []
+
 export function useLibraryEntries(kind: LibraryKind): LibraryEntry[] {
   const { state, getCatalog, getSkillDuplicates, hooks, subagents, mcpServers, commands, tags, labels, profiles, profilesError } = usePanel()
-  const catalog = getCatalog(), duplicates = getSkillDuplicates()
+  const catalog = getCatalog(), duplicates = getSkillDuplicates(), mods = state.mods?.list ?? NO_MODS
   const unwritable = Boolean(state.data?.mcpStashError)
   // One agent can still load an old copy of a tool server, so a picked agent answers for itself.
   const serverAgent = kind === "mcp" ? state.filters.agent : "all"
@@ -43,13 +47,13 @@ export function useLibraryEntries(kind: LibraryKind): LibraryEntry[] {
   [kind, profiles, subagents])
   return React.useMemo(() => {
     const entries = kind === "skills" ? catalog.map((item) => skillEntry(item, duplicates.get(item.key)))
-      : kind === "hooks" ? hooks.map((hook) => hookEntry(hook, tags[hookTagKey(hook)] ?? [], labels))
+      : kind === "hooks" ? [...hooks.map((hook) => hookEntry(hook, tags[hookTagKey(hook)] ?? [], labels)), ...mods.map((mod) => modEntry(mod, labels))]
       : kind === "agents" ? subagents.map((agent) => agentEntry(agent, tags[agentTagKey(agent.id)] ?? [], labels, profilesError ? undefined : inUse!.has(agent.id)))
       : kind === "mcp" ? mcpServers.map((server) => serverEntry(mcpForAgent(server, serverAgent), tags[mcpTagKey(server.id)] ?? [], labels, unwritable))
       : commands.map((command) => commandEntry(command, tags[commandTagKey(command.id)] ?? [], labels, Boolean(profilesError)))
     // What waits for a yes comes first, so the mark on its type leads straight to it.
     return entries.some((entry) => entry.waits) ? [...entries.filter((entry) => entry.waits), ...entries.filter((entry) => !entry.waits)] : entries
-  }, [kind, catalog, duplicates, hooks, subagents, mcpServers, commands, tags, labels, inUse, unwritable, serverAgent, profilesError])
+  }, [kind, catalog, duplicates, hooks, mods, subagents, mcpServers, commands, tags, labels, inUse, unwritable, serverAgent, profilesError])
 }
 
 // How many plugins and instruction files there are is read from the disk, so it is asked only once the Library is open,
@@ -92,7 +96,10 @@ export function Library() {
   const rejection = kind === "hooks" ? state.data?.rejectedAntigravityHookFile : undefined
   const unreadLibrary = !ready && kind !== null
   const matrix = ready && kind !== null && layout === "matrix"
+  const mods = useMods(kind === "hooks" || state.showDetails)
   const entries = useLibraryEntries(kind ?? "skills")
+  const pickable = React.useMemo(() => entries.filter(canPick), [entries])
+  const listed = React.useMemo(() => modCounts(entries.flatMap((entry) => entry.kind === "mods" ? [entry.record.mod] : [])), [entries])
   const shown = React.useMemo(() => shownEntries(entries, { query: deferred, filters, onlyOn }), [entries, deferred, filters, onlyOn])
   const narrowed = Boolean(query.trim() || onlyOn || anyFilter(filters))
   const clear = () => {
@@ -120,6 +127,7 @@ export function Library() {
     waits: ready ? { hooks: hooks.filter(waitsForYes).length, mcp: mcpServers.filter(waitsForYes).length } : {},
     failed: { mcp: Boolean(state.data?.mcpStashError) },
     unread: ready ? { hooks: unreadIn("hooks"), agents: unreadIn("agents"), mcp: unreadIn("mcp"), commands: unreadIn("commands") } : {},
+    mods: ready && mods ? modCounts(mods.list.map(({ mod }) => mod)) : [],
     open: hubTab,
   })
 
@@ -133,9 +141,9 @@ export function Library() {
   }, [grouped, kind, packs, deferred, onlyOn, filters])
   const open = state.reader
   const openKey = !open ? undefined
-    : open.kind === "hook" ? open.hookId : open.kind === "agent" ? open.agentId : open.kind === "mcp" ? open.mcpId : open.kind === "command" ? open.commandId : open.key
+    : open.kind === "hook" ? open.hookId : open.kind === "agent" ? open.agentId : open.kind === "mcp" ? open.mcpId : open.kind === "command" ? open.commandId : open.kind === "mod" ? open.modId : open.key
   const onAimed = React.useCallback(() => set({ packAim: "" }), [set])
-  const heading = React.useCallback((packId: string, size: number) => <PackHeading packId={packId} size={size} kind={kind ?? "skills"} />, [kind])
+  const heading = React.useCallback((packId: string, size: number, mods: ModRecord["mod"][]) => <PackHeading packId={packId} size={size} mods={mods} kind={kind ?? "skills"} />, [kind])
   const picking = ready && kind !== null && !matrix && (state.picking || state.selectedKeys.length > 0)
 
   return (
@@ -153,13 +161,13 @@ export function Library() {
           </div>
           <div className="mt-3 flex min-h-7 flex-wrap items-center gap-x-3 gap-y-1.5">
             <div role="group" aria-label="Types" className="-ml-0.5 flex flex-wrap gap-1">
-              {types.map(({ id, label, count, waits, unread }) => {
+              {types.map(({ id, label, count, mods, waits, unread }) => {
                 const dot = waits ? `${waits} ${waits === 1 ? "needs" : "need"} your yes` : unread
                 return (
                   <button key={id} type="button" aria-pressed={id === hubTab} data-focus-key={`hub-tab:${id}`} onClick={() => actions.setHubTab(id)}
                     className="flex h-7 cursor-pointer items-center gap-[7px] rounded-lg px-[11px] text-[13px] text-muted-foreground transition-colors duration-120 hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring aria-pressed:bg-accent aria-pressed:font-semibold aria-pressed:text-foreground">
                     {label}
-                    {count !== null && (id === hubTab || state.showDetails) ? <span className="font-normal text-muted-foreground tabular-nums">{count}</span> : null}
+                    {count !== null && (id === hubTab || state.showDetails) ? <span className="font-normal text-muted-foreground tabular-nums">{[...(count || !mods ? [count] : []), ...(mods ?? [])].join(" · ")}</span> : null}
                     {dot ? <span role="img" aria-label={dot} title={dot} className="size-[7px] rounded-full bg-warning" /> : null}
                   </button>
                 )
@@ -167,7 +175,7 @@ export function Library() {
             </div>
             {kind && ready && !matrix ? (
               <div className="ml-auto flex items-center gap-1.5 text-[13px] text-muted-foreground">
-                <span role="status" className={narrowed ? "tabular-nums" : "sr-only"}>{narrowed ? `${shown.length} of ${entries.length}` : `${entries.length} ${typeLabel(kind).toLowerCase()}`}</span>
+                <span role="status" className={narrowed ? "tabular-nums" : "sr-only"}>{narrowed ? `${shown.length} of ${entries.length}` : [`${pickable.length} ${typeLabel(kind).toLowerCase()}`, ...listed].join(", ")}</span>
                 {narrowed && shown.length ? <ClearFilters onClear={clear} /> : null}
               </div>
             ) : null}
@@ -189,6 +197,7 @@ export function Library() {
             </Alert>
           </div>
         ) : null}
+        {kind === "hooks" && ready ? <ModsUnread mods={mods} className={`${COLUMN} pb-3`} /> : null}
         {kind === "mcp" && state.data?.mcpStashError ? (
           <div className={`${COLUMN} pb-3`}>
             <Alert variant="destructive"><AlertDescription className="[overflow-wrap:anywhere]">{`Packdeck cannot read its record of the tool servers it switched off: ${state.data.mcpStashError}. Switches for installed tool servers stay locked until this is repaired.`}</AlertDescription></Alert>
@@ -203,7 +212,7 @@ export function Library() {
           <LibraryList kind={kind} entries={shown} groups={groups} heading={heading} tiles={layout === "grid"}
             resetKey={JSON.stringify([kind, deferred.trim().toLowerCase(), filters, onlyOn, grouped, layout])} openKey={openKey} aim={state.packAim} onAimed={onAimed} />
         )}
-      {picking ? <SelectionBar kind={kind} entries={entries} shown={shown} /> : null}
+      {picking ? <SelectionBar kind={kind} entries={pickable} shown={shown.filter(canPick)} /> : null}
     </div>
   )
 }

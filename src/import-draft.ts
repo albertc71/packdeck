@@ -22,7 +22,8 @@ import { ARCHIVE_MAX_BYTES, ARCHIVE_MAX_FILES, countFile, inTime, SOURCE_LIMIT_M
 import { archivePackId, fileFolderPackId, githubRepo, isSkillName, marketplaceEntries, marketplaceRepository, marketplaceSource, parseLink, rawGithubFile, skillsShRepository, splitLinkPart, versionLink, type GitSource, type LinkSource } from "./link-source.ts";
 import { frontmatter, frontmatterBlock } from "./skills.ts";
 import { MANIFESTS, PackReader, pluginRootOf, readPluginParts } from "./plugin-parts.ts";
-import { MOD_WARNING, modWords, treeMods, type PackMod } from "./mods.ts";
+import { MOD_WARNING } from "./mod-words.ts";
+import { modWords, treeMods, type PackMod } from "./mods.ts";
 import { resolveLinks } from "./resolve-links.ts";
 
 export interface ImportDraft {
