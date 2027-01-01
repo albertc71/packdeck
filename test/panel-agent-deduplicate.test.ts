@@ -166,8 +166,15 @@ test("bounded check: neither Home nor any panel offers Deduplicate where a check
     ] : []),
     ...(readsEverything || passesThrough ? [] : [
       { name: "Grok Build's plugins folder closed", shut: ({ homes }: RefusalBox) => path.join(homes.grok, "plugins"), refusal: /and changed nothing/ },
-      { name: "a profile's plugin closed in Antigravity", arrange: ({ homes, generated }: RefusalBox) => fs.cpSync(path.join(generated, "plugins/pd-work"), path.join(homes.gemini, "plugins/pd-work"), { recursive: true }),
-        shut: ({ homes }: RefusalBox) => path.join(homes.gemini, "plugins/pd-work"), refusal: /and changed nothing/ },
+      { name: "a profile's plugin closed in Antigravity", arrange: antigravityCopy, shut: ({ homes }: RefusalBox) => path.join(homes.gemini, "plugins/pd-work"), refusal: /and changed nothing/ },
+      { name: "a folder that hides which manifest Antigravity follows", arrange: (box: RefusalBox) => {
+        antigravityCopy(box);
+        fs.mkdirSync(path.join(box.homes.gemini, "plugins/pd-work/.antigravity-plugin"));
+      }, shut: ({ homes }: RefusalBox) => path.join(homes.gemini, "plugins/pd-work/.antigravity-plugin"), refusal: /and changed nothing/ },
+      { name: "a closed plugin Antigravity has off until the fix makes its settings too large to read", arrange: (box: RefusalBox) => {
+        antigravityCopy(box);
+        fs.writeFileSync(path.join(box.homes.gemini, "config.json"), JSON.stringify({ plugins: { "pd-work": { enabled: false } } }).padEnd(256 * 1024));
+      }, shut: ({ homes }: RefusalBox) => path.join(homes.gemini, "plugins/pd-work"), refusal: /and changed nothing/ },
       { name: "Codex's config closed", shut: ({ homes }: RefusalBox) => path.join(homes.codex, "config.toml"), refusal: /config\.toml could not be read/ },
       { name: "agent command records closed", arrange: ({ homes }: RefusalBox) => fs.mkdirSync(path.join(homes.packdeck, "commands"), { recursive: true }), shut: ({ homes }: RefusalBox) => path.join(homes.packdeck, "commands"), refusal: /one may still be running/ },
       { name: "Grok Build's folder read-only", shut: ({ homes }: RefusalBox) => homes.grok, deny: readOnly, refusal: /EACCES|EPERM/ },
@@ -226,6 +233,10 @@ test("a skill's panel still names a duplicate but offers no Deduplicate while th
     await closePanel(doc);
   }
 });
+
+function antigravityCopy({ homes, generated }: RefusalBox): void {
+  fs.cpSync(path.join(generated, "plugins/pd-work"), path.join(homes.gemini, "plugins/pd-work"), { recursive: true });
+}
 
 function unverifiedCopy({ homes, generated }: RefusalBox): void {
   fs.cpSync(path.join(generated, "plugins/pd-work"), path.join(homes.codex, "plugins/cache/packdeck/pd-work/0.0.0"), { recursive: true });
