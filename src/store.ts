@@ -6,7 +6,7 @@ import { SKILL_MD_BYTES } from "./front-matter.ts";
 import { matchGithubSource, splitLinkPart, versionInPart, versionLink } from "./link-source.ts";
 import { assertCanRecoverPack, assertRecoveredGitRef, assertRestoredSkills, bindLostCopySlot, commitRecoveredPack, copyFilesProblem, inspectCopyFiles, sameFolderIdentity, sameLocalSource, skillRelFolder, type PackSlotBinding } from "./pack-recovery.ts";
 import { encodePackId, envValue, folderSpelling, harnessesForRoot, insideSource, isDirectory, libraryRoot, missingPlainly, packDir, packFilesRoot, pathsOverlap, reachedThroughLink, realPath, routeLeaf, sameFolderSpelledPlainly, skillLinkName, skillNameKey, skillQuarantineRoots } from "./paths.ts";
-import { discoverSkills, isDeletedSkill, isGone, linksBefore, listSkillFiles, readSkillText, skillTextFile, type DiscoverOptions, type ParsedMatter } from "./skills.ts";
+import { discoverSkills, isDeletedSkill, isGone, isLink, linksBefore, listSkillFiles, readSkillText, skillTextFile, type DiscoverOptions, type ParsedMatter } from "./skills.ts";
 import { ensurePluginDirectory, pluginWriteActive, replacePluginPath, writeDigest } from "./plugin-writes.ts";
 import { returnPlace, withSkillsBack } from "./returned-skills.ts";
 import { atomicWrite, atomicWriteYielding } from "./transaction.ts";
@@ -332,8 +332,8 @@ function isStateFile(value: unknown): value is StateFile {
 }
 
 // Only the fields Restore uses, so an entry wrong elsewhere still goes back.
-function isRestorable(value: EntityQuarantineEntry): boolean {
-  return [value.entityKind, value.id, value.name, value.originalPath, value.quarantinePath, value.sha256].every(isText)
+export function isRestorable(value: unknown): value is EntityQuarantineEntry {
+  return isObject(value) && [value.entityKind, value.id, value.name, value.originalPath, value.quarantinePath, value.sha256].every(isText)
     && [value.isDirectory, value.isSymlink].every((flag) => typeof flag === "boolean")
     && (value.isSymlink ? isText : missingOr(isText))(value.symlinkTarget) && missingOr(isListOf(isText))(value.harnesses);
 }
@@ -342,9 +342,14 @@ function isRestorable(value: EntityQuarantineEntry): boolean {
 const orNull = <T>(holds: (value: unknown) => value is T) => (value: unknown): value is T | null => value === null || holds(value);
 
 // For a change: it stops on a file it cannot read, because saving again would replace what the file holds. Null when
-// there is no file.
-function parseSaved<T>(file: string, text: string | null, holds: (value: unknown) => value is T, what: string, advice: string): T | null {
-  if (text === null) return null;
+// there is no file. A link that leads nowhere, such as to a drive that is not there, is a file that cannot be read.
+function parseSaved<T>(home: string, file: string, text: string | null, holds: (value: unknown) => value is T, what: string, advice: string): T | null {
+  if (text === null) {
+    for (let at = file; at !== "."; at = path.dirname(at)) {
+      if (isLink(path.join(home, at)) && !fs.existsSync(path.join(home, at))) throw new PackdeckError(`${file} is reached through a link that leads nowhere; ${advice}`);
+    }
+    return null;
+  }
   let parsed: unknown;
   try { parsed = JSON.parse(text); } catch {
     throw new PackdeckError(`${file} is not valid JSON; ${advice}`);
@@ -368,7 +373,7 @@ function readSaved<T>(file: string, load: () => T, nothing: T, advice: string): 
 export function loadProfilesFile(home: string): { profiles: Profile[]; version: string | null } {
   const version = profilesVersion(home);
   const isProfiles = (value: unknown): value is Profile[] => isListOf(isProfile)(value);
-  return { profiles: parseSaved(PROFILES_FILE, version, orNull(isProfiles), "a list of profiles", FIX_OR_PUT_BACK) ?? [], version };
+  return { profiles: parseSaved(home, PROFILES_FILE, version, orNull(isProfiles), "a list of profiles", FIX_OR_PUT_BACK) ?? [], version };
 }
 
 export function loadProfiles(home: string): Profile[] {
@@ -406,7 +411,7 @@ const HELD_NAMES_FILE = "held-names.json";
 function readHeldNames(home: string): HeldNames[] {
   const isHeldNames = (value: unknown): value is HeldNames[] => isListOf((entry) => isObject(entry) && isText(entry.profile)
     && isText(entry.packId) && isListOf(isText)(entry.names))(value);
-  return parseSaved(HELD_NAMES_FILE, readText(path.join(home, HELD_NAMES_FILE)), orNull(isHeldNames), "a list of held skill names", FIX_OR_PUT_BACK) ?? [];
+  return parseSaved(home, HELD_NAMES_FILE, readText(path.join(home, HELD_NAMES_FILE)), orNull(isHeldNames), "a list of held skill names", FIX_OR_PUT_BACK) ?? [];
 }
 
 function saveHeldNames(home: string, held: HeldNames[]): void {
@@ -714,7 +719,7 @@ export function releaseHeldName(home: string, profile: Profile, packId: string, 
 // For a change: it stops on a file it cannot read, because saving the switches again would replace what the file holds.
 export function loadSwitches(home: string): SkillSwitch[] {
   const isSwitches = (value: unknown): value is SkillSwitch[] => isListOf(isSkillSwitch)(value);
-  return parseSaved(SWITCHES_FILE, readText(path.join(home, SWITCHES_FILE)), isSwitches, "a list of skill switches", FIX_OR_REMOVE) ?? [];
+  return parseSaved(home, SWITCHES_FILE, readText(path.join(home, SWITCHES_FILE)), isSwitches, "a list of skill switches", FIX_OR_REMOVE) ?? [];
 }
 
 export function readSwitches(home: string): { switches: SkillSwitch[]; error?: string } {
@@ -817,7 +822,7 @@ export function saveTagsYielding(home: string, tags: Record<string, string[]>, c
 const noState = (): StateFile => ({ version: 1, files: {}, takeovers: [] });
 
 export function loadState(home: string): StateFile {
-  return parseSaved(STATE_FILE, readText(path.join(home, STATE_FILE)), orNull(isStateFile), "a record of changed agent settings", FIX_OR_PUT_BACK) ?? noState();
+  return parseSaved(home, STATE_FILE, readText(path.join(home, STATE_FILE)), orNull(isStateFile), "a record of changed agent settings", FIX_OR_PUT_BACK) ?? noState();
 }
 
 export function readState(home: string): { state: StateFile; error?: string } {
@@ -928,24 +933,40 @@ export function saveQuarantine(home: string, entries: QuarantineEntry[]): void {
   atomicWrite(path.join(dir, "manifest.json"), JSON.stringify(entries, null, 2) + "\n");
 }
 
-// An entry with a wrong field passes, so that one does not stop every switch and list; Restore looks into each. Null is
-// refused: Packdeck removes this file once nothing is switched off, so a file holding null has lost its entries.
+// Every entry as it stands, for a change that saves the record again: one Packdeck cannot use stays for the person to fix.
+// Null is refused: Packdeck removes this file once nothing is switched off, so a file holding null has lost its entries.
+export function switchedOffRecord(home: string): unknown[] {
+  const isList = (value: unknown): value is unknown[] => Array.isArray(value);
+  return parseSaved(home, SWITCHED_OFF_FILES, readText(path.join(home, SWITCHED_OFF_FILES)), isList, "a list of switched-off files", FIX_OR_PUT_BACK) ?? [];
+}
+
+// An entry with a wrong field passes, so that one does not stop every switch and list; Restore looks into each. It comes
+// last, so that a look by id finds the entry whose file can go back.
 export function loadEntityQuarantine(home: string): EntityQuarantineEntry[] {
-  const isEntries = (value: unknown): value is EntityQuarantineEntry[] => isListOf(isObject)(value);
-  return parseSaved(SWITCHED_OFF_FILES, readText(path.join(home, SWITCHED_OFF_FILES)), isEntries, "a list of switched-off files", FIX_OR_PUT_BACK) ?? [];
+  const entries = switchedOffRecord(home).filter(isObject) as unknown as EntityQuarantineEntry[];
+  return [...entries.filter(isRestorable), ...entries.filter((entry) => !isRestorable(entry))];
 }
 
 // For Restore: the entries it can put back, and what is wrong with the record when it does not hold them all.
 export function restorableEntities(home: string): { entries: EntityQuarantineEntry[]; error?: string } {
-  const { value, error } = readSaved(SWITCHED_OFF_FILES, () => loadEntityQuarantine(home), [], FIX_OR_PUT_BACK);
-  const wrong = value.flatMap((entry, at) => isRestorable(entry) ? [] : [isText(entry.name) && entry.name ? entry.name : `number ${at + 1}`]);
-  if (error || wrong.length === 0) return { entries: value, ...(error ? { error } : {}) };
+  const { value, error } = readSaved(SWITCHED_OFF_FILES, () => switchedOffRecord(home), [], FIX_OR_PUT_BACK);
+  const entries = value.filter(isRestorable);
+  const wrong = value.flatMap((entry, at) => isRestorable(entry) ? [] : [isObject(entry) && isText(entry.name) && entry.name ? entry.name : `number ${at + 1}`]);
+  if (error || wrong.length === 0) return { entries, ...(error ? { error } : {}) };
   // Not to put back a whole copy: the files of the other entries go back now, and it would still list them.
   const [what, fix] = wrong.length === 1 ? ["an entry", "it"] : [`${wrong.length} entries`, "them"];
-  return { entries: value.filter(isRestorable), error: `${SWITCHED_OFF_FILES} has ${what} Packdeck cannot use (${wrong.join(", ")}); fix ${fix} in the Packdeck folder` };
+  return { entries, error: `${SWITCHED_OFF_FILES} has ${what} Packdeck cannot use (${wrong.join(", ")}); fix ${fix} in the Packdeck folder` };
 }
 
-export function saveEntityQuarantine(home: string, entries: EntityQuarantineEntry[]): void {
+// Takes the entry of a file that went back off the record. Another entry with its id can be all that tells where a file of
+// its own goes, and one Packdeck cannot use stays.
+export function forgetSwitchedOff(home: string, entry: EntityQuarantineEntry): void {
+  const file = ["entityKind", "id", "originalPath", "quarantinePath", "symlinkTarget"] as const;
+  const wentBack = (other: unknown) => isObject(other) && isRestorable(other) === isRestorable(entry) && file.every((field) => other[field] === entry[field]);
+  saveEntityQuarantine(home, switchedOffRecord(home).filter((other) => !wentBack(other)));
+}
+
+export function saveEntityQuarantine(home: string, entries: unknown[]): void {
   const dir = path.join(home, "disabled");
   if (entries.length === 0) {
     replacePluginPath(path.join(dir, "entities.json"));

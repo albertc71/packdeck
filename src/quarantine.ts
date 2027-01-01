@@ -8,7 +8,7 @@ import { checkWriteRoute, ensurePluginDirectory, heldIn, heldLink, pluginWriteAc
 import { removeLink, removeTree } from "./remove-tree.ts";
 import { spellOut } from "./resolve-links.ts";
 import { isGone, linkedInsideDetail, linkedParentDetail, listSkillFiles, unopenedInsideDetail, unreadableDetail } from "./skills.ts";
-import { cliCodeOf, loadEntityQuarantine, loadQuarantine, PackdeckError, restorableEntities, saveEntityQuarantine, saveQuarantine, type CliErrorCode } from "./store.ts";
+import { cliCodeOf, forgetSwitchedOff, isRestorable, loadEntityQuarantine, loadQuarantine, PackdeckError, restorableEntities, saveEntityQuarantine, saveQuarantine, switchedOffRecord, type CliErrorCode } from "./store.ts";
 import type { EntityQuarantineEntry, HarnessId, Homes, QuarantineEntry, SkillRecord, SkillRoot } from "./types.ts";
 import { exclusiveOwner, quarantineOwnerAgent, type RestoreRun } from "./restore-plan.ts";
 
@@ -894,9 +894,10 @@ export function quarantineEntity(
   input: QuarantineEntityInput,
   allowRoots: string[],
 ): EntityQuarantineEntry {
-  const manifest = loadEntityQuarantine(home);
-  const existing = manifest.find((entry) => entry.entityKind === input.entityKind && entry.id === input.id);
-  if (existing) return existing;
+  const manifest = switchedOffRecord(home);
+  const existing = loadEntityQuarantine(home).find((entry) => entry.entityKind === input.entityKind && entry.id === input.id);
+  // A file still there is not the one that entry tells of.
+  if (existing && !fs.existsSync(input.targetPath) && !isLink(input.targetPath)) return existing;
 
   const { entry, confirmTarget } = checkEntityQuarantine(home, input, allowRoots);
   const { originalPath: target, quarantinePath, isSymlink, isDirectory, sha256 } = entry;
@@ -1005,12 +1006,13 @@ export function checkEntityRestore(entry: EntityQuarantineEntry, allowRoots: str
   }
 }
 
-export function restoreQuarantinedEntity(home: string, entry: EntityQuarantineEntry, allowRoots: string[]): void {
+// link is how a link that goes back is spelled, when not as the record has it.
+export function restoreQuarantinedEntity(home: string, entry: EntityQuarantineEntry, allowRoots: string[], link = entry.symlinkTarget): void {
   checkEntityRestore(entry, allowRoots);
   if (entry.isSymlink) {
     fs.mkdirSync(path.dirname(entry.originalPath), { recursive: true });
     fs.symlinkSync(
-      entry.symlinkTarget!,
+      link!,
       entry.originalPath,
       entry.isDirectory ? (process.platform === "win32" ? "junction" : "dir") : "file",
     );
@@ -1036,8 +1038,7 @@ export function restoreQuarantinedEntity(home: string, entry: EntityQuarantineEn
       else fs.rmSync(entry.quarantinePath, { force: true });
     }
   }
-  const remaining = loadEntityQuarantine(home).filter((item) => !(item.entityKind === entry.entityKind && item.id === entry.id));
-  saveEntityQuarantine(home, remaining);
+  forgetSwitchedOff(home, entry);
   pruneEmptyDirs(path.dirname(entry.quarantinePath), path.join(home, "disabled"));
 }
 
@@ -1051,14 +1052,13 @@ export function checkedMove(home: string, input: QuarantineEntityInput, { enable
   const held = loadEntityQuarantine(home).find((entry) => entry.entityKind === input.entityKind && entry.id === input.id);
   if (!enabled) {
     if (quarantined) return null;
-    if (held) throw new PackdeckError("another copy is already switched off", "CONFLICT");
+    if (isRestorable(held)) throw new PackdeckError("another copy is already switched off", "CONFLICT");
     const { confirmTarget, rawLink } = checkEntityQuarantine(home, input, allowRoots);
     return () => {
       confirmTarget();
       const entry = quarantineEntity(home, input, allowRoots);
       // The saved record resolves a relative link for Restore. An undo must put back its original spelling.
-      const original = entry.isSymlink && rawLink ? { ...entry, symlinkTarget: rawLink } : entry;
-      return () => restoreQuarantinedEntity(home, original, allowRoots);
+      return () => restoreQuarantinedEntity(home, entry, allowRoots, rawLink);
     };
   }
   if (!held && quarantined) throw new PackdeckError(`quarantined ${input.entityKind} record missing`, "NOT_FOUND");
@@ -1111,7 +1111,7 @@ export function restoreAllQuarantinedEntities(
   readers: (entry: EntityQuarantineEntry) => Set<HarnessId>,
 ): { restored: EntityQuarantineEntry[]; failed: Array<{ entry: EntityQuarantineEntry; error: string }>; unread?: string } {
   const scopedAgent = run?.scope.kind === "agent" ? run.scope.agent : null;
-  const { entries: usable, error: unread } = restorableEntities(home);
+  const { entries: usable, error } = restorableEntities(home);
   const entries = usable.filter((entry) => scopedAgent === null || exclusiveOwner(entry, readers(entry)) === scopedAgent);
   const restored: EntityQuarantineEntry[] = [];
   const failed: Array<{ entry: EntityQuarantineEntry; error: string }> = [];
@@ -1130,6 +1130,8 @@ export function restoreAllQuarantinedEntities(
       run?.note("kept", name, entry.originalPath, (error as Error).message);
     }
   }
+  // Each file that went back took its entry along, so an entry named by its number is named by the one it has now.
+  const unread = error && restored.length > 0 && !run?.dry ? restorableEntities(home).error ?? error : error;
   if (unread) run?.note("kept", "switched-off hook, subagent and command files", undefined, unread);
   return { restored, failed, ...(unread ? { unread } : {}) };
 }

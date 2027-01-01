@@ -40,6 +40,17 @@ export function hookedLibrary(t: TestContext) {
   } }));
   fs.writeFileSync(path.join(source, "tickets.sh"), "#!/bin/sh\nexec cat\n", { mode: 0o755 });
   fs.writeFileSync(path.join(source, ".mcp.json"), JSON.stringify({ mcpServers: { tickets: { command: "${CLAUDE_PLUGIN_ROOT}/tickets.sh", args: ["--read-only"] } } }));
+  // Every file below the scratch home with what it holds, or where it leads.
+  const files = (folder = root, found = new Map<string, string>()) => {
+    for (const item of fs.readdirSync(folder, { withFileTypes: true })) {
+      const file = path.join(folder, item.name);
+      if (item.isDirectory()) files(file, found);
+      else found.set(file, item.isSymbolicLink() ? fs.readlinkSync(file) : fs.readFileSync(file, "base64"));
+    }
+    return found;
+  };
+  // As they were before Packdeck first ran.
+  const untouched = files();
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
   engine.scan();
   const pack = engine.add(source);
@@ -76,14 +87,5 @@ export function hookedLibrary(t: TestContext) {
     fs.writeFileSync(file, `${JSON.stringify({ ...JSON.parse(fs.readFileSync(file, "utf8")), disabledOnSave: [name] }, null, 2)}\n`);
     engine.skillSwitch(name, true, pack.id);
   };
-  // Every file below the scratch home with what it holds, or where it leads.
-  const files = (folder = root, found = new Map<string, string>()) => {
-    for (const item of fs.readdirSync(folder, { withFileTypes: true })) {
-      const file = path.join(folder, item.name);
-      if (item.isDirectory()) files(file, found);
-      else found.set(file, item.isSymbolicLink() ? fs.readlinkSync(file) : fs.readFileSync(file, "base64"));
-    }
-    return found;
-  };
-  return { root, engine, requests: createPanelRequests(engine), pack, homes, part, hook, switches, at, runs, offSkill, saveCopy, files, claudeSettings, settingsRunStop };
+  return { root, engine, requests: createPanelRequests(engine), pack, homes, part, hook, switches, at, runs, offSkill, saveCopy, files, untouched, claudeSettings, settingsRunStop };
 }
