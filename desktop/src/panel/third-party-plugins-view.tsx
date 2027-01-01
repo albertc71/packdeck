@@ -100,9 +100,9 @@ function PluginMods({ plugin }: { plugin: NativePluginRecord }) {
         return (
           <li key={id}>
             <button type="button" data-mod-id={id} data-focus-key={`mod-inspect:${id}`} aria-expanded={open} onClick={() => open ? actions.closeReader() : actions.openModInspector(id)}
-              className={`flex min-h-8 w-full items-center gap-2 rounded-md px-1.5 py-1 text-left text-[13px] outline-none hover:bg-surface focus-visible:outline-2 focus-visible:outline-brand ${open ? "bg-surface" : ""}`}>
+              className={`flex min-h-8 w-full cursor-pointer items-center gap-2 rounded-lg px-1.5 py-1 text-left text-[13px] transition-colors duration-120 hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring ${open ? "bg-muted" : ""}`}>
               <Badge variant={mod.problem ? "warning" : "secondary"}>{modLabel(mod)}</Badge>
-              <span className="min-w-0 flex-1 text-muted-foreground [overflow-wrap:anywhere]">{modLine(mod)}{copies.size > 1 || folder !== plugin.installPath ? <span className="block font-mono text-[11px]">{folder}</span> : null}</span>
+              <span className="min-w-0 flex-1 text-muted-foreground [overflow-wrap:anywhere]">{modLine(mod)}{copies.size > 1 || folder !== plugin.installPath ? <span className="block font-mono text-xs">{folder}</span> : null}</span>
             </button>
           </li>
         )

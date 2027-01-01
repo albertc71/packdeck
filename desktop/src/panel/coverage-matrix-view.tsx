@@ -288,7 +288,7 @@ export function CoverageMatrixView({
       </div>
 
       {/* The Library says this above the list of hooks, whatever its layout. */}
-      {everyType && kind !== "hooks" ? <ModsUnread mods={modsRead} className="mx-auto w-full max-w-[900px] shrink-0 px-8 pb-3 max-[700px]:pr-4" /> : null}
+      {everyType && kind !== "hooks" ? <ModsUnread mods={modsRead} className={`${COLUMN} shrink-0 pb-3`} /> : null}
 
       {columns.length === 0 ? (
         <Empty className="m-auto max-w-md flex-none">
