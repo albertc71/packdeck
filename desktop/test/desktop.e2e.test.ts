@@ -9409,7 +9409,10 @@ journey("copying an installed tool server previews exact text, guards secrets, r
   // 5. Restore from Settings: Codex returns to exact CRLF bytes without trailing newline, Gemini CLI file removed.
   await page.locator('[data-focus-key="nav:settings"]').click();
   await click(page, "Restore settings");
-  await click(page, "Confirm restore");
+  const restoreList = await page.getByTestId("restore-list").innerText();
+  assert.match(restoreList, /tool server linear/, "Restore names the copied server before it runs");
+  for (const file of [codexToml, geminiCliSettings]) assert.ok(restoreList.includes(file), `Restore's list names ${file}: ${restoreList}`);
+  await click(page, "Restore");
   await idle(page);
   assert.equal(digest(codexToml), preCodexHash);
   assert.equal(fs.existsSync(geminiCliSettings), false);
