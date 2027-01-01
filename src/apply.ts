@@ -8,7 +8,7 @@ import { libraryCommandId } from "./commands.ts";
 import { COPY_HARNESSES, givenHarnesses, isSavedCopy } from "./copy-switches.ts";
 import { antigravityPluginEnabled, assertPluginsOpen, buildApplyDedupePlan, cannotCheckPlugins, copiesAfterUndo, copiesOutOfSight, createSwitchReads, GROK_COMPAT_KEYS, GROK_COMPAT_SECTIONS, hasDottedGrokCompat, hookClashName, planGrokPdGuard, readClaudePdPlugins, streamPlainFile, tomlScalarParts, type ApplyDedupePlan, type DedupeApplyPreview, type DedupeCopyChange, type DedupeOmission, type ProfilePluginDedupe } from "./dedupe.ts";
 import { withPlannedPlugins, type PlannedFile, type PluginPlan } from "./planned-skills.ts";
-import { editJsonStringArray, isBlankJson, setJsonKey, stripLeadingBom } from "./json-edit.ts";
+import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { blockedByPlainFile, configHarnessesForRoot, entityAllowRoots, insideRoot, installedAgentPlace, installedCommandPlace, isPluginSlug, linkedTargets, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, readPlain, readRegularText, resolvedPlace, resolveHarnessHomes, routeLeaf, type RouteWatch, indexFolderSpellings, sameFolderSpelledPlainly, skillLinkName, skillNameKey } from "./paths.ts";
 import { HARNESSES, reloadLine, type HarnessSpec } from "./harness-registry.ts";
@@ -1156,12 +1156,11 @@ function noteEntry(run: RestoreRun, file: string, entry: FileJournal["entries"][
   const json = /^jsonu?:/.test(pointer);
   // Describing a step never stops it: Restore leaves some entries in a file that is no longer valid JSON and goes on.
   const unreadable = Symbol("unreadable");
-  const allowBom = isAntigravityConfig(file);
   const valueIn = (text: string): unknown => {
     const parts = pointer.slice(pointer.indexOf(":") + 1).split("/").filter(Boolean).map((part) => pointer.startsWith("jsonu:") ? decodeURIComponent(part) : part);
     const key = parts.pop() as string;
     try {
-      return jsonValue(text, parts, key, allowBom);
+      return jsonValue(text, parts, key);
     } catch {
       return unreadable;
     }
@@ -1443,9 +1442,9 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
       const codexJournal = journal.codexInstalls !== undefined || ownsCopies("codex-marketplace");
       const kept = codexJournal ? keptCodexTables(path.dirname(journal.path), journal, deferred, run) : [];
       const antigravityHome = isAntigravityConfig(journal.path) ? path.dirname(journal.path) : null;
-      const allowBom = antigravityHome !== null;
       const read = run?.held(journal.path) ?? fs.readFileSync(journal.path, "utf8");
-      let next = read;
+      const { bom, body: readBody } = antigravityHome ? stripAntigravityBom(read) : { bom: "", body: read };
+      let next = readBody;
       const undone: string[] = [];
       const listRestored = new Set<string>();
       // A plugin's activation in Grok's settings is undone only while the folder at its name is still the one Packdeck
@@ -1522,7 +1521,7 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
               }
               continue;
             }
-            if (entry.restoreIfUnchanged && entry.wrote !== undefined && JSON.stringify(jsonValue(next, ["plugins"], plugin, allowBom)) !== entry.wrote) {
+            if (entry.restoreIfUnchanged && entry.wrote !== undefined && JSON.stringify(jsonValue(next, ["plugins"], plugin)) !== entry.wrote) {
               run?.note("kept", `plugins.${plugin}`, journal.path, EDITED_SINCE);
               continue;
             }
@@ -1538,7 +1537,7 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
         }
         try {
           const had = next;
-          next = undoEntry(next, entry.pointer, entry.before, entry.wrote, allowBom);
+          next = undoEntry(next, entry.pointer, entry.before, entry.wrote);
           if (run) noteEntry(run, journal.path, entry, journal.entries, had, next);
         } catch (error) {
           if (!(error instanceof CodexSkillConfigError) || !entry.pointer.startsWith("skill:")) throw error;
@@ -1555,9 +1554,10 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
       }
       // Another record's entry is still in the file, or goes back into it below, so the file stays a valid JSON object
       // when it started empty, and what it was before Packdeck stays known for finishRestore.
+      const undoneText = bom + next;
       const shared = places.some((file) => sameFile(file, journal.path));
-      const earlier = withoutPackdeck(journal, next, options);
-      const original = shared && (earlier === null || (jsonFileEmpty(next, allowBom) && !earlier.trim())) ? next : earlier;
+      const earlier = withoutPackdeck(journal, undoneText, options);
+      const original = shared && (earlier === null || (jsonFileEmpty(next) && !earlier.trim())) ? undoneText : earlier;
       if (grokJournal && original !== read) grokTouched = true;
       const grokSlugs = grokJournal
         ? journal.entries.flatMap((entry) => {
@@ -1674,9 +1674,9 @@ function withoutPackdeck(book: FileJournal, next: string, options: ApplyOptions)
     }
   }
   // A blank JSON file becomes an object on first write. Restore its bytes only if no settings remain.
-  const allowBom = isAntigravityConfig(book.path);
-  if (book.emptyOriginal !== undefined && jsonFileEmpty(next, allowBom)) next = book.emptyOriginal;
-  const blank = jsonFileEmpty(next, allowBom) || (!next.trim() && [path.join(options.homes.codex, "config.toml"), grokConfigFile(options), path.join(options.homes.grok, "disabled-hooks")].some((file) => sameFile(book.path, file)));
+  const body = isAntigravityConfig(book.path) ? stripAntigravityBom(next).body : next;
+  if (book.emptyOriginal !== undefined && jsonFileEmpty(body)) next = book.emptyOriginal;
+  const blank = jsonFileEmpty(body) || (!next.trim() && [path.join(options.homes.codex, "config.toml"), grokConfigFile(options), path.join(options.homes.grok, "disabled-hooks")].some((file) => sameFile(book.path, file)));
   return book.created && blank ? null : next;
 }
 
@@ -5694,7 +5694,7 @@ export function unlistedParts(audited: { id: string; where: string; copy?: strin
 // Only settings that would actually change need an ownership check. This includes settings absent from one side.
 function antigravitySettingsChanges(before: string, after: string): [string, unknown][] {
   const plugins = (text: string) => {
-    const value = jsonValue(text, [], "plugins", true);
+    const value = jsonValue(unwrapAntigravityConfig(text).body, [], "plugins");
     return new Map(value && typeof value === "object" && !Array.isArray(value) ? Object.entries(value) : []);
   };
   const was = plugins(before);
@@ -5719,6 +5719,9 @@ export function safeUndoAgentSettings(home: string, homes: Homes, agent: "codex"
   const seenHeld = new Set<string>();
   const closedReported = new Set<string>();
   const active = undoSettingsText(file);
+  const { bom, body: textBody } = agent === "antigravity" ? unwrapAntigravityConfig(text) : { bom: "", body: text };
+  const activeBody = agent === "antigravity" ? unwrapAntigravityConfig(active).body : active;
+  let next = textBody;
   let journal: FileJournal | undefined;
   if (agent === "antigravity") {
     const state = loadState(home);
@@ -5726,8 +5729,8 @@ export function safeUndoAgentSettings(home: string, homes: Homes, agent: "codex"
     for (const [slug, value] of antigravitySettingsChanges(active, text)) {
       const refusal = foreignAntigravityCopy(place, place, state, slug);
       if (!refusal) continue;
-      if (value !== undefined && jsonValue(text, [], "plugins", true) === undefined) text = setJsonKey(text, [], "plugins", {}, { allowBom: true });
-      if (value !== undefined || jsonValue(text, [], "plugins", true) !== undefined) text = setJsonKey(text, ["plugins"], slug, value, { allowBom: true });
+      if (value !== undefined && jsonValue(next, [], "plugins") === undefined) next = setJsonKey(next, [], "plugins", {});
+      if (value !== undefined || jsonValue(next, [], "plugins") !== undefined) next = setJsonKey(next, ["plugins"], slug, value);
       if (!seenHeld.has(refusal.notice)) {
         seenHeld.add(refusal.notice);
         if (!refusal.closedFolder || rememberClosed(closedReported, refusal.closedFolder)) held.push(refusal.notice);
@@ -5744,22 +5747,22 @@ export function safeUndoAgentSettings(home: string, homes: Homes, agent: "codex"
     Boolean(item.unverified && item.copy === undefined && insideRoot(cache, [item.where]));
   const stale = activeCopies(home, homes, loadApprovals(home)).filter((item) => !item.kept && (insideRoot(item.copy ?? item.where, [cache]) || coversCache(item)));
   const denied = [...closedReported];
-  if (!stale.length) return { text, held, journal, denied };
+  if (!stale.length) return { text: bom + next, held, journal, denied };
   const unchecked = stale.some((item) => coversCache(item) || path.relative(cache, item.copy ?? item.where) === "");
   const ids = new Set(stale.map((item) => path.relative(cache, item.copy ?? item.where).split(path.sep)[0]));
   for (const slug of loadProfiles(home).map((profile) => pluginSlug(profile.name))) {
     if (!unchecked && !ids.has(slug)) continue;
     if (agent === "codex") {
       const table = `[plugins."${slug}@packdeck"]`;
-      if (assignmentValue(text, table, "enabled") !== "true" || assignmentValue(active, table, "enabled") === "true") continue;
-      text = upsertTable(text, table, { enabled: "false" });
+      if (assignmentValue(next, table, "enabled") !== "true" || assignmentValue(activeBody, table, "enabled") === "true") continue;
+      next = upsertTable(next, table, { enabled: "false" });
     } else {
-      if (jsonValue(text, ["plugins", slug], "enabled", true) !== true || jsonValue(active, ["plugins", slug], "enabled", true) === true) continue;
-      text = setJsonKey(text, ["plugins", slug], "enabled", false, { allowBom: true });
+      if (jsonValue(next, ["plugins", slug], "enabled") !== true || jsonValue(activeBody, ["plugins", slug], "enabled") === true) continue;
+      next = setJsonKey(next, ["plugins", slug], "enabled", false);
     }
     held.push(`${agent === "codex" ? "Codex" : "Antigravity"}: left ${slug} off because its installed copy still holds withdrawn parts or could not be checked`);
   }
-  return { text, held, journal, denied };
+  return { text: bom + next, held, journal, denied };
 }
 
 export function isGrokSettingsFile(home: string, homes: Homes, file: string): boolean {
@@ -6460,34 +6463,36 @@ function releasePlugins(
     let restored = false;
     let leftAlone: "unverified" | "changed" | null = null;
     let targetPlace = file;
-    const allowBom = taken.agent === "antigravity";
-    edit(file, (text, place) => {
-      targetPlace = place;
-      // The entry undone is the one recorded for the file about to be written.
-      if (place !== book.path) return text;
-      if (entry.wrote === undefined) {
-        leftAlone = "unverified";
-        return text;
-      }
-      if (pointer.startsWith("json:")) {
-        const parts = pointer.slice(5).split("/");
-        const key = parts.pop()!;
-        if (jsonBefore(text, parts, key, allowBom) !== entry.wrote) {
-          leftAlone = "changed";
+    edit(file, (raw, place) => {
+      const run = (text: string) => {
+        targetPlace = place;
+        // The entry undone is the one recorded for the file about to be written.
+        if (place !== book.path) return text;
+        if (entry.wrote === undefined) {
+          leftAlone = "unverified";
           return text;
         }
-      } else if (pointer.startsWith("toml-key:")) {
-        const body = pointer.slice("toml-key:".length);
-        const slash = body.lastIndexOf("/");
-        const header = body.slice(0, slash);
-        const key = body.slice(slash + 1);
-        if (assignmentValue(text, header, key) !== entry.wrote) {
-          leftAlone = "changed";
-          return text;
+        if (pointer.startsWith("json:")) {
+          const parts = pointer.slice(5).split("/");
+          const key = parts.pop()!;
+          if (jsonBefore(text, parts, key) !== entry.wrote) {
+            leftAlone = "changed";
+            return text;
+          }
+        } else if (pointer.startsWith("toml-key:")) {
+          const body = pointer.slice("toml-key:".length);
+          const slash = body.lastIndexOf("/");
+          const header = body.slice(0, slash);
+          const key = body.slice(slash + 1);
+          if (assignmentValue(text, header, key) !== entry.wrote) {
+            leftAlone = "changed";
+            return text;
+          }
         }
-      }
-      restored = true;
-      return undoEntry(text, entry.pointer, entry.before, entry.wrote, allowBom);
+        restored = true;
+        return undoEntry(text, entry.pointer, entry.before, entry.wrote);
+      };
+      return taken.agent === "antigravity" ? editAntigravityConfig(raw, run) : run(raw);
     }, taken.agent === "antigravity" ? (place) => { if (restored) confirmAntigravity(path.dirname(place), state, [id]); } : undefined, taken.agent);
     if (leftAlone) {
       // Drop the declined takeover entry from the journal so a later Restore does not overwrite the hand-edited or unverified key.
@@ -7797,15 +7802,35 @@ function takeoverPack(packs: PackRecord[], pluginId: string): PackRecord | undef
   return matches.find((item) => item.id === name || item.id.endsWith(`/${name}`)) ?? matches[0];
 }
 
+const isAntigravityConfig = (file: string): boolean => path.basename(file) === "config.json";
+
+function stripAntigravityBom(text: string): { bom: string; body: string } {
+  return text.startsWith("\uFEFF") ? { bom: "\uFEFF", body: text.slice(1) } : { bom: "", body: text };
+}
+
+// agy 1.6.6 accepts one leading UTF-8 BOM in config.json, never a second mark or whitespace before it.
+function unwrapAntigravityConfig(text: string): { bom: string; body: string } {
+  const parts = stripAntigravityBom(text);
+  if (/^\s*\uFEFF/.test(parts.body)) JSON.parse(parts.body);
+  return parts;
+}
+
+function editAntigravityConfig(text: string, edit: (body: string) => string): string {
+  const { bom, body } = unwrapAntigravityConfig(text);
+  return bom + edit(body);
+}
+
 function antigravitySettings(text: string, place: string, state: StateFile, desired: Map<string, boolean>, mayChange: (slug: string) => boolean, changed: string[] = []): string {
-  let next = isBlankJson(text, true) ? `${stripLeadingBom(text, true).prefix}{}\n` : text;
-  for (const [id, enabled] of desired) {
-    const slug = id.split("@")[0];
-    if (!mayChange(slug)) continue;
-    changed.push(slug);
-    next = rememberJsonKey(state, place, next, ["plugins"], slug, { enabled }, true);
-  }
-  return next;
+  return editAntigravityConfig(text, (body) => {
+    let next = body.trim() === "" ? "{}\n" : body;
+    for (const [id, enabled] of desired) {
+      const slug = id.split("@")[0];
+      if (!mayChange(slug)) continue;
+      changed.push(slug);
+      next = rememberJsonKey(state, place, next, ["plugins"], slug, { enabled });
+    }
+    return next;
+  });
 }
 
 function antigravityStatesWith(agy: AntigravityPluginInspection, text: string): AntigravityPluginInspection["states"] {
@@ -7862,10 +7887,11 @@ export function discoverTakeovers(
     if (!pack || found.some((item) => item.agent === agent && item.pluginId === pluginId)) return;
     found.push({ agent, pluginId, packId: pack.id });
   };
-  const keys = (file: string, key: string, check = checkSettings, allowBom = false) => check(file, () => {
-    const text = read(file);
-    if (allowBom ? isBlankJson(text, true) : !text.trim()) return [];
-    const parsed = JSON.parse(stripLeadingBom(text, allowBom).body);
+  const keys = (file: string, key: string, check = checkSettings) => check(file, () => {
+    const raw = read(file);
+    const text = isAntigravityConfig(file) ? unwrapAntigravityConfig(raw).body : raw;
+    if (!text.trim()) return [];
+    const parsed = JSON.parse(text);
     if (parsed === null) throw new Error("expected a JSON object");
     return Object.keys(parsed[key] ?? {});
   }, () => []);
@@ -7882,7 +7908,7 @@ export function discoverTakeovers(
       if (match) add("codex", match[1]);
     }
   }
-  if (!homes.inactiveAgents?.includes("antigravity")) for (const id of keys(path.join(homes.gemini, "config.json"), "plugins", checkSettings, true)) add("antigravity", id);
+  if (!homes.inactiveAgents?.includes("antigravity")) for (const id of keys(path.join(homes.gemini, "config.json"), "plugins")) add("antigravity", id);
   return found;
 }
 
@@ -8034,8 +8060,8 @@ function backupFirst(home: string, state: StateFile, given: string, original: st
       else fs.writeFileSync(backup, original);
     }
     journal.backup = backup;
-    const bom = isAntigravityConfig(file);
-    if (bom ? isBlankJson(original, true) || jsonFileEmpty(original, true) : !original.trim() || jsonFileEmpty(original)) journal.emptyOriginal = original;
+    const body = isAntigravityConfig(file) ? unwrapAntigravityConfig(original).body : original;
+    if (!body.trim() || jsonFileEmpty(body)) journal.emptyOriginal = original;
     if (file.endsWith(".toml")) journal.original = { lastTable: lastTableDigest(original), ending: LAST_ENDINGS.exec(original)![0] };
   }
   state.files[file] = journal;
@@ -8144,20 +8170,19 @@ function rememberJsonKey(
   keyPath: string[],
   key: string,
   value: unknown,
-  allowBom = false,
 ): string {
-  let next = isBlankJson(text, allowBom) ? `${stripLeadingBom(text, allowBom).prefix}{}\n` : text;
+  let next = text.trim() === "" ? "{}\n" : text;
   const built: string[] = [];
   for (const segment of keyPath) {
-    if (jsonBefore(next, built, segment, allowBom) === "absent") {
+    if (jsonBefore(next, built, segment) === "absent") {
       remember(state, file, `json:${[...built, segment].join("/")}`, "absent", "{}");
-      next = setJsonKey(next, built, segment, {}, { allowBom });
+      next = setJsonKey(next, built, segment, {});
     }
     built.push(segment);
   }
-  const before = jsonBefore(next, keyPath, key, allowBom);
+  const before = jsonBefore(next, keyPath, key);
   remember(state, file, `json:${[...keyPath, key].join("/")}`, before, value === undefined ? undefined : JSON.stringify(value));
-  return setJsonKey(next, keyPath, key, value, { allowBom });
+  return setJsonKey(next, keyPath, key, value);
 }
 
 function rememberJsonArray(
@@ -8232,7 +8257,7 @@ function rememberSkillsConfig(state: StateFile, file: string, text: string, skil
   return upsertSkillsConfig(text, skillPath, enabled);
 }
 
-function undoEntry(text: string, pointer: string, before: string, wrote?: string, allowBom = false): string {
+function undoEntry(text: string, pointer: string, before: string, wrote?: string): string {
   if (pointer.startsWith("toml-present:")) {
     const header = pointer.slice("toml-present:".length);
     if (before === "absent" && tableIsBare(text, header)) return upsertTable(text, header, null);
@@ -8281,9 +8306,9 @@ function undoEntry(text: string, pointer: string, before: string, wrote?: string
     const rawParts = pointer.slice(pointer.indexOf(":") + 1).split("/").filter(Boolean);
     const parts = encoded ? rawParts.map((part) => decodeURIComponent(part)) : rawParts;
     const key = parts.pop() as string;
-    if (before === "absent") return undoAbsentJson(text, parts, key, wrote, allowBom);
-    if (encoded && wrote !== undefined && jsonBefore(text, parts, key, allowBom) !== wrote) return text;
-    return setJsonKey(text, parts, key, JSON.parse(before) as unknown, { allowBom });
+    if (before === "absent") return undoAbsentJson(text, parts, key, wrote);
+    if (encoded && wrote !== undefined && jsonBefore(text, parts, key) !== wrote) return text;
+    return setJsonKey(text, parts, key, JSON.parse(before) as unknown);
   }
   if (pointer.startsWith("line:")) {
     const item = decodeURIComponent(pointer.slice("line:".length));
@@ -8295,11 +8320,10 @@ function undoEntry(text: string, pointer: string, before: string, wrote?: string
   return text;
 }
 
-function jsonBefore(text: string, keyPath: string[], key: string, allowBom = false): string {
-  const { body } = stripLeadingBom(text, allowBom);
-  if (isBlankJson(body)) return "absent";
+function jsonBefore(text: string, keyPath: string[], key: string): string {
+  if (text.trim() === "") return "absent";
   try {
-    let cursor: unknown = JSON.parse(body);
+    let cursor: unknown = JSON.parse(text);
     for (const segment of keyPath) {
       if (!cursor || typeof cursor !== "object" || !(segment in (cursor as object))) return "absent";
       cursor = (cursor as Record<string, unknown>)[segment];
@@ -9394,32 +9418,29 @@ function restoreCodexSkillConfig(state: StateFile, file: string, text: string, s
   return text;
 }
 
-const isAntigravityConfig = (file: string): boolean => path.basename(file) === "config.json";
-
-function undoAbsentJson(text: string, keyPath: string[], key: string, wrote?: string, allowBom = false): string {
+function undoAbsentJson(text: string, keyPath: string[], key: string, wrote?: string): string {
   if (wrote === undefined) {
-    if (!jsonAbsentCanDelete(text, keyPath, key, allowBom)) return text;
-    return setJsonKey(text, keyPath, key, undefined, { allowBom });
+    if (!jsonAbsentCanDelete(text, keyPath, key)) return text;
+    return setJsonKey(text, keyPath, key, undefined);
   }
-  const current = jsonValue(text, keyPath, key, allowBom);
+  const current = jsonValue(text, keyPath, key);
   if (current === undefined) return text;
   const expected = JSON.parse(wrote) as unknown;
-  if (sameJson(current, expected)) return setJsonKey(text, keyPath, key, undefined, { allowBom });
+  if (sameJson(current, expected)) return setJsonKey(text, keyPath, key, undefined);
   if (isRecord(current) && isRecord(expected)) {
     let next = text;
     for (const child of Object.keys(expected)) {
-      if (sameJson(current[child], expected[child])) next = setJsonKey(next, [...keyPath, key], child, undefined, { allowBom });
+      if (sameJson(current[child], expected[child])) next = setJsonKey(next, [...keyPath, key], child, undefined);
     }
-    if (jsonAbsentCanDelete(next, keyPath, key, allowBom)) return setJsonKey(next, keyPath, key, undefined, { allowBom });
+    if (jsonAbsentCanDelete(next, keyPath, key)) return setJsonKey(next, keyPath, key, undefined);
     return next;
   }
   return text;
 }
 
-function jsonValue(text: string, keyPath: string[], key: string, allowBom = false): unknown {
-  const { body } = stripLeadingBom(text, allowBom);
-  if (isBlankJson(body)) return undefined;
-  let cursor: unknown = JSON.parse(body);
+function jsonValue(text: string, keyPath: string[], key: string): unknown {
+  if (text.trim() === "") return undefined;
+  let cursor: unknown = JSON.parse(text);
   for (const segment of keyPath) {
     if (!isRecord(cursor) || !(segment in cursor)) return undefined;
     cursor = cursor[segment];
@@ -9428,9 +9449,9 @@ function jsonValue(text: string, keyPath: string[], key: string, allowBom = fals
   return cursor[key];
 }
 
-function jsonFileEmpty(text: string, allowBom = false): boolean {
+function jsonFileEmpty(text: string): boolean {
   try {
-    const parsed = JSON.parse(stripLeadingBom(text, allowBom).body) as unknown;
+    const parsed = JSON.parse(text) as unknown;
     return isRecord(parsed) && Object.keys(parsed).length === 0;
   } catch {
     return false;
@@ -9445,11 +9466,10 @@ function sameJson(left: unknown, right: unknown): boolean {
   return JSON.stringify(left) === JSON.stringify(right);
 }
 
-function jsonAbsentCanDelete(text: string, keyPath: string[], key: string, allowBom = false): boolean {
-  const { body } = stripLeadingBom(text, allowBom);
-  if (isBlankJson(body)) return true;
+function jsonAbsentCanDelete(text: string, keyPath: string[], key: string): boolean {
+  if (text.trim() === "") return true;
   try {
-    let cursor: unknown = JSON.parse(body);
+    let cursor: unknown = JSON.parse(text);
     for (const segment of keyPath) {
       if (!cursor || typeof cursor !== "object" || !(segment in (cursor as object))) return true;
       cursor = (cursor as Record<string, unknown>)[segment];

@@ -1,7 +1,9 @@
 // Rule: Every Antigravity config.json starting with at most one UTF-8 byte order mark and valid JSON object (or blank
 // JSON whitespace) supports switching profiles on and off, takeover/release, change-set apply/undo, and restore while
 // keeping the exact leading byte order mark iff it was originally present and leaving unrelated bytes intact; two
-// leading marks, whitespace before a mark, and a leading mark in other JSON settings files are refused without writing.
+// leading marks, whitespace before a mark, and a leading mark before JSON content in other JSON settings files are
+// refused without writing, while mark-only or no-break-space-only Claude Code settings.json files keep their
+// default-branch switch and restore behavior.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -54,7 +56,6 @@ interface StartingForm {
   name: string;
   body: string;
   crlf?: boolean;
-  exactRestore: boolean;
   expectNotice?: string;
   expectTheme?: string;
   expectTeamLint?: unknown;
@@ -62,36 +63,32 @@ interface StartingForm {
 }
 
 const STARTING_FORMS: StartingForm[] = [
-  { name: "blank", body: "", exactRestore: true },
-  { name: "blank-crlf", body: "  \r\n", exactRestore: true },
-  { name: "empty-object", body: "{}", exactRestore: true },
-  { name: "empty-object-lf", body: "{}\n", exactRestore: true },
-  { name: "empty-object-spaced-crlf", body: " {}\r\n", crlf: true, exactRestore: true },
-  { name: "other-pref-lf", body: '{"theme": "dark"}\n', exactRestore: true, expectTheme: "dark" },
+  { name: "blank", body: "" },
+  { name: "blank-crlf", body: "  \r\n" },
+  { name: "empty-object", body: "{}" },
+  { name: "empty-object-lf", body: "{}\n" },
+  { name: "empty-object-spaced-crlf", body: " {}\r\n", crlf: true },
+  { name: "other-pref-lf", body: '{"theme": "dark"}\n', expectTheme: "dark" },
   {
     name: "other-pref-empty-plugins-crlf",
     body: '{\r\n  "theme": "dark",\r\n  "plugins": {}\r\n}\r\n',
     crlf: true,
-    exactRestore: true,
     expectTheme: "dark",
   },
   {
     name: "existing-valid",
     body: '{"plugins":{"pd-work":{"enabled":true},"team-lint":{"enabled":true}}}\n',
-    exactRestore: false,
     expectTeamLint: { enabled: true },
   },
   {
     name: "existing-invalid-entry",
     body: '{"plugins":{"pd-work":{"enabled":true},"team-lint":false}}\n',
-    exactRestore: false,
     expectTeamLint: false,
     expectNotice: 'Under plugins, correct the invalid value for "team-lint".',
   },
   {
     name: "existing-repeated-key",
     body: '{"plugins":{"pd-work":{"enabled":true},"team-lint":{"enabled":true},"team-lint":{"enabled":true}}}\n',
-    exactRestore: false,
     expectTeamLint: { enabled: true },
     expectRepeated: true,
     expectNotice: 'Keep only one copy of the repeated key "team-lint".',
@@ -163,15 +160,7 @@ test("bounded check: all 20 prefix × starting config.json forms preserve leadin
 
       const restoredNotices = engine.restore();
       assert.ok(!restoredNotices.some((line) => line.includes("not valid JSON")), `${label} restore notices: ${restoredNotices.join("\n")}`);
-      if (form.exactRestore) {
-        assert.deepEqual(fs.readFileSync(config), Buffer.from(original), `${label}: restore returns exact original bytes`);
-      } else {
-        const afterRestore = assertBomAndJson(config, expectBom, `${label} after restore`);
-        const restoredPlugins = afterRestore.plugins as Record<string, unknown>;
-        assert.deepEqual(restoredPlugins["pd-work"], { enabled: true }, `${label}: restored pd-work`);
-        assert.equal(restoredPlugins["pd-other"], undefined, `${label}: removed pd-other`);
-        assert.deepEqual(restoredPlugins["team-lint"], form.expectTeamLint, `${label}: kept team-lint`);
-      }
+      assert.deepEqual(fs.readFileSync(config), Buffer.from(original), `${label}: restore returns exact original bytes`);
       assert.equal(loadState(homes.packdeck).files[config], undefined, `${label}: journal cleared`);
       checked++;
     }
@@ -204,7 +193,6 @@ test("takeover discovery, takeover release, and plugins check/apply/undo work an
     plugins = assertBomAndJson(config, expectBom, `${prefixName} after releasePlugins`).plugins as Record<string, unknown>;
     assert.deepEqual(plugins.pstack, { enabled: true, note: "kept" });
 
-    // plugins.check + apply + undo (normal undo).
     const checked = engine.plugins.check({ operations: [{ op: "switch", id: "profile:Work", enabled: false }] });
     assert.equal(checked.ok, true, `${prefixName}: plugins.check ok`);
     const applied = engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: false }] }, checked.digest);
@@ -215,7 +203,6 @@ test("takeover discovery, takeover release, and plugins check/apply/undo work an
     plugins = assertBomAndJson(config, expectBom, `${prefixName} after plugins.undo`).plugins as Record<string, unknown>;
     assert.deepEqual(plugins["pd-work"], { enabled: true });
 
-    // Foreign Antigravity copy held during plugins.undo keeps pd-work's current setting and the BOM.
     const applied2 = engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: false }] });
     const copy = path.join(homes.gemini, "plugins", "pd-work");
     fs.cpSync(path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work"), copy, { recursive: true });
@@ -225,7 +212,6 @@ test("takeover discovery, takeover release, and plugins check/apply/undo work an
     plugins = assertBomAndJson(config, expectBom, `${prefixName} after foreign undo`).plugins as Record<string, unknown>;
     assert.deepEqual(plugins["pd-work"], { enabled: false });
 
-    // Record the copy as Packdeck's own and verify restore cleans up cleanly keeping BOM.
     const { key, custody } = grokCustodyOf(homes.packdeck, copy);
     assert.ok(custody);
     saveState(homes.packdeck, { ...loadState(homes.packdeck), antigravityCopies: { [key]: custody } });
@@ -235,7 +221,6 @@ test("takeover discovery, takeover release, and plugins check/apply/undo work an
 });
 
 test("withdrawn-part undo hold and deferred restoreIfUnchanged retry work on BOM-prefixed config.json", (t) => {
-  // Withdrawn part in an installed Antigravity copy: plugins.undo holds pd-work off while preserving the BOM.
   {
     const root = fs.realpathSync.native(scratchFolder(t, "packdeck-agy-bom-withdrawn-"));
     const homes = defaultHomes(root);
@@ -275,7 +260,6 @@ test("withdrawn-part undo hold and deferred restoreIfUnchanged retry work on BOM
     assert.deepEqual(plugins["pd-work"], { enabled: false });
   }
 
-  // Deferred restoreIfUnchanged retry across an unreadable manifest keeps BOM and respects intervening edits.
   for (const edited of [false, true]) {
     const root = fs.realpathSync.native(scratchFolder(t, `packdeck-agy-bom-retry-${edited ? "edited" : "clean"}-`));
     const homes = defaultHomes(root);
@@ -311,7 +295,7 @@ test("withdrawn-part undo hold and deferred restoreIfUnchanged retry work on BOM
   }
 });
 
-test("malformed BOM in Antigravity config.json and BOM in other JSON settings files are still refused without writing", (t) => {
+test("malformed BOM in Antigravity config.json and BOM before JSON in other settings files are refused, while mark-only Claude settings still switch and restore", (t) => {
   const malformedAgy = [
     `${BOM}${BOM}`,
     `${BOM}${BOM}{}`,
@@ -330,7 +314,18 @@ test("malformed BOM in Antigravity config.json and BOM in other JSON settings fi
     assert.deepEqual(fs.readFileSync(config), before, `config.json untouched after check for ${JSON.stringify(bad)}`);
   }
 
-  // Claude Code settings.json with a leading BOM must still be refused.
+  for (const [label, blank] of [["bom", BOM], ["nbsp", "\u00A0"]] as const) {
+    const { homes, engine } = setupLibrary(t, `claude-blank-${label}`, "{}");
+    const claudeSettings = path.join(homes.claude, "settings.json");
+    fs.writeFileSync(claudeSettings, blank);
+    engine.on("Work");
+    assert.equal(JSON.parse(fs.readFileSync(claudeSettings, "utf8")).enabledPlugins["pd-work@packdeck"], true);
+    engine.off("Work");
+    assert.equal(JSON.parse(fs.readFileSync(claudeSettings, "utf8")).enabledPlugins["pd-work@packdeck"], false);
+    engine.restore();
+    assert.deepEqual(fs.readFileSync(claudeSettings), Buffer.from(blank), `Claude ${label}-only settings.json restores exact bytes`);
+  }
+
   {
     const { homes, engine } = setupLibrary(t, "claude-bom", "{}");
     const claudeSettings = path.join(homes.claude, "settings.json");
@@ -340,7 +335,6 @@ test("malformed BOM in Antigravity config.json and BOM in other JSON settings fi
     assert.equal(fs.readFileSync(claudeSettings, "utf8"), badClaude);
   }
 
-  // Antigravity skills.json with a leading BOM must still be refused on a skill switch.
   {
     const { homes, engine } = setupLibrary(t, "skills-bom", `${BOM}{}\n`);
     const agySkills = path.join(homes.gemini, "skills.json");

@@ -8788,58 +8788,76 @@ journey("staying in the tray tells of a waiting Antigravity permission question,
   await waitForQuit(t, app, quitAt);
 });
 
+const ANTIGRAVITY_IGNORED = /Antigravity ignores the plugin settings Packdeck wrote to config\.json\./;
+const ANTIGRAVITY_ENTRY_TO_CORRECT = /Under plugins, correct the invalid value for "team-lint"\./;
+const ANTIGRAVITY_KEY_TO_CORRECT = /config\.json\. Keep only one copy of the repeated key "team-lint"\./;
+
+async function shotsAtBothWidths(page: Page, name: string): Promise<void> {
+  if (!shots) return;
+  for (const width of [1440, 760]) {
+    await page.setViewportSize({ width, height: 900 });
+    await settled(page);
+    await shot(page, `${name}-${width}`);
+  }
+}
+
+function antigravitySwitchFixture(t: TestContext, label: string, prefix = "") {
+  const root = scratchRoot(t, `packdeck-antigravity-switch-${label}-`);
+  const env = scratch(root);
+  const engine = engineFromEnv(env);
+  const pack = engine.add(path.join(root, "matt"));
+  engine.createProfile("Work");
+  engine.addToProfile("Work", pack.id);
+  engine.on("Work");
+  const copy = path.join(env.PACKDECK_GEMINI_HOME!, "plugins", "pd-work");
+  fs.cpSync(path.join(env.PACKDECK_HOME!, "generated", "marketplace", "plugins", "pd-work"), copy, { recursive: true });
+  const { key, custody } = grokCustodyOf(env.PACKDECK_HOME!, copy);
+  assert.ok(custody, "the copy must be recognized as Packdeck's own");
+  saveState(env.PACKDECK_HOME!, { ...loadState(env.PACKDECK_HOME!), antigravityCopies: { [key]: custody } });
+  const config = path.join(env.PACKDECK_GEMINI_HOME!, "config.json");
+  if (prefix) fs.writeFileSync(config, `${prefix}${fs.readFileSync(config, "utf8")}`);
+  const readConfig = () => {
+    const bytes = fs.readFileSync(config);
+    if (prefix) {
+      const prefixBytes = Buffer.from(prefix, "utf8");
+      assert.ok(bytes.subarray(0, prefixBytes.length).equals(prefixBytes), `config.json must keep leading prefix, got ${bytes.subarray(0, 6).toString("hex")}`);
+    }
+    const text = bytes.toString("utf8");
+    return JSON.parse(prefix ? text.slice(prefix.length) : text) as { plugins: Record<string, unknown>; userSettings?: Record<string, unknown> };
+  };
+  const setTeamLint = (entry: unknown) => {
+    const settings = readConfig();
+    settings.plugins["team-lint"] = entry;
+    fs.writeFileSync(config, `${prefix}${JSON.stringify(settings)}`);
+  };
+  // A written object cannot hold the same key twice, so repeat it in the text.
+  const repeatTeamLint = () => {
+    const text = fs.readFileSync(config, "utf8");
+    if (prefix) assert.ok(text.startsWith(prefix));
+    assert.equal(text.split('"team-lint":').length, 2);
+    fs.writeFileSync(config, text.replace('"team-lint":', '"team-lint":{"enabled":true},"team-lint":'));
+  };
+  const expectRepeated = () => assert.equal(fs.readFileSync(config, "utf8").split('"team-lint":').length, 3);
+  const expectSettings = (enabled: boolean, entry?: unknown) => {
+    const { plugins } = readConfig();
+    assert.deepEqual(plugins["pd-work"], { enabled });
+    if (entry !== undefined) assert.deepEqual(plugins["team-lint"], entry);
+    assert.deepEqual(grokCustodyOf(env.PACKDECK_HOME!, copy).custody, custody);
+  };
+  return { root, env, config, readConfig, setTeamLint, repeatTeamLint, expectRepeated, expectSettings };
+}
+
 journey("profile switches name the invalid entry or repeated key that makes Antigravity ignore the write", { timeout: 120_000 + QUIT_ROOM_MS + 6 * SHOT_ROOM_MS }, async (t) => {
   const setup = (label: string) => {
-    const root = scratchRoot(t, `packdeck-antigravity-switch-${label}-`);
-    const env = scratch(root);
-    const engine = engineFromEnv(env);
-    const pack = engine.add(path.join(root, "matt"));
-    engine.createProfile("Work");
-    engine.addToProfile("Work", pack.id);
-    engine.on("Work");
-    const copy = path.join(env.PACKDECK_GEMINI_HOME!, "plugins", "pd-work");
-    fs.cpSync(path.join(env.PACKDECK_HOME!, "generated", "marketplace", "plugins", "pd-work"), copy, { recursive: true });
-    const { key, custody } = grokCustodyOf(env.PACKDECK_HOME!, copy);
-    assert.ok(custody, "the copy must be recognized as Packdeck's own");
-    saveState(env.PACKDECK_HOME!, { ...loadState(env.PACKDECK_HOME!), antigravityCopies: { [key]: custody } });
-    const config = path.join(env.PACKDECK_GEMINI_HOME!, "config.json");
-    const setTeamLint = (entry: unknown) => {
-      const settings = JSON.parse(fs.readFileSync(config, "utf8"));
-      settings.plugins["team-lint"] = entry;
-      fs.writeFileSync(config, JSON.stringify(settings));
-    };
-    // A written object cannot hold the same key twice, so repeat it in the text.
-    const repeatTeamLint = () => {
-      const text = fs.readFileSync(config, "utf8");
-      assert.equal(text.split('"team-lint":').length, 2);
-      fs.writeFileSync(config, text.replace('"team-lint":', '"team-lint":{"enabled":true},"team-lint":'));
-    };
-    const expectRepeated = () => assert.equal(fs.readFileSync(config, "utf8").split('"team-lint":').length, 3);
-    setTeamLint(false);
-    const expectSettings = (enabled: boolean, entry: unknown) => {
-      const { plugins } = JSON.parse(fs.readFileSync(config, "utf8"));
-      assert.deepEqual(plugins["pd-work"], { enabled });
-      assert.deepEqual(plugins["team-lint"], entry);
-      assert.deepEqual(grokCustodyOf(env.PACKDECK_HOME!, copy).custody, custody);
-    };
-    return { root, env, setTeamLint, repeatTeamLint, expectRepeated, expectSettings };
+    const fixture = antigravitySwitchFixture(t, label);
+    fixture.setTeamLint(false);
+    return fixture;
   };
 
-  const ignored = /Antigravity ignores the plugin settings Packdeck wrote to config\.json\./;
-  const entryToCorrect = /Under plugins, correct the invalid value for "team-lint"\./;
-  const keyToCorrect = /config\.json\. Keep only one copy of the repeated key "team-lint"\./;
   const desktopFixture = setup("desktop");
   const { page } = await launch(desktopFixture.root, desktopFixture.env);
   await tab(page, "Home");
   const messages = page.locator("#messages");
-  const shotsAtBothWidths = async (name: string) => {
-    if (!shots) return;
-    for (const width of [1440, 760]) {
-      await page.setViewportSize({ width, height: 900 });
-      await settled(page);
-      await shot(page, `${name}-${width}`);
-    }
-  };
   for (const [enabled, location] of [[false, "home"], [true, "profile"]] as const) {
     if (location === "profile") await openProfile(page, "Work");
     const toggle = profileSwitch(page, "Work");
@@ -8850,9 +8868,9 @@ journey("profile switches name the invalid entry or repeated key that makes Anti
     assert.equal(await toggle.getAttribute("aria-checked"), String(enabled));
     desktopFixture.expectSettings(enabled, false);
     const notice = await messages.innerText();
-    assert.match(notice, ignored);
-    assert.match(notice, entryToCorrect);
-    await shotsAtBothWidths(`antigravity-${location}-${enabled ? "on" : "off"}`);
+    assert.match(notice, ANTIGRAVITY_IGNORED);
+    assert.match(notice, ANTIGRAVITY_ENTRY_TO_CORRECT);
+    await shotsAtBothWidths(page, `antigravity-${location}-${enabled ? "on" : "off"}`);
   }
   const valid = { enabled: false };
   desktopFixture.setTeamLint(valid);
@@ -8861,7 +8879,7 @@ journey("profile switches name the invalid entry or repeated key that makes Anti
   await settled(page);
   assert.equal(await profileSwitch(page, "Work").getAttribute("aria-checked"), "false");
   desktopFixture.expectSettings(false, valid);
-  assert.doesNotMatch(await messages.innerText(), ignored);
+  assert.doesNotMatch(await messages.innerText(), ANTIGRAVITY_IGNORED);
 
   desktopFixture.repeatTeamLint();
   await profileSwitch(page, "Work").click();
@@ -8871,9 +8889,9 @@ journey("profile switches name the invalid entry or repeated key that makes Anti
   desktopFixture.expectSettings(true, valid);
   desktopFixture.expectRepeated();
   const repeatNotice = await messages.innerText();
-  assert.match(repeatNotice, ignored);
-  assert.match(repeatNotice, keyToCorrect);
-  await shotsAtBothWidths("antigravity-profile-repeated-key");
+  assert.match(repeatNotice, ANTIGRAVITY_IGNORED);
+  assert.match(repeatNotice, ANTIGRAVITY_KEY_TO_CORRECT);
+  await shotsAtBothWidths(page, "antigravity-profile-repeated-key");
 
   const cliFixture = setup("cli");
   const cli = (direction: "on" | "off") => {
@@ -8884,17 +8902,17 @@ journey("profile switches name the invalid entry or repeated key that makes Anti
   };
   for (const enabled of [false, true]) {
     const stderr = cli(enabled ? "on" : "off");
-    assert.match(stderr, ignored);
-    assert.match(stderr, entryToCorrect);
+    assert.match(stderr, ANTIGRAVITY_IGNORED);
+    assert.match(stderr, ANTIGRAVITY_ENTRY_TO_CORRECT);
     cliFixture.expectSettings(enabled, false);
   }
   cliFixture.setTeamLint(valid);
-  assert.doesNotMatch(cli("off"), ignored);
+  assert.doesNotMatch(cli("off"), ANTIGRAVITY_IGNORED);
   cliFixture.expectSettings(false, valid);
   cliFixture.repeatTeamLint();
   const repeatStderr = cli("on");
-  assert.match(repeatStderr, ignored);
-  assert.match(repeatStderr, keyToCorrect);
+  assert.match(repeatStderr, ANTIGRAVITY_IGNORED);
+  assert.match(repeatStderr, ANTIGRAVITY_KEY_TO_CORRECT);
   cliFixture.expectSettings(true, valid);
   cliFixture.expectRepeated();
 });
@@ -9062,60 +9080,12 @@ journey("Library hook panel Try it menus show every agent and event name whole a
 
 journey("profile switches succeed and keep one leading UTF-8 byte order mark in Antigravity's config.json", { timeout: 120_000 + QUIT_ROOM_MS + 4 * SHOT_ROOM_MS }, async (t) => {
   const BOM = "\uFEFF";
-  const BOM_BYTES = Buffer.from([0xef, 0xbb, 0xbf]);
-  const setup = (label: string) => {
-    const root = scratchRoot(t, `packdeck-antigravity-bom-${label}-`);
-    const env = scratch(root);
-    const engine = engineFromEnv(env);
-    const pack = engine.add(path.join(root, "matt"));
-    engine.createProfile("Work");
-    engine.addToProfile("Work", pack.id);
-    engine.on("Work");
-    const copy = path.join(env.PACKDECK_GEMINI_HOME!, "plugins", "pd-work");
-    fs.cpSync(path.join(env.PACKDECK_HOME!, "generated", "marketplace", "plugins", "pd-work"), copy, { recursive: true });
-    const { key, custody } = grokCustodyOf(env.PACKDECK_HOME!, copy);
-    assert.ok(custody, "the copy must be recognized as Packdeck's own");
-    saveState(env.PACKDECK_HOME!, { ...loadState(env.PACKDECK_HOME!), antigravityCopies: { [key]: custody } });
-    const config = path.join(env.PACKDECK_GEMINI_HOME!, "config.json");
-    const withBom = `${BOM}${fs.readFileSync(config, "utf8")}`;
-    fs.writeFileSync(config, withBom);
-    const readBomJson = () => {
-      const bytes = fs.readFileSync(config);
-      assert.ok(bytes.subarray(0, 3).equals(BOM_BYTES), `config.json must keep leading UTF-8 BOM, got ${bytes.subarray(0, 6).toString("hex")}`);
-      return JSON.parse(bytes.toString("utf8").slice(1)) as { plugins: Record<string, unknown>; userSettings?: Record<string, unknown> };
-    };
-    const setTeamLint = (entry: unknown) => {
-      const settings = readBomJson();
-      settings.plugins["team-lint"] = entry;
-      fs.writeFileSync(config, `${BOM}${JSON.stringify(settings)}`);
-    };
-    const repeatTeamLint = () => {
-      const text = fs.readFileSync(config, "utf8");
-      assert.ok(text.startsWith(BOM));
-      assert.equal(text.split('"team-lint":').length, 2);
-      fs.writeFileSync(config, text.replace('"team-lint":', '"team-lint":{"enabled":true},"team-lint":'));
-    };
-    return { root, env, config, readBomJson, setTeamLint, repeatTeamLint };
-  };
-
-  const ignored = /Antigravity ignores the plugin settings Packdeck wrote to config\.json\./;
-  const entryToCorrect = /Under plugins, correct the invalid value for "team-lint"\./;
-  const keyToCorrect = /config\.json\. Keep only one copy of the repeated key "team-lint"\./;
-
-  const desktopFixture = setup("desktop");
+  const desktopFixture = antigravitySwitchFixture(t, "bom-desktop", BOM);
   const { page } = await launch(desktopFixture.root, desktopFixture.env);
   await tab(page, "Home");
   await settled(page);
   const messages = page.locator("#messages");
   assert.doesNotMatch(await messages.innerText(), /config\.json could not be read/i);
-  const shotsAtBothWidths = async (name: string) => {
-    if (!shots) return;
-    for (const width of [1440, 760]) {
-      await page.setViewportSize({ width, height: 900 });
-      await settled(page);
-      await shot(page, `${name}-${width}`);
-    }
-  };
 
   const homeToggle = profileSwitch(page, "Work");
   assert.equal(await homeToggle.getAttribute("aria-checked"), "true");
@@ -9124,10 +9094,9 @@ journey("profile switches succeed and keep one leading UTF-8 byte order mark in 
   await settled(page);
   assert.equal(await homeToggle.getAttribute("aria-checked"), "false");
   assert.doesNotMatch(await messages.innerText(), /config\.json was not written/i);
-  let parsed = desktopFixture.readBomJson();
-  assert.deepEqual(parsed.plugins["pd-work"], { enabled: false });
-  assert.deepEqual(parsed.plugins.swarm, { enabled: true });
-  await shotsAtBothWidths("after-bom-home-off");
+  desktopFixture.expectSettings(false);
+  assert.deepEqual(desktopFixture.readConfig().plugins.swarm, { enabled: true });
+  await shotsAtBothWidths(page, "after-bom-home-off");
 
   await openProfile(page, "Work");
   const profileToggle = profileSwitch(page, "Work");
@@ -9137,36 +9106,33 @@ journey("profile switches succeed and keep one leading UTF-8 byte order mark in 
   await settled(page);
   assert.equal(await profileToggle.getAttribute("aria-checked"), "true");
   assert.doesNotMatch(await messages.innerText(), /config\.json was not written/i);
-  parsed = desktopFixture.readBomJson();
-  assert.deepEqual(parsed.plugins["pd-work"], { enabled: true });
-  await shotsAtBothWidths("after-bom-profile-on");
+  desktopFixture.expectSettings(true);
+  await shotsAtBothWidths(page, "after-bom-profile-on");
 
   desktopFixture.setTeamLint(false);
   await profileToggle.click();
   await confirmImpactIfOpen(page);
   await settled(page);
   assert.equal(await profileToggle.getAttribute("aria-checked"), "false");
-  parsed = desktopFixture.readBomJson();
-  assert.deepEqual(parsed.plugins["pd-work"], { enabled: false });
-  assert.deepEqual(parsed.plugins["team-lint"], false);
+  desktopFixture.expectSettings(false, false);
   const badNotice = await messages.innerText();
-  assert.match(badNotice, ignored);
-  assert.match(badNotice, entryToCorrect);
+  assert.match(badNotice, ANTIGRAVITY_IGNORED);
+  assert.match(badNotice, ANTIGRAVITY_ENTRY_TO_CORRECT);
 
-  desktopFixture.setTeamLint({ enabled: false });
+  const valid = { enabled: false };
+  desktopFixture.setTeamLint(valid);
   desktopFixture.repeatTeamLint();
   await profileToggle.click();
   await confirmImpactIfOpen(page);
   await settled(page);
   assert.equal(await profileToggle.getAttribute("aria-checked"), "true");
-  parsed = desktopFixture.readBomJson();
-  assert.deepEqual(parsed.plugins["pd-work"], { enabled: true });
-  assert.equal(fs.readFileSync(desktopFixture.config, "utf8").split('"team-lint":').length, 3);
+  desktopFixture.expectSettings(true, valid);
+  desktopFixture.expectRepeated();
   const repeatNotice = await messages.innerText();
-  assert.match(repeatNotice, ignored);
-  assert.match(repeatNotice, keyToCorrect);
+  assert.match(repeatNotice, ANTIGRAVITY_IGNORED);
+  assert.match(repeatNotice, ANTIGRAVITY_KEY_TO_CORRECT);
 
-  const cliFixture = setup("cli");
+  const cliFixture = antigravitySwitchFixture(t, "bom-cli", BOM);
   const runCli = (...args: string[]) => {
     const result = spawnSync(process.execPath, [path.resolve(desktop, "../src/cli.ts"), ...args], { env: cliFixture.env, encoding: "utf8" });
     if (result.error) throw result.error;
@@ -9175,9 +9141,8 @@ journey("profile switches succeed and keep one leading UTF-8 byte order mark in 
   for (const [cmd, enabled] of [["off", false], ["on", true]] as const) {
     const res = runCli(cmd, "Work");
     assert.equal(res.status, 0, res.stderr);
-    const data = cliFixture.readBomJson();
-    assert.deepEqual(data.plugins["pd-work"], { enabled });
-    assert.deepEqual(data.plugins.swarm, { enabled: true });
+    cliFixture.expectSettings(enabled);
+    assert.deepEqual(cliFixture.readConfig().plugins.swarm, { enabled: true });
   }
   const doubleBom = `${BOM}${BOM}${fs.readFileSync(cliFixture.config, "utf8").slice(1)}`;
   fs.writeFileSync(cliFixture.config, doubleBom);
