@@ -9,7 +9,7 @@ import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { stripAgentEnv } from "./agent-env.ts";
-import { panelWindow, waitForDom } from "./panel-setup.ts";
+import { closePanel, openItem, openPart, panelWindow, waitForDom } from "./panel-setup.ts";
 
 test("Test Run defaults to the agent/event timeout, filters options by event max, honors Copilot timeoutSec, and times out slow hooks and guardrails", async (t) => {
   const { dir, dom, mount } = panelWindow(t);
@@ -61,18 +61,23 @@ test("Test Run defaults to the agent/event timeout, filters options by event max
   const at = (selector: string) => () => doc.querySelector<HTMLButtonElement>(selector);
   const timeoutSelect = () => doc.querySelector<HTMLSelectElement>("#hook-timeout-select")!;
   const optionTexts = () => [...timeoutSelect().options].map((o) => o.textContent);
-  const openCard = async (match: string) => {
-    await waitForDom(doc, `card ${match}`, () => [...doc.querySelectorAll(".hook-card")].find((el) => el.textContent?.includes(match)));
-    const card = [...doc.querySelectorAll(".hook-card")].find((el) => el.textContent?.includes(match))!;
-    card.querySelector<HTMLButtonElement>('[data-focus-key^="hook-test-open:"]')!.click();
-    await waitForDom(doc, `preview for ${match}`, () => doc.querySelector('[data-testid="hook-preview-timeout"]'));
+  const openHook = async (id: string) => {
+    const findRow = () => doc.querySelector(`[data-hook-id="${id}"]`);
+    await waitForDom(doc, `hook ${id}`, findRow);
+    await openItem(doc, findRow()!);
+    await openPart(doc, "try");
+    await waitForDom(doc, `preview for ${id}`, () => doc.querySelector('[data-testid="hook-preview-timeout"]'));
   };
+  const allHooks = engine.hooks();
+  const codexSlow = allHooks.find((h) => h.rootId === "codex" && h.command?.includes("slow-deny.mjs"))!;
+  const codexFast = allHooks.find((h) => h.rootId === "codex" && h.command?.includes("fast.mjs"))!;
+  const copilotFast = allHooks.find((h) => h.rootId === "copilot" && h.command?.includes("fast.mjs"))!;
 
   await press("Skills", at('#nav [data-focus-key="nav:skills"]'));
   await press("Hooks", at('[data-focus-key="hub-tab:hooks"]'));
 
   // 1. Codex Interrupt unset -> opens on Default (1s), filtered to 3s max, updates on preset switch, keeps option "" at Default (1s).
-  await openCard("slow-deny.mjs");
+  await openHook(codexSlow.id);
   assert.equal(timeoutSelect().value, "");
   assert.deepEqual(optionTexts(), ["Default (1s)", "1 second", "3 seconds"]);
   assert.equal(doc.querySelector('[data-testid="hook-preview-timeout"]')!.textContent, "1s (Codex max 3s)");
@@ -92,7 +97,7 @@ test("Test Run defaults to the agent/event timeout, filters options by event max
 
   // Running the slow script cuts it off at ~1s with Timed out badge.
   await press("Run test", at('[data-focus-key="hook-test-run"]'));
-  await waitForDom(doc, "timed out result", () => doc.querySelector('[data-testid="hook-test-result"]'), 10_000);
+  await waitForDom(doc, "timed out result", () => doc.querySelector('[data-testid="hook-test-result"]'));
   const resText = doc.querySelector('[data-testid="hook-test-result"]')!.textContent!;
   assert.equal(doc.querySelector('[data-testid="hook-verdict-badge"]')!.textContent, "Fail open");
   assert.match(resText, /Timed out/);
@@ -109,30 +114,21 @@ test("Test Run defaults to the agent/event timeout, filters options by event max
   await waitForDom(doc, "guardrail preview", () => guardrails().querySelector('section[aria-label="Guardrail preview"]'));
   assert.match(guardrails().querySelector('section[aria-label="Guardrail preview"]')!.textContent!, /Slow interrupt · codex · Interrupt · 1s/);
   await press("Verify saved cases", gBtn("Verify saved cases"));
-  await waitForDom(doc, "guardrail results", () => guardrails().querySelectorAll('ul[aria-label="Guardrail results"] li').length === 1, 10_000);
+  await waitForDom(doc, "guardrail results", () => guardrails().querySelectorAll('ul[aria-label="Guardrail results"] li').length === 1);
   assert.match(guardrails().querySelector('ul[aria-label="Guardrail results"]')!.textContent!, /Fail.*Expected deny, observed fail-open/);
 
-  await press("Close inspector", at('button[aria-label="Close inspector"]'));
+  await closePanel(doc);
 
   // 2. Codex Interrupt configured timeout=10 clamps to 3s and shows Hook (3s) + warning.
-  await openCard("fast.mjs");
-  // Both Codex timeout=10 and Copilot use fast.mjs; target the Codex card specifically if needed.
-  if (!doc.querySelector('[data-testid="hook-test-run-tab"]')!.textContent!.includes("Codex max 3s")) {
-    await press("Close inspector", at('button[aria-label="Close inspector"]'));
-    const codexCard = [...doc.querySelectorAll(".hook-card")].find((el) => el.textContent?.includes("Codex") && el.textContent?.includes("fast.mjs"))!;
-    codexCard.querySelector<HTMLButtonElement>('[data-focus-key^="hook-test-open:"]')!.click();
-    await waitForDom(doc, "Codex clamped preview", () => doc.querySelector('[data-testid="hook-preview-timeout"]')?.textContent === "3s (Codex max 3s)");
-  }
+  await openHook(codexFast.id);
   assert.deepEqual(optionTexts(), ["Hook (3s)", "1 second", "3 seconds"]);
   assert.match(doc.querySelector('[data-testid="hook-test-run-tab"]')!.textContent!, /Codex's 3s maximum for Interrupt/);
-  await press("Close inspector", at('button[aria-label="Close inspector"]'));
+  await closePanel(doc);
 
-  // 3. Copilot timeoutSec=2 takes precedence over timeout=20 in both Test Run and Overview.
-  const copilotCard = [...doc.querySelectorAll(".hook-card")].find((el) => el.textContent?.includes("Copilot"))!;
-  copilotCard.querySelector<HTMLButtonElement>('[data-focus-key^="hook-test-open:"]')!.click();
+  // 3. Copilot timeoutSec=2 takes precedence over timeout=20 in both Try it and When it runs.
+  await openHook(copilotFast.id);
   await waitForDom(doc, "Copilot preview", () => doc.querySelector('[data-testid="hook-preview-timeout"]')?.textContent === "2s (max 600s)");
   assert.equal(optionTexts()[0], "Hook (2s)");
-  const overviewTab = [...doc.querySelectorAll('[role="tab"]')].find((el) => el.textContent === "Overview") as HTMLButtonElement;
-  overviewTab.click();
-  await waitForDom(doc, "Overview timeout", () => doc.body.textContent?.includes("Fail-closed on errors · 2s"));
+  await openPart(doc, "when");
+  await waitForDom(doc, "When it runs details", () => doc.querySelector('[data-part="when"] dl')?.textContent?.includes("If it failsFail-closed on errors") && doc.querySelector('[data-part="when"] dl')?.textContent?.includes("Time limit2s"));
 });

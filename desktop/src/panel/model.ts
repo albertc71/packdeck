@@ -13,8 +13,8 @@ import type { Reached, SwitchIndex } from "./skill-switches"
 import { HARNESSES, oldAgentNames } from "../../../src/harness-registry"
 import { harnessIconKeyFromPackId, type AgentIdentity, type HarnessIconKey } from "@/components/harness-icons"
 
-import { count, followsSwitch, hubTabShown, inProfile, installedOn, isSkillMember, isWholePackMember, keptByLink, keptInPlace, lockReasons, packSwitchState, profileActivity, readerless, restorable, skillSwitchText, unreadPackFilesForTab, unreadPackTitle } from "./hub-shared"
-export { followsSwitch, hubTabShown, inProfile, installedOn, isSkillMember, isWholePackMember, keptByLink, keptInPlace, lockReasons, packSwitchState, readerless, restorable, skillSwitchText, unreadPackFilesForTab, unreadPackTitle }
+import { agentList, count, followsSwitch, HARNESS_LABELS, hubTabShown, inProfile, installedOn, isSkillMember, isWholePackMember, keptByLink, keptInPlace, lockReasons, NO_READER_NOTE, packSwitchState, profileActivity, readerless, restorable, skillSwitchText, unreadPackFilesForTab, unreadPackTitle, wordList } from "./hub-shared"
+export { agentList, followsSwitch, HARNESS_LABELS, hubTabShown, inProfile, installedOn, isSkillMember, isWholePackMember, keptByLink, keptInPlace, lockReasons, NO_READER_NOTE, packSwitchState, readerless, restorable, skillSwitchText, unreadPackFilesForTab, unreadPackTitle, wordList }
 export type { AgentRecord, DedupeReport, DuplicateStatus, GrokDedupeMode, HealthReport, HookDialect, HookLeftOut, HookRecord, HookSharedReaders, HookTestPreview, HookTestResult, McpDriftRecord, McpServerRecord, McpTransportKind, ProfileMemberKind, SkillDriftRecord, SlashCommandRecord, SnapshotDrift, TerminalTestTarget, UnreadPackFile }
 export type HookSourceRead = { hook: HookRecord; content: string; scriptPath?: string; scriptContent?: string; reach?: ReachCard }
 export type AgentSourceRead = { agent: AgentRecord; content: string; frontmatter?: Record<string, unknown>; body: string }
@@ -87,6 +87,8 @@ export type Pack = {
   id: string; author: string; source: string; commit?: string; libraryOnly?: boolean; disabledOnSave?: string[]; skills: Skill[]
   refresh?: { kind: "add" | "import" | "parser" }
   manifestHome?: string
+  // An agent's own skills folder, not a copy in the library.
+  origin?: "installed"
   builtWithAi?: {
     kind: "skill" | "plugin"; agents: string[]; prompt: string; promptVersion: number; rounds: number; built: string
     localCopy?: boolean
@@ -175,8 +177,6 @@ export function timeLeft(expires: number | null, now = Date.now()): string {
   if (minutes < 1) return "expired"
   return minutes >= 60 ? `${Math.floor(minutes / 60)} h left` : `${minutes} min left`
 }
-
-export const HARNESS_LABELS: Record<string, string> = Object.fromEntries(HARNESSES.map((agent) => [agent.id, agent.short]))
 
 declare global {
   interface Window {
@@ -320,11 +320,6 @@ export function packName({ packId, pack }: { packId: string; pack?: Pack }): str
   return packTitle(pack ?? { id: packId, author: "", source: "" })
 }
 
-const wordList = (words: string[]) =>
-  words.length > 1 ? `${words.slice(0, -1).join(", ")} and ${words[words.length - 1]}` : words.join("")
-
-export const agentList = (agents: HarnessId[]) => wordList(agents.map((agent) => HARNESS_LABELS[agent]))
-
 // Why an agent still has a skill its library switch is off for: its own installed plugin, when one is named, or another
 // skill of that name.
 export const keptWhy = (name: string, agent: string, plugin?: string) => plugin
@@ -384,6 +379,8 @@ export type CatalogSkill = {
   isSymlink: boolean
   canToggle: boolean
   isOn: boolean
+  // The skill's saved switch is off and no agent was found whose state would show it.
+  savedOff?: boolean
   activeInProfile?: boolean
   omissions?: (SkillOmission & { profile: string })[]
   missingFor?: HarnessId[]
@@ -418,8 +415,6 @@ export function agentStatusText(status: HarnessSkillStateKind) {
 }
 
 export const SHARED_FOLDER_WARNING = "Disabling marked agents moves a shared folder."
-export const NO_READER_NOTE = "No agent found on this computer reads this folder."
-
 export function skillTagKey(packId: string, name: string, relativePath?: string): string {
   return `${packId}:${relativePath ?? name}`
 }
@@ -542,6 +537,8 @@ export function buildCatalogSkills(
         isSymlink: Boolean(skill.isSymlink),
         canToggle: !pack.libraryOnly && !skill.system,
         isOn,
+        // With every agent switched off in Plugins no switch is saved, so there is nothing to be off.
+        savedOff: !pack.libraryOnly && !enabled.agents.length && enabled.active.length > 0 && !isOn,
         ...(isOn ? profileActivity(profiles, skill) : { activeInProfile: false }),
         hasExternalOff: grokSettings === "off-external",
         tags: tagsMap[key] ?? [],

@@ -1,4 +1,4 @@
-// Commands in the Skills hub and Loadout: only verified profile deliveries count, and a shared name alone is not an active duplicate.
+// Commands in the Library and Loadout: only verified profile deliveries count, and a shared name alone is not an active duplicate.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -7,7 +7,8 @@ import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { buildMatrixRows, filterMatrixRows, matrixColumns } from "../desktop/src/panel/coverage-matrix.ts";
-import { commandIsOn } from "../desktop/src/panel/hub-shared.ts";
+import { commandIsOn, furtherStateLabels } from "../desktop/src/panel/hub-shared.ts";
+import { commandEntry, NO_FILTERS, shownEntries } from "../desktop/src/panel/library-model.ts";
 import { computeBlindSpots } from "../src/blind-spots.ts";
 import { openEngine } from "../src/engine.ts";
 import { agentName, HARNESSES } from "../src/harness-registry.ts";
@@ -77,15 +78,26 @@ test("a command counts only on its verified agents and warns both sides only on 
       assert.equal(item.states.some((s) => s.detail?.includes("Publication status unverified")), row.includes("changed"), where);
     }
     assert.equal(commandIsOn(library), active.length > 0, where);
+    // The Library must not light up both native targets for the only surviving copy, which can be a Codex skill.
+    const entry = commandEntry(library, [], {});
+    assert.equal(entry.on, active.length > 0, where);
+    const native = active.filter((agent) => agent !== "codex");
+    assert.deepEqual(furtherStateLabels(library), [native.length ? "Loads twice" : "Duplicate name"], where);
+    if (entry.on) assert.deepEqual(entry.agents, active, where);
     const matrix = buildMatrixRows({ commands: list, catalog: [], hooks: [], mcpServers: [], subagents: [], skillDuplicates: new Map(), labels: {} });
     for (const agent of ["claude", "grok"] as const) {
-      assert.equal(commandIsOn(library, agent), active.includes(agent), where);
+      const delivered = active.includes(agent);
+      assert.equal(commandIsOn(library, agent), delivered, where);
+      const shown = (status: string, onlyOn = false) => shownEntries([entry], { query: "", filters: { ...NO_FILTERS, agent, status }, onlyOn }).length === 1;
+      assert.equal(shown("on"), delivered, where);
+      assert.equal(shown("all", true), delivered, where);
+      assert.equal(shown("off"), !delivered, where);
+      if (native.length) assert.equal(shown("duplicate"), delivered, where);
       const cells = matrix.flatMap((row) => row.cells[agent] ?? []);
-      assert.deepEqual(cells.map((cell) => cell.label).sort(), active.includes(agent) ? ["Duplicate", "Duplicate"] : ["On", "Read"], where);
+      assert.deepEqual(cells.map((cell) => cell.label).sort(), delivered ? ["Loads twice", "Loads twice"] : ["On", "Read-only"], where);
       assert.equal(cells.filter((cell) => cell.canToggle).length, 1, where);
     }
     const filtered = filterMatrixRows(matrix, matrixColumns(HARNESSES, matrix, true), { kind: "command", status: "shadowed", search: "" });
-    const native = active.filter((agent) => agent !== "codex");
     assert.deepEqual(filtered.map((r) => r.id).sort(), native.length ? [library.id, ...native.map((a) => `${a}:command:draft-notes.md`)].sort() : [], where);
     assert.equal(list.length, 3);
     for (const item of [...list, read]) {

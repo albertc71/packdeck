@@ -10,7 +10,7 @@ import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { stripAgentEnv } from "./agent-env.ts";
-import { panelWindow, waitForDom } from "./panel-setup.ts";
+import { closePanel, openItem, openPart, panelWindow, waitForDom } from "./panel-setup.ts";
 
 test("Test Run gives Copilot PreToolUse, SubagentStop, preToolUse and unlisted custom hooks their documented inputs and verifies saved guardrails", async (t) => {
   const { dir, dom, mount } = panelWindow(t);
@@ -97,9 +97,11 @@ if (typeof input.sessionId === "string" && typeof input.timestamp === "number" &
   await press("Hooks", at('[data-focus-key="hub-tab:hooks"]'));
 
   const openAndRun = async (rawEvent: string) => {
-    const findOpen = () => [...doc.querySelectorAll<HTMLButtonElement>('[data-focus-key^="hook-test-open:"]')]
-      .find((button) => button.getAttribute("data-focus-key")?.includes(`:${rawEvent}:`));
-    await press(`open ${rawEvent}`, findOpen);
+    const findRow = () => [...doc.querySelectorAll("[data-hook-id]")]
+      .find((row) => row.getAttribute("data-hook-id")?.includes(`:${rawEvent}:`));
+    await waitForDom(doc, `hook ${rawEvent}`, findRow);
+    await openItem(doc, findRow()!);
+    await openPart(doc, "try");
     await waitForDom(doc, `preview for ${rawEvent}`, () => doc.querySelector('[data-testid="hook-preview-hash"]') && at('[data-focus-key="hook-test-run"]')()?.disabled === false);
     const select = doc.querySelector<HTMLSelectElement>("#hook-preset-select")!;
     const presetValue = select.value;
@@ -110,8 +112,8 @@ if (typeof input.sessionId === "string" && typeof input.timestamp === "number" &
     return { presetValue, stdin, badge };
   };
   const closeInspector = async () => {
-    await press("Close inspector", at('button[aria-label="Close inspector"]'));
-    await waitForDom(doc, "inspector closed", () => !doc.querySelector('[data-testid="hook-test-run-tab"]'));
+    await closePanel(doc);
+    await waitForDom(doc, "panel closed", () => !doc.querySelector('[data-testid="hook-test-run-tab"]'));
   };
 
   const prePascal = await openAndRun("PreToolUse");

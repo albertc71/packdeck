@@ -27,9 +27,9 @@ import {
 import { Badge } from "@/components/ui/badge"
 
 import { agentName, HARNESSES, oldAgentNames } from "../../../src/harness-registry"
-import { agentStatusLabel, agentTagKey, omissionLabel, commandStateBadgeTexts, commandStatusLabel, commandTagKey, hookStatusLabel, hookTagKey, mcpStateBadgeText, mcpStatusLabel, mcpTagKey } from "./hub-shared"
+import { agentStatusLabel, agentTagKey, commandStatusLabel, commandTagKey, formerStateWords, furtherStateLabels, hookStatusLabel, hookTagKey, hookTitle, mcpStatusLabel, mcpTagKey, omissionLabel, verifiedCommandAgents } from "./hub-shared"
 import { agentList, count, fuzzyScoreLowercase, installedPackInfo, packTitle, skillSwitchText, type Snapshot } from "./model"
-import { usePanel, viewOn, type Panel } from "./panel-state"
+import { NOT_PICKING, usePanel, viewOn, type Panel } from "./panel-state"
 
 type PaletteItem = {
   id: string
@@ -38,6 +38,8 @@ type PaletteItem = {
   subtitle: string
   // Found by a search but not shown: the names an agent had before.
   words?: string
+  // Words a search also finds it by: a name the title shortens, and what its state was called before.
+  also?: string
   badge?: string
   badgeTitle?: string
   icon?: React.ReactNode
@@ -205,8 +207,8 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
     {
       id: "action:view-all",
       kind: "action",
-      title: "Switch to All Skills",
-      subtitle: "Open the flat cross-agent Skills grid and list",
+      title: "Go to Skills",
+      subtitle: "Every skill from your agents and your packs in one list",
       badge: "View",
       icon: <LibraryIcon className="size-4 text-muted-foreground" />,
       run: () => { close(); latestActions.current.go("skills", "all", "skills") },
@@ -214,8 +216,8 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
     {
       id: "action:view-packs",
       kind: "action",
-      title: "Switch to By agent / pack",
-      subtitle: "Browse skills grouped by agent folder and library pack",
+      title: "Group skills by agent or pack",
+      subtitle: "Each agent and each pack under its own heading, with its update and Remove",
       badge: "View",
       icon: <LibraryIcon className="size-4 text-muted-foreground" />,
       run: () => { close(); latestActions.current.go("skills", "packs", "skills") },
@@ -223,8 +225,8 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
     {
       id: "action:view-hooks",
       kind: "action",
-      title: "Switch to Hooks",
-      subtitle: "Inspect, approve, toggle, and safely test hooks across your agents",
+      title: "Go to Hooks",
+      subtitle: "Code that runs by itself. Say yes, take it back or try one safely",
       badge: "View",
       icon: <WebhookIcon className="size-4 text-muted-foreground" />,
       run: () => { close(); latestActions.current.go("skills", "all", "hooks") },
@@ -232,8 +234,8 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
     {
       id: "action:view-agents",
       kind: "action",
-      title: "Switch to Subagents",
-      subtitle: "Browse and inspect subagents and personas across your coding agents",
+      title: "Go to Subagents",
+      subtitle: "The helpers your agents can call",
       badge: "View",
       icon: <BotIcon className="size-4 text-muted-foreground" />,
       run: () => { close(); latestActions.current.go("skills", "all", "agents") },
@@ -241,8 +243,8 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
     {
       id: "action:view-native-plugins",
       kind: "action",
-      title: "Third-Party Agent Plugins",
-      subtitle: `Read-only view of installed native plugins across Claude Code, Codex, ${agentName("grok")} and Antigravity`,
+      title: "Go to Plugins that came with your agents",
+      subtitle: `Claude Code, Codex, ${agentName("grok")} and Antigravity plugins. Packdeck only reads them`,
       badge: "Read-only",
       icon: <PuzzleIcon className="size-4 text-muted-foreground" />,
       run: () => { close(); latestActions.current.go("skills", "all", "native-plugins") },
@@ -250,8 +252,8 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
     {
       id: "action:view-instructions",
       kind: "action",
-      title: "Global Instructions & Rules",
-      subtitle: "Read-only inspector for CLAUDE.md, AGENTS.md, GEMINI.md, copilot-instructions.md, rules and drift",
+      title: "Go to Instructions",
+      subtitle: "CLAUDE.md, AGENTS.md, GEMINI.md, copilot-instructions.md and rules. Packdeck only reads them",
       badge: "Read-only",
       icon: <FileIcon className="size-4 text-muted-foreground" />,
       run: () => { close(); latestActions.current.go("skills", "all", "instructions") },
@@ -259,8 +261,8 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
     {
       id: "action:view-mcp",
       kind: "action",
-      title: "Switch to MCP servers",
-      subtitle: "Inspect, approve, deny, and toggle MCP tool servers across your agents",
+      title: "Go to Tool servers",
+      subtitle: "The MCP servers your agents can use. Say yes, take it back or switch one",
       badge: "View",
       icon: <ServerIcon className="size-4 text-muted-foreground" />,
       run: () => { close(); latestActions.current.go("skills", "all", "mcp") },
@@ -268,8 +270,8 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
     {
       id: "action:view-commands",
       kind: "action",
-      title: "Switch to Commands",
-      subtitle: "Browse slash commands and prompts, check collisions, and toggle them",
+      title: "Go to Commands",
+      subtitle: "The slash commands your agents have",
       badge: "View",
       icon: <CommandIcon className="size-4 text-muted-foreground" />,
       run: () => { close(); latestActions.current.go("skills", "all", "commands") },
@@ -277,11 +279,11 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
     {
       id: "action:view-coverage-matrix",
       kind: "action",
-      title: "Coverage Matrix",
-      subtitle: "Compare skills, hooks, subagents, MCP servers and commands across coding agents",
+      title: "Who has what",
+      subtitle: "A table of what each agent has",
       badge: "View",
       icon: <Table2Icon className="size-4 text-muted-foreground" />,
-      run: () => { close(); set({ view: "skills", hubTab: "skills", skillsMode: "all", skillsLayout: "matrix", selectedKeys: [], confirmPack: "", reader: null }) },
+      run: () => { close(); latestActions.current.go("skills", "all", "skills"); set({ skillsLayout: "matrix", ...NOT_PICKING }) },
     },
     {
       id: "action:dedupe",
@@ -336,7 +338,7 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
       icon: pack.id.startsWith("installed:")
         ? <HarnessIcon packId={pack.id} className="size-4 text-muted-foreground" />
         : <LibraryIcon className="size-4 text-muted-foreground" />,
-      run: () => { close(); set({ view: "skills", hubTab: "skills", selectedKeys: [], skillsMode: "packs", pack: pack.id, search: "", filter: "all", confirmPack: "", reader: null }) },
+      run: () => { close(); latestActions.current.showPack(pack.id) },
     })
   }
 
@@ -353,7 +355,7 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
       icon: skill.sourceHarness
         ? <HarnessIcon harness={skill.sourceHarness} className="size-4 text-muted-foreground" />
         : <LibraryIcon className="size-4 text-muted-foreground" />,
-      run: () => { close(); latestActions.current.openReader(skill.packId, skill.name, skill.relativePath, "rendered", skill.key, skill.skill.studioKey) },
+      run: () => { close(); latestActions.current.openReader(skill.packId, skill.name, skill.relativePath, skill.key, skill.skill.studioKey) },
     })
   }
 
@@ -363,12 +365,13 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
     allItems.push({
       id: `hook:${hook.id}`,
       kind: "hook",
-      title: hook.name,
+      title: hookTitle(hook),
+      also: hook.name,
       subtitle: `Hook · ${hook.event} · ${hook.kind} · ${harnessNames}${hookTags.length ? ` · #${hookTags.join(" #")}` : ""}`,
       words: oldAgentNames(hook.harnesses).join(" "),
       badge: `Hook · ${hookStatusLabel(hook)}`,
       icon: <WebhookIcon className="size-4 text-muted-foreground" />,
-      run: () => { close(); latestActions.current.openHookInspector(hook.id, "overview") },
+      run: () => { close(); latestActions.current.openHookInspector(hook.id) },
     })
   }
 
@@ -383,7 +386,7 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
       words: oldAgentNames(agent.harnesses).join(" "),
       badge: `Subagent · ${agentStatusLabel(agent)}`,
       icon: <BotIcon className="size-4 text-muted-foreground" />,
-      run: () => { close(); latestActions.current.openAgentInspector(agent.id, "overview") },
+      run: () => { close(); latestActions.current.openAgentInspector(agent.id) },
     })
   }
 
@@ -391,52 +394,42 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
     const mcpTags = tags[mcpTagKey(mcp.id)] ?? []
     const harnessNames = mcp.harnesses.map((h) => labels[h] ?? h).join(", ")
     const status = mcpStatusLabel(mcp)
-    const stateBadge = mcpStateBadgeText(mcp)
     const where = mcp.host ? mcp.host : mcp.sourceKind === "library" ? mcp.packId : mcp.relativePath
     const flags = [
       status,
-      stateBadge ?? "",
-      mcp.refused ? "refused" : "",
-      mcp.approvalStatus === "needs-yes" ? "needs approval" : "",
-      mcp.approvalStatus === "changed" ? "changed re-approve" : "",
-      mcp.approvalStatus === "still-active" ? "still active" : "",
-      mcp.stashed ? "stashed" : "",
-      mcp.duplicateStatus.status !== "unique" ? "duplicate" : "",
+      ...furtherStateLabels(mcp),
       mcp.declaredIn ? "embedded" : "",
     ].filter(Boolean)
-    const seenFlags = new Set<string>()
-    const uniqueFlags = flags.filter((f) => {
-      const norm = f.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim()
-      if (!norm || seenFlags.has(norm)) return false
-      seenFlags.add(norm)
-      return true
-    })
     allItems.push({
       id: `mcp:${mcp.id}`,
       kind: "mcp",
       title: mcp.name,
-      subtitle: `MCP · ${mcp.transport} · ${where} · ${harnessNames} · ${uniqueFlags.join(" · ")}${mcpTags.length ? ` · #${mcpTags.join(" #")}` : ""}`,
+      subtitle: `Tool server · ${mcp.transport} · ${where} · ${harnessNames} · ${flags.join(" · ")}${mcpTags.length ? ` · #${mcpTags.join(" #")}` : ""}`,
       words: oldAgentNames(mcp.harnesses).join(" "),
-      badge: `MCP · ${stateBadge ?? status}`,
+      also: formerStateWords(mcp),
+      badge: `Tool server · ${status}`,
       icon: <ServerIcon className="size-4 text-muted-foreground" />,
-      run: () => { close(); latestActions.current.openMcpInspector(mcp.id, "overview") },
+      run: () => { close(); latestActions.current.openMcpInspector(mcp.id) },
     })
   }
 
   for (const cmd of commands) {
     const cmdTags = tags[commandTagKey(cmd.id)] ?? []
-    const harnessNames = cmd.harnesses.map((h) => labels[h] ?? h).join(", ")
+    const native = cmd.harnesses.map((h) => labels[h] ?? h).join(", ")
+    const verified = verifiedCommandAgents(cmd)
+    const harnessNames = cmd.sourceKind === "library" && verified ? `On for ${verified}` : native
     const status = commandStatusLabel(cmd)
-    const flags = [status, ...commandStateBadgeTexts(cmd)]
+    const flags = [status, ...furtherStateLabels(cmd)]
     allItems.push({
       id: `command:${cmd.id}`,
       kind: "command",
       title: cmd.slashName,
-      subtitle: `Command · ${cmd.sourceKind === "library" ? cmd.packId : cmd.relativePath} · ${harnessNames} · ${[...new Set(flags)].join(" · ")}${cmdTags.length ? ` · #${cmdTags.join(" #")}` : ""}`,
-      words: [...oldAgentNames(cmd.harnesses), cmd.duplicateStatus.status !== "unique" ? "duplicate" : ""].join(" "),
+      subtitle: `Command · ${cmd.sourceKind === "library" ? cmd.packId : cmd.relativePath} · ${harnessNames} · ${flags.join(" · ")}${cmdTags.length ? ` · #${cmdTags.join(" #")}` : ""}`,
+      words: [native, ...oldAgentNames(cmd.harnesses), cmd.duplicateStatus.status !== "unique" ? "duplicate" : ""].join(" "),
+      also: formerStateWords(cmd),
       badge: `Cmd · ${status}`,
       icon: <CommandIcon className="size-4 text-muted-foreground" />,
-      run: () => { close(); latestActions.current.openCommandInspector(cmd.id, "overview") },
+      run: () => { close(); latestActions.current.openCommandInspector(cmd.id) },
     })
   }
 
@@ -453,7 +446,7 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
   return offered.map((item) => ({
     ...item,
     lowerTitle: item.title.toLowerCase(),
-    lowerText: `${item.title} ${item.subtitle} ${item.words ?? ""}`.toLowerCase(),
+    lowerText: `${item.title} ${item.subtitle} ${item.words ?? ""} ${item.also ?? ""}`.toLowerCase(),
     lowerWords: item.words?.toLowerCase() ?? "",
   }))
 }
@@ -514,9 +507,9 @@ export function PaletteResults({ id: resultsId, query, activeIndex, highlighted,
           {item.icon}
           <div className="min-w-0 flex-1">
             <div className="truncate font-semibold">{item.title}</div>
-            <div className="truncate text-[11px] text-muted-foreground">{item.subtitle}</div>
+            <div className={`text-xs text-muted-foreground ${item.kind === "command" ? "line-clamp-2 [overflow-wrap:anywhere]" : "truncate"}`}>{item.subtitle}</div>
           </div>
-          {item.badge ? <Badge variant="secondary" title={item.badgeTitle} className="shrink-0 text-[10px]">{item.badge}</Badge> : null}
+          {item.badge ? <Badge variant="secondary" title={item.badgeTitle} className="shrink-0 text-xs">{item.badge}</Badge> : null}
         </button>
       </li>
     )
