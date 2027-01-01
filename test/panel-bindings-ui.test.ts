@@ -23,7 +23,7 @@ test("Profiles manages folder bindings without writing to bound repos, handles r
   requests["packdeck.profile.add"]({ name: "Daily", pack: "matt", skill: "tdd" });
   requests["packdeck.profile.create"]({ name: "Review" });
   requests["packdeck.profile.add"]({ name: "Review", pack: "matt", skill: "grill-with-docs" });
-  refresh();
+  await refresh();
   await openProfile(doc, "Daily");
   assert.match(doc.querySelector('[data-testid="profile-folder-bindings"]')!.textContent!, /Use this profile in a project folder/);
   assert.match(doc.querySelector('[data-testid="profile-folder-bindings"]')!.textContent!, /Nothing is written in the folder/);
@@ -58,7 +58,7 @@ test("Profiles manages folder bindings without writing to bound repos, handles r
 
   // Missing folder badge shows when a bound folder is removed from disk.
   fs.rmSync(beta, { recursive: true, force: true });
-  refresh();
+  await refresh();
   await until("Daily refreshed", () => doc.querySelector("#app[aria-busy=false]"));
   await openProfile(doc, "Daily");
   await until("Missing folder badge renders for beta", () =>
@@ -95,7 +95,7 @@ test("Profiles manages folder bindings without writing to bound repos, handles r
   // The first Use only this profile opens the exclusive ProfileImpact dialog and switches atomically.
   requests["packdeck.profile.create"]({ name: "Solo" });
   requests["packdeck.profile.add"]({ name: "Solo", pack: "matt", skill: "tdd" });
-  refresh();
+  await refresh();
   await until("Solo ready", () => doc.querySelector("#app[aria-busy=false]"));
   await openProfile(doc, "Solo");
   await chooseMenu(doc, "More for this profile", "Use only this profile");
@@ -131,7 +131,7 @@ test("Profiles manages folder bindings without writing to bound repos, handles r
   // Corrupt bindings.json shows an error alert inside the profile's folders without blanking its page.
   const bindingsFile = path.join(dir, "packdeck", BINDINGS_FILE);
   fs.writeFileSync(bindingsFile, "{corrupt");
-  refresh();
+  await refresh();
   await openProfile(doc, "Review");
   await until("corrupt bindings error renders cleanly", () =>
     doc.querySelector("#app[aria-busy=false]") &&
@@ -146,11 +146,11 @@ test("exclusive ProfileImpact dialog previews multi-profile switches and switche
   requests["packdeck.profile.create"]({ name: "Second" });
   requests["packdeck.profile.add"]({ name: "Second", pack: "matt", skill: "tdd" });
   requests["packdeck.profile.switch"]({ name: "First", enabled: true });
-  refresh();
+  await refresh();
 
   // Turn on single-skill takeover so Use only this profile opens the exclusive ProfileImpact dialog.
   requests["packdeck.setting"]({ enabled: true });
-  refresh();
+  await refresh();
   await until("takeover active", () => doc.querySelector("#app[aria-busy=false]") && requests["packdeck.snapshot"]().singleSkillSwitch === "on");
   await openProfile(doc, "Second");
   await chooseMenu(doc, "More for this profile", "Use only this profile");

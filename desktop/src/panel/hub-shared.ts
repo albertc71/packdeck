@@ -1,9 +1,8 @@
-// Pure helpers shared by the unified Skills | Hooks | Subagents hub, Sidebar, Settings,
-// Dedupe banner, and Inspector safety gates. Kept side-effect free so bounded checks can exercise
-// every state combination directly.
+// Pure helpers shared by the Library, the panel beside it, search and Settings. Kept side-effect free so bounded checks
+// can exercise every state combination directly.
 
 import type { AgentIdentity } from "@/components/harness-icons"
-import { agentName } from "../../../src/harness-registry.ts"
+import { agentName, HARNESSES } from "../../../src/harness-registry.ts"
 import type { DedupeOverlap, DedupeReport } from "../../../src/dedupe"
 import type { HookDialect, HookTestPreview } from "../../../src/hook-runner"
 import type { AgentRecord, DuplicateStatus, HarnessId, HookRecord, McpServerRecord, SlashCommandRecord, UnreadPackFile } from "../../../src/types"
@@ -16,10 +15,16 @@ export const nameList = (names: string[], most = names.length) => {
   const shown = names.length > most ? [...names.slice(0, most), `${names.length - most} more`] : names
   return shown.length > 1 ? `${shown.slice(0, -1).join(", ")} and ${shown.at(-1)}` : shown[0] ?? ""
 }
+export const wordList = (words: string[]) =>
+  words.length > 1 ? `${words.slice(0, -1).join(", ")} and ${words[words.length - 1]}` : words.join("")
+export const HARNESS_LABELS: Record<string, string> = Object.fromEntries(HARNESSES.map((agent) => [agent.id, agent.short]))
+export const agentList = (agents: HarnessId[]) => wordList(agents.map((agent) => HARNESS_LABELS[agent]))
 export const isSkillMember = (m: Member) => !m.kind || m.kind === "skill"
 export const isWholePackMember = (m: Member) => isSkillMember(m) && !m.skillName
-export const inProfile = (profile: Profile | undefined, pack: string, skill: string) =>
-  Boolean(profile?.members.some((m) => isSkillMember(m) && m.packId === pack && (!m.skillName || m.skillName === skill)))
+// A pack can hold two skills of one name in different folders. A profile that names a folder holds the one there alone.
+export const inProfile = (profile: Profile | undefined, pack: string, skill: string, relativePath?: string) =>
+  Boolean(profile?.members.some((m) => isSkillMember(m) && m.packId === pack && (!m.skillName || m.skillName === skill) &&
+    (!relativePath || !m.relativePath || m.relativePath === relativePath)))
 
 export type HarnessSwitchMode = "native" | "mixed" | "quarantine"
 
@@ -87,28 +92,36 @@ export function hookCanDirectToggle(hook: HookRecord): boolean {
   return hook.states.some((s) => s.canToggle)
 }
 
-export function activeHookDuplicateLabel(status: DuplicateStatus): string {
-  if (!status.codexCopies?.length) return "Duplicate load"
+// A hook every agent only reads, such as one in Codex's config.toml, has nothing to switch, so no switch is drawn for it.
+export const hookIsReadOnly = (hook: HookRecord) =>
+  !hook.enforced && hook.sourceKind !== "library" && hook.states.length > 0 && hook.states.every((s) => s.status === "read-only")
+
+export function duplicateLabel(status: DuplicateStatus): string {
+  if (status.status !== "active-duplicate" || !status.codexCopies?.length) return entityStateLabel(status.status)
   return status.codexCopies.length > 1 ? "Old Codex copies run too" : "Old Codex copy runs too"
 }
 
+// One set of words for the state of a part, shared by the Library's rows, search and each agent's line in a panel.
+const ENTITY_STATES = {
+  on: "On", "off-packdeck": "Off", "off-external": "Off in the agent's settings", quarantined: "Moved aside", stashed: "Moved aside", enforced: "Always on",
+  "needs-yes": "Needs your yes", allowed: "Allowed", changed: "Changed since your yes", refused: "Refused", "still-active": "On without your yes", "not-loaded": "Not loaded",
+  "in-profile": "On in a profile", "not-in-use": "Not in use",
+  "active-duplicate": "Loads twice", "standby-duplicate": "Duplicate, on standby", "inactive-duplicate": "Another copy runs instead", shadowed: "Hidden by another copy", "duplicate-name": "Duplicate name", "symlink-alias": "Same folder as another", "check-incomplete": "Skill hooks unchecked", collision: "Same name as a skill",
+}
+export const entityStateLabel = (status: string): string => (ENTITY_STATES as Record<string, string>)[status] ?? "Read-only"
+
+const approvalLabel = (part: { approvalStatus?: string; refused?: string | null }) => entityStateLabel(part.refused ? "refused" : part.approvalStatus ?? "needs-yes")
+
 export function hookStatusLabel(hook: HookRecord): string {
-  if (hook.enforced) return "Enforced"
-  if (hook.sourceKind === "library") {
-    if (hook.refused || hook.approvalStatus === "refused") return "Refused"
-    if (hook.approvalStatus === "allowed") return "Approved"
-    if (hook.approvalStatus === "changed") return "Changed"
-    if (hook.approvalStatus === "still-active") return "Still active"
-    return "Needs approval"
-  }
-  if (hook.stashed) return "Stashed"
-  if (hook.quarantined) return "Quarantined"
+  if (hook.enforced) return ENTITY_STATES.enforced
+  if (hook.sourceKind === "library") return approvalLabel(hook)
+  if (hook.stashed || hook.quarantined) return ENTITY_STATES.stashed
   const toggleable = hook.states.filter((s) => s.canToggle)
   const onCount = toggleable.filter((s) => s.status === "on").length
   if (toggleable.length > 1 && onCount > 0 && onCount < toggleable.length) return `${onCount}/${toggleable.length} on`
   if (hookIsOn(hook)) return "On"
-  if (hook.states.some((s) => s.status === "not-loaded")) return "Not loaded"
-  if (hook.states.some((s) => s.status === "off-external")) return "External off"
+  if (hook.states.some((s) => s.status === "not-loaded")) return ENTITY_STATES["not-loaded"]
+  if (hook.states.some((s) => s.status === "off-external")) return ENTITY_STATES["off-external"]
   if (hook.states.some((s) => s.status === "read-only")) return "Read-only"
   return "Off"
 }
@@ -126,32 +139,14 @@ export function agentCanDirectToggle(agent: AgentRecord): boolean {
 
 export function agentStatusLabel(agent: AgentRecord): string {
   if (agent.sourceKind === "library") return "Library"
-  if (agent.quarantined) return "Quarantined"
+  if (agent.quarantined) return ENTITY_STATES.quarantined
   const toggleable = agent.states.filter((s) => s.canToggle)
   const onCount = toggleable.filter((s) => s.status === "on").length
   if (toggleable.length > 1 && onCount > 0 && onCount < toggleable.length) return `${onCount}/${toggleable.length} on`
   if (agentIsOn(agent)) return "On"
-  if (agent.states.some((s) => s.status === "off-external")) return "External off"
+  if (agent.states.some((s) => s.status === "off-external")) return ENTITY_STATES["off-external"]
   if (agent.states.some((s) => s.status === "read-only")) return "Read-only"
   return "Off"
-}
-
-export function entityStateLabel(status: string): string {
-  switch (status) {
-    case "on": return "On"
-    case "off-packdeck": return "Off (Packdeck)"
-    case "off-external": return "External off"
-    case "quarantined": return "Quarantined"
-    case "stashed": return "Stashed"
-    case "enforced": return "Enforced by policy"
-    case "needs-yes": return "Needs approval"
-    case "allowed": return "Approved"
-    case "changed": return "Changed (re-approve)"
-    case "refused": return "Refused"
-    case "still-active": return "Still active"
-    case "not-loaded": return "Not loaded"
-    default: return "Read-only"
-  }
 }
 
 const DUPLICATE_RANK: Record<DuplicateStatus["status"], number> = {
@@ -333,6 +328,22 @@ export function dedupeIssueCounts(dedupe: Omit<DedupeReport, "harnesses"> | unde
 
 const SHA256_RE = /^[0-9a-f]{64}$/
 
+const ROOTED = /^(?:~|\$\{?\w+\}?|%\w+%|[A-Za-z]:)?[\\/]/
+
+// The engine calls an agent's hook that has no name of its own by its event, matcher and whole command, which a row cuts
+// off before the file that tells it apart. Its line says when it runs and its panel shows the exact command, so its title
+// keeps the command alone, with "…/" where a long path to a file is left out. A pack's hook is "hook on" its event and
+// matcher, and goes by those alone here as it does before a profile turns on.
+export function hookTitle(hook: Pick<HookRecord, "id" | "name" | "event" | "matcher">): string {
+  const name = hook.name ?? hook.id, when = `${hook.event}:${(hook.matcher ?? "").trim() || "*"}:`
+  if (hook.event && name.startsWith(`hook on ${hook.event}`)) return name.slice("hook on ".length)
+  if (!name.startsWith(when)) return name
+  return name.slice(when.length).trim().replace(/"([^"]*)"|'([^']*)'|\S+/g, (part, double?: string, single?: string) => {
+    const word = double ?? single ?? part, folders = word.split(/[\\/]/)
+    return ROOTED.test(word) && folders.length > 2 && folders.at(-1) ? `…/${folders.at(-1)}` : part
+  }) || name
+}
+
 // Library hook approval requires an exact 64-character SHA-256 hash shown to the user, and is
 // refused whenever safety policy rejects the hook or the hook is already approved at that hash.
 export function canApproveHook(hook: HookRecord | null | undefined, busy: boolean): boolean {
@@ -367,8 +378,8 @@ export type BatchHookSelection = {
   skippedReadOnly: number
 }
 
-// Batch Enable/Disable never silently approves or toggles library hooks (each requires explicit
-// per-hook SHA-256 review in Overview) and never attempts to toggle policy-enforced hooks.
+// Turning several hooks on or off never allows or switches a pack's hook, since each one needs a yes for its exact file,
+// given in its own panel. It leaves out hooks a policy enforces too.
 export function selectBatchHookTargets(
   hooks: HookRecord[],
   nextEnabled: boolean,
@@ -504,14 +515,8 @@ export function mcpCanDirectToggle(mcp: McpServerRecord): boolean {
 }
 
 export function mcpStatusLabel(mcp: McpServerRecord): string {
-  if (mcp.sourceKind === "library") {
-    if (mcp.refused || mcp.approvalStatus === "refused") return "Refused"
-    if (mcp.approvalStatus === "allowed") return "Approved"
-    if (mcp.approvalStatus === "changed") return "Changed"
-    if (mcp.approvalStatus === "still-active") return "Still active"
-    return "Needs approval"
-  }
-  if (mcp.stashed) return "Stashed"
+  if (mcp.sourceKind === "library") return approvalLabel(mcp)
+  if (mcp.stashed) return ENTITY_STATES.stashed
   if (mcp.readOnlyReason) return mcp.enabled ? "On (read-only)" : "Off (read-only)"
   return mcp.enabled ? "On" : "Off"
 }
@@ -540,6 +545,13 @@ export function commandIsOn(cmd: SlashCommandRecord, harness = "all"): boolean {
   return !cmd.quarantined
 }
 
+// For commands, a shared name alone says nothing about which copy an agent loads.
+export const commandDuplicateState = (cmd: SlashCommandRecord) => cmd.duplicateStatus.status === "shadowed" ? "duplicate-name" : cmd.duplicateStatus.status
+
+export function verifiedCommandAgents(cmd: SlashCommandRecord): string {
+  return cmd.activeHarnesses?.map((id) => id === "codex" ? "Codex as a skill" : agentName(id)).join(", ") ?? ""
+}
+
 export function commandCanDirectToggle(cmd: SlashCommandRecord): boolean {
   if (cmd.sourceKind !== "installed") return false
   return cmd.states.some((s) => s.canToggle)
@@ -547,7 +559,7 @@ export function commandCanDirectToggle(cmd: SlashCommandRecord): boolean {
 
 export function commandStatusLabel(cmd: SlashCommandRecord): string {
   if (cmd.sourceKind === "library") return "Pack"
-  return cmd.quarantined ? "Quarantined" : "On"
+  return cmd.quarantined ? ENTITY_STATES.quarantined : "On"
 }
 
 export function commandReadOnlyLabel(cmd: SlashCommandRecord): string {
@@ -557,30 +569,28 @@ export function commandReadOnlyLabel(cmd: SlashCommandRecord): string {
   return "Read-only"
 }
 
-export function mcpStateBadgeText(mcp: McpServerRecord): string | null {
-  if (mcp.sourceKind !== "library") {
-    if (mcp.stashed) return "Stashed"
-    if (mcp.readOnlyReason) return "Read-only"
-    return null
-  }
-  if (mcp.refused || mcp.approvalStatus === "refused") return "Refused"
-  if (mcp.approvalStatus === "allowed") {
-    return mcp.effectiveActive ? "Approved · active" : "Approved · inactive"
-  }
-  if (mcp.approvalStatus === "changed") return "Changed · re-approve"
-  if (mcp.approvalStatus === "still-active") return "Still active"
-  return "Needs approval"
-}
+// What search says after whether a part is on. An allowed tool server still starts only while a profile that is on holds
+// it, and a command that was moved aside can still be on through a profile's copy.
+const furtherStates = (part: McpServerRecord | SlashCommandRecord): string[] => [
+  "transport" in part
+    ? part.sourceKind !== "library" || part.refused || part.approvalStatus !== "allowed" ? "" : part.effectiveActive ? "in-profile" : "not-in-use"
+    : part.quarantined && part.activeInProfiles?.length ? "in-profile" : "",
+  part.duplicateStatus.status === "unique" ? "" : "transport" in part ? part.duplicateStatus.status : commandDuplicateState(part),
+  "skillCollision" in part && part.skillCollision ? "collision" : "",
+].filter(Boolean)
+export const furtherStateLabels = (part: McpServerRecord | SlashCommandRecord): string[] => furtherStates(part).map(entityStateLabel)
 
-export function commandStateBadgeTexts(cmd: SlashCommandRecord): string[] {
-  const badges: string[] = []
-  if (cmd.quarantined) badges.push("Quarantined")
-  if (cmd.quarantined && cmd.activeInProfiles?.length) badges.push("In profile")
-  if (cmd.duplicateStatus.status === "active-duplicate") badges.push("Duplicate")
-  else if (cmd.duplicateStatus.status === "shadowed") badges.push("Duplicate name")
-  else if (cmd.duplicateStatus.status === "symlink-alias") badges.push("Symlink alias")
-  if (cmd.skillCollision) badges.push("Collides with skill")
-  return badges
+const FORMER_WORDS: Record<string, string> = {
+  "needs-yes": "needs approval", allowed: "approved", changed: "changed re-approve", "still-active": "still active", stashed: "stashed", quarantined: "quarantined",
+  "in-profile": "active in profile", "not-in-use": "inactive",
+  "active-duplicate": "duplicate", shadowed: "duplicate name", "symlink-alias": "duplicate symlink alias", collision: "collides with skill",
+}
+// What a tool server's or command's state was called before, so a search by those words still finds it.
+export function formerStateWords(part: McpServerRecord | SlashCommandRecord): string {
+  const first = "transport" in part
+    ? part.sourceKind === "library" ? part.approvalStatus ?? "needs-yes" : part.stashed ? "stashed" : ""
+    : part.quarantined ? "quarantined" : ""
+  return [first, ...furtherStates(part)].map((state) => FORMER_WORDS[state]).filter(Boolean).join(" ")
 }
 
 export function canAddCommandToProfile(cmd: SlashCommandRecord, profile: Profile | undefined): boolean {
@@ -592,11 +602,12 @@ export function canAddCommandToProfile(cmd: SlashCommandRecord, profile: Profile
 // A folder no agent Packdeck found reads has nothing to switch off; one Packdeck moved can still be put back, which needs
 // no agent. Every view of an installed skill asks these, so they all offer the same action.
 export const readerless = (item: Pick<InstalledSkill, "states">) => !item.states.length
+export const NO_READER_NOTE = "No agent found on this computer reads this folder."
 export const restorable = (item: Pick<InstalledSkill, "states" | "quarantined">) => readerless(item) && item.quarantined
 
-// Whether an installed skill counts as on for its switch in the list, for its folder's switch, and for the inspector's
-// switch when the skill is locked. An agent no switch reaches counts only when that is every agent: counted beside the
-// others, it would hold a switch on that has nothing left to switch off.
+// Whether an installed skill counts as on for its switches in the list and in its panel, and for its folder's switch. An
+// agent no switch reaches counts only when that is every agent: counted beside the others, it would hold a switch on that
+// has nothing left to switch off.
 export const installedOn = (item: Pick<InstalledSkill, "states" | "quarantined">) => {
   if (readerless(item)) return !item.quarantined
   const toggleable = item.states.filter((s) => s.canToggle)
@@ -638,8 +649,7 @@ export function profileActivity(profiles: Profile[], skill: Skill) {
   const omissions: (SkillOmission & { profile: string })[] = []
   let missingFor: string[] | undefined
   for (const profile of profiles) {
-    if (!profile.on || !profile.members.some((m) => isSkillMember(m) && m.packId === skill.packId &&
-      (!m.skillName || m.skillName === skill.name) && (!m.relativePath || m.relativePath === skill.relativePath))) continue
+    if (!profile.on || !inProfile(profile, skill.packId, skill.name, skill.relativePath)) continue
     const omission = omissionFor(profile, skill)
     if (omission) omissions.push({ ...omission, profile: profile.name })
     if (!omission?.all) activeInProfile = true
@@ -709,7 +719,7 @@ export function librarySkillText({ isOn, activeInProfile, missingFor }: Pick<Cat
   return activeInProfile ? "Active in profile" : "In library"
 }
 
-// Row sizing and rendering must agree on the exact labels that take up space.
+// Library rows and the Command Palette show the same words for the same switch.
 export function skillSwitchText(item: Pick<CatalogSkill, "installed" | "states" | "canToggle" | "isOn" | "activeInProfile" | "missingFor">) {
   if (item.installed && readerless(item)) return item.isOn ? "No agent" : "Off"
   if (!item.canToggle) return "Locked"
@@ -721,8 +731,14 @@ export function skillSwitchText(item: Pick<CatalogSkill, "installed" | "states" 
   return item.isOn ? "On" : "Off"
 }
 
+export const movesSharedFolder = (state: HarnessSkillState) =>
+  state.status === "on" && state.mode === "quarantine" && Boolean(state.detail?.startsWith("Moves shared folder"))
+// Switching off moves a shared folder away and switching on moves it back, for every agent that reads it.
+export const switchesSharedFolder = (state: HarnessSkillState) =>
+  movesSharedFolder(state) || ((state.status === "quarantined" || state.status === "on-elsewhere") && Boolean(state.detail?.endsWith("(shared folder)")))
+
 // A skill's row names an agent only when that agent does not do what the skill's one switch shows, since the switches
-// for each agent are in the inspector. "Locked" already covers a skill no switch reaches.
+// for each agent are in the skill's panel. "Locked" already covers a skill no switch reaches.
 export function followsSwitch(item: Pick<CatalogSkill, "isOn" | "canToggle" | "kept">, state: HarnessSkillState) {
   if (item.kept.includes(state.harness)) return false
   if (item.isOn) return state.status === "on"
@@ -742,9 +758,9 @@ export const keptByLink = (item: Pick<InstalledSkill, "states">, harness?: Harne
   return asked.some((s) => s.canToggle) ? undefined : asked.find((s) => s.offAnyway)
 }
 
-// An empty section takes no tab, except Hooks, which VISION.md keeps visible, the section already on screen, which the
+// An empty type gets no button, except Hooks, which VISION.md keeps visible, the type already on screen, which the
 // command palette can open while it is empty, and one that could not be read, whose notice shows only inside it. A null
-// count is a section that is never counted.
+// count is a type whose number is not known.
 export const hubTabShown = (id: HubTab, entries: number | null, open: HubTab, failed: boolean) =>
   id === "skills" || id === "hooks" || id === open || failed || entries !== 0
 

@@ -17,7 +17,7 @@ import { quarantineEntity } from "../src/quarantine.ts";
 import { loadEntityQuarantine, saveProfiles } from "../src/store.ts";
 import { parseTomlMcpServers } from "../src/toml-edit.ts";
 import type { Homes } from "../src/types.ts";
-import { canApproveMcp, canDenyMcp, commandStateBadgeTexts, mcpStateBadgeText, summarizeContents } from "../desktop/src/panel/hub-shared.ts";
+import { canApproveMcp, canDenyMcp, furtherStateLabels, summarizeContents } from "../desktop/src/panel/hub-shared.ts";
 import { canLinkFiles } from "./link-swap.ts";
 import { plainFolder } from "./scratch-folder.ts";
 
@@ -988,13 +988,13 @@ test("JSONC duplicate keys at root or server object are marked read-only and com
   }
 });
 
-test("shared badge helpers match palette words", () => {
-  assert.equal(mcpStateBadgeText({ sourceKind: "library", approvalStatus: "allowed", effectiveActive: true } as never), "Approved · active");
-  assert.equal(mcpStateBadgeText({ sourceKind: "library", approvalStatus: "allowed", effectiveActive: false } as never), "Approved · inactive");
-  assert.deepEqual(
-    commandStateBadgeTexts({ quarantined: true, activeInProfiles: ["Work"], duplicateStatus: { status: "unique" } } as never),
-    ["Quarantined", "In profile"],
-  );
+// approved plan, "Clear state, words you know": search tells an allowed tool server a profile runs from one none runs,
+// and names a moved command a profile's copy keeps on.
+test("search says whether a profile brings an allowed tool server or a moved command to the agents", () => {
+  const server = { transport: "stdio", sourceKind: "library", approvalStatus: "allowed", duplicateStatus: { status: "unique" } };
+  assert.deepEqual(furtherStateLabels({ ...server, effectiveActive: true } as never), ["On in a profile"]);
+  assert.deepEqual(furtherStateLabels({ ...server, effectiveActive: false } as never), ["Not in use"]);
+  assert.deepEqual(furtherStateLabels({ quarantined: true, activeInProfiles: ["Work"], duplicateStatus: { status: "unique" } } as never), ["On in a profile"]);
 });
 
 test("unparseable library httpUrl fails closed and package-runner opt-in matches engine policy", () => {

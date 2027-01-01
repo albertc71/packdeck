@@ -793,8 +793,8 @@ test("bounded check: whichever of a pack's command files, subagent files, their 
 
 // Intent: the rendered desktop panel keeps Hooks, MCP, Commands and Subagents tabs visible even at count 0 while a
 // library pack file cannot be read, renders the amber UnreadPackNotices banner naming the pack, file and reason, never
-// says nothing was found, leaves unaffected tabs clean, and clears the notices after Re-scan once readable.
-test("panel UI keeps affected tabs visible at count 0, renders amber notices naming unread pack files, and clears after Re-scan", { skip: readsEverything }, async (t) => {
+// says nothing was found, leaves unaffected tabs clean, and clears the notices after Refresh once readable.
+test("panel UI keeps affected tabs visible at count 0, renders amber notices naming unread pack files, and clears after Refresh", { skip: readsEverything }, async (t) => {
   const { dir, dom, mount } = panelWindow(t);
   const homes = defaultHomes(dir);
   for (const folder of [homes.packdeck, homes.claude, homes.codex]) fs.mkdirSync(folder, { recursive: true });
@@ -817,6 +817,7 @@ test("panel UI keeps affected tabs visible at count 0, renders amber notices nam
       tab: "hooks" | "mcp" | "commands" | "agents";
       file: string;
       region: string;
+      items?: string;
       emptyHeading: string;
       forbiddenEmpty: string;
     }> = [
@@ -825,39 +826,42 @@ test("panel UI keeps affected tabs visible at count 0, renders amber notices nam
         file: "hooks/hooks.json",
         region: "Pack hook files Packdeck could not read",
         emptyHeading: "Pack hook files could not be read",
-        forbiddenEmpty: "No hooks discovered",
+        forbiddenEmpty: "No hooks yet",
       },
       {
         tab: "mcp",
         file: ".mcp.json",
-        region: "Pack MCP server files Packdeck could not read",
-        emptyHeading: "Pack MCP files could not be read",
-        forbiddenEmpty: "No MCP servers found",
+        region: "Pack tool server files Packdeck could not read",
+        items: "tool servers",
+        emptyHeading: "Pack tool server files could not be read",
+        forbiddenEmpty: "No tool servers here yet",
       },
       {
         tab: "commands",
         file: "commands/deploy.md",
         region: "Pack command files Packdeck could not read",
+        items: "commands",
         emptyHeading: "Pack command files could not be read",
-        forbiddenEmpty: "No slash commands found",
+        forbiddenEmpty: "No commands here yet",
       },
       {
         tab: "agents",
         file: "agents/tester.md",
         region: "Pack subagent files Packdeck could not read",
         emptyHeading: "Pack subagent files could not be read",
-        forbiddenEmpty: "No subagents or personas discovered",
+        forbiddenEmpty: "No subagents here yet",
       },
     ];
 
     for (const spec of tabSpecs) {
       const btn = doc.querySelector<HTMLButtonElement>(`[data-focus-key="hub-tab:${spec.tab}"]`);
       assert.ok(btn, `tab ${spec.tab} must stay visible at count 0 while ${spec.file} is unreadable`);
-      assert.ok(btn.querySelector('i[aria-label*="could not be read"]'), `tab ${spec.tab} shows unread attention dot`);
+      assert.ok(btn.querySelector('[role="img"][aria-label*="could not be read"]'), `tab ${spec.tab} shows unread attention dot`);
       btn.click();
       await waitForDom(doc, `${spec.tab} notice`, () => doc.querySelector(`section[aria-label="${spec.region}"]`));
       const region = doc.querySelector<HTMLElement>(`section[aria-label="${spec.region}"]`)!;
       assert.match(region.textContent ?? "", /1 pack file could not be read\./);
+      if ("items" in spec && spec.items) assert.ok(region.textContent?.includes(`Any ${spec.items} from it are missing here.`), `${spec.tab} notice uses Library item wording`);
       assert.ok(region.textContent?.includes("team-pack"), `${spec.tab} notice names pack`);
       assert.ok(region.textContent?.includes(spec.file), `${spec.tab} notice names file`);
       assert.match(region.textContent ?? "", /permission denied, (?:EACCES|EPERM)/);
@@ -866,22 +870,23 @@ test("panel UI keeps affected tabs visible at count 0, renders amber notices nam
       assert.equal(doc.body.textContent?.includes(spec.forbiddenEmpty), false, `${spec.tab} must not say ${spec.forbiddenEmpty}`);
     }
 
-    // Reopen every file except hooks/hooks.json, then click Re-scan: unaffected tabs clear and show their items while Hooks still warns.
+    // Reopen every file except hooks/hooks.json, then click Refresh: unaffected tabs clear and show their items while Hooks still warns.
     for (let i = 1; i < reopen.length; i += 1) reopen[i]();
     reopen.splice(1);
     doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:hooks"]')!.click();
     await tick();
-    const rescan = [...doc.querySelectorAll<HTMLButtonElement>("#content button")].find((b) => b.textContent?.trim() === "Re-scan");
-    assert.ok(rescan, "Re-scan button present on unread Hooks empty state");
+    const rescan = [...doc.querySelectorAll<HTMLButtonElement>("#content button")].find((b) => b.textContent?.trim() === "Refresh");
+    assert.ok(rescan, "Refresh button present on unread Hooks empty state");
     rescan.click();
     await waitForDom(doc, "refresh settles after partial reopen", () =>
       doc.querySelector('#app[aria-busy="false"]') &&
-      doc.querySelector('[data-focus-key="hub-tab:mcp"]')?.textContent?.includes("1"),
+      doc.querySelector('[data-focus-key="hub-tab:mcp"]') &&
+      !doc.querySelector('[data-focus-key="hub-tab:mcp"] [role="img"][aria-label*="could not be read"]'),
     );
     assert.ok(doc.querySelector('section[aria-label="Pack hook files Packdeck could not read"]'), "Hooks still warns for hooks/hooks.json");
 
     for (const [tab, region, itemText] of [
-      ["mcp", "Pack MCP server files Packdeck could not read", "notes"],
+      ["mcp", "Pack tool server files Packdeck could not read", "notes"],
       ["commands", "Pack command files Packdeck could not read", "/deploy"],
       ["agents", "Pack subagent files Packdeck could not read", "tester"],
     ] as const) {
@@ -890,11 +895,11 @@ test("panel UI keeps affected tabs visible at count 0, renders amber notices nam
       assert.ok(!doc.querySelector(`section[aria-label="${region}"]`), `${tab} clears notice once readable`);
     }
 
-    // Reopen hooks/hooks.json and click Re-scan: Hooks notice disappears and the hook is listed.
+    // Reopen hooks/hooks.json and click Refresh: Hooks notice disappears and the hook is listed.
     reopen.pop()!();
     doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:hooks"]')!.click();
     await tick();
-    const hookRescan = [...doc.querySelectorAll<HTMLButtonElement>("#content button")].find((b) => b.textContent?.trim() === "Re-scan");
+    const hookRescan = [...doc.querySelectorAll<HTMLButtonElement>("#content button")].find((b) => b.textContent?.trim() === "Refresh");
     assert.ok(hookRescan);
     hookRescan.click();
     await waitForDom(doc, "hooks restored", () =>

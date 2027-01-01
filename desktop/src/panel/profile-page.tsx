@@ -10,7 +10,7 @@ import { Input } from "@/components/ui/input"
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 
 import { agentReach, hookNames, nameList, versionsText } from "./home-model"
-import { omissionFor, omissionReason } from "./hub-shared"
+import { hookTitle, omissionFor, omissionReason } from "./hub-shared"
 import { AgentStack, Fold, MEDIUM, MENU, MENU_ITEM, QUIET, Refusal, ScreenHeading, Sheet, SheetEnd, SMALL, useContents, useLoaded, useMenuFocus } from "./home-parts"
 import { agentList, count, isSkillMember, isWholePackMember, keptByLink, packSwitchState, packTitle, request, type CatalogSkill, type Member, type PartItem, type Profile, type SkillOmission } from "./model"
 import { acting, useDescription, usePanel } from "./panel-state"
@@ -133,7 +133,7 @@ export function ProfilePage({ profile: p, onExport }: { profile: Profile; onExpo
           })}
           {all.hooks.map((hook) => {
             const name = hook.name ?? hook.id
-            return <CodeRow key={hook.id} name={name} detail={`Hook, runs on ${hook.event}`} part={partFor(hook.id)} status={hook.approvalStatus} clash={clashIn("hook", ...hookNames(hook))}
+            return <CodeRow key={hook.id} name={hookTitle(hook)} detail={`Hook, runs on ${hook.event}`} part={partFor(hook.id)} status={hook.approvalStatus} clash={clashIn("hook", ...hookNames(hook))}
               onOpen={() => actions.openHookInspector(hook.id)} menu={menuFor(hook.packId, "hook", named(hook.id, name))} />
           })}
           {all.servers.map((server) => (
@@ -216,7 +216,7 @@ function SkillRow({ name, packId, relativePath, studioKey, item, focusKey, clash
   const isOn = Boolean(item?.isOn)
   const kept = item?.installed && keptByLink(item.installed)
   return (
-    <ItemRow name={name} detail={description} clash={clash} omission={omission} focusKey={focusKey} menu={menu} onOpen={() => actions.openReader(packId, name, relativePath, "rendered", undefined, studioKey)}>
+    <ItemRow name={name} detail={description} clash={clash} omission={omission} focusKey={focusKey} menu={menu} onOpen={() => actions.openReader(packId, name, relativePath, undefined, studioKey)}>
       {!omission?.all ? <span className="flex w-[90px] justify-end max-[560px]:hidden"><AgentStack agents={omission ? reached.filter((agent) => !omission.missing.includes(agent.id)) : reached} off={off} has={has} /></span> : null}
       {item && (item.canToggle || !item.installed || kept) ? (
         <PanelSwitch size="md" checked={isOn} allowedOnly={(off || omission?.all) && isOn && !item.installed} label={kept ? `Turn off ${name}. ${kept.detail}` : switchLabel(`Turn ${isOn ? "off" : "on"} ${name}`, item.copies, item.packId, item.reach)} focusKey={`profile-skill-switch:${item.key}`} disabled={state.busy}
@@ -259,7 +259,7 @@ function AddSkills({ profile: p, lead }: { profile: Profile; lead?: boolean }) {
                 {picked.skills.map((skill) => <Button key={skill.relativePath ?? skill.name} variant="ghost" className={`${SMALL} justify-start font-normal`} disabled={state.busy || p.members.some((member) => isSkillMember(member) && member.packId === picked.id && (!member.skillName || member.skillName === skill.name))} onClick={() => void run(() => request("packdeck.profile.add", { name: p.name, pack: picked.id, skill: skill.name, ...(skill.relativePath ? { relativePath: skill.relativePath } : {}) }), `Adding ${skill.name} to ${p.name}`)}><span className="truncate">{skill.name}</span></Button>)}
               </div>
             ) : null}
-            <Button variant="ghost" className={`${SMALL} justify-start text-muted-foreground`} onClick={() => { set({ target: p.name, search: "", filter: "all" }); actions.go("skills", "packs", "skills") }}><LibraryIcon data-icon="inline-start" />Browse the library</Button>
+            <Button variant="ghost" className={`${SMALL} justify-start text-muted-foreground`} onClick={() => actions.pickFor(p.name)}><LibraryIcon data-icon="inline-start" />Browse the library</Button>
           </Popover.Popup>
         </Popover.Positioner>
       </Popover.Portal>

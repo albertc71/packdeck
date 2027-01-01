@@ -31,14 +31,11 @@ const repositoryUrl = "github.com/albertc71/packdeck";
 if (fs.existsSync(out) && fs.readdirSync(out).length && !fs.existsSync(path.join(out, "seed.log"))) throw new Error(`${out} is not empty and holds no earlier capture`);
 fs.rmSync(out, { recursive: true, force: true });
 fs.mkdirSync(out, { recursive: true });
-const root = path.join(out, "scratch");
-const env = createDemoHome(root);
-fs.writeFileSync(path.join(out, "seed.log"), seedLibrary(env));
-// The Add pack review shows a folder's full path, so the pack the video adds sits at a short path that names no one.
+// The app shows full paths, such as an agent's folder in the command palette, so the scratch home and the pack the video
+// adds sit at a short path that names no one. Its real path is used, as /tmp is a link on macOS and Packdeck does not write through one.
 const demoFolders = process.platform === "win32" ? path.join(path.parse(desktop).root, "packdeck-demo") : "/tmp/packdeck-demo";
 if (fs.existsSync(demoFolders)) throw new Error(`${demoFolders} already exists; remove it before recording`);
 const folderPack = path.join(demoFolders, "docs-pack");
-writeFolderPack(folderPack);
 
 async function freePort() {
   const server = net.createServer().listen(0, "127.0.0.1");
@@ -48,10 +45,7 @@ async function freePort() {
   return port;
 }
 
-const port = await freePort();
-const executable = createRequire(import.meta.url)("electron");
-const args = [desktop, `--user-data-dir=${path.join(root, "user-data")}`, `--remote-debugging-port=${port}`];
-async function capture(app, connected) {
+async function capture(app, connected, port) {
   const endpoint = `http://127.0.0.1:${port}`;
   for (let tries = 0; !(await fetch(`${endpoint}/json/version`).then(() => true, () => false)); tries++) {
     if (app.exitCode !== null || tries === 300) throw new Error("The desktop app did not open its debugging port");
@@ -65,23 +59,34 @@ async function capture(app, connected) {
   await page.waitForSelector("#content button");
   await record(page);
 }
+let env;
+let created = false;
 try {
+  fs.mkdirSync(demoFolders);
+  created = true;
+  const root = path.join(fs.realpathSync(demoFolders), "scratch");
+  const port = await freePort();
+  const executable = createRequire(import.meta.url)("electron");
+  const args = [desktop, `--user-data-dir=${path.join(root, "user-data")}`, `--remote-debugging-port=${port}`];
+  env = createDemoHome(root);
+  fs.writeFileSync(path.join(out, "seed.log"), seedLibrary(env));
+  writeFolderPack(folderPack);
+  const runCapture = (app, connected) => capture(app, connected, port);
   if (process.platform === "win32") {
     const app = spawn(executable, args, { env, stdio: "ignore" });
     const exited = once(app, "exit");
     let browser;
-    try { await capture(app, (connection) => { browser = connection; }); }
+    try { await runCapture(app, (connection) => { browser = connection; }); }
     finally {
       await browser?.close().catch(() => undefined);
       if (app.exitCode === null) app.kill();
       await exited;
     }
   } else {
-    await runElectronProof(executable, args, { env, stdio: "ignore" }, capture);
+    await runElectronProof(executable, args, { env, stdio: "ignore" }, runCapture);
   }
 } finally {
-  fs.rmSync(root, { recursive: true, force: true, maxRetries: 10 });
-  fs.rmSync(demoFolders, { recursive: true, force: true, maxRetries: 10 });
+  if (created) fs.rmSync(demoFolders, { recursive: true, force: true, maxRetries: 10 });
 }
 
 async function record(page) {
@@ -138,9 +143,12 @@ async function record(page) {
   };
   const section = (name) => page.getByRole("navigation", { name: "Packdeck sections" }).getByRole("button", { name: new RegExp(`^${name}`) });
   const profileSwitch = (name) => page.locator(`[data-focus-key="profile-switch:${name}"]`);
-  const skillsView = async (mode) => {
-    await section("Library").click();
-    await page.getByRole("button", { name: mode, exact: true }).click();
+  const skillRow = (name) => page.locator("[data-skill-key]", { hasText: name }).first();
+  const openRow = async (name, usePress) => {
+    const row = page.locator('[data-focus-key^="skill-inspect:"]', { hasText: name }).first();
+    if (usePress) await press(row, 20);
+    else await row.click();
+    await page.locator("[data-item-panel]").waitFor();
   };
 
   // A full-window layer above the panel for the title, problem, terminal and end scenes and the image stills.
@@ -223,7 +231,7 @@ async function record(page) {
   // Video scenes: 1280x720 laid out at 1.5x, so frames are 1920x1080 with text at a readable size.
   await view(1280, 720, 1.5);
   await theme("light");
-  await skillsView("All Skills");
+  await section("Library").click();
   await page.mouse.move(pointer.x, pointer.y);
 
   await recordScene("title", async () => {
@@ -265,22 +273,21 @@ async function record(page) {
   await recordScene("skills-hub-and-toggle", async () => {
     const started = Date.now();
     await wait(700);
-    await moveTo(page.locator(".skill-card").nth(1), 20);
+    await moveTo(page.locator("[data-skill-key]").nth(1), 20);
     await wait(300);
-    await press(page.locator("[data-filters-trigger]"), 20);
+    await press(page.locator("#library-view"), 20);
+    await press(page.getByRole("menuitem", { name: "Filter by tag…" }), 20);
     const agentFilter = page.getByLabel("Filter by agent");
     await moveTo(agentFilter, 20);
     await agentFilter.selectOption("codex");
     await wait(600);
-    await agentFilter.selectOption("all");
-    await page.keyboard.press("Escape");
+    await page.getByRole("button", { name: "Clear filters" }).click();
     await wait(200);
-    await press(page.locator('[data-focus-key^="skill-inspect:"]', { hasText: "commit-message" }), 20);
-    await page.locator(".inspector-drawer").waitFor();
+    await openRow("commit-message", true);
     await wait(1100);
-    await press(page.getByRole("button", { name: "Close inspector" }), 20);
+    await press(page.getByRole("button", { name: "Close panel" }), 20);
     await wait(200);
-    const toggle = page.locator(".skill-card", { hasText: "commit-message" }).getByRole("switch");
+    const toggle = skillRow("commit-message").getByRole("switch");
     await press(toggle, 20);
     await idle();
     // Switched back on only when the scene has time left to show it.
@@ -415,22 +422,23 @@ async function record(page) {
   await page.getByTestId("undo-message").waitFor({ state: "detached" });
   await wait(500);
   await page.screenshot({ path: path.join(stills, "profiles.png") });
-  await skillsView("All Skills");
+  await section("Library").click();
   await wait(500);
   await page.screenshot({ path: path.join(stills, "skills-hub.png") });
-  await page.locator('[data-focus-key^="skill-inspect:"]', { hasText: "test-first" }).first().click();
-  await page.locator(".inspector-drawer").waitFor();
+  await openRow("test-first");
   await wait(700);
   await page.screenshot({ path: path.join(stills, "inspector.png") });
-  await page.getByRole("button", { name: "Close inspector" }).click();
+  await page.getByRole("button", { name: "Close panel" }).click();
   await wait(300);
   await page.keyboard.press("Control+K");
   await page.getByLabel("Command palette search").fill("review");
   await wait(500);
   await page.screenshot({ path: path.join(stills, "command-palette.png") });
   await page.keyboard.press("Escape");
+  // Closing gives the keyboard back to the row, whose outline does not belong in the dark shot.
+  await wait(300);
   await page.evaluate(() => document.activeElement?.blur());
-  // Opening the inspector scrolled the grid to its skill; the dark shot shows the hub from the top, as the light one does.
+  // Opening the panel may have scrolled the list to its row; the dark shot shows the list from the top, as the light one does.
   await page.evaluate(() => document.querySelectorAll("#content *").forEach((node) => { if (node.scrollTop) node.scrollTop = 0; }));
   await theme("dark");
   await wait(500);
@@ -442,7 +450,7 @@ async function record(page) {
   await page.evaluate(() => { document.getElementById("media-pointer").style.opacity = "1"; });
   await recordScene("teaser", async () => {
     await wait(1200);
-    const toggle = page.locator(".skill-card", { hasText: "release-notes" }).getByRole("switch");
+    const toggle = skillRow("release-notes").getByRole("switch");
     await press(toggle);
     await idle();
     await wait(900);
@@ -461,7 +469,7 @@ async function record(page) {
   });
   await page.evaluate(() => { document.getElementById("media-pointer").style.opacity = "0"; });
 
-  // Banner (1280x400) and link image (1280x640): the logo and name beside the light Skills hub screenshot.
+  // Banner (1280x400) and link image (1280x640): the logo and name beside the light Library screenshot.
   const shotData = `data:image/png;base64,${fs.readFileSync(path.join(stills, "skills-hub.png")).toString("base64")}`;
   const brandCss = `${cardCss}
     .brand { position:absolute; inset:0; display:flex; align-items:center; gap:56px; padding:0 0 0 72px; overflow:hidden;
