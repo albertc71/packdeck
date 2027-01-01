@@ -59,7 +59,7 @@ test('Linux accepts only the matching OS and source-only skips, and missing tool
     ],
     package: [
       "ok 3 - keys typed while the palette's results load stay in the palette, and Escape closes only it # SKIP delays a built file of the unpacked app",
-      'ok 4 - Escape dismisses the inspector while its file is still loading # SKIP holds a built file of the unpacked app',
+      "ok 4 - Escape dismisses an item's panel while its file is still loading # SKIP holds a built file of the unpacked app",
       'ok 5 - a screen whose file cannot load says so and leaves the panel usable # SKIP breaks built files of the unpacked app',
       "ok 7 - a switch and each file change reach a large library's panel as changes alone, equal to a fresh read # SKIP records in a built file of the unpacked app",
       "ok 8 - after the engine stops, and after changes that do not fit, the panel gets the whole library as it is on disk # SKIP records in a built file of the unpacked app, and finds the engine's process in /proc",
@@ -124,7 +124,7 @@ test('Windows accepts only its POSIX-only, Linux-only and source-only skips, nev
     ],
     package: [
       "ok 3 - keys typed while the palette's results load stay in the palette, and Escape closes only it # SKIP delays a built file of the unpacked app",
-      'ok 4 - Escape dismisses the inspector while its file is still loading # SKIP holds a built file of the unpacked app',
+      "ok 4 - Escape dismisses an item's panel while its file is still loading # SKIP holds a built file of the unpacked app",
     ],
     never: [
       'ok 587 - Ask can open the same private store during another Windows first-use setup # SKIP',
@@ -178,7 +178,7 @@ test('macOS accepts only its Windows-only, Linux-only, volume-case and source-on
     ],
     package: [
       "ok 3 - keys typed while the palette's results load stay in the palette, and Escape closes only it # SKIP delays a built file of the unpacked app",
-      'ok 4 - Escape dismisses the inspector while its file is still loading # SKIP holds a built file of the unpacked app',
+      "ok 4 - Escape dismisses an item's panel while its file is still loading # SKIP holds a built file of the unpacked app",
     ],
     never: [
       'ok 598 - Cancel during account privacy checks prevents Codex and Grok Send before dispatch # SKIP privacy checks run a subprocess on Windows and macOS',
