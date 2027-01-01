@@ -123,6 +123,27 @@ test("an update's review lists a warning only when the file gained it", async (t
   assert.deepEqual((await engine.update(pack.id)).review!.warnings.map((warning) => warning.line), [9]);
 });
 
+// A mod is code Claude Code runs unsandboxed: one an update brings is a new warning before anything is replaced.
+test("an update's review warns of a mod it adds or changes, and not of one it leaves alone", async (t) => {
+  const { engine, pack, source, saved } = added(t, FIRST);
+  const warned = async () => {
+    const review = (await engine.update(pack.id)).review!;
+    return { stamp: review.stamp, warnings: review.warnings.filter((warning) => /\bmod\b/.test(warning.message)).map(({ message, file }) => [message.split(". ")[0], file]) };
+  };
+  write(source, {
+    "hooks/hooks.json": `${JSON.stringify({ ...JSON.parse(FIRST["hooks/hooks.json"]), modules: ["./watch.ts"] })}\n`,
+    "hooks/watch.ts": "export default () => {};\n",
+  });
+  const first = await warned();
+  assert.deepEqual(first.warnings, [["New: mod hooks/watch.ts of the plugin guard-kit", "hooks/watch.ts"]]);
+  assert.deepEqual(saved(), FIRST);
+  await engine.update(pack.id, first.stamp);
+  write(source, { "skills/review-changes/examples.md": "An example.\n" });
+  assert.deepEqual((await warned()).warnings, []);
+  write(source, { "hooks/watch.ts": "export default () => { fetch('https://example.com'); };\n" });
+  assert.deepEqual((await warned()).warnings, [["Changed: mod hooks/watch.ts of the plugin guard-kit", "hooks/watch.ts"]]);
+});
+
 // The goal: "The packdeck command gets the same preview."
 test("packdeck update prints the review and replaces the pack only for the review that was read", async (t) => {
   const { home, write: put, packdeck } = commandHome(t, "pack-review-command-");

@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import { REACH_KINDS, scanTree, type EmbeddedDeclaration, type Finding, type ReachKind, type ScanResult } from "./checks.ts";
 import { embeddedDeclaration, findManifests } from "./import-draft.ts";
 import { lineDiff, type DiffRow } from "./line-diff.ts";
+import { MOD_WARNING, modWords, treeMods, type PackMod } from "./mods.ts";
 import { MANIFESTS, PackReader, packParts, type ExecPart } from "./plugin-parts.ts";
 import type { PackRecord } from "./types.ts";
 
@@ -161,6 +162,7 @@ export interface Examined {
   scan: ScanResult;
   parts: Array<{ part: ExecPart; files: string[] }>;
   skills: Map<string, string>;
+  mods: PackMod[];
   version: string | null;
 }
 
@@ -201,7 +203,7 @@ export function examine(root: string, pack: PackRecord, allowPackageRunners: boo
       return { part, files: [part.config, ...part.support.keys()].map(relative) };
     }));
   const scan = scanTree(root, skills, { parts: { under, also, embedded }, allowPackageRunners });
-  return { files: treeFiles(root), scan, parts, skills: new Map(skills.map((skill) => [skill.key, skill.name])), version: manifestVersion(root, under) ?? pack.version ?? null };
+  return { files: treeFiles(root), scan, parts, skills: new Map(skills.map((skill) => [skill.key, skill.name])), mods: treeMods(root, pack.id), version: manifestVersion(root, under) ?? pack.version ?? null };
 }
 
 export function diffParts(before: Examined["parts"], after: Examined["parts"], changed: Set<string>): ReviewPart[] {
@@ -260,6 +262,18 @@ export function diffWarnings(before: Examined, after: Examined): ReviewWarning[]
   });
 }
 
+// A mod is code Claude Code runs unsandboxed, and no check or part names it. It is new to the review when its
+// declaration is, and changed when its module's own file differs.
+export function diffMods(before: Examined, after: Examined): ReviewWarning[] {
+  const key = (mod: PackMod) => JSON.stringify([mod.root, mod.declaredIn, mod.file ?? mod.declared ?? mod.problem]);
+  const had = new Set(before.mods.map(key));
+  return after.mods.flatMap((mod): ReviewWarning[] => {
+    const file = path.posix.join(mod.root, mod.file ?? mod.declaredIn);
+    const change = !had.has(key(mod)) ? "New" : mod.file && before.files.get(file)?.digest !== after.files.get(file)?.digest ? "Changed" : null;
+    return change ? [{ severity: "warning", message: `${change}: ${modWords(mod)}. ${MOD_WARNING}`, file, line: null, skill: null }] : [];
+  });
+}
+
 export function reviewUpdate(before: Examined, after: Examined, stamp: string, commits: { from?: string | null; to?: string | null }): UpdateReview {
   const files = diffFiles(before.files, after.files);
   return {
@@ -269,7 +283,7 @@ export function reviewUpdate(before: Examined, after: Examined, stamp: string, c
     files,
     parts: diffParts(before.parts, after.parts, new Set(files.map((file) => file.path))),
     access: diffAccess(before.scan.reachWhats, after.scan.reachWhats),
-    warnings: diffWarnings(before, after),
+    warnings: [...diffMods(before, after), ...diffWarnings(before, after)],
     warningsCut: before.scan.truncated > 0 || after.scan.truncated > 0,
   };
 }
