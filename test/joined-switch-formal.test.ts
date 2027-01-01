@@ -7,6 +7,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { isDeepStrictEqual } from "node:util";
+import { grokCustodyOf } from "../src/apply.ts";
 import { openEngine } from "../src/engine.ts";
 import { agentName, HARNESSES, harnessSpec, reloadLine } from "../src/harness-registry.ts";
 import { defaultHomes } from "../src/paths.ts";
@@ -20,14 +21,34 @@ type Engine = ReturnType<typeof openEngine>;
 const SHARED = "pr-summary";
 const INNER = "diff-notes";
 const NAMES = ["style-guide", SHARED, INNER, "code-review", "release-notes", "sql-review"];
-// inner: another skill's folder lies in the shared skill's own.
-const switches: Record<string, { run: (engine: Engine) => { effects: string[] }; first?: (engine: Engine) => unknown; bySettings: boolean; inner?: boolean }> = {
-  "every skill off": { run: (engine) => engine.allPacksOff(), bySettings: true },
-  "a shared name off": { run: (engine) => engine.skillSwitch(SHARED, false), bySettings: false },
-  "a shared name on": { run: (engine) => engine.skillSwitch(SHARED, true), first: (engine) => engine.skillSwitch(SHARED, false), bySettings: true },
-  "every skill off, the one inside another already off": { run: (engine) => engine.allPacksOff(), first: (engine) => engine.skillSwitch(INNER, false), bySettings: false, inner: true },
+// The skills each agent loads after the switch, the library's skills that are off and the folders that are moved away.
+type Outcome = { claude: string[]; codex: string[]; grok: string[]; cursor: string[]; libraryOff: string[]; away: string[] };
+const NOTHING = { claude: [], codex: [], grok: [], cursor: [] };
+// inner: another skill's folder lies in the shared skill's own. Each outcome is what the switch is asked to do, for a
+// library with every skill; one without settings has fewer, and no Grok Build terminal.
+const switches: Record<string, { run: (engine: Engine) => { effects: string[] }; first?: (engine: Engine) => unknown; bySettings: boolean; inner?: boolean; outcome: Outcome }> = {
+  "every skill off": {
+    run: (engine) => engine.allPacksOff(), bySettings: true,
+    outcome: { ...NOTHING, libraryOff: [SHARED, "sql-review"], away: ["style-guide", SHARED, "code-review", "release-notes"] },
+  },
+  "a shared name off": {
+    run: (engine) => engine.skillSwitch(SHARED, false), bySettings: false,
+    outcome: { claude: ["sql-review"], codex: ["sql-review"], grok: [], cursor: ["style-guide"], libraryOff: [SHARED], away: [SHARED] },
+  },
+  "a shared name on": {
+    run: (engine) => engine.skillSwitch(SHARED, true), first: (engine) => engine.skillSwitch(SHARED, false), bySettings: true,
+    outcome: {
+      claude: [SHARED, "code-review", "sql-review"], codex: [SHARED, "sql-review"], grok: ["style-guide", SHARED, "code-review", "sql-review"],
+      cursor: ["style-guide", SHARED, "code-review"], libraryOff: [], away: ["release-notes"],
+    },
+  },
+  "every skill off, the one inside another already off": {
+    run: (engine) => engine.allPacksOff(), first: (engine) => engine.skillSwitch(INNER, false), bySettings: false, inner: true,
+    outcome: { ...NOTHING, libraryOff: [SHARED, "sql-review"], away: ["style-guide", SHARED, INNER] },
+  },
   "a shared name on, around a skill that is on": {
     run: (engine) => engine.skillSwitch(SHARED, true), bySettings: false, inner: true,
+    outcome: { claude: [SHARED, "sql-review"], codex: [SHARED, "sql-review"], grok: [], cursor: ["style-guide", SHARED, INNER], libraryOff: [], away: [] },
     first: (engine) => { engine.skillSwitch(INNER, false); engine.skillSwitch(SHARED, false); engine.skillSwitch(INNER, true); },
   },
 };
@@ -35,7 +56,7 @@ const switches: Record<string, { run: (engine: Engine) => { effects: string[] };
 const reload = (id: HarnessId) => reloadLine(harnessSpec(id)!);
 
 // Grok Build desktop, which keeps its skills in ~/.cursor, has no setting for a skill, so every folder it reads moves. A
-// profile that is on holds the shared skill, so a switch also writes its plugin again. With bySettings, Claude Code has
+// profile that is on holds the library's two skills, so a switch also writes its plugin again. With bySettings, Claude Code has
 // skills of its own and Grok Build terminal is found too, so settings are switched as well; without it only folders move
 // before the library's half, which is how the fault was reported.
 function library(t: TestContext, bySettings: boolean, inner = false) {
@@ -61,11 +82,16 @@ function library(t: TestContext, bySettings: boolean, inner = false) {
   engine.scan();
   const pack = engine.add(source);
   engine.createProfile("Daily");
-  engine.addToProfile("Daily", pack.id, SHARED);
+  for (const name of [SHARED, "sql-review"]) engine.addToProfile("Daily", pack.id, name);
   engine.on("Daily");
   if (bySettings) engine.skillSwitch("release-notes", false, "installed:claude");
   const text = (file: string) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "");
   const place = (name: string) => (name === INNER ? path.join(SHARED, INNER) : name);
+  // Claude Code and Codex take the profile's skills from Packdeck's own copy of its plugin, Grok Build terminal from one in
+  // its own folder.
+  const plugins: Record<string, string> = { claude: path.join(homes.packdeck, "generated", "marketplace", "plugins"), grok: path.join(homes.grok, "plugins") };
+  const inPlugin = (agent: HarnessId, name: string) =>
+    ["skills", `${agent}-skills`].some((folder) => fs.existsSync(path.join(plugins[agent] ?? plugins.claude, "pd-daily", folder, name, "SKILL.md")));
   // What decides whether an agent loads each skill and whether Packdeck calls it off, read from the files themselves.
   const loads = () => {
     const claude = (JSON.parse(text(settings)) as { skillOverrides?: Record<string, string> }).skillOverrides ?? {};
@@ -77,7 +103,16 @@ function library(t: TestContext, bySettings: boolean, inner = false) {
       cursor: fs.existsSync(path.join(cursor, place(name), "SKILL.md")), own: fs.existsSync(path.join(own, name, "SKILL.md")),
       claude: claude[name], codex: codex.filter((entry) => entry.includes(name)), grok: (JSON.parse(grok) as string[]).includes(name),
       library: saved.filter((item) => item.name === name && item.packId === pack.id), away: away.some((entry) => entry.relativePath === place(name).replaceAll(path.sep, "/")),
+      plugin: { claude: inPlugin("claude", name), codex: inPlugin("codex", name), grok: inPlugin("grok", name) },
     }]));
+  };
+  const outcome = (): Outcome => {
+    const now = loads(), those = (test: (one: ReturnType<typeof loads>[string]) => boolean) => NAMES.filter((name) => test(now[name]));
+    return {
+      claude: those(({ own, claude, plugin }) => (own || plugin.claude) && claude !== "off"), codex: those(({ codex, plugin }) => plugin.codex && codex.length === 0),
+      grok: bySettings ? those(({ cursor, own, grok, plugin }) => (cursor || own || plugin.grok) && !grok) : [], cursor: those(({ cursor, own }) => cursor || own),
+      libraryOff: those(({ library }) => library.some(({ enabled }) => !enabled)), away: those(({ away }) => away),
+    };
   };
   const texts = (folders: string[]) => folders.filter((folder) => fs.existsSync(folder)).flatMap((folder) => (fs.readdirSync(folder, { recursive: true }) as string[])
     .filter((file) => path.basename(file) === "SKILL.md").map((file) => text(path.join(folder, file))));
@@ -101,15 +136,22 @@ function library(t: TestContext, bySettings: boolean, inner = false) {
     fs.rmSync(path.join(homes.codex, "plugins"), { recursive: true, force: true });
     copy(root, kept);
   };
+  const back = () => {
+    copy(kept, root);
+    // It knows its copy in Grok Build terminal's folder the same way, so its record is given the folder just put back.
+    const { key, custody } = grokCustodyOf(homes.packdeck, path.join(plugins.grok, "pd-daily")), file = path.join(homes.packdeck, "state.json");
+    const state = JSON.parse(text(file)) as { grokPlugins?: Record<string, unknown> };
+    if (custody) fs.writeFileSync(file, `${JSON.stringify({ ...state, grokPlugins: { ...state.grokPlugins, [key]: custody } }, null, 2)}\n`);
+  };
   // The agents that load a skill in one of these readings and not in the other, by the step that reloads each.
   const reloads = (was: ReturnType<typeof loads>, is: ReturnType<typeof loads>) => {
-    const reads = (name: string, { cursor, own, claude, codex, grok }: ReturnType<typeof loads>[string]): Record<string, boolean | boolean[]> => {
+    const reads = (name: string, { cursor, own, claude, codex, grok, plugin }: ReturnType<typeof loads>[string]): Record<string, boolean | boolean[]> => {
       const library = [SHARED, "sql-review"].includes(name);
       return {
-        [reload("claude")]: (own || library) && claude !== "off",
-        [reload("codex")]: library && codex.length === 0,
+        [reload("claude")]: [(own || library) && claude !== "off", plugin.claude],
+        [reload("codex")]: [library && codex.length === 0, plugin.codex],
         // Both Grok Build apps read each other's folder and Claude Code's; only the terminal has the library's skills.
-        ...(bySettings ? { [reload("grok")]: [cursor && !grok, (own || library) && !grok] } : {}),
+        ...(bySettings ? { [reload("grok")]: [cursor && !grok, (own || library) && !grok, plugin.grok] } : {}),
         [reload("cursor")]: cursor || own,
       };
     };
@@ -118,7 +160,7 @@ function library(t: TestContext, bySettings: boolean, inner = false) {
       return Object.keys(before).filter((step) => !isDeepStrictEqual(before[step], after[step]));
     }))].sort();
   };
-  return { root, homes, cursor, folders: bySettings ? [cursor, own] : [cursor], settings, open, loads, reloads, lost, files, keep, back: () => copy(kept, root) };
+  return { root, homes, cursor, folders: bySettings ? [cursor, own] : [cursor], settings, open, loads, outcome, reloads, lost, files, keep, back };
 }
 
 // The skills an error says are not as they were, each in the words that say so.
@@ -132,23 +174,22 @@ const fault = () => Object.assign(new Error("ENOSPC: no space left on device, wr
 
 // Runs a switch in which one write or agent command fails, and says which one it was, or null when it made fewer.
 // onward: all after it fail too. short: a file is written half before that, as on a full disk. apart: the agents'
-// folders are on another disk than Packdeck's, where only the writes that move a skill differ, so only those are counted.
-function failing(t: TestContext, lab: ReturnType<typeof library>, run: (engine: Engine) => unknown, how: { at: number; onward?: boolean; short?: boolean; apart?: boolean }) {
+// folders are on another disk than Packdeck's, so a skill is moved as a copy.
+function failing(t: TestContext, lab: ReturnType<typeof library>, run: (engine: Engine) => { effects: string[] }, how: { at: number; onward?: boolean; short?: boolean; apart?: boolean }) {
   let count = 0, place: string | null = null, inside = false;
   const alone = <T>(go: () => T): T => {
     inside = true;
     try { return go(); } finally { inside = false; }
   };
   const disabled = path.join(lab.homes.packdeck, "disabled");
-  const turn = (what: string, moves: boolean) => {
-    if (how.apart && !moves) return false;
+  const turn = (what: string) => {
     count++;
     if (count === how.at) place = what.replaceAll(lab.root, "~");
     return count === how.at || (how.onward === true && count > how.at);
   };
   const real = agents(lab.homes, {}, []);
   const engine = lab.open({ run: (command, args) => {
-    if (turn(`${command} ${args.slice(1, 3).join(" ")}`, false)) throw new CommandStillRunning(command, lab.homes[command as "claude" | "codex"]);
+    if (turn(`${command} ${args.slice(1, 3).join(" ")}`)) throw new CommandStillRunning(command, lab.homes[command as "claude" | "codex"]);
     return alone(() => real.run(command, args));
   } });
   const mocks = WRITES.map((name) => {
@@ -156,7 +197,7 @@ function failing(t: TestContext, lab: ReturnType<typeof library>, run: (engine: 
     return t.mock.method(fs, name, ((...args: unknown[]) => {
       const [first, second] = args.map(String);
       if (inside || (name === "openSync" && !/[wa+]/.test(second) && !(Number(args[1]) & (fs.constants.O_WRONLY | fs.constants.O_RDWR)))) return write(...args);
-      if (turn(`${name} ${first}${name === "renameSync" || name === "cpSync" ? ` to ${second}` : ""}`, [first, second].some((file) => [disabled, ...lab.folders].some((folder) => file?.startsWith(folder))))) {
+      if (turn(`${name} ${first}${name === "renameSync" || name === "cpSync" ? ` to ${second}` : ""}`)) {
         if (how.short && name === "writeFileSync") alone(() => write(args[0], second.slice(0, second.length >> 1)));
         if (how.short && name === "cpSync") alone(() => fs.mkdirSync(second, { recursive: true }));
         throw fault();
@@ -167,10 +208,10 @@ function failing(t: TestContext, lab: ReturnType<typeof library>, run: (engine: 
     }) as never);
   });
   try {
-    run(engine);
-    return { place, error: null };
+    const { effects } = run(engine);
+    return { place, error: null, effects };
   } catch (error) {
-    return { place, error: error as Error };
+    return { place, error: error as Error, effects: [] };
   } finally {
     for (const mock of mocks) mock.mock.restore();
   }
@@ -182,7 +223,7 @@ const ways = {
   "it alone fails, with the agents on another disk": { apart: true, short: true },
   "it and all after it fail, with the agents on another disk": { apart: true, onward: true },
 };
-for (const [what, { run, first, bySettings, inner }] of Object.entries(switches)) {
+for (const [what, { run, first, bySettings, inner, outcome }] of Object.entries(switches)) {
   test(`bounded check: ${what}, whichever write or agent command fails, is undone or names each skill that stays switched`, (t) => {
     const lab = library(t, bySettings, inner);
     first?.(lab.open());
@@ -190,21 +231,22 @@ for (const [what, { run, first, bySettings, inner }] of Object.entries(switches)
     const before = lab.loads();
     run(lab.open());
     const after = lab.loads();
+    assert.deepEqual(lab.outcome(), outcome);
     const seen = { undone: 0, kept: 0, finished: 0, wentThrough: 0 };
     for (const [way, how] of Object.entries(ways)) {
       for (let at = 1; ; at++) {
         lab.back();
-        const { place, error } = failing(t, lab, run, { at, ...how });
+        const { place, error, effects } = failing(t, lab, run, { at, ...how });
         if (place === null) break;
         const now = lab.loads(), label = `${way}: ${place}: ${error?.message}`;
         const changed = NAMES.filter((name) => !isDeepStrictEqual(now[name], before[name]));
         if (error) {
           assert.deepEqual([...new Set(told(error.message))].sort(), changed.sort(), label);
           assert.deepEqual(steps(error.message), lab.reloads(before, now), label);
-          // One failure is always undone, unless the settings already stand. Between disks a folder can also be left half
-          // removed, and a finished copy stays when its record cannot be saved.
-          if (!("onward" in how) && !("apart" in how) && changed.length > 0) assert.match(error.message, /^The switch went through for /, label);
-        } else assert.deepEqual(now, after, label);
+          // One failure is always undone, unless the settings already stand or only Packdeck's own leftovers stay. Between
+          // disks a folder can also be left half removed, and a finished copy stays when its record cannot be saved.
+          if (!("onward" in how) && !("apart" in how) && changed.length > 0) assert.match(error.message, /^The switch went through for | is switched on at .+, but removal of /, label);
+        } else assert.deepEqual(now, after, `${label}${effects.join(" | ")}`);
         assert.deepEqual(lab.lost(), [], label);
         for (const name of lab.folders.flatMap((folder) => fs.readdirSync(folder))) assert.ok(NAMES.includes(name) || error?.message.includes(name), `${name} left behind: ${label}`);
         seen[!error ? "wentThrough" : !changed.length ? "undone" : error.message.startsWith("The switch went through") ? "finished" : "kept"]++;
@@ -239,13 +281,14 @@ const damage: Record<string, (lab: ReturnType<typeof library>) => () => void> = 
     return () => fs.rmSync(records);
   },
 };
-for (const [what, { run, first, inner }] of Object.entries(switches)) {
+for (const [what, { run, first, inner, outcome }] of Object.entries(switches)) {
   test(`a refused switch changes no file, and goes through once the reason is gone: ${what}`, (t) => {
     const lab = library(t, false, inner);
     first?.(lab.open());
     lab.keep();
-    run(lab.open());
-    const after = lab.loads();
+    // This library has no skills in Claude Code's own folder and no Grok Build terminal.
+    const own = ["code-review", "release-notes"];
+    const expected = { ...Object.fromEntries(Object.entries(outcome).map(([part, names]) => [part, names.filter((name) => !own.includes(name))])), grok: [] };
     for (const [reason, cause] of Object.entries(damage)) {
       lab.back();
       const repair = cause(lab), engine = lab.open(), before = lab.files();
@@ -256,7 +299,7 @@ for (const [what, { run, first, inner }] of Object.entries(switches)) {
       assert.deepEqual(lab.files(), before, reason);
       repair();
       const { effects } = run(engine);
-      assert.deepEqual(lab.loads(), after, reason);
+      assert.deepEqual(lab.outcome(), expected, reason);
       for (const step of [reload("claude"), reload("codex"), reload("cursor")]) assert.ok(effects.includes(step), `${reason}: ${effects.join(" | ")}`);
     }
   });

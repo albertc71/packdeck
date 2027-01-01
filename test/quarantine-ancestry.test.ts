@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
+import { restoreQuarantinedSkill, switchRoutes, undoMergedRestore } from "../src/quarantine.ts";
 import { loadQuarantine } from "../src/store.ts";
 
 // VISION: switches must match what Packdeck found, including after a sync replaces a parent.
@@ -235,3 +236,93 @@ for (const [what, { apart, copying, saving, place, names, tidy }] of Object.entr
     assert.equal(read(source), text("triage", "support"));
   });
 }
+
+// A move between disks is a copy and a removal. What a person or a sync puts in the folder after the copy may be in no
+// other place, so the folder may go only while it is still the one that was copied.
+const arrivals: Record<string, (folder: string) => void> = {
+  "is edited": (folder) => fs.writeFileSync(path.join(folder, "notes.md"), "Ask support first.\n"),
+  "is replaced by one that reads the same": (folder) => { fs.renameSync(folder, `${folder}-before`); fs.cpSync(`${folder}-before`, folder, { recursive: true }); },
+};
+const moves: Record<string, { enabled: boolean; around?: boolean; undone?: boolean }> = {
+  "off": { enabled: false }, "back on": { enabled: true }, "back on around a skill that is on": { enabled: true, around: true },
+  "off again after going back on around a skill that is on": { enabled: false, around: true, undone: true },
+};
+for (const [what, arrive] of Object.entries(arrivals)) for (const [way, { enabled, around, undone }] of Object.entries(moves)) {
+  test(`a skill switched ${way} between disks keeps and names the folder that ${what} once copied`, (t) => {
+    const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-copied-")));
+    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+    const homes = defaultHomes(base);
+    const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [base], registerWithCli: false });
+    const own = path.join(homes.skillRoots.find((r) => r.id === "cursor")!.path, "triage"), disabled = path.join(homes.packdeck, "disabled");
+    const turn = (relativePath: string, enabled: boolean) => engine.toggleInstalledSkill({ packId: "installed:cursor", relativePath, harness: "cursor", enabled });
+    let move = () => void turn("triage", enabled);
+    skill(own, "triage", "support");
+    // Off all along, so that the record is a file that is saved whichever way the other skill goes.
+    skill(path.join(path.dirname(own), "release"), "release", "release");
+    turn("release", false);
+    if (around) {
+      skill(path.join(own, "notes"), "notes", "release");
+      turn("triage/notes", false);
+    }
+    if (enabled || undone) turn("triage", false);
+    if (around) turn("triage/notes", true);
+    const entry = loadQuarantine(homes.packdeck).find(({ name }) => name === "triage")!;
+    if (undone) {
+      const undo = restoreQuarantinedSkill(homes.packdeck, entry, [base])!, routes = switchRoutes(own);
+      move = () => undoMergedRestore(homes.packdeck, entry, undo, routes);
+    }
+    const held = entry?.quarantinePath ?? path.join(disabled, "cursor", "triage");
+    const [from, to] = enabled ? [held, own] : [own, held];
+    const { renameSync: rename, cpSync: copy } = fs;
+    const mocks = [
+      t.mock.method(fs, "renameSync", (source: string, target: string) => {
+        if (source === from && target === to) throw Object.assign(new Error("Cross-device rename"), { code: "EXDEV" });
+        rename(source, target);
+        if (!undone && target === path.join(disabled, "manifest.json")) arrives();
+      }),
+      t.mock.method(fs, "cpSync", (source: string, target: string, options: fs.CopySyncOptions) => {
+        copy(source, target, options);
+        // An undo saves its record last, so there the folder can only change during the copy.
+        if (undone && source === from) arrives();
+      }),
+    ];
+    const arrives = () => {
+      for (const { mock } of mocks) mock.restore();
+      arrive(from);
+    };
+    assert.throws(move, /triage.* changed /);
+    // Off: the copy goes again. On: the skill is back, so only Packdeck's own folder is left over.
+    assert.equal(read(from), text("triage", "support"));
+    assert.equal(fs.existsSync(path.join(from, "notes.md")), what === "is edited");
+    assert.equal(fs.existsSync(to), enabled);
+    if (enabled) assert.equal(read(own), text("triage", "support"));
+    if (around) assert.equal(read(path.join(own, "notes")), text("notes", "release"));
+    assert.deepEqual(loadQuarantine(homes.packdeck).map(({ name }) => name), ["release"]);
+  });
+}
+
+// A person can give these folders access rules and dates that a folder made again would not have.
+test("a refused switch back on around a skill that is on leaves that skill in the very same folders", (t) => {
+  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-around-")));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const homes = defaultHomes(base);
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [base], registerWithCli: false });
+  const own = path.join(homes.skillRoots.find((r) => r.id === "cursor")!.path, "triage"), group = path.join(own, "ops");
+  const turn = (relativePath: string, enabled: boolean) => engine.toggleInstalledSkill({ packId: "installed:cursor", relativePath, harness: "cursor", enabled });
+  skill(own, "triage", "support");
+  skill(path.join(group, "notes"), "notes", "release");
+  skill(path.join(path.dirname(own), "release"), "release", "release");
+  for (const [place, enabled] of [["release", false], ["triage/ops/notes", false], ["triage", false], ["triage/ops/notes", true]] as const) turn(place, enabled);
+  const same = () => [own, group].map((folder) => fs.lstatSync(folder, { bigint: true })).map(({ dev, ino, birthtimeNs }) => [dev, ino, birthtimeNs]);
+  const before = same(), rename = fs.renameSync;
+  const mock = t.mock.method(fs, "renameSync", (from: string, to: string) => {
+    if (to === path.join(homes.packdeck, "disabled", "manifest.json")) throw new Error("no space left");
+    rename(from, to);
+  });
+  assert.throws(() => turn("triage", true), /no space left/);
+  mock.mock.restore();
+  assert.deepEqual(same(), before);
+  assert.deepEqual(fs.readdirSync(own), ["ops"]);
+  assert.equal(read(path.join(group, "notes")), text("notes", "release"));
+  assert.deepEqual(loadQuarantine(homes.packdeck).map(({ name }) => name).sort(), ["release", "triage"]);
+});
