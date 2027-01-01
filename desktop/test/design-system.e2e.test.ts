@@ -333,6 +333,9 @@ test("a list's scroll bar is thinner than the system's own, has no arrows and ta
   assert.deepEqual(bars.colours, ["rgb(211, 211, 217)", "rgb(61, 61, 69)"]);
   if (!bars.own) return assert.equal(bars.pane, 0);
   assert.ok(bars.pane < bars.own && bars.pane > 0, `${bars.pane}px beside the system's ${bars.own}px`);
+  // A press meets the bar as it was last drawn, which can still be scrolled or have a high contrast theme's arrows. A
+  // picture draws it again first.
+  await page.screenshot();
   // An arrow there would move the list by a few lines; the bar itself moves it by most of a page.
   await page.mouse.click(bars.end.x, bars.end.y);
   await page.waitForFunction((least) => document.querySelector("[data-slot=sidebar-inset] > div")!.scrollTop >= least, bars.page / 2, { timeout: 5000 })
