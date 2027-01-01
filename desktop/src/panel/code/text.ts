@@ -7,21 +7,23 @@ import type { PrismToken } from "prismjs/components/prism-core.js"
 const HIDDEN_OR_RETURN = new RegExp(`\\r|${HIDDEN.source}`, HIDDEN.flags)
 
 // mixed is prose that holds fenced blocks and JSON, as a request, a reply or a program's output does.
-export type Lang = "bash" | "javascript" | "typescript" | "json" | "yaml" | "toml" | "python" | "powershell" | "ruby" | "markdown" | "markup" | "diff" | "mixed"
+export type Lang = "bash" | "javascript" | "typescript" | "json" | "yaml" | "toml" | "python" | "powershell" | "ruby" | "perl" | "markdown" | "markup" | "diff" | "mixed"
 export type Kind = "comment" | "string" | "variable" | "keyword" | "function" | "flag" | "number" | "url" | "inserted" | "deleted"
 // hidden is the code point of a character that is drawn as a named mark; text then holds that name.
 export type Piece = { text: string; kind?: Kind; hidden?: number }
 
 const BY_EXTENSION: Record<string, Lang> = {
-  sh: "bash", bash: "bash", zsh: "bash", js: "javascript", mjs: "javascript", cjs: "javascript", jsx: "javascript",
+  sh: "bash", bash: "bash", zsh: "bash", dash: "bash", ksh: "bash", fish: "bash", js: "javascript", mjs: "javascript", cjs: "javascript", jsx: "javascript",
   ts: "typescript", mts: "typescript", cts: "typescript", tsx: "typescript", json: "json", jsonc: "json", yaml: "yaml",
-  yml: "yaml", toml: "toml", py: "python", ps1: "powershell", psm1: "powershell", psd1: "powershell", rb: "ruby",
+  yml: "yaml", toml: "toml", py: "python", pyw: "python", ps1: "powershell", psm1: "powershell", psd1: "powershell", rb: "ruby", pl: "perl",
   md: "markdown", mdc: "markdown", markdown: "markdown", html: "markup", htm: "markup", xml: "markup", svg: "markup",
   diff: "diff", patch: "diff",
 }
-const BY_SHEBANG: Record<string, Lang> = { sh: "bash", bash: "bash", zsh: "bash", dash: "bash", node: "javascript", deno: "typescript", python: "python", ruby: "ruby", pwsh: "powershell" }
+const BY_SHEBANG: Record<string, Lang> = { sh: "bash", bash: "bash", zsh: "bash", dash: "bash", ksh: "bash", fish: "bash", node: "javascript", deno: "typescript", python: "python", ruby: "ruby", perl: "perl", pwsh: "powershell" }
+// The interpreter is a whole name, after a folder or a space, with any version it carries.
+const SHEBANG = new RegExp(`^#![^\\n]*[/ ](${Object.keys(BY_SHEBANG).join("|")})[\\d.]*(?=\\s|$)`)
 
-const NAMES: Lang[] = ["bash", "javascript", "typescript", "json", "yaml", "toml", "python", "powershell", "ruby", "markdown", "markup", "diff"]
+const NAMES: Lang[] = ["bash", "javascript", "typescript", "json", "yaml", "toml", "python", "powershell", "ruby", "perl", "markdown", "markup", "diff"]
 
 // The word after a Markdown fence: a language's name, one of its endings, or nothing, and then the text decides.
 export function fenceLanguage(word: string, text: string): Lang | null {
@@ -33,13 +35,15 @@ export function fenceLanguage(word: string, text: string): Lang | null {
 // The word comes from a file, so a name every object has, such as constructor, must not count as an ending.
 const byExtension = (word: string): Lang | null => Object.hasOwn(BY_EXTENSION, word) ? BY_EXTENSION[word] : null
 
-// An extension decides when the file has one; without it, a shebang line or a text that reads as JSON.
+// A shebang line that names a known interpreter decides, then the file's ending, then a text that reads as JSON.
 export function languageOf(file: string | undefined, text: string): Lang | null {
   const base = file?.split(/[\\/]/).pop() ?? ""
   const extension = /\.([a-z0-9]+)$/i.exec(base)?.[1].toLowerCase()
-  if (extension) return byExtension(extension)
-  const shebang = /^#![^\n]*?\b(sh|bash|zsh|dash|node|deno|python|ruby|pwsh)(?:[23](?:\.\d+)?)?\b/.exec(text)
-  if (shebang) return BY_SHEBANG[shebang[1]]
+  const named = extension ? byExtension(extension) : null
+  const interpreter = SHEBANG.exec(text)?.[1]
+  // Node runs TypeScript too, which the JavaScript colors would misread.
+  if (interpreter) return interpreter === "node" && named === "typescript" ? named : BY_SHEBANG[interpreter]
+  if (extension) return named
   if (/^\s*[[{]/.test(text)) {
     try {
       JSON.parse(text)

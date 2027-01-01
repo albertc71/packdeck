@@ -462,17 +462,62 @@ test("A hook's panel shows a hidden character in its command before the yes", as
   assert.ok(itemPanel(doc)!.querySelector('[data-focus-key="hook-approve"]'));
 });
 
+// What a selection of the whole of an element puts on the clipboard.
+function copied(node: Element): string | null {
+  const window = node.ownerDocument.defaultView!;
+  window.getSelection()!.selectAllChildren(node);
+  let text: string | null = null;
+  const event = new window.Event("copy", { bubbles: true, cancelable: true });
+  Object.defineProperty(event, "clipboardData", { value: { setData: (_type: string, value: string) => { text = value; } } });
+  node.dispatchEvent(event);
+  return event.defaultPrevented ? text : null;
+}
+
 // A tile shows two lines of a hook's command, which a character that turns text around would reorder.
 test("A hook tile's command preview names its hidden characters", async (t) => {
   const { doc, nav } = await setupHub(t, { packHook: "echo \u202eelif eht daer\u200b" });
   nav("skills");
   doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:hooks"]')!.click();
+  const listed = () => [...doc.querySelectorAll<HTMLElement>('[data-hook-id] [data-focus-key*="-inspect:"]')].map((button) => button.title);
+  assert.ok(listed().every((title) => !title.includes("\u202e")), "a row's tooltip names the command's hidden characters too");
   await chooseMenu(doc, "View", "Tiles");
   const code = () => [...doc.querySelectorAll("[data-hook-id] code")].find((node) => node.textContent!.includes("elif"));
   await waitForDom(doc, "the pack hook's tile", code);
   const named = /echo '?\\u\{202e\}elif'? eht '?daer\\u\{200b\}'?$/;
   assert.match(code()!.textContent!, named);
   assert.match(code()!.closest("[data-hook-id]")!.querySelector<HTMLElement>('[data-focus-key*="-inspect:"]')!.title, named);
+  assert.match(copied(code()!)!, /echo '?\u202eelif'? eht '?daer\u200b'?$/, "a copy of the preview is the command's own characters");
+});
+
+// Each hidden character is drawn as an element, so a long text full of them would stall a list that draws it whole.
+test("A hook's previews draw only the start of a long run of hidden characters", async (t) => {
+  const { doc, nav } = await setupHub(t, { httpHook: `https://example.test/${"\u200b".repeat(600)}` });
+  nav("skills");
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:hooks"]')!.click();
+  await chooseMenu(doc, "View", "Tiles");
+  const marks = (node: Element) => node.querySelectorAll("[data-cp]").length;
+  const row = () => [...doc.querySelectorAll("[data-hook-id]")].find((node) => node.querySelector("code")?.textContent!.includes("example.test"));
+  await waitForDom(doc, "the HTTP hook's tile", row);
+  assert.equal(marks(row()!.querySelector("code")!), 479);
+  await openItem(doc, row()!.querySelector('[data-focus-key*="-inspect:"]'));
+  assert.equal(marks(itemPanel(doc)!.querySelector('[data-testid="runs-exactly"]')!), 600, "the inspector shows every one");
+  await openPart(doc, "try");
+  await waitForDom(doc, "the request preview", () => doc.querySelector('[data-testid="hook-preview-url"]'));
+  assert.equal(marks(doc.querySelector('[data-testid="hook-preview-url"]')!), 479);
+  assert.equal(doc.querySelector('[data-testid="hook-preview-url"]')!.nextElementSibling?.textContent, "…");
+});
+
+// An address that cannot be read is echoed by the refusal and the warning, where it has to read as it does above.
+test("A refused address names its hidden characters wherever a hook's panel repeats it", async (t) => {
+  const { doc, nav } = await setupHub(t, { httpHook: "https://[example\u202egpj" });
+  nav("skills");
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:hooks"]')!.click();
+  const row = [...doc.querySelectorAll("[data-hook-id]")].find((node) => node.textContent!.includes("Read"))!;
+  await openItem(doc, row.querySelector('[data-focus-key*="-inspect:"]'));
+  await openPart(doc, "try");
+  await waitForDom(doc, "the refusal", () => /HTTP hook URL is invalid/.test(itemPanel(doc)!.textContent!));
+  assert.equal(itemPanel(doc)!.textContent!.match(/URL is invalid: https:\/\/\[example\\u\{202e\}gpj/g)?.length, 2);
+  assert.ok(!itemPanel(doc)!.textContent!.includes("invalid: https://[example\u202e"));
 });
 
 // A test run names the address it would send to, which a character that turns text around would misstate.
@@ -485,6 +530,7 @@ test("A hook's test run names a hidden character in its address", async (t) => {
   await openPart(doc, "try");
   await waitForDom(doc, "the request preview", () => doc.querySelector('[data-testid="hook-preview-url"]'));
   assert.equal(doc.querySelector('[data-testid="hook-preview-url"]')!.textContent, "https://example.test/\\u{202e}gpj.exe");
+  assert.equal(copied(doc.querySelector('[data-testid="hook-preview-url"]')!), "https://example.test/\u202egpj.exe");
 });
 
 test("Hook Test Run Stop cancels a running hook cleanly via packdeck.hook.cancel", async (t) => {

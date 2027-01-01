@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button"
 
 import type { LineFlag } from "../../../../src/checks.ts"
 import { request } from "../model"
+import { HIDDEN } from "./hidden"
 import { blocksOf, codeLines, colorable, hiddenPieces, languageOf, pagesOf, PAGE_LINES, type Lang, type Piece } from "./text"
 
 export function Pieces({ pieces }: { pieces: Piece[] }) {
@@ -19,6 +20,12 @@ export const withMarks = (text: string): React.ReactNode => {
   const pieces = hiddenPieces(text)
   return pieces.some((piece) => piece.hidden !== undefined) ? <Pieces pieces={pieces} /> : text
 }
+
+// Each hidden character is an element of its own, so a preview draws only the start of a long text,
+export const PREVIEW_CHARS = 500
+export const previewStart = (text: string) => text.slice(0, PREVIEW_CHARS).replace(/[\uD800-\uDBFF]$/, "")
+// and a view that would draw a whole text at once leaves one full of them to the viewer, which draws a page at a time.
+export const crowded = (text: string) => (text.match(HIDDEN)?.length ?? 0) > 5_000
 
 const ENDINGS: Record<string, string> = { CRLF: "\r\n", CR: "\r", LF: "\n" }
 
@@ -115,7 +122,7 @@ export function FlagNotes({ flags, failed }: { flags: LineFlag[]; failed?: boole
 
 // A message in a conversation reads as prose, and in the viewer once it holds code or JSON.
 export function Message({ text }: { text: string }) {
-  const code = React.useMemo(() => blocksOf(text).length > 0, [text])
+  const code = React.useMemo(() => blocksOf(text).length > 0 || crowded(text), [text])
   return code
     ? <CodeView text={text} lang="mixed" checkAs={null} />
     : <div className="whitespace-pre-wrap [overflow-wrap:anywhere]" onCopy={(event) => copySource(event)}>{withMarks(text)}</div>

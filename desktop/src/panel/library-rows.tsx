@@ -7,7 +7,7 @@ import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 
 import { visible } from "./code/hidden.ts"
-import { withMarks } from "./code/view"
+import { copySource, previewStart, withMarks } from "./code/view"
 import { AgentStack, COLUMN } from "./home-parts"
 import { firstToggleableHookHarness, hookIsReadOnly } from "./hub-shared"
 import { EntryFacts } from "./library-facts"
@@ -127,7 +127,7 @@ const Item = React.memo(function Item({ entry, tile, details, selected, open, po
     <span className={`block min-w-0 flex-1 ${tile ? "w-full" : ""}`}>
       <button
         type="button"
-        title={preview ? visible(preview) : entry.kind === "hooks" ? entry.record.name : entry.name}
+        title={visible(preview || (entry.kind === "hooks" ? entry.record.name : entry.name))}
         aria-describedby={`${id}-line`}
         aria-expanded={open}
         data-focus-key={`${PREFIX[entry.kind]}-inspect:${entry.key}`}
@@ -138,7 +138,7 @@ const Item = React.memo(function Item({ entry, tile, details, selected, open, po
       </button>
       {entry.kind === "skills" && !entry.record.savedOnly ? <SkillLine entry={entry} id={`${id}-line`} tile={tile} /> : <Line entry={entry} id={`${id}-line`} tile={tile} />}
       {note ? <span title={entry.trouble?.why} className="block truncate text-[13px] leading-[18px] text-warning-foreground">{note}</span> : null}
-      {preview ? <code className="mt-1 line-clamp-2 font-mono text-xs leading-[18px] text-muted-foreground [overflow-wrap:anywhere]">{withMarks(preview)}</code> : null}
+      {preview ? <code className="mt-1 line-clamp-2 font-mono text-xs leading-[18px] text-muted-foreground [overflow-wrap:anywhere]" onCopy={(event) => copySource(event)}>{withMarks(previewStart(preview))}</code> : null}
       {details ? <EntryFacts entry={entry} labels={labels} /> : null}
     </span>
   )

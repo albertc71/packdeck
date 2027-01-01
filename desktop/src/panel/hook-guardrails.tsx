@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import type { HookExpectation, HookGuardrail, HookGuardrailInput, HookGuardrailResult, HookGuardrailReview } from "../../../src/hook-runner"
+import { visible } from "./code/hidden.ts"
 import { CodeView } from "./code/view"
 import { formatTimeoutLabel } from "./hub-shared"
 import { request } from "./model"
@@ -152,7 +153,7 @@ export function HookGuardrails({ hookId, hookVersion, input, canSave, unsupporte
               </details>
               {preview.warnings.length ? (
                 <ul className="mt-1 list-disc space-y-1 pl-4 text-warning-foreground">
-                  {[...new Set(preview.warnings)].map((warning) => <li key={warning}>{warning}</li>)}
+                  {[...new Set(preview.warnings)].map((warning) => <li key={warning}>{visible(warning)}</li>)}
                 </ul>
               ) : null}
             </div>

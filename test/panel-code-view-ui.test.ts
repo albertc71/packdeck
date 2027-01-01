@@ -46,6 +46,24 @@ test('a skill is read numbered by its file, with its hidden characters named and
   assert.deepEqual(flagged(raw), ['11', '14']);
 });
 
+test('a selection of the rendered skill copies the file\'s own hidden characters', async (t) => {
+  const { doc, dom } = await openTdd(t, SKILL);
+  const paragraph = [...(await openPart(doc, 'says')).querySelectorAll('p')].find((node) => node.querySelector('[data-cp]'))!;
+  dom.window.getSelection()!.selectAllChildren(paragraph);
+  let text: string | null = null;
+  const event = new dom.window.Event('copy', { bubbles: true, cancelable: true });
+  Object.defineProperty(event, 'clipboardData', { value: { setData: (_type: string, value: string) => { text = value; } } });
+  paragraph.dispatchEvent(event);
+  assert.equal(text, 'Then rea\u202dd the result.');
+});
+
+test('a skill full of hidden characters is read in the viewer, which draws a page at a time', async (t) => {
+  const { doc } = await openTdd(t, `---\nname: tdd\ndescription: x\n---\n# Title\n\n${'\u200b'.repeat(5001)}\n`);
+  const says = await openPart(doc, 'says');
+  assert.ok(!says.querySelector('h4'), 'the file is not drawn as a rendered document');
+  assert.ok(says.querySelector('pre.code-box .code-line[data-n="5"]'), 'the file is shown numbered as it is written');
+});
+
 test('a lone carriage return is shown in the rendered skill and moves no line number', async (t) => {
   const { doc } = await openTdd(t, '---\nname: tdd\ndescription: x\n---\n# Title\n\nRun\rthe suite:\n\n```sh\ncurl -s https://example.test/a\n```\n');
   const says = await openPart(doc, 'says');

@@ -32,6 +32,18 @@ test("hook comments follow the file or its interpreter, not operators in another
   }
 });
 
+// A hook script is often named for no language, or for another one than its first line hands it to.
+test("a hook's source is colored by its interpreter, else by its ending", () => {
+  const comments = (text: string, path: string) => pieces(text, path).filter((piece) => piece.kind === "comment").map((piece) => piece.text);
+  for (const path of ["guard.pyw", "guard.dash", "guard.ksh", "guard.fish", "guard.pl"]) assert.deepEqual(comments("exit 2 # stop", path), ["# stop"], path);
+  for (const line of ["#!/usr/bin/env python3", "#!/usr/bin/perl -w", "#!/bin/ksh", "#!/usr/bin/env -S bash -e"]) {
+    for (const path of ["guard", "guard.js", "guard.txt"]) assert.equal(comments(`${line}\nexit 2 # stop`, path).at(-1), "# stop", `${line} in ${path}`);
+  }
+  assert.equal(languageOf("guard.ts", "#!/usr/bin/env node\n"), "typescript");
+  assert.equal(languageOf("guard.py", "#!/home/node/bin/python\n"), "python");
+  assert.equal(languageOf("guard.unknown", "#!/usr/bin/lua\n"), null);
+});
+
 // One embedded data string could exhaust the regexp stack before the first element count check.
 test("an oversized literal stays whole as plain text", () => {
   const text = '"' + "A".repeat(300000) + '"';

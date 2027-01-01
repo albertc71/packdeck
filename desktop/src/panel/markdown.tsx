@@ -1,7 +1,7 @@
 // The Markdown skill files use, drawn as elements. It never reads HTML, so a file cannot put its own markup in the panel.
 import * as React from "react"
 
-import { CodeView, FlagNotes, useFlags, withMarks } from "./code/view"
+import { CodeView, copySource, crowded, FlagNotes, useFlags, withMarks } from "./code/view"
 import { fenceLanguage } from "./code/text"
 import type { LineFlag } from "../../../src/checks.ts"
 import { frontMatter } from "./model"
@@ -88,12 +88,16 @@ const drawn = "document text-[13px] leading-relaxed text-sidebar-foreground [ove
 export const isMarkdown = (file: string) => /\.(?:md|markdown)$/i.test(file)
 
 export function Markdown({ text, file }: { text: string; file: string }) {
+  return crowded(text) ? <CodeView text={text} file={file} /> : <Rendered text={text} file={file} />
+}
+
+function Rendered({ text, file }: { text: string; file: string }) {
   const { flags, failed } = useFlags(file, text)
   const blocks = React.useMemo(() => markdown(text, file, flags), [text, file, flags])
   if (!blocks.length) return <p>This file has no text.</p>
   return (
     <div className="grid grid-cols-[minmax(0,1fr)] gap-2.5">
-      <div className={drawn}>{blocks}</div>
+      <div className={drawn} onCopy={(event) => copySource(event, "p, li, h4, h5, h6, pre")}>{blocks}</div>
       <FlagNotes flags={flags} failed={failed} />
     </div>
   )

@@ -30,7 +30,8 @@ import {
   type ClaudeToolEvent,
   type TriggerStatus,
 } from "../../../src/hook-trigger-preview"
-import { CodeView, copySource, withMarks } from "./code/view"
+import { visible } from "./code/hidden.ts"
+import { CodeView, copySource, PREVIEW_CHARS, previewStart, withMarks } from "./code/view"
 import { HookGuardrails } from "./hook-guardrails"
 import {
   buildHookTestRequest,
@@ -531,7 +532,7 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
       {preview && !preview.runnable && preview.refusedReason ? (
         <Alert variant="destructive">
           <BanIcon className="size-4" />
-          <AlertDescription className="text-xs">{preview.refusedReason}</AlertDescription>
+          <AlertDescription className="text-xs">{visible(preview.refusedReason)}</AlertDescription>
         </Alert>
       ) : null}
 
@@ -822,7 +823,8 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
                 <div className="flex flex-wrap items-center gap-1.5">
                   <GlobeIcon className="size-3.5 text-muted-foreground" />
                   <Badge variant="outline" className="font-mono text-xs">{preview.httpRequest.method}</Badge>
-                  <code data-testid="hook-preview-url" className="break-all font-mono text-xs" onCopy={(event) => copySource(event)}>{withMarks(preview.httpRequest.url)}</code>
+                  <code data-testid="hook-preview-url" className="break-all font-mono text-xs" onCopy={(event) => copySource(event)}>{withMarks(previewStart(preview.httpRequest.url))}</code>
+                  {preview.httpRequest.url.length > PREVIEW_CHARS ? <span title="The whole address is shown above" className="select-none text-muted-foreground">…</span> : null}
                   <Badge variant={preview.httpRequest.dryRun ? "secondary" : "warning"} className="ml-auto text-xs">
                     {preview.httpRequest.dryRun ? "Dry-run" : "Live HTTP"}
                   </Badge>
@@ -875,7 +877,7 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
                 {preview.warnings.map((w, i) => (
                   <div key={i} className="flex items-start gap-1.5">
                     <TriangleAlertIcon className="mt-0.5 size-3 shrink-0" />
-                    <span>{w}</span>
+                    <span>{visible(w)}</span>
                   </div>
                 ))}
               </div>
