@@ -8,18 +8,19 @@ import { approvedNow, loadApprovals, type Approval } from "./approvals.ts";
 import { COPY_HARNESSES, givenHarnesses } from "./copy-switches.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { HARNESSES, agentName, harnessSpec, loadsSkillAt } from "./harness-registry.ts";
-import { closedBy, couldNotOpen, folderEntries, isLeftOut, isShowing, noteSkippedWhileShowing, outermostClosed, whileShowing, type ClosedFolder } from "./closed-folders.ts";
+import { closedBy, couldNotOpen, folderEntries, isLeftOut, isShowing, leavingOut, noteSkippedWhileShowing, outermostClosed, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { isOpenFolder, withPresentAgents } from "./harnesses.ts";
 import { antigravityExcludes, antigravityRefusedEntries, buildInstalledInventory, isExactExcludeMatch, normalizePath, readAntigravitySettings, readJsonSettings, skillKey, unknownSetting, type SettingsReader } from "./harness-state.ts";
 import { normalizeHookEvent } from "./hook-blocking.ts";
 import { plainlyQuoted, readHookHome, unknownHome, withoutComments, type HomeReading, type HookHome } from "./hook-home.ts";
 import { readAntigravityPluginLoads, resolveManifestSubpath, resolveWithinPlugin } from "./native-plugins.ts";
-import { insideRoot, insideSource, isPluginSlug, linkedTargets, lstatOrAbsent, packFilesRoot, pluginSlug, resolveHarnessHomes, routeLeaf, skillLinkName, skillNameKey } from "./paths.ts";
+import { insideRoot, insideSource, isPluginSlug, linkedTargets, lstatOrAbsent, packFilesRoot, pluginSlug, readRegularText, resolveHarnessHomes, routeLeaf, skillLinkName, skillNameKey } from "./paths.ts";
 import { ANTIGRAVITY_EVENTS, askedProgram, CODEX_EVENTS, COMMAND_SKILL_FILE_RE, COMMANDS_RECORD, firstLineProgram, gateFrontMatter, installedAt, isSafeRelativeCommandPath, packParts, PARTS_RECORD, PLAIN_WORD, readCommandRecord, ROOT_WORD, targetEntry, withoutQuestion, type Inventory } from "./plugin-parts.ts";
+import type { PlannedFile, PlannedSkills } from "./planned-skills.ts";
 import { parkedNames } from "./plugin-writes.ts";
 import { profileOwnFile } from "./quarantine.ts";
 import { resolveLinks } from "./resolve-links.ts";
-import type { FolderView } from "./returned-skills.ts";
+import { DISK, type FolderView } from "./returned-skills.ts";
 import { discoverSkills, isGone, linksBefore, type DiscoverOptions } from "./skills.ts";
 import { collectingSettingsErrors, type inventorySkills, entrySettingsText, isWholePackMember, loadEntityQuarantine, loadPacks, loadProfiles, loadSettings, loadState, packageRunnersAllowed, PackdeckError, pluginSkills, readableQuarantine, readingLibrary, readSwitches, settingsRead, unreadInLibrary, unreadSetting, SWITCHES_FILE } from "./store.ts";
 import { assignmentValue, hasDottedTableConflict, parseTomlHookLayout, readTomlTableBooleans, tomlStringArrayItems, type TomlHookLayout } from "./toml-edit.ts";
@@ -112,6 +113,16 @@ export interface DedupeOverlap {
   sameContent: boolean;
   sameRealPath: boolean;
   detail: string;
+  // Set only in the panel snapshot on a skill overlap that packdeck dedupe --fix removes.
+  removable?: true;
+}
+
+export interface DedupeApplyPreview {
+  nextSettings: SettingsReader;
+  antigravityEnabledAfter(slug: string): boolean;
+  folders: PlannedSkills;
+  // The agents' folders this fix passes over, such as a closed one.
+  leftOut: ClosedFolder[];
 }
 
 export interface DedupeOmission {
@@ -259,8 +270,9 @@ function hashText(hash: ReturnType<typeof createHash>, value: string): void {
   hashField(hash, Buffer.from(value, "utf8"));
 }
 
-// Both come from resolveLinks, already absolute and normal, so only the letter case Windows ignores is left to
-// settle. Every pair of items is compared, so resolving them here again would repeat that thousands of times.
+// resolveLinks and the planned view each return paths that are already absolute and normal, so only the letter case Windows
+// ignores is left to settle. Every pair of items is compared: resolving them here again would repeat that thousands of
+// times, and follow links on disk that the writer is about to replace.
 function sameRealPath(left: string | null, right: string | null): boolean {
   if (!left || !right) return false;
   return left === right || (process.platform === "win32" && left.toLowerCase() === right.toLowerCase());
@@ -804,20 +816,26 @@ export function canonicalFileIdentity(
   }
 }
 
-function skillDigest<T extends { rel: string }>(files: T[], read: (item: T, remaining: number) => Buffer | null, tooLarge?: () => void): string | null {
+function skillDigest<T extends { rel: string }>(files: T[], read: (item: T, remaining: number) => PlannedFile | null, tooLarge?: () => void): string | null {
   const hash = createHash("sha256");
   hashText(hash, "packdeck-skill-v1");
   let totalBytes = 0;
+  let chunk: Buffer | undefined;
   for (const item of files) {
-    const bytes = read(item, MAX_DIR_BYTES - totalBytes);
-    if (!bytes) return null;
-    totalBytes += bytes.length;
+    const source = read(item, MAX_DIR_BYTES - totalBytes);
+    if (!source) return null;
+    const size = "size" in source ? source.size : source.bytes.length;
+    totalBytes += size;
     if (totalBytes > MAX_DIR_BYTES) {
       tooLarge?.();
       return null;
     }
     hashText(hash, item.rel);
-    hashField(hash, bytes);
+    if ("bytes" in source) hashField(hash, source.bytes);
+    else {
+      hash.update(`${size}:`);
+      streamPlainFile(source.from, size, chunk ??= Buffer.allocUnsafe(65_536), (slice) => hash.update(slice));
+    }
   }
   return hash.digest("hex");
 }
@@ -830,7 +848,9 @@ export function canonicalSkillIdentity(
   // Where a link in a folder a switch moved led before it.
   ledTo: (file: string) => string = (file) => file,
   boundary?: string,
+  planned?: PlannedSkills,
 ): CanonicalIdentity | null {
+  const view = planned ?? DISK;
   let isSymlink = false;
   let symlinkTarget: string | undefined;
   let realRoot: string;
@@ -843,25 +863,26 @@ export function canonicalSkillIdentity(
       let current = base;
       for (const step of steps) {
         current = path.join(current, step);
-        if (fs.lstatSync(current).isSymbolicLink()) {
+        if (view.isLink(current)) {
           isSymlink = true;
           break;
         }
       }
-    } else if (fs.lstatSync(directory).isSymbolicLink()) {
+    } else if (view.isLink(directory)) {
       isSymlink = true;
     }
-    realRoot = resolveLinks(directory);
+    realRoot = view.real(directory);
     if (boundary !== undefined && !insideRoot(realRoot, [boundary])) {
       pushWarningOnce(warnings, { code: "unreadable-path", harness, path: directory, message: `${directory} links outside the plugin copy` });
       return null;
     }
     if (isSymlink) symlinkTarget = realRoot;
-    if (!fs.statSync(realRoot).isDirectory()) {
+    if (!view.stat(realRoot).isDirectory()) {
       pushWarningOnce(warnings, { code: "unreadable-path", harness, path: directory, message: `${directory} is not a directory` });
       return null;
     }
   } catch (error) {
+    if (planned) throw error;
     pushLinkWarning(warnings, directory, error, harness, isSymlink);
     return null;
   }
@@ -871,16 +892,17 @@ export function canonicalSkillIdentity(
   let limitHit = false;
   const parked = parkedNames();
   // Null once the skill is reached through a link, holds one or has a folder that cannot be listed: it is then read in full.
-  let looks: { rel: string; stat: fs.BigIntStats }[] | null = switchReads && !isSymlink && realRoot === path.resolve(directory) ? [] : null;
+  let looks: { rel: string; stat: fs.BigIntStats }[] | null = !planned && switchReads && !isSymlink && realRoot === path.resolve(directory) ? [] : null;
 
   const walk = (dir: string, prefix: string): void => {
     if (limitHit) return;
-    let entries: fs.Dirent[];
+    let entries: ReturnType<FolderView["list"]>;
     try {
       // Looked at before it is listed, so an entry added after the listing changes what the next look sees.
       looks?.push({ rel: prefix, stat: fs.lstatSync(dir, { bigint: true }) });
-      entries = fs.readdirSync(dir, { withFileTypes: true });
+      entries = view.list(dir);
     } catch (error) {
+      if (planned) throw error;
       looks = null;
       pushWarningOnce(warnings, { code: "unreadable-path", harness, path: dir, message: `${dir} could not be listed (${(error as NodeJS.ErrnoException)?.code ?? "error"})` });
       return;
@@ -905,15 +927,16 @@ export function canonicalSkillIdentity(
       } else if (entry.isSymbolicLink()) {
         looks = null;
         let target: string;
-        let stat: fs.Stats;
+        let stat: ReturnType<FolderView["stat"]>;
         try {
-          target = resolveLinks(ledTo(full));
+          target = view.real(ledTo(full));
           if (boundary !== undefined && !insideRoot(target, [boundary])) {
             pushWarningOnce(warnings, { code: "unreadable-path", harness, path: full, message: `${full} links outside the plugin copy` });
             continue;
           }
-          stat = fs.statSync(target);
+          stat = view.stat(target);
         } catch (error) {
+          if (planned && !isGone(error) && (error as NodeJS.ErrnoException).code !== "ELOOP") throw error;
           pushLinkWarning(warnings, full, error, harness);
           continue;
         }
@@ -946,9 +969,10 @@ export function canonicalSkillIdentity(
   files.sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
   // Taken before the files are read, so a write during the read leaves a signature the next look does not match.
   const noted = noteOf(looks, files);
-  const planned = noted === null || !switchReads?.reuse ? undefined : switchReads.known.get(realRoot);
-  if (planned && planned.files === noted) return { realPath: realRoot, sha256: planned.sha256, isSymlink };
-  const signature = sharedReads ? filesSignature(files) : null;
+  const previous = noted === null || !switchReads?.reuse ? undefined : switchReads.known.get(realRoot);
+  if (previous && previous.files === noted) return { realPath: realRoot, sha256: previous.sha256, isSymlink };
+  // A disk signature can cover a linked skill too, but only if every file in its resolved walk is still on disk.
+  const signature = sharedReads && !files.some(({ real }) => planned?.replaces(real)) ? filesSignature(files) : null;
   const known = signature === null ? undefined : sharedReads?.next.get(realRoot) ?? sharedReads?.last.get(realRoot);
   if (known && known.files === signature) {
     sharedReads?.next.set(realRoot, known);
@@ -956,8 +980,9 @@ export function canonicalSkillIdentity(
   }
   const sha256 = skillDigest(files, (item) => {
     try {
-      return fs.readFileSync(item.real);
+      return planned?.file(item.real) ?? { bytes: fs.readFileSync(item.real) };
     } catch (error) {
+      if (planned) throw error;
       pushLinkWarning(warnings, item.full, error, harness, item.isSymlink);
       return null;
     }
@@ -1074,7 +1099,7 @@ function readGrokConfigText(grokConfigPath: string, warnings?: DedupeWarning[], 
       pushWarningOnce(warnings, { code: "unreadable-path", harness: "grok", path: grokConfigPath, message: `${grokConfigPath} is not a regular file` });
       return "";
     }
-    return readSettings ? readSettings(grokConfigPath) : fs.readFileSync(grokConfigPath, "utf8");
+    return readSettings ? readSettings(grokConfigPath) : readRegularText(grokConfigPath);
   } catch (error) {
     unreadSetting(grokConfigPath, error);
     pushLinkWarning(warnings, grokConfigPath, error, "grok", lstat.isSymbolicLink());
@@ -1444,7 +1469,7 @@ export function readClaudePdPlugins(claudeHome: string): { enabled: Set<string>;
   for (const settingsFile of [path.join(claudeHome, "settings.json"), path.join(claudeHome, "settings.local.json")]) {
     if (!readingLibrary() && !fs.existsSync(settingsFile)) continue;
     try {
-      const parsed: Record<string, unknown> = readingLibrary() ? readJsonSettings(settingsFile) : JSON.parse(fs.readFileSync(settingsFile, "utf8"));
+      const parsed: Record<string, unknown> = readingLibrary() ? readJsonSettings(settingsFile) : JSON.parse(readRegularText(settingsFile));
       // Local settings can override the main file, so an earlier enablement cannot survive an unreadable override.
       if (unreadInLibrary(settingsFile)) enabled.clear();
       if (parsed?.enabledPlugins && typeof parsed.enabledPlugins === "object") {
@@ -1468,7 +1493,7 @@ export function readClaudePdPlugins(claudeHome: string): { enabled: Set<string>;
   const installedFile = path.join(claudeHome, "plugins", "installed_plugins.json");
   if (fs.existsSync(installedFile)) {
     try {
-      const parsed = JSON.parse(fs.readFileSync(installedFile, "utf8")) as { plugins?: Record<string, unknown> };
+      const parsed = JSON.parse(readRegularText(installedFile)) as { plugins?: Record<string, unknown> };
       if (parsed?.plugins && typeof parsed.plugins === "object") {
         for (const id of Object.keys(parsed.plugins)) {
           const slug = id.split("@")[0];
@@ -1495,19 +1520,21 @@ export function isInterpreterName(token: string): boolean {
   return interpreterName(token) !== null;
 }
 
-function readJsonTextSafe(filePath: string, warnings: DedupeWarning[] | undefined, harness?: HarnessId, within?: string): string | null {
-  const lstat = within !== undefined ? lstatIf(filePath) : fs.lstatSync(filePath, { throwIfNoEntry: false });
-  if (!lstat) return null;
+function readJsonTextSafe(filePath: string, warnings: DedupeWarning[] | undefined, harness?: HarnessId, within?: string, planned?: PlannedSkills): string | null {
+  const lstat = planned ? undefined : within !== undefined ? lstatIf(filePath) : fs.lstatSync(filePath, { throwIfNoEntry: false });
+  if (!planned && !lstat) return null;
   try {
-    return fs.readFileSync(filePath, "utf8");
+    const source = planned?.textAt(filePath) ?? filePath;
+    return typeof source === "string" ? readRegularText(source) : source.toString("utf8");
   } catch (error) {
-    if (warnings) pushLinkWarning(warnings, filePath, error, harness, lstat.isSymbolicLink());
+    if (planned && !isGone(error)) throw error;
+    if (warnings && lstat) pushLinkWarning(warnings, filePath, error, harness, lstat.isSymbolicLink());
     return null;
   }
 }
 
-function readJsonSafe(filePath: string, warnings: DedupeWarning[], harness?: HarnessId, within?: string): Record<string, unknown> | null {
-  const text = readJsonTextSafe(filePath, warnings, harness, within);
+function readJsonSafe(filePath: string, warnings: DedupeWarning[], harness?: HarnessId, within?: string, planned?: PlannedSkills): Record<string, unknown> | null {
+  const text = readJsonTextSafe(filePath, warnings, harness, within, planned);
   if (text === null) return null;
   try {
     const raw = JSON.parse(text);
@@ -1712,6 +1739,7 @@ function publishedSkillDirs(
   slug: string,
   boundary?: PublishedBoundary,
   unopened?: (closed: ClosedFolder) => void,
+  planned?: PlannedSkills,
 ) {
   const skillRoots = publishedSkillRoots(manifest);
   const seen = new Set<string>();
@@ -1722,7 +1750,7 @@ function publishedSkillDirs(
         escaped.add(place);
         pushWarningOnce(boundary.warnings, { code: "unreadable-path", harness: boundary.harness, path: place, message: `${place} links outside ${pluginDir}` });
       })
-    : undefined;
+    : planned;
   for (const relRoot of skillRoots) {
     const absRoot = boundary ? publishedManifestPath(boundary, relRoot) : path.resolve(pluginDir, relRoot);
     if (absRoot === undefined || (!boundary && !insideRoot(absRoot, [pluginDir]))) continue;
@@ -1741,13 +1769,14 @@ function publishedSkillDirs(
               message: `${place} could not be opened (${error.code ?? "error"})`,
             });
           },
-        } : { unopened: (folder: string, error: NodeJS.ErrnoException) => met.push({ path: folder, error }) }),
+        } : { unopened: planned ? failPreviewScan : (folder: string, error: NodeJS.ErrnoException) => met.push({ path: folder, error }) }),
       });
       // The identity check reports a closed folder inside a skill we found. Only missing skills need a warning here.
       for (const folder of met) {
         if (!skills.some((skill) => insideSource(folder.path, skill.directory))) unopened?.(outermostClosed(folder.path) ?? folder);
       }
       for (const skill of skills) {
+        if (planned && skill.unreadable) throw new Error(`Cannot preview ${skill.directory}`);
         if (boundary) {
           if (skill.unreadable) {
             const file = path.join(skill.directory, "SKILL.md");
@@ -2521,6 +2550,99 @@ function recordedSkill(homes: Homes, copy: InstalledCopy): SkillRecord[] {
 
 const recordedIdentity = (copy: InstalledCopy): CanonicalIdentity => ({ realPath: copy.realPath, sha256: copy.sha256, isSymlink: false });
 
+function skillDisabledIn(view: ReturnType<typeof buildInstalledInventory>[number]): HarnessId[] {
+  const passedOver = HARNESSES.filter((spec) => !loadsSkillAt(spec.id, view.rootId, view.relativePath)).map((spec) => spec.id);
+  return [
+    ...passedOver,
+    ...view.states
+      .filter((state) => state.status === "off-packdeck" || state.status === "off-external" || state.status === "quarantined" || unknownSetting(state))
+      .map((state) => state.harness),
+  ];
+}
+
+// An incomplete preview cannot say a duplicate disappeared. Only the ordinary Library scan can fall back.
+function failPreviewScan(_directory: string, error: NodeJS.ErrnoException): never { throw error; }
+
+function scanRootSkills(homes: Homes, home: string, warnings: DedupeWarning[], readSettings?: SettingsReader, unseen: readonly InstalledCopy[] = [], planned?: PlannedSkills): DedupeItem[] {
+  const items: DedupeItem[] = [];
+  const foundSkills = homes.skillRoots.flatMap((root) => {
+    if (planned && isLeftOut(root.path)) return [];
+    if (!planned) scanBrokenLinksInRoot(root.path, warnings, root.harnesses?.[0], homes.userHome ?? "");
+    return discoverSkills(root.path, `installed:${root.id}`, root.id, true, undefined, {
+      rootId: root.id,
+      systemRoot: root.system,
+      harnesses: root.harnesses,
+      keepUnreadable: true,
+      view: planned,
+      unopened: planned ? failPreviewScan : undefined,
+    });
+  });
+  const keyOf = (skill: SkillRecord) => skillKey(skill.packId, skill.relativePath ?? path.basename(skill.directory));
+  const unseenSkills = new Map(unseen.flatMap((copy) => recordedSkill(homes, copy).map((skill) => [keyOf(skill), { copy, skill }] as const)));
+  // A folder that opened meanwhile can be read here, and what it holds now counts rather than the record.
+  for (const skill of foundSkills) if (!skill.unreadable) unseenSkills.delete(keyOf(skill));
+  const discoveredSkills = [...foundSkills.filter((skill) => !unseenSkills.has(keyOf(skill))), ...[...unseenSkills.values()].map(({ skill }) => skill)];
+  if (discoveredSkills.length > 0) {
+    try {
+      const inventory = buildInstalledInventory(homes, home, discoveredSkills, undefined, readSettings, planned);
+      for (const view of inventory) {
+        if (view.quarantined) continue;
+        if (view.unreadable) {
+          if (planned) throw new Error(`Cannot preview ${view.directory}`);
+          const file = path.join(view.directory, "SKILL.md");
+          pushWarningOnce(warnings, { code: "unreadable-path", harness: view.harnesses[0], path: file, message: `${file} could not be read (${view.unreadable})` });
+          continue;
+        }
+        const rootSpec = homes.skillRoots.find((r) => r.id === view.rootId);
+        const copy = unseenSkills.get(view.key)?.copy;
+        const id = `root:${view.rootId}:skill:${view.relativePath}`;
+        const identity = copy ? recordedIdentity(copy) : canonicalSkillIdentity(view.directory, warnings, view.harnesses[0], rootSpec?.path, undefined, undefined, planned);
+        if (!identity && planned) throw new Error(`Cannot preview ${view.directory}`);
+        if (!identity) continue;
+        const disabledIn = skillDisabledIn(view);
+        items.push({
+          id,
+          kind: "skill",
+          name: view.name,
+          root: view.rootId,
+          sourceKind: "root",
+          path: view.directory,
+          identity,
+          ...(disabledIn.length ? { disabledIn } : {}),
+        });
+      }
+    } catch (error) {
+      if (planned) throw error;
+      // Unreadable or unsupported harness settings must warn rather than aborting apply for unrelated harnesses.
+      warnings.push({
+        code: "unreadable-path",
+        message: `Could not read all harness skill settings (${(error as Error).message}); deduplication checked discovered skill folders directly`,
+      });
+      const quarantined = new Set(switchedOffSkills(home, warnings).map((entry) => `${entry.packId}\0${entry.relativePath}`));
+      for (const skill of discoveredSkills) {
+        const rel = skill.relativePath ?? path.basename(skill.directory);
+        if (quarantined.has(`${skill.packId}\0${rel}`)) continue;
+        const rootId = skill.rootId ?? skill.packId.replace(/^installed:/, "");
+        const rootSpec = homes.skillRoots.find((r) => r.id === rootId);
+        const copy = unseenSkills.get(keyOf(skill))?.copy;
+        const id = `root:${rootId}:skill:${rel}`;
+        const identity = copy ? recordedIdentity(copy) : canonicalSkillIdentity(skill.directory, warnings, rootSpec?.harnesses?.[0], rootSpec?.path, undefined, undefined, planned);
+        if (!identity) continue;
+        items.push({
+          id,
+          kind: "skill",
+          name: skill.name,
+          root: rootId,
+          sourceKind: "root",
+          path: skill.directory,
+          identity,
+        });
+      }
+    }
+  }
+  return items;
+}
+
 function readRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, readSettings?: SettingsReader, recorded: readonly InstalledCopy[] = []): RootScan {
   const unseen = recorded.filter(outOfSight);
   const items: DedupeItem[] = [];
@@ -2538,78 +2660,7 @@ function readRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, rea
     });
   }
 
-  // 1. Skills across all configured user roots (respecting per-harness disabled/quarantined state).
-  const foundSkills = homes.skillRoots.flatMap((root) => {
-    scanBrokenLinksInRoot(root.path, warnings, root.harnesses?.[0], homeScope);
-    if (!fs.existsSync(root.path)) return [];
-    return discoverSkills(root.path, `installed:${root.id}`, root.id, true, undefined, {
-      rootId: root.id,
-      systemRoot: root.system,
-      harnesses: root.harnesses,
-      keepUnreadable: true,
-    });
-  });
-  const keyOf = (skill: SkillRecord) => skillKey(skill.packId, skill.relativePath ?? path.basename(skill.directory));
-  const unseenSkills = new Map(unseen.flatMap((copy) => recordedSkill(homes, copy).map((skill) => [keyOf(skill), { copy, skill }] as const)));
-  // A folder that opened meanwhile can be read here, and what it holds now counts rather than the record.
-  for (const skill of foundSkills) if (!skill.unreadable) unseenSkills.delete(keyOf(skill));
-  const discoveredSkills = [...foundSkills.filter((skill) => !unseenSkills.has(keyOf(skill))), ...[...unseenSkills.values()].map(({ skill }) => skill)];
-  if (discoveredSkills.length > 0) {
-    try {
-      const inventory = buildInstalledInventory(homes, home, discoveredSkills, undefined, readSettings);
-      for (const view of inventory) {
-        if (view.quarantined) continue;
-        if (view.unreadable) {
-          const file = path.join(view.directory, "SKILL.md");
-          pushWarningOnce(warnings, { code: "unreadable-path", harness: view.harnesses[0], path: file, message: `${file} could not be read (${view.unreadable})` });
-          continue;
-        }
-        const rootSpec = homes.skillRoots.find((r) => r.id === view.rootId);
-        const copy = unseenSkills.get(view.key)?.copy;
-        const identity = copy ? recordedIdentity(copy) : canonicalSkillIdentity(view.directory, warnings, view.harnesses[0], rootSpec?.path);
-        if (!identity) continue;
-        const passedOver = HARNESSES.filter((spec) => !loadsSkillAt(spec.id, view.rootId, view.relativePath)).map((spec) => spec.id);
-        const disabledIn = [...passedOver, ...view.states
-          .filter((state) => state.status === "off-packdeck" || state.status === "off-external" || state.status === "quarantined" || unknownSetting(state))
-          .map((state) => state.harness)];
-        items.push({
-          id: `root:${view.rootId}:skill:${view.relativePath}`,
-          kind: "skill",
-          name: view.name,
-          root: view.rootId,
-          sourceKind: "root",
-          path: view.directory,
-          identity,
-          ...(disabledIn.length ? { disabledIn } : {}),
-        });
-      }
-    } catch (error) {
-      // Unreadable or unsupported harness settings must warn rather than aborting apply for unrelated harnesses.
-      warnings.push({
-        code: "unreadable-path",
-        message: `Could not read all harness skill settings (${(error as Error).message}); deduplication checked discovered skill folders directly`,
-      });
-      const quarantined = new Set(switchedOffSkills(home, warnings).map((entry) => `${entry.packId}\0${entry.relativePath}`));
-      for (const skill of discoveredSkills) {
-        const rel = skill.relativePath ?? path.basename(skill.directory);
-        if (quarantined.has(`${skill.packId}\0${rel}`)) continue;
-        const rootId = skill.rootId ?? skill.packId.replace(/^installed:/, "");
-        const rootSpec = homes.skillRoots.find((r) => r.id === rootId);
-        const copy = unseenSkills.get(keyOf(skill))?.copy;
-        const identity = copy ? recordedIdentity(copy) : canonicalSkillIdentity(skill.directory, warnings, rootSpec?.harnesses?.[0], rootSpec?.path);
-        if (!identity) continue;
-        items.push({
-          id: `root:${rootId}:skill:${rel}`,
-          kind: "skill",
-          name: skill.name,
-          root: rootId,
-          sourceKind: "root",
-          path: skill.directory,
-          identity,
-        });
-      }
-    }
-  }
+  items.push(...scanRootSkills(homes, home, warnings, readSettings, unseen));
 
   const resolvedHomes = resolveHarnessHomes(homes);
   const grokDisabledHooks = readGrokDisabledHookNames(homes.grok, homeScope);
@@ -3471,22 +3522,23 @@ function tellOfHiddenCopy(harness: "codex" | "antigravity", agentHome: string, c
 // The copy of a profile's plugin that Codex runs, or undefined when it holds none. Codex 0.179 and 0.180 pick it this
 // way: only a plain folder with a version's name counts, one named local comes first, and otherwise the highest version.
 // Every version Packdeck writes starts 0.0.0-h, and Codex orders those as text.
-export function codexVersion(entries: fs.Dirent[]): string | undefined {
+export function codexVersion(entries: ReturnType<FolderView["list"]>): string | undefined {
   const versions = entries.filter((entry) => entry.isDirectory() && /^[\w.+-]+$/.test(entry.name)).map((entry) => entry.name).sort();
   return versions.includes("local") ? "local" : versions.at(-1);
 }
 
 // When a closed folder hides the copy, that folder is named and whoever asked goes by Packdeck's own folder.
-export function codexCopy(codexHome: string, slug: string, warnings?: DedupeWarning[], unopenedPlugin?: UnopenedPlugin): string | undefined {
+export function codexCopy(codexHome: string, slug: string, warnings?: DedupeWarning[], unopenedPlugin?: UnopenedPlugin, view: FolderView = DISK): string | undefined {
   const cache = path.join(codexHome, "plugins", "cache", "packdeck", slug);
   try {
-    const version = codexVersion(fs.readdirSync(cache, { withFileTypes: true }));
+    const version = codexVersion(view.list(cache));
     if (version === undefined) return undefined;
     const copy = path.join(cache, version);
     // A folder that can be listed but not entered still gives its names, and nothing in it can be read.
-    fs.lstatSync(copy);
+    view.isLink(copy);
     return copy;
   } catch (error) {
+    if (view !== DISK && !isGone(error)) throw error;
     // A folder that can only be entered is not closed to a name in it, but nothing tells which version Codex runs.
     if (!isGone(error)) tellOfHiddenCopy("codex", codexHome, cache, outermostClosed(cache) ?? { path: cache, error: error as NodeJS.ErrnoException }, warnings, unopenedPlugin);
     return undefined;
@@ -3809,7 +3861,7 @@ function keepsPublishedFile(
   }
   if (!parts.some(({ rel }) => rel === "SKILL.md")) return false;
   parts.sort((a, b) => a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0);
-  return skillDigest(parts, ({ source }, remaining) => typeof source === "string" ? readHelper(source, remaining) : source) === item.identity.sha256;
+  return skillDigest(parts, ({ source }, remaining) => ({ bytes: typeof source === "string" ? readHelper(source, remaining) : source })) === item.identity.sha256;
 }
 
 function scanPublishedPluginForHarness(
@@ -3818,9 +3870,15 @@ function scanPublishedPluginForHarness(
   slug: string,
   harness: CopyHarness,
   warnings: DedupeWarning[],
-  options: { itemsManifest?: Record<string, unknown> | null; enforceBoundary?: boolean; scanItems?: boolean; unopenedPlugin?: UnopenedPlugin } = {},
+  options: { itemsManifest?: Record<string, unknown> | null; enforceBoundary?: boolean; scanItems?: boolean; unopenedPlugin?: UnopenedPlugin; planned?: PlannedSkills } = {},
 ): DedupeItem[] {
-  if (!fs.existsSync(pluginDir)) return [];
+  const { planned } = options;
+  if (!planned && !fs.existsSync(pluginDir)) return [];
+  const hasEntry = (place: string) => {
+    if (!planned) return fs.lstatSync(place, { throwIfNoEntry: false }) !== undefined;
+    try { planned.isLink(place); return true; }
+    catch (error) { if (!isGone(error)) throw error; return false; }
+  };
   const items: DedupeItem[] = [];
   const known = warnings.length;
   const enforceBoundary = options.enforceBoundary === true;
@@ -3841,7 +3899,7 @@ function scanPublishedPluginForHarness(
     ? ".codex-plugin/plugin.json"
     : harness === "antigravity"
       ? "plugin.json"
-      : harness === "grok" && fs.lstatSync(path.join(pluginDir, "plugin.json"), { throwIfNoEntry: false })
+      : harness === "grok" && hasEntry(path.join(pluginDir, "plugin.json"))
         ? "plugin.json"
         : ".claude-plugin/plugin.json";
   const isFormerAgy = !profile && harness === "antigravity";
@@ -3853,12 +3911,11 @@ function scanPublishedPluginForHarness(
   );
   const manifestPath = path.join(pluginDir, manifestRel);
   const rootManifest = readHookMeta && (!boundary || resolveWithinPlugin(manifestPath, boundary.root, boundary.realRoot).status === "inside")
-    ? readJsonSafe(manifestPath, warnings, harness)
+    ? readJsonSafe(manifestPath, warnings, harness, undefined, planned)
     : null;
   // Without a manifest an agent loads the plugin's usual folders. One that is there but cannot be read may have left some of
   // what they hold out for this agent, so taking it as absent would report those as loaded.
-  const manifestUnread = options.itemsManifest === undefined && rootManifest === null &&
-    fs.lstatSync(manifestPath, { throwIfNoEntry: false }) !== undefined;
+  const manifestUnread = options.itemsManifest === undefined && rootManifest === null && hasEntry(manifestPath);
   // Packdeck keeps what it gives only some agents apart: a skill in a folder named after the agent, a command written as a
   // skill in command-skills/, which Grok Build may not have been given, and Codex's hooks in a file of their own. Only the
   // subagents share one folder, so there the manifest alone tells which were left out.
@@ -3874,8 +3931,9 @@ function scanPublishedPluginForHarness(
   if (scanItems) {
     const uncheckable = (closed: ClosedFolder) =>
       pushWarningOnce(warnings, { code: "unreadable-path", harness, path: closed.path, message: `${couldNotOpen(closed)}, so it cannot check which skills ${agentName(harness)} loads from there` });
-    for (const { absRoot, skill } of publishedSkillDirs(pluginDir, itemsManifest, slug, boundary, uncheckable)) {
-      const identity = canonicalSkillIdentity(skill.directory, warnings, harness, absRoot, undefined, boundary?.realRoot);
+    for (const { absRoot, skill } of publishedSkillDirs(pluginDir, itemsManifest, slug, boundary, uncheckable, planned)) {
+      const identity = canonicalSkillIdentity(skill.directory, warnings, harness, absRoot, undefined, boundary?.realRoot, planned);
+      if (!identity && planned) throw new Error(`Cannot preview ${skill.directory}`);
       if (!identity) continue;
       items.push({
         id: `published:${slug}:skill:${skill.name}`,
@@ -3890,6 +3948,7 @@ function scanPublishedPluginForHarness(
         targetHarnesses: [harness],
       });
     }
+    if (planned) return items;
     if (harness === "claude") {
       for (const hook of pluginSkillHooks(pluginDir, slug, false, itemsManifest)) {
         items.push({ ...hook, sourceKind: "profile", profileName: profile?.name, slug, targetHarnesses: [harness] });
@@ -3971,6 +4030,54 @@ function scanPublishedPluginForHarness(
   return items;
 }
 
+// A command written as a skill for Codex or Antigravity can share a switched-off skill's name, and it is not that skill.
+// Each copy's own record tells them apart, so one copy cannot hide a sibling copy's skill.
+function profileSkillsInPlugin(
+  folder: string,
+  harness: CopyHarness,
+  items: readonly DedupeItem[],
+  warnings: DedupeWarning[],
+  { bounded, planned }: { bounded?: boolean; planned?: PlannedSkills } = {},
+): DedupeItem[] {
+  const commandsFile = path.join(folder, COMMANDS_RECORD);
+  let commands: unknown[] | undefined;
+  if (bounded) {
+    try {
+      // Match routeLeaf's prefix walk against the resolved root while keeping the displayed folder for item matching.
+      const realRoot = resolveLinks(folder);
+      const record = readCommandRecord(path.join(realRoot, COMMANDS_RECORD), realRoot);
+      if (record.status === "unreadable") {
+        pushWarningOnce(warnings, {
+          code: "unreadable-path",
+          harness,
+          path: commandsFile,
+          message: `${commandsFile} could not be read (${record.reason})`,
+        });
+      }
+      commands = record.status === "ok" ? record.commands : undefined;
+    } catch (error) {
+      pushLinkWarning(warnings, folder, error, harness, false);
+    }
+  } else {
+    const parsed = readJsonSafe(commandsFile, [], harness, undefined, planned);
+    commands = Array.isArray(parsed?.commands) ? parsed.commands : undefined;
+  }
+  const commandSkills = new Set<string>();
+  for (const item of commands ?? []) {
+    const skillFile = (item as { skillFile?: unknown } | null)?.skillFile;
+    if (!isSafeRelativeCommandPath(skillFile) || !COMMAND_SKILL_FILE_RE.test(skillFile)) continue;
+    commandSkills.add(normalizePath(path.join(folder, path.dirname(skillFile))));
+  }
+  return items.filter((item) => item.kind === "skill" && path.basename(path.dirname(item.path)) !== "command-skills" && !commandSkills.has(normalizePath(item.path)));
+}
+
+// Profile pairs refer to the saved skill. The writer names its folder from that record, even if the
+// header now spells the name differently. Match the same case-insensitive folder key the writer uses.
+function profileLoad(harness: HarnessId, item: DedupeItem): string {
+  const name = item.skillKey ? item.name : path.basename(item.path);
+  return `${harness}:${item.slug}:${skillNameKey(name)}`;
+}
+
 function publishedTwinDetail(harness: CopyHarness, twin: DedupeItem, pub: DedupeItem, installedInCodex: boolean, writtenAgain: boolean, fixable?: boolean, fixableSlug?: string): string {
   const what = `${pub.kind} ${pub.name}`;
   const blocked = fixable === false;
@@ -4032,6 +4139,141 @@ export function assertPluginsOpen(home: string, registered: Homes): void {
   }
 }
 
+const OPEN_PLAIN_FILE = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+
+// Streams a regular file without following symlinks or blocking on a pipe, verifying its exact size.
+export function streamPlainFile(
+  filePath: string,
+  expectedSize: number,
+  chunk: Buffer,
+  onChunk: (slice: Buffer) => void,
+): void {
+  const fd = fs.openSync(filePath, OPEN_PLAIN_FILE);
+  try {
+    const stat = fs.fstatSync(fd, { bigint: true });
+    if (!stat.isFile() || stat.size !== BigInt(expectedSize)) {
+      throw new Error(`${filePath} changed during preview read`);
+    }
+    let remaining = expectedSize;
+    while (remaining > 0) {
+      const n = fs.readSync(fd, chunk, 0, Math.min(chunk.length, remaining), null);
+      if (n === 0) throw new Error(`${filePath} ended early during preview read`);
+      onChunk(chunk.subarray(0, n));
+      remaining -= n;
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+// The selector reports only the first matching partner. A new partner or a change of rank can hide a pair
+// even when both entries remain. Check the original entries and commit the marks only after every scan succeeds.
+function markRemovableSkillOverlaps(
+  home: string,
+  registered: Homes,
+  homes: Homes,
+  grokMode: GrokDedupeMode,
+  publishedBefore: ReadonlySet<string>,
+  formerCopies: ReadonlyMap<LoadedPlugin, DedupeItem[]>,
+  plugins: readonly LoadedPlugin[],
+  harnesses: readonly HarnessDedupeSelection[],
+  preview: DedupeApplyPreview,
+): void {
+  const warnings: DedupeWarning[] = [];
+  const nextRootSkills = scanRootSkills(registered, home, warnings, preview.nextSettings, [], preview.folders);
+  const nextGrokCompat = harnesses.some(({ harness }) => harness === "grok")
+    ? readGrokCompatStateFromText(preview.nextSettings(path.join(homes.grok, "config.toml")))
+    : undefined;
+
+  const toMark: DedupeOverlap[] = [];
+  for (const selection of harnesses) {
+    const before = [
+      ...selection.activeDuplicates,
+      ...selection.shadowed,
+      ...selection.symlinkAliases,
+    ].filter((overlap) => overlap.kind === "skill");
+    if (before.length === 0) continue;
+
+    // The writer plans all omissions before changing any link target. Selecting profiles against nextRootSkills
+    // here would predict the second click. Read each profile from the files this click will actually leave.
+    const nextSelection = selectHarnessDedupe(selection.harness, grokMode, nextRootSkills, [], nextGrokCompat);
+    const active = new Map(nextSelection.activeItems.map((item) => [item.id, item]));
+    const visible = new Map(active);
+    for (const { items: [, other] } of [...nextSelection.shadowed, ...nextSelection.symlinkAliases]) {
+      visible.set(other.id, other);
+    }
+
+    // Published skills match the installed copy by its contents in the same planned view, even through a link.
+    // A nested skill can also be published separately, so each matching copy can account for only one load.
+    const published = new Map<string, { names: Map<string, number>; remaining: number; unmatched: DedupeOverlap[] }>();
+    const profilePairs = new Set<string>();
+    const installedTwins = new Set<string>();
+    for (const { items } of before) {
+      const needed = items[0].sourceKind === "profile" ? profilePairs : installedTwins;
+      for (const item of items) if (item.slug) needed.add(item.slug);
+    }
+    const publishedAfter = new Set<string>();
+    for (const plugin of plugins) {
+      const { harness: copyHarness, slug } = plugin;
+      if (copyHarness !== selection.harness || (!profilePairs.has(slug) && !installedTwins.has(slug))) continue;
+      if (copyHarness === "antigravity" && !preview.antigravityEnabledAfter(slug)) continue;
+      const folder = plugin.installedInCodex ? codexCopy(homes.codex, slug, warnings, undefined, preview.folders) : plugin.folder;
+      if (!folder) continue;
+      // The fix leaves a copy kept for a former profile as it is.
+      const items = plugin.profile
+        ? scanPublishedPluginForHarness(folder, plugin.profile, slug, copyHarness, warnings, { planned: preview.folders })
+        : formerCopies.get(plugin) ?? [];
+      if (profilePairs.has(slug)) {
+        for (const item of profileSkillsInPlugin(folder, copyHarness, items, warnings, { planned: preview.folders })) publishedAfter.add(profileLoad(copyHarness, item));
+      }
+      if (!installedTwins.has(slug)) continue;
+      for (const pub of items) {
+        const key = `${slug}:${pub.identity.sha256}`;
+        const copies = published.get(key) ?? { names: new Map<string, number>(), remaining: 0, unmatched: [] };
+        copies.names.set(pub.name, (copies.names.get(pub.name) ?? 0) + 1);
+        copies.remaining++;
+        published.set(key, copies);
+      }
+    }
+
+    for (const overlap of before) {
+      const [first, other] = overlap.items;
+      // The fix looks at nothing in a folder it passes over, so a load from there is not known to go.
+      if (overlap.items.some((item) => isLeftOut(item.path))) continue;
+      if (first.sourceKind === "profile") {
+        const pair = overlap.items.map((item) => profileLoad(selection.harness, item));
+        if (pair.every((key) => publishedBefore.has(key)) && pair.some((key) => !publishedAfter.has(key))) toMark.push(overlap);
+        continue;
+      }
+      // A newly shadowed copy stops loading, but can still account for a shadow or alias already shown.
+      const roots = overlap.classification === "active-duplicate" ? active : visible;
+      const original = roots.get(first.id);
+      if (other.sourceKind === "root") {
+        const partner = roots.get(other.id);
+        if (original && partner && (original.name.toLowerCase() === partner.name.toLowerCase()
+          || sameRealPath(original.identity.realPath, partner.identity.realPath) || sameContentIn(selection.harness, original, partner))) continue;
+        toMark.push(overlap);
+        continue;
+      }
+      const copies = original && other.slug && published.get(`${other.slug}:${original.identity.sha256}`);
+      if (!copies) {
+        toMark.push(overlap);
+        continue;
+      }
+      const count = copies.names.get(other.name);
+      if (count) {
+        copies.names.set(other.name, count - 1);
+        copies.remaining--;
+      } else copies.unmatched.push(overlap);
+    }
+    // Two nameless files can match under different folder names. Reserve the surviving names first so a
+    // removed sibling cannot take their copies. A rename alone still leaves the same number of loads.
+    for (const { unmatched, remaining } of published.values()) toMark.push(...unmatched.slice(remaining));
+  }
+
+  for (const overlap of toMark) overlap.removable = true;
+}
+
 export function runDedupeCheck(
   home: string,
   registered: Homes,
@@ -4039,7 +4281,7 @@ export function runDedupeCheck(
   // one above it, that could not be looked inside. A check that does not only show stops there instead, except at the copy
   // installed in Codex, one kept for a former profile, a folder above Codex's or Antigravity's copy, or a folder of skills
   // or subagents in any copy. It warns about those and goes on.
-  options?: { verifyGrok?: boolean; grokBin?: string; unopened?: DiscoverOptions["unopened"]; unopenedPlugin?: UnopenedPlugin; copyChange?: DedupeCopyChange },
+  options?: { verifyGrok?: boolean; grokBin?: string; unopened?: DiscoverOptions["unopened"]; unopenedPlugin?: UnopenedPlugin; copyChange?: DedupeCopyChange; previewFix?: () => DedupeApplyPreview | null },
 ): DedupeReport {
   // A skill folder that cannot be opened must not stop a report that writes nothing. Only this look passes over it: the
   // scan below names it, and still stops at an agent's own closed folder unless the caller is showing.
@@ -4070,6 +4312,8 @@ export function runDedupeCheck(
     if (!changeCache.has(key)) changeCache.set(key, collectingSettingsErrors(undefined, () => copyChange(target)));
     return changeCache.get(key);
   };
+  const publishedBefore = new Set<string>();
+  const formerCopies = new Map<LoadedPlugin, DedupeItem[]>();
 
   const harnesses: HarnessDedupeSelection[] = [];
   const activeDuplicates: DedupeOverlap[] = [];
@@ -4099,43 +4343,8 @@ export function runDedupeCheck(
           pushWarningOnce(warnings, { code: "unreadable-path", harness: "antigravity", path: pluginsDir, message });
         }
       }
-      const readCopyCommandSkills = (folder: string, bounded: boolean): Set<string> => {
-        const local = new Set<string>();
-        const commandsFile = path.join(folder, COMMANDS_RECORD);
-        let commands: unknown[] | undefined;
-        if (bounded) {
-          let realRoot: string;
-          try {
-            realRoot = resolveLinks(folder);
-          } catch (error) {
-            pushLinkWarning(warnings, folder, error, copyHarness, false);
-            return local;
-          }
-          // Match routeLeaf's prefix walk against the resolved root while keeping the displayed folder for item matching.
-          const record = readCommandRecord(path.join(realRoot, COMMANDS_RECORD), realRoot);
-          if (record.status === "unreadable") {
-            pushWarningOnce(warnings, {
-              code: "unreadable-path",
-              harness: copyHarness,
-              path: commandsFile,
-              message: `${commandsFile} could not be read (${record.reason})`,
-            });
-            return local;
-          }
-          commands = record.status === "ok" ? record.commands : undefined;
-        } else {
-          const parsed = readJsonSafe(commandsFile, [], copyHarness);
-          commands = Array.isArray(parsed?.commands) ? parsed.commands : undefined;
-        }
-        if (!commands) return local;
-        for (const item of commands) {
-          const skillFile = (item as { skillFile?: unknown } | null)?.skillFile;
-          if (!isSafeRelativeCommandPath(skillFile) || !COMMAND_SKILL_FILE_RE.test(skillFile)) continue;
-          local.add(normalizePath(path.join(folder, path.dirname(skillFile))));
-        }
-        return local;
-      };
-      const rawPublishedItems = mine.flatMap(({ folder, profile, slug, installedInCodex }) => {
+      const rawPublishedItems = mine.flatMap((plugin) => {
+        const { folder, profile, slug, installedInCodex } = plugin;
         try {
           const isFormerAgy = !profile && copyHarness === "antigravity";
           const agyLoad = isFormerAgy ? agyLoadResult?.loads.get(slug) : undefined;
@@ -4174,14 +4383,8 @@ export function runDedupeCheck(
                 unopenedPlugin,
               })
             : scanPublishedPluginForHarness(folder, profile, slug, copyHarness, warnings, { unopenedPlugin });
-          // A command written as a skill for Codex or Antigravity can share a switched-off skill's name, and it is not that
-          // skill. Keep each record local so one copy cannot hide a sibling copy's skill.
-          const commandSkills = isFormerAgy && !agyAdmitted ? new Set<string>() : readCopyCommandSkills(folder, isFormerAgy);
-          for (const item of items) {
-            if (item.kind === "skill" && path.basename(path.dirname(item.path)) !== "command-skills" && !commandSkills.has(normalizePath(item.path))) {
-              publishedSkillItems.push(item);
-            }
-          }
+          if (!isFormerAgy || agyAdmitted) publishedSkillItems.push(...profileSkillsInPlugin(folder, copyHarness, items, warnings, { bounded: isFormerAgy }));
+          if (isFormerAgy) formerCopies.set(plugin, items.filter((item) => item.kind === "skill"));
           return items;
         } catch (error) {
           const { code } = error as NodeJS.ErrnoException;
@@ -4212,7 +4415,9 @@ export function runDedupeCheck(
         item.kind === "skill" && (agyExcludesUnread || agyExcludes.some((entry) => isExactExcludeMatch(entry, path.basename(item.path))));
       const filterAgySkills = copyHarness === "antigravity" && (agyExcludesUnread || agyExcludes.length > 0);
       const publishedItems = filterAgySkills ? rawPublishedItems.filter((item) => !excludedSkill(item)) : rawPublishedItems;
-      selection.publishedSkills = (filterAgySkills ? publishedSkillItems.filter((item) => !excludedSkill(item)) : publishedSkillItems).map((item) => item.name);
+      const loadedSkills = filterAgySkills ? publishedSkillItems.filter((item) => !excludedSkill(item)) : publishedSkillItems;
+      selection.publishedSkills = loadedSkills.map((item) => item.name);
+      if (options?.previewFix) for (const item of loadedSkills) publishedBefore.add(profileLoad(copyHarness, item));
       const loadedHooks: DedupeItem[] = [];
       const projectedHooks = new Map<string, DedupeItem[]>();
       const startsSame = (hook: DedupeItem, item: DedupeItem) => sameContentIn(copyHarness, item, hook) ||
@@ -4305,6 +4510,19 @@ export function runDedupeCheck(
     symlinkAliases.push(...selection.symlinkAliases);
     omissions.push(...selection.omissions);
     warnings.push(...selection.warnings);
+  }
+
+  if (options?.previewFix && [...activeDuplicates, ...shadowed, ...symlinkAliases].some((overlap) => overlap.kind === "skill")) {
+    try {
+      collectingSettingsErrors(undefined, () => {
+        const preview = options.previewFix!();
+        if (preview) {
+          leavingOut(preview.leftOut, () => markRemovableSkillOverlaps(home, registered, homes, grokMode, publishedBefore, formerCopies, plugins, harnesses, preview));
+        }
+      });
+    } catch {
+      // Any preview or post-state evaluation failure withholds all offers atomically while preserving original warnings.
+    }
   }
 
   for (const fallback of grokFallbacks) {

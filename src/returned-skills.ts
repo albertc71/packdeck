@@ -12,8 +12,8 @@ export interface FolderView {
   list(place: string): Item[];
   stat(place: string): Pick<fs.Stats, "isDirectory" | "isFile">;
   isLink(place: string): boolean;
-  // The file to open for the text at that place.
-  textAt(place: string): string;
+  // A planned file may not yet have a path that can be opened.
+  textAt(place: string): string | Buffer;
 }
 
 export const DISK: FolderView = {
@@ -59,43 +59,15 @@ export function withSkillsBack(back: readonly QuarantineEntry[], root: string): 
     if (returning.some((skill) => insideSource(skill.place, place))) return {};
     throw failed("ENOENT", "no such file or directory", place);
   };
-  // Kept for the one scan this view serves: every look inside a folder asks for its parents again.
-  const known = new Map<string, string>();
-  // Where a place leads, as resolveLinks will find it. A link's target can step back (..) through another link: from the
-  // folder that one leads to, except on Windows, which drops both names unread before it opens a path.
-  const lead = (place: string, links = 0): string => {
-    const before = known.get(place);
-    if (before !== undefined) return before;
-    let leads = place;
-    if (path.dirname(place) !== place) {
-      const holds = lead(path.dirname(place), links);
-      leads = path.join(holds, path.basename(place));
-      const { link } = at(leads);
-      // Links can lead in a circle, so no more are followed than Linux itself follows.
-      if (link !== undefined && links === 40) throw failed("ELOOP", "too many symbolic links encountered", place);
-      if (link !== undefined && process.platform === "win32") {
-        leads = lead(path.resolve(holds, link), links + 1);
-      } else if (link !== undefined) {
-        leads = path.isAbsolute(link) ? path.parse(link).root : holds;
-        // A separator at the end leaves an empty last step, which like any other needs a folder to start from.
-        for (const step of link.split(path.sep)) {
-          if (!stat(leads).isDirectory()) throw failed("ENOTDIR", "not a directory", place);
-          leads = step === ".." ? path.dirname(leads) : lead(path.join(leads, step), links + 1);
-        }
-      }
-    }
-    known.set(place, leads);
-    return leads;
-  };
-  const real = (place: string): string => lead(path.resolve(place));
   const stat = (led: string): Pick<fs.Stats, "isDirectory" | "isFile"> => {
     const { now } = at(led);
     return now === undefined ? { isDirectory: () => true, isFile: () => false } : fs.statSync(now);
   };
+  const routes = folderRoutes(at, stat);
   return {
-    real,
+    ...routes,
     list(place) {
-      const folder = real(place);
+      const folder = routes.real(place);
       const lists = parts(folder).flatMap((part): Item[][] => {
         try { return [fs.readdirSync(part, { withFileTypes: true })]; } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
@@ -111,8 +83,45 @@ export function withSkillsBack(back: readonly QuarantineEntry[], root: string): 
       for (const item of [...lists.flat(), ...made]) if (!listed.has(item.name)) listed.set(item.name, item);
       return [...listed.values()];
     },
-    stat: (place) => stat(real(place)),
-    isLink: (place) => at(path.join(real(path.dirname(path.resolve(place))), path.basename(place))).link !== undefined,
-    textAt: (place) => at(real(place)).now ?? place,
+    textAt: (place) => at(routes.real(place)).now ?? place,
+  };
+}
+
+// Resolve each link against the view, not its old disk target. A name along the route can change before the scan.
+export function folderRoutes(at: (place: string) => { link?: string; spelling?: string }, stat: FolderView["stat"]) {
+  // Kept for the one scan this view serves: every look inside a folder asks for its parents again.
+  const known = new Map<string, string>();
+  // Where a place leads, as resolveLinks will find it. A link's target can step back (..) through another link: from the
+  // folder that one leads to, except on Windows, which drops both names unread before it opens a path.
+  const lead = (place: string, links = 0): string => {
+    const before = known.get(place);
+    if (before !== undefined) return before;
+    let leads = place;
+    if (path.dirname(place) !== place) {
+      const holds = lead(path.dirname(place), links);
+      leads = path.join(holds, path.basename(place));
+      const { link, spelling } = at(leads);
+      if (spelling) leads = spelling;
+      // Links can lead in a circle, so no more are followed than Linux itself follows.
+      if (link !== undefined && links === 40) throw failed("ELOOP", "too many symbolic links encountered", place);
+      if (link !== undefined && process.platform === "win32") {
+        leads = lead(path.resolve(holds, link), links + 1);
+      } else if (link !== undefined) {
+        leads = path.isAbsolute(link) ? path.parse(link).root : holds;
+        // A separator at the end leaves an empty last step, which like any other needs a folder to start from.
+        for (const step of link.split(path.sep)) {
+          if (path.dirname(leads) !== leads && !stat(leads).isDirectory()) throw failed("ENOTDIR", "not a directory", place);
+          leads = step === ".." ? path.dirname(leads) : lead(path.join(leads, step), links + 1);
+        }
+      }
+    }
+    known.set(place, leads);
+    return leads;
+  };
+  const real = (place: string): string => lead(path.resolve(place));
+  return {
+    real,
+    stat: (place: string) => stat(real(place)),
+    isLink: (place: string) => at(path.join(real(path.dirname(path.resolve(place))), path.basename(place))).link !== undefined,
   };
 }

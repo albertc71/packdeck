@@ -87,7 +87,7 @@ function SkillReader({ r }: { r: SkillReaderTarget }) {
       {said ? <Said>{said}</Said> : null}
       {item ? <SkillState r={r} item={item} /> : state.data ? <StateBox title="No longer in your library" detail="Packdeck shows the last file it read." /> : null}
       <SkillClash r={r} />
-      <DuplicateBox duplicate={duplicate} fixable={duplicate?.status === "active-duplicate" && !state.data?.dedupe?.fixRefused} />
+      <DuplicateBox duplicate={duplicate} fixable={duplicate?.canDeduplicate ?? false} />
       <Doings>
         <Button variant="outline" className={MEDIUM} data-focus-key="inspector-test-terminal" data-testid="inspector-test-terminal" onClick={() => actions.openTerminalTest({ kind: "skill", packId: r.pack, name: r.skill, ...(path ? { relativePath: path } : {}), ...(r.studioKey ? { studioKey: r.studioKey } : {}) })}>
           <TerminalIcon data-icon="inline-start" />Test in terminal
