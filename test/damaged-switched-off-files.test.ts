@@ -10,9 +10,9 @@
 // Bound: a record of a subagent, a slash command and a linked subagent as Packdeck saves it, with each value of an entry
 //   swapped for every other kind of JSON value and each field left out, in the entry's place and beside the whole one; an
 //   entry that is no object, at every place; entries Restore can use whose places or moved copies meet, in both orders; the
-//   whole file swapped the same way; texts that are no JSON; a file that cannot be read; a link that leads nowhere in
-//   place of the file or its folder; and a file in place of its folder. Each for all agents, for Claude Code alone, whose
-//   slash command no other agent uses, and for the switched-off items alone.
+//   whole file swapped the same way; null for a text Restore needs, in every entry; texts that are no JSON; a file that
+//   cannot be read; a link that leads nowhere in place of the file or its folder; and a file in place of its folder. Each
+//   for all agents, for Claude Code alone, whose slash command no other agent uses, and for the switched-off items alone.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
@@ -112,6 +112,7 @@ test("bounded check: Restore puts the agents' settings back beside a record of s
       assert.deepEqual(keptIn(list.changes), [{ group: "kept", name: LISTED, reason: wrong }], what);
       const lines = engine.restore(true, { expect: list.sha256, scope });
       repair();
+      assert.deepEqual(lines.filter((line) => line.includes("could not be checked")), [], what);
       assert.deepEqual(said(lines), [`Packdeck could not put back switched-off hook, subagent or command files: ${wrong}. Then run Restore again; until then what it moved and could not put back stays in ${at("disabled")}.`], what);
       assert.deepEqual([agents(), moved()], [back, files], what);
     }
@@ -120,6 +121,10 @@ test("bounded check: Restore puts the agents' settings back beside a record of s
   const texts: Array<[what: string, text: string, wrong: string]> = [
     ...["", "[", saved.slice(0, -3), `<<<<<<< HEAD\n${saved}=======\n[]\n>>>>>>> laptop\n`].map((text): [string, string, string] => [`not JSON: ${text.slice(0, 20)}`, text, notJson]),
     ...except("a list").map(([kind, value]): [string, string, string] => [`the file is ${kind}`, JSON.stringify(value), notList]),
+    ...["entityKind", "id", "name", "originalPath", "quarantinePath", "sha256"].map((field): [string, string, string] => {
+      const entries = JSON.parse(saved) as EntityQuarantineEntry[], called = entries.map(({ name }, at) => field === "name" ? `number ${at + 1}` : name);
+      return [`no entry has its ${field}`, JSON.stringify(entries.map((entry) => ({ ...entry, [field]: null }))), `${RECORD} has ${entries.length} entries Packdeck cannot use (${called.join(", ")}); fix them in the Packdeck folder`];
+    }),
   ];
   for (const [what, text, wrong] of texts) {
     check(what, wrong, () => { fs.writeFileSync(record, text); return () => { assert.equal(fs.readFileSync(record, "utf8"), text, what); fs.writeFileSync(record, saved); }; });

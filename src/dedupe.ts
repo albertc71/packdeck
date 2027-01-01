@@ -2554,7 +2554,8 @@ function movedAway(home: string): string[] {
   } catch {
     // A damaged record must not stop Restore, as with the record of skills.
   }
-  return [...readableQuarantine(home), ...subagents].map((entry) => entry.originalPath);
+  // Nor must an entry whose path is damaged.
+  return [...readableQuarantine(home), ...subagents].map((entry) => entry.originalPath).filter((place) => typeof place === "string");
 }
 
 // What still counts of the copies on record: each copy that is out of sight and that Packdeck has not moved away since,
