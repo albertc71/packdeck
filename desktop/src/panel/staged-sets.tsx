@@ -8,6 +8,7 @@ import { Undo2Icon, XIcon } from "@/components/icons"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 
+import { stagedTitle } from "./home-model"
 import { request } from "./model"
 import { usePanel, type ChangeSet, type PlanRecord } from "./panel-state"
 import { Note } from "./parts"
@@ -18,34 +19,11 @@ export type StagedSet = { id: string; at: string; agentMade: true; name: string;
 const OUTCOME: Record<NonNullable<StagedSet["decision"]>, string> = { applied: "Applied", undone: "Applied, then undone", unconfirmed: "Not recorded" }
 const when = (at: string) => { const date = new Date(at); return Number.isNaN(date.getTime()) ? at : date.toLocaleString() }
 
-// The staged sets, read again whenever a request ends and whenever the window comes back into focus, since the agent
-// stages them from outside the app.
-export function useStagedSets(): { list: StagedSet[] | null; error: string } {
-  const { state } = usePanel()
-  const [list, setList] = React.useState<StagedSet[] | null>(null)
-  const [error, setError] = React.useState("")
-  const [focused, setFocused] = React.useState(0)
-  React.useEffect(() => {
-    const again = () => setFocused((n) => n + 1)
-    window.addEventListener("focus", again)
-    return () => window.removeEventListener("focus", again)
-  }, [])
-  React.useEffect(() => {
-    if (state.busy) return
-    let live = true
-    request("packdeck.plugins.staged").then(
-      (found: StagedSet[]) => { if (live) { setList(found); setError("") } },
-      (failure: unknown) => { if (live) setError((failure as Error)?.message || String(failure)) })
-    return () => { live = false }
-  }, [state.busy, state.data, focused])
-  return { list, error }
-}
-
 function StagedCard({ item }: { item: StagedSet }) {
   const { state, run } = usePanel()
   const open = !item.decision
   const { fresh, checking, checkError } = useFreshCheck(open, "packdeck.plugins.staged.check", { id: item.id })
-  const title = item.set.title || item.name
+  const title = stagedTitle(item)
   const outcome = (result: { applied?: { effects?: string[]; commands?: unknown[] }; undone?: { effects?: string[]; commands?: unknown[] }; warning?: string }) => {
     const done = result.applied ?? result.undone
     return { effects: [...(done?.effects ?? []), ...(result.warning ? [result.warning] : [])], commands: done?.commands ?? [] }
@@ -54,7 +32,7 @@ function StagedCard({ item }: { item: StagedSet }) {
   const undo = () => void run(async () => outcome(await request("packdeck.plugins.staged.undo", { id: item.id })))
   const close = () => void run(async () => { await request("packdeck.plugins.staged.close", { id: item.id }); return { effects: [] } })
   return (
-    <div role="group" aria-label={`Staged set ${title}`} data-testid="staged-change-card" data-staged={item.id} className="flex flex-col gap-2 rounded-lg border bg-card p-3">
+    <div role="group" aria-label={`Staged set ${title}`} data-testid="staged-change-card" data-staged={item.id} data-waiting={open ? "" : undefined} tabIndex={-1} className="flex scroll-mt-3 flex-col gap-2 rounded-lg border bg-card p-3 focus-visible:outline-2 focus-visible:outline-brand">
       <div className="flex flex-wrap items-center gap-2">
         <b className="min-w-0 flex-1 basis-40 font-semibold [overflow-wrap:anywhere]">{title}</b>
         {item.decision ? <Badge variant={item.decision === "applied" ? "success" : "secondary"}>{OUTCOME[item.decision]}</Badge> : <Badge variant="warning">Waiting for you</Badge>}
@@ -82,7 +60,12 @@ function StagedCard({ item }: { item: StagedSet }) {
 }
 
 export function StagedSets({ list, error }: { list: StagedSet[] | null; error: string }) {
-  if (error) return <Note>{`The sets your coding agent staged could not be read: ${error}`}</Note>
+  // Home's Review lands here when the sets could not be read.
+  if (error) return (
+    <section aria-label="Staged by your coding agent" data-testid="staged-sets" tabIndex={-1} className="scroll-mt-3 rounded-lg focus-visible:outline-2 focus-visible:outline-brand">
+      <Note>{`The sets your coding agent staged could not be read: ${error}`}</Note>
+    </section>
+  )
   if (!list?.length) return null
   return (
     <section aria-label="Staged by your coding agent" data-testid="staged-sets" className="flex flex-col gap-2">

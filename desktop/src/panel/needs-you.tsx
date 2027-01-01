@@ -1,7 +1,7 @@
 // Needs you: the one list of what waits for the person, and the dialog that settles a skill that two profiles hold.
 import * as React from "react"
 
-import { ChevronDownIcon, GitCompareIcon, RefreshCwIcon, ShieldCheckIcon, TriangleAlertIcon } from "@/components/icons"
+import { BotIcon, ChevronDownIcon, GitCompareIcon, RefreshCwIcon, ShieldCheckIcon, TriangleAlertIcon } from "@/components/icons"
 import { Button } from "@/components/ui/button"
 
 import { DedupeDetails } from "./dedupe-details"
@@ -11,9 +11,9 @@ import { ReloadSteps, Refusal, Sheet, SheetEnd, SheetRow, SMALL } from "./home-p
 import { isWholePackMember, packTitle } from "./model"
 import { acting, applyChecked, useDescription, usePanel, viewOn } from "./panel-state"
 
-const ICONS = { clash: TriangleAlertIcon, approval: ShieldCheckIcon, duplicates: GitCompareIcon, reload: RefreshCwIcon, unseen: TriangleAlertIcon, secret: ShieldCheckIcon, clipped: TriangleAlertIcon, unread: TriangleAlertIcon, unchecked: TriangleAlertIcon }
+const ICONS = { clash: TriangleAlertIcon, approval: ShieldCheckIcon, staged: BotIcon, duplicates: GitCompareIcon, reload: RefreshCwIcon, unseen: TriangleAlertIcon, secret: ShieldCheckIcon, clipped: TriangleAlertIcon, unread: TriangleAlertIcon, unchecked: TriangleAlertIcon }
 type Row = Exclude<Need, { kind: "smaller" }>
-type Unfolding = Exclude<Row, { kind: "clash" | "approval" | "unchecked" }>
+type Unfolding = Exclude<Row, { kind: "clash" | "approval" | "staged" | "unchecked" }>
 
 export function NeedsYou() {
   const { state, set, needs, actions } = usePanel()
@@ -31,12 +31,13 @@ export function NeedsYou() {
   const serverPage = (need: Row) => (need.kind === "secret" && need.servers.length === 1 && need.servers[0].id && viewOn(state.data, "inspector") ? need.servers[0] : undefined)
   // A row left with one file or tool server after a refresh gets a button that acts at once. Details that were open then
   // close, since no Hide is left.
-  const unfolds = (need: Row): need is Unfolding => need.kind !== "clash" && need.kind !== "approval" && !again(need) && !serverPage(need)
+  const unfolds = (need: Row): need is Unfolding => need.kind !== "clash" && need.kind !== "approval" && need.kind !== "staged" && !again(need) && !serverPage(need)
   const button = (need: Row) => {
     const server = serverPage(need)
     if (need.kind === "clash") return <Button variant="outline" className={SMALL} data-focus-key={need.id} aria-label={need.versions === 1 ? `Choose which profile keeps ${need.clash.name}` : `Choose a version of ${need.clash.name}`}
       onClick={() => ((need.clash.kind ?? "skill") === "skill" ? setClash(need) : actions.openProfile(need.clash.profiles[0]))}>Choose</Button>
     if (need.kind === "approval") return <Button variant="outline" className={SMALL} data-focus-key={need.id} aria-label={`Review ${need.title}`} onClick={() => review(need)}>Review</Button>
+    if (need.kind === "staged") return <Button variant="outline" className={SMALL} data-focus-key={need.id} aria-label={need.label} onClick={actions.reviewStaged}>Review</Button>
     if (need.kind === "duplicates") return <Button variant="outline" className={SMALL} data-focus-key="dedupe-details-toggle" aria-label="Show duplicates" aria-expanded={open === need.id} onClick={() => setOpen(open === need.id ? "" : need.id)}>{open === need.id ? "Hide" : "Show"}</Button>
     if (again(need)) return <Button variant="outline" className={SMALL} data-focus-key={need.id} disabled={state.busy} onClick={actions.refresh}>Check again</Button>
     if (server) return <Button variant="outline" className={SMALL} data-focus-key={need.id} aria-label={`Open the ${server.server} tool server`} onClick={() => actions.openMcpInspector(server.id!, "config")}>Open</Button>

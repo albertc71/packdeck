@@ -3,6 +3,7 @@ import test from "node:test";
 import { clashChoice, homeNeeds, impactSwitches, undoSwitches, type ProfileSwitch } from "../desktop/src/panel/home-model.ts";
 import type { HealthNeed, HealthRow } from "../desktop/src/panel/health-needs.ts";
 import type { Clash, HealthReport, Member, Pack, PartItem, Profile, Reload } from "../desktop/src/panel/model.ts";
+import type { StagedSet } from "../desktop/src/panel/staged-sets.tsx";
 import { needsPreview, switchClashes } from "../src/profile-preview-rule.ts";
 
 // Bounded checks of the rules the approved plan for a calmer app gives Home: first, changed and risky switches still
@@ -148,6 +149,23 @@ test("bounded check: each health problem is in exactly one row, and a credential
   assert.equal(cases, 16 * 8 * 8 * 4 * 2 * 2 * 2 * 2);
 });
 
+// The ask for agents' proposals on Home: several waiting sets share one row with a count, a lone one is named, and the
+// row goes when every set is decided. Sets that cannot be read are said, never passed over.
+test("bounded check: Needs you holds one row for staged sets exactly while one waits, naming a lone one and counting several, or says they could not be read", () => {
+  const kinds = [undefined, "applied", "undone", "unconfirmed"].flatMap((decision) => [false, true].map((titled) => ({ decision, titled })));
+  let lists: typeof kinds[] = [[]], cases = 0;
+  for (let size = 0; size <= 5; size++, lists = lists.flatMap((list) => kinds.map((kind) => [...list, kind]))) for (const list of lists) {
+    cases++;
+    const staged = list.map(({ decision, titled }, at) => ({ id: `id-${at}`, name: `set-${at}.json`, set: { ...(titled ? { title: `Set ${at}` } : {}), operations: [] }, decision }) as unknown as StagedSet);
+    const waiting = list.flatMap(({ decision, titled }, at) => (decision ? [] : [titled ? `Set ${at}` : `set-${at}.json`]));
+    const needs = homeNeeds({ clashes: [], parts: [], dedupe: undefined, reload: [], packTitle: () => undefined, staged });
+    assert.deepEqual(needs.map((need) => need.title),
+      waiting.length === 0 ? [] : [waiting.length === 1 ? `Your coding agent staged “${waiting[0]}”` : `Your coding agent staged ${waiting.length} change sets`]);
+    const unread = homeNeeds({ clashes: [], parts: [], dedupe: undefined, reload: [], packTitle: () => undefined, staged, stagedError: "permission denied" });
+    assert.deepEqual(unread.map((need) => [need.title, need.detail]), [["The sets your coding agent staged could not be read", "permission denied"]]);
+  }
+  assert.equal(cases, 1 + 8 + 8 ** 2 + 8 ** 3 + 8 ** 4 + 8 ** 5);
+});
 test("bounded check: settling a clash leaves the skill only in the kept profile and takes nothing else away", () => {
   const pack = (id: string, skills: string[]): Pack => ({ id, author: "", source: "", skills: skills.map((name) => ({ name, relativePath: `skills/${name}` })) as Pack["skills"] });
   const packs = [pack("one", ["tdd", "lint"]), pack("two", ["TDD", "docs"]), pack("three", ["notes"])];

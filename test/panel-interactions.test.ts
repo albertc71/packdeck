@@ -3549,7 +3549,7 @@ test('running change shows one status line while navigation, search and the pane
     'packdeck.snapshot', 'packdeck.parts', 'packdeck.read', 'packdeck.fingerprint', 'packdeck.draft.list', 'packdeck.draft.read',
     'packdeck.mcp.list', 'packdeck.mcp.read', 'packdeck.commands.list', 'packdeck.commands.read',
     'packdeck.ai.providers', 'packdeck.ai.preview', 'packdeck.ai.sessions', 'packdeck.ai.threads',
-    'packdeck.plugins.check', 'packdeck.add.inspect', 'packdeck.update.status', 'packdeck.pack.updates',
+    'packdeck.plugins.check', 'packdeck.plugins.staged', 'packdeck.add.inspect', 'packdeck.update.status', 'packdeck.pack.updates',
   ]);
   let switchGate: Promise<void> | undefined;
   let releaseSwitch!: () => void;
@@ -3640,7 +3640,7 @@ test('bounded check: concurrent write rejection and atomic before/after reads in
     'packdeck.snapshot', 'packdeck.parts', 'packdeck.read', 'packdeck.fingerprint', 'packdeck.draft.list', 'packdeck.draft.read',
     'packdeck.mcp.list', 'packdeck.mcp.read', 'packdeck.commands.list', 'packdeck.commands.read',
     'packdeck.ai.providers', 'packdeck.ai.preview', 'packdeck.ai.sessions', 'packdeck.ai.threads',
-    'packdeck.plugins.check', 'packdeck.add.inspect', 'packdeck.update.status', 'packdeck.pack.updates',
+    'packdeck.plugins.check', 'packdeck.plugins.staged', 'packdeck.add.inspect', 'packdeck.update.status', 'packdeck.pack.updates',
   ]);
   const permute = <T,>(items: T[]): T[][] =>
     items.length <= 1 ? [items] : items.flatMap((x, i) => permute([...items.slice(0, i), ...items.slice(i + 1)]).map(rest => [x, ...rest]));
