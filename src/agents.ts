@@ -16,6 +16,7 @@ import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter
 import { HARNESSES, agentName, reloadLine } from "./harness-registry.ts";
 import { normalizePath } from "./harness-state.ts";
 import { isOpenFolder, sharedFolderAgents } from "./harnesses.ts";
+import type { HookLeftOut } from "./hooks.ts";
 import { entityAllowRoots, insideRoot, linkPlaces, linkSteps, packFilesRoot, readBoundedFile, resolveHarnessHomes, sameSpelling } from "./paths.ts";
 import { packParts, SOURCE_LIMITS, type Inventory } from "./plugin-parts.ts";
 import { checkedMove, quarantineEntity, restoreQuarantinedEntity, runAllOrNone, type QuarantineEntityInput, type SwitchStep } from "./quarantine.ts";
@@ -839,13 +840,20 @@ function switchAgent(
 export type AgentSwitch = { id: string; enabled: boolean; harness?: HarnessId; told?: HarnessId[] };
 
 // Every subagent here that a switch for one agent would change for others too, once any of them reaches an agent the
-// person was not told of, so that one question covers the whole selection. Null when the switch can go ahead.
-function untoldAgents(home: string, options: ApplyOptions, items: AgentSwitch[]): { agents: AgentRecord[]; shared: SharedAgentSwitch[] } | null {
+// person was not told of, so that one question covers the whole selection. leftOut are those in a folder Packdeck cannot
+// open, which the switch skips. Null when the switch can go ahead.
+function untoldAgents(home: string, options: ApplyOptions, items: AgentSwitch[]): { agents: AgentRecord[]; shared: SharedAgentSwitch[]; leftOut: HookLeftOut[] } | null {
   if (!items.some((item) => item.harness && item.told)) return null;
   const agents = scanAgents(options.homes, home);
   const readBy = agentReaders(options.homes);
   let untold = false;
+  const leftOut: HookLeftOut[] = [];
   const shared = items.flatMap(({ id, enabled, harness, told }): SharedAgentSwitch[] => {
+    const closed = leftOutSwitch(options.homes, id, harness);
+    if (closed) {
+      leftOut.push({ id, harness, why: couldNotOpen(closed) });
+      return [];
+    }
     const agent = agents.find((item) => item.id === id);
     if (!harness || !told || !agent?.states.some((state) => state.harness === harness)) return [];
     const readers = sharedAgentReaders(readBy, agent, enabled, harness);
@@ -853,7 +861,7 @@ function untoldAgents(home: string, options: ApplyOptions, items: AgentSwitch[])
     untold ||= readers.some((reader) => !told.includes(reader));
     return [{ id, name: agent.name, target: agent.quarantineTarget ?? agent.sourceFile, readers }];
   });
-  return untold ? { agents, shared } : null;
+  return untold ? { agents, shared, leftOut } : null;
 }
 
 // Unlike a selection in the app, a command names every id it expects the exit status to cover. Check them
@@ -933,7 +941,7 @@ export function toggleAgentsMany(
   options: ApplyOptions,
   items: AgentSwitch[],
   mode?: "named",
-): { agents: AgentRecord[]; changed: boolean; effects: string[]; notices: string[]; commands: ApplyReport["commands"]; shared?: SharedAgentSwitch[] } {
+): { agents: AgentRecord[]; changed: boolean; effects: string[]; notices: string[]; commands: ApplyReport["commands"]; shared?: SharedAgentSwitch[]; leftOut?: HookLeftOut[] } {
   if (mode === "named") return switchNamedAgents(home, options, items);
   const untold = untoldAgents(home, options, items);
   if (untold) return { ...untold, changed: false, effects: [], notices: [], commands: [] };

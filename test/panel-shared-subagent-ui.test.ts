@@ -8,6 +8,8 @@ import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { harnessSpec } from "../src/harness-registry.ts";
 import { defaultHomes } from "../src/paths.ts";
+import { passesThrough } from "./agent-folders.ts";
+import { denyRead, readsEverything } from "./deny-read.ts";
 import { canLinkFiles } from "./link-swap.ts";
 import { chooseFilter, setup, waitForDom } from "./panel-setup.ts";
 import { scratchFolder } from "./scratch-folder.ts";
@@ -157,6 +159,34 @@ test("a selection says which file a shared subagent comes from when the one agen
   await answer("Switch");
   await idle();
   assert.ok(!fs.existsSync(at(mine)) && !fs.existsSync(at(team)));
+});
+
+// Intent: a switch beside a folder Packdeck cannot open goes on for the rest, so the question must not promise to switch
+// the subagent in that folder.
+test("a selection's question counts only the subagents that will switch and names a closed folder that keeps one out", { skip: readsEverything || passesThrough }, async (t) => {
+  const team = ".agents/agents/release-notes.md", shared = "agents:agent:agents/release-notes.md";
+  const { doc, at, press, idle, said, answer, batch } = await subagents(t, { [team]: md("release-notes", "Drafts release notes from merged changes") });
+  await chooseFilter(doc, "Filter subagents by coding agent", "codex");
+  for (const id of [CODER, shared]) {
+    await waitForDom(doc, id, () => doc.querySelector(`[data-focus-key="agent-select:${id}"]`));
+    press(`[data-focus-key="agent-select:${id}"]`);
+  }
+  const reopen = denyRead(at(".codex"));
+  try {
+    await batch("Disable");
+    const asked = await said("Switch 1 shared subagent off for every reading agent?");
+    const text = asked.textContent!;
+    assert.ok(text.includes(`You asked to switch 2 subagents off for ${CODEX} only. One of them is read`), text);
+    assert.ok(text.includes(`1 selected subagent will not switch: Packdeck could not open ${at(".codex")} (EACCES).`), text);
+    assert.doesNotMatch(text, /The other \d+ selected/);
+    assert.ok(text.includes("Switch 1 subagent off"), text);
+    await answer("Switch");
+    await idle();
+  } finally {
+    reopen();
+  }
+  assert.ok(!fs.existsSync(at(team)));
+  assert.equal(fs.readFileSync(at(".codex/agents/coder.md"), "utf8"), FILES[".codex/agents/coder.md"]);
 });
 
 test("a selection with no agent filter is for every agent, so it goes at once", async (t) => {

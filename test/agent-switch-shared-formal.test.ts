@@ -453,7 +453,7 @@ for (const [title, layout] of Object.entries(LAYOUTS)) {
             const press = (items: AgentSwitch[]) => selection ? requests["packdeck.agents.toggleMany"]({ items }) : requests["packdeck.agents.toggle"](items[0]);
             const pressed = (told?: HarnessId[]) => press(ids.map((id) => ({ id, enabled, harness, ...(told && id === item.id ? { told } : {}) })));
             if (layout.grokEmptied && harness === "grok") {
-              assert.throws(() => pressed(), /does not apply to harness grok/, context);
+              assert.throws(() => pressed(), { message: `Packdeck found ${at(".grok")} empty, so it cannot switch subagents for Grok Build terminal` }, context);
               assert.deepEqual(seen(), start, context);
               continue;
             }
