@@ -198,18 +198,29 @@ function notify(title: string, body: string, onClick?: () => void): (() => void)
   return undefined;
 }
 
+function windowColors() {
+  // Match the ground (--sidebar) and text (--foreground) in the panel's stylesheet.
+  return nativeTheme.shouldUseDarkColors
+    ? { color: "#141416", symbolColor: "#e7e7eb" }
+    : { color: "#f4f4f6", symbolColor: "#1d1d22" };
+}
+
 function createWindow(): void {
   clearTimeout(idleTimer);
   stopLibraryWatch();
   requests.launch();
   currentZoom = loadZoomFactor();
-  window = new BrowserWindow({
+  const colors = windowColors();
+  const created = window = new BrowserWindow({
+    ...(process.platform === "darwin" ? { titleBarStyle: "hiddenInset" as const, titleBarOverlay: true }
+      : process.platform === "win32" ? { titleBarStyle: "hidden" as const, titleBarOverlay: colors }
+      : {}),
     width: 1180,
     height: 760,
     minWidth: 760,
     minHeight: 560,
     // The panel's own window colour, so the window shows no other colour before the page paints.
-    backgroundColor: nativeTheme.shouldUseDarkColors ? "#141416" : "#f4f4f6",
+    backgroundColor: colors.color,
     icon: windowIcon,
     title: "Packdeck",
     autoHideMenuBar: true,
@@ -221,6 +232,15 @@ function createWindow(): void {
       zoomFactor: currentZoom,
     },
   });
+  if (process.platform === "win32") {
+    const recolor = () => {
+      const colors = windowColors();
+      created.setTitleBarOverlay(colors);
+      created.setBackgroundColor(colors.color);
+    };
+    nativeTheme.on("updated", recolor);
+    created.once("closed", () => nativeTheme.off("updated", recolor));
+  }
   window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   window.webContents.on("will-navigate", (event) => event.preventDefault());
   window.webContents.on("did-finish-load", () => {

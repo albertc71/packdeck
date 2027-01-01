@@ -155,6 +155,30 @@
   }
 }
 
+#app {
+  --window-titlebar-inset: 0px;
+}
+
+#app[data-window-chrome] {
+  --window-titlebar-inset: calc(env(titlebar-area-y, 0px) + env(titlebar-area-height, var(--fullscreen-titlebar-inset, 0px)));
+}
+
+#app[data-window-chrome="mac"] {
+  /* AppKit can slide its menu and traffic lights over the web view in fullscreen,
+     where Electron stops reporting the overlay rectangle. */
+  --fullscreen-titlebar-inset: 64px;
+}
+
+.window-drag-surface {
+  position: absolute;
+  z-index: 20;
+  top: env(titlebar-area-y, 0px);
+  left: env(titlebar-area-x, 0px);
+  width: env(titlebar-area-width, 0px);
+  height: env(titlebar-area-height, 0px);
+  -webkit-app-region: drag;
+}
+
 @theme inline {
   --font-sans: "Geist Variable", "Segoe UI Variable Text", "Segoe UI", -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
   --font-mono: ui-monospace, "Cascadia Mono", Consolas, "DejaVu Sans Mono", monospace;

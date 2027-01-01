@@ -4208,6 +4208,70 @@ test("the packaged app carries every configured fuse", { skip: (!packaged || pac
   }
 });
 
+journey("native titlebar geometry leaves the Packdeck mark, sheet and keyboard focus clear", { timeout: 120_000 + QUIT_ROOM_MS }, async (t) => {
+  const root = scratchRoot(t, "packdeck-desktop-titlebar-");
+  const { page } = await launch(root, scratch(root));
+  const integrated = process.platform === "darwin" || windows;
+  const drag = page.locator(".window-drag-surface");
+  assert.equal(await drag.count(), integrated ? 1 : 0, "only macOS and Windows integrate the native titlebar");
+  if (integrated) {
+    await page.waitForFunction(() => (navigator as Navigator & { windowControlsOverlay: { visible: boolean } }).windowControlsOverlay?.visible);
+  }
+  for (const colorScheme of ["light", "dark"] as const) {
+    await page.emulateMedia({ colorScheme, reducedMotion: "reduce" });
+    for (const width of [760, 1180]) {
+      await page.setViewportSize({ width, height: 560 });
+      for (const step of [0, -3, 5]) {
+        const zoom = await page.evaluate(async (step) => {
+          const bridge = (window as any).packdeckZoom;
+          let factor = await bridge.set("reset");
+          for (let i = 0; i < Math.abs(step); i++) factor = await bridge.set(step < 0 ? "out" : "in");
+          return factor;
+        }, step);
+        if (integrated) {
+          await page.waitForFunction(() => {
+            const overlay = (navigator as Navigator & { windowControlsOverlay: { getTitlebarAreaRect(): DOMRect } }).windowControlsOverlay.getTitlebarAreaRect();
+            const drag = document.querySelector(".window-drag-surface")!.getBoundingClientRect();
+            return overlay.width > 0 && ["left", "top", "right", "bottom"].every((side) => {
+              const edge = side as "left" | "top" | "right" | "bottom";
+              return Math.abs(drag[edge] - overlay[edge]) <= 1;
+            });
+          }, undefined, { timeout: 3000 });
+        }
+        const sizes = await page.evaluate(() => {
+          const rect = (selector: string) => document.querySelector(selector)?.getBoundingClientRect().toJSON();
+          const overlay = (navigator as Navigator & { windowControlsOverlay: { getTitlebarAreaRect(): DOMRect } }).windowControlsOverlay;
+          return {
+            overlay: overlay?.getTitlebarAreaRect().toJSON(),
+            drag: rect(".window-drag-surface"),
+            brand: rect('[data-slot="packdeck-brand"]'),
+            sheet: rect('[data-testid="sheet"]'),
+          };
+        });
+        const label = `${colorScheme}, ${width}px, zoom ${zoom}`;
+        if (integrated) {
+          assert.ok(sizes.overlay.width > 0 && sizes.overlay.height > 0, label);
+          for (const side of ["left", "top", "right", "bottom"]) {
+            assert.ok(Math.abs(sizes.drag[side] - sizes.overlay[side]) <= 1, `${label}: drag ${side} ${sizes.drag[side]} should match the native overlay's ${sizes.overlay[side]}`);
+          }
+          assert.ok(sizes.brand.top > sizes.overlay.bottom, `${label}: mark clears native controls`);
+          assert.ok(sizes.sheet.top > sizes.overlay.bottom, `${label}: sheet clears native controls`);
+        } else {
+          assert.ok(!sizes.overlay?.height, `${label}: Linux has no app overlay`);
+          assert.equal(sizes.sheet.top, 8, `${label}: Linux's standard sheet margin is unchanged`);
+        }
+      }
+    }
+    await page.locator("#nav button").first().focus();
+    await page.keyboard.press("Shift+Tab");
+    const search = page.getByRole("button", { name: "Search or ask", exact: true });
+    assert.equal(await search.evaluate((button) => button === document.activeElement), true);
+    await page.keyboard.press("Enter");
+    await page.getByRole("listbox", { name: "Command palette results" }).waitFor();
+    await page.keyboard.press("Escape");
+  }
+});
+
 // Intent: PACK-81 Part 1 — Settings Display zoom controls clamp between 75% and 150%, step on 10% grid, show HUD pill, and persist across restart.
 journey("Settings Display zoom controls clamp between 75% and 150%, step on 10% grid, and persist across restart", { timeout: 120_000 + 2 * QUIT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t, "packdeck-desktop-zoom-");

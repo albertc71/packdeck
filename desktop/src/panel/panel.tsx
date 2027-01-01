@@ -24,7 +24,7 @@ import { acting, PanelProvider, usePanel, shownView, viewOn, type State as Panel
 import { Plugins } from "./plugins"
 import { ProfileImpact } from "./profile-impact"
 import { Live } from "./live-reply"
-import { PanelSidebar, ViewHead } from "./shell"
+import { PanelSidebar, ViewHead, WindowDragSurface, windowChrome } from "./shell"
 import { Library } from "./library"
 import { BottomMessage } from "./undo"
 import { SharedSwitchDialog } from "./shared-switch-dialog"
@@ -248,11 +248,12 @@ function Panel() {
   const item = Boolean(state.data && state.reader && !draft)
   const docked = state.askDock && state.data?.askPanel !== "studio" && viewOn(state.data, "ask-packdeck")
   return (
-    <SidebarProvider id="app" open={!narrow} keyboardShortcut={false} aria-busy={state.busy || state.readerRefreshing} className="h-svh min-h-0 overflow-hidden bg-sidebar">
+    <SidebarProvider id="app" data-window-chrome={windowChrome} open={!narrow} keyboardShortcut={false} aria-busy={state.busy || state.readerRefreshing} className="relative h-svh min-h-0 overflow-hidden bg-sidebar">
+      <WindowDragSurface />
       <PanelSidebar />
       {/* Not SidebarInset, which is a main element: a view's heading is the page's banner and only the screen is its main
           content. */}
-      <div data-testid="sheet" className="relative my-2 mr-2 flex w-full min-w-0 flex-1 flex-col overflow-hidden rounded-xl bg-background ring-1 ring-border">
+      <div data-testid="sheet" className="relative mt-[calc(var(--window-titlebar-inset)+var(--spacing)*2)] mr-2 mb-2 flex w-full min-w-0 flex-1 flex-col overflow-hidden rounded-xl bg-background ring-1 ring-border [-webkit-app-region:no-drag]">
         <ViewHead />
         <Notices />
         <div className="relative flex min-h-0 flex-1">

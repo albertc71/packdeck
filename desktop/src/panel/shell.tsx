@@ -24,7 +24,12 @@ import { count } from "./model"
 import { draftSending } from "./live-reply"
 import { usePanel, type View, shownView, viewOn } from "./panel-state"
 
-const searchShortcut = navigator.platform.startsWith("Mac") ? "⌘K" : "Ctrl K"
+export const windowChrome = navigator.platform.startsWith("Mac") ? "mac" : navigator.platform.startsWith("Win") ? "windows" : undefined
+const searchShortcut = windowChrome === "mac" ? "⌘K" : "Ctrl K"
+
+export function WindowDragSurface() {
+  return windowChrome ? <div aria-hidden="true" className="window-drag-surface" /> : null
+}
 
 export const VIEW_NAMES: Record<View, string> = {
   profiles: "Home",
@@ -67,7 +72,7 @@ export function PanelSidebar() {
   ] as Array<[View, React.ComponentType]>).filter(([id]) => viewOn(state.data, id) && (id !== "live" || state.data?.liveReply === "tab"))
   return (
     <Sidebar role="complementary">
-      <SidebarHeader className="gap-0 px-2 pt-3.5 pb-0.5">
+      <SidebarHeader className="mt-(--window-titlebar-inset) gap-0 px-2 pt-3.5 pb-0.5 [-webkit-app-region:no-drag]">
         <PackdeckBrand className="mb-3 h-[30px]" />
         {viewOn(state.data, "command-palette") ? (
           <SidebarMenuButton aria-label="Search or ask" tooltip={full(`Search skills, profiles and commands (${searchShortcut})`)} data-focus-key="open-palette" onClick={() => set({ paletteOpen: true })}>
