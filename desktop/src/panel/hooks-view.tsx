@@ -518,24 +518,32 @@ function HookSwitchControl({ hook }: { hook: HookRecord }) {
     )
   }
 
+  const isReadOnly = !hook.enforced
+    && hook.sourceKind !== "library"
+    && hook.states.length > 0
+    && hook.states.every((s) => s.status === "read-only")
+  const canDenyApproved = hook.sourceKind === "library" && hook.approvalStatus === "allowed"
+
   return (
     <div className="ml-auto flex shrink-0 items-center gap-1.5">
       <span className={`text-xs font-medium ${isOn ? "text-success-foreground" : "text-muted-foreground"}`}>
         {statusText}
       </span>
-      <PanelSwitch
-        checked={isOn}
-        focusKey={`hook-switch:${hook.id}`}
-        label={`Toggle hook ${hook.name}`}
-        disabled={state.busy || (!canToggle && !(hook.sourceKind === "library" && hook.approvalStatus === "allowed"))}
-        onChange={() => {
-          if (hook.sourceKind === "library" && hook.approvalStatus === "allowed") {
-            actions.denyHookPart(hook.id, hook.name)
-            return
-          }
-          actions.toggleHook(hook.id, !isOn, firstToggleableHookHarness(hook))
-        }}
-      />
+      {!isReadOnly ? (
+        <PanelSwitch
+          checked={isOn}
+          focusKey={`hook-switch:${hook.id}`}
+          label={`Toggle hook ${hook.name}`}
+          disabled={state.busy || (!canToggle && !canDenyApproved)}
+          onChange={() => {
+            if (canDenyApproved) {
+              actions.denyHookPart(hook.id, hook.name)
+              return
+            }
+            actions.toggleHook(hook.id, !isOn, firstToggleableHookHarness(hook))
+          }}
+        />
+      ) : null}
     </div>
   )
 }

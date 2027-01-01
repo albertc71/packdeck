@@ -69,7 +69,7 @@ import { resolveLinks } from "./resolve-links.ts";
 import { scriptWordIndex } from "./script-word.ts";
 import { isGone, type DiscoverOptions } from "./skills.ts";
 import { isWholePackMember, loadEntityQuarantine, loadPacks, loadProfiles, loadState, nothingSwitched, packageRunnersAllowed, PackdeckError, readingLibrary, settingsRead, unreadInLibrary, unreadSetting, visible } from "./store.ts";
-import { parseTomlHookLayout, parseTomlHooks, readTomlTopLevel, reinsertStashedTomlHook, removeParsedTomlHook, stashedTomlHookText, tomlStatements, type ParsedTomlHook, type RemovedTomlHook } from "./toml-edit.ts";
+import { extractTomlHookDeclaration, parseTomlHookLayout, parseTomlHooks, readTomlTopLevel, reinsertStashedTomlHook, removeParsedTomlHook, stashedTomlHookText, tomlStatements, type ParsedTomlHook, type RemovedTomlHook } from "./toml-edit.ts";
 import { assertPlainWritableSettingsTarget } from "./settings-access.ts";
 import { atomicWrite, atomicWriteSettings } from "./transaction.ts";
 import type {
@@ -262,6 +262,29 @@ function isSignedUserRequirements(grokHome: string, reqFile: string, text: strin
   }
   const top = settingsRead(reqFile, () => readTomlTopLevel(text), () => null);
   return top && (top.enforced === true || top.signed === true);
+}
+
+export interface LegacyHookRef {
+  legacyId: string;
+  legacyTagKey?: string;
+  legacyMatcher: string;
+}
+
+const legacyHookRefs = new WeakMap<HookRecord, LegacyHookRef>();
+
+export function legacyHookRefOf(hook: HookRecord): LegacyHookRef | undefined {
+  return legacyHookRefs.get(hook);
+}
+
+function missingHookMessage(hooks: readonly HookRecord[], id: string): string {
+  const displaced = hooks.filter((item) => legacyHookRefs.get(item)?.legacyId === id);
+  if (displaced.length === 1) {
+    return `hook ${id} changed ID to ${displaced[0].id} after its group matcher was restored; refresh the hook list and use ${displaced[0].id}`;
+  }
+  if (displaced.length > 1) {
+    return `hook ${id} is an old ID whose group matcher changed; refresh the hook list and select the intended hook`;
+  }
+  return `no hook found with id ${id}`;
 }
 
 function makeStableInlineId(
@@ -725,6 +748,40 @@ function reinsertInlineTomlHook(currentText: string, entry: StashedHookEntry): {
   }
 }
 
+function assertNoPartedGroupRejoined(beforeText: string, afterText: string, mutation: HookPositionMutation, place: string): void {
+  const beforeHooks = parseTomlHookLayout(beforeText).hooks;
+  if (!beforeHooks.some((item) => item.legacyLostMatcher)) return;
+  const afterHooks = parseTomlHookLayout(afterText).hooks;
+  for (const item of beforeHooks) {
+    if (!item.legacyLostMatcher) continue;
+    const rawIndex = item.rawHookIndex ?? item.hookIndex;
+    const removed =
+      mutation.event === item.event &&
+      mutation.groupIndex === item.groupIndex &&
+      (mutation.groupChanged || rawIndex === mutation.hookIndex);
+    if (removed) continue;
+    const nextGroupIndex = mutation.groupChanged && mutation.event === item.event && mutation.groupIndex < item.groupIndex
+      ? item.groupIndex - 1
+      : item.groupIndex;
+    const nextHookIndex = !mutation.groupChanged && mutation.event === item.event && mutation.groupIndex === item.groupIndex && mutation.hookIndex < rawIndex
+      ? item.hookIndex - 1
+      : item.hookIndex;
+    const staysParted = afterHooks.some(
+      (candidate) =>
+        candidate.legacyLostMatcher &&
+        candidate.event === item.event &&
+        candidate.groupIndex === nextGroupIndex &&
+        candidate.hookIndex === nextHookIndex &&
+        candidate.matcher === item.matcher,
+    );
+    if (!staysParted) {
+      throw new PackdeckError(
+        `switching off this hook would rejoin the separated Grok Build ${item.event} (${item.matcher}) hook to its group header and change saved hook IDs; edit ${place} by hand`,
+      );
+    }
+  }
+}
+
 // The text of a settings file without one hook, and the record that can put it back. place is the file's resolved path.
 function takeHookOut(hook: HookRecord, place: string, beforeText: string): { text: string; entry: StashedHookEntry; mutation: HookPositionMutation } {
   if (hook.storage !== "inline-json" && hook.storage !== "inline-toml") {
@@ -742,6 +799,9 @@ function takeHookOut(hook: HookRecord, place: string, beforeText: string): { tex
         ...(hook.flatEntry ? { flatEntry: true } : {}),
       }
     : toml!.mutation;
+  if (toml && (hook.rootId === "grok" || hook.rootId === "grok-system")) {
+    assertNoPartedGroupRejoined(beforeText, text, mutation, place);
+  }
   return {
     text,
     mutation,
@@ -1690,6 +1750,25 @@ function writeStashSwitch(home: string, { sourceFile, place, text, entries, enab
       restored?.set(place, { previous: previousIdentity, current: publishedFile.identity });
     }
   };
+}
+
+function tomlHookIdentityMeta(item: ParsedTomlHook, baseDir: string): {
+  kind: HookKind;
+  fullCommand: string | undefined;
+  listed: string[] | undefined;
+  identity: ReturnType<typeof buildHookIdentity>;
+} {
+  const kind: HookKind = item.type === "http" || (!item.type && item.url)
+    ? "http"
+    : item.type === "prompt"
+      ? "prompt"
+      : "command";
+  const fullCommand = item.command && item.args && item.args.length > 0
+    ? [item.command, ...item.args].join(" ")
+    : item.command;
+  const listed = item.command && item.args ? [item.command, ...item.args] : undefined;
+  const identity = buildHookIdentity(item.event, item.matcher, kind, fullCommand, item.url, baseDir, listed);
+  return { kind, fullCommand, listed, identity };
 }
 
 // Grok Build 2.0.15 reads ~/.claude and ~/.cursor under the user's home regardless of CLAUDE_CONFIG_DIR.
@@ -3743,27 +3822,62 @@ function scanTomlHookFile(
   const fileName = path.basename(filePath);
   const relPath = path.relative(opts.relativeBase, filePath).split(path.sep).join("/") || fileName;
 
+  const trackLegacy = opts.harness === "grok" && Array.isArray(opts.records) && parsed.some((item) => item.legacyLostMatcher);
+  const legacyIds: string[] = [];
+  const legacySeen = new Map<string, number>();
+  const currentSeen = new Map<string, number>();
+  const reservedForDisplaced = trackLegacy ? new Set(opts.reservedIds ?? []) : null;
+  const itemMeta: Array<ReturnType<typeof tomlHookIdentityMeta>> = [];
+
+  if (trackLegacy && reservedForDisplaced) {
+    for (let i = 0; i < parsed.length; i += 1) {
+      const item = parsed[i];
+      const meta = tomlHookIdentityMeta(item, baseDir);
+      itemMeta[i] = meta;
+      const legacyIdentity = item.legacyLostMatcher
+        ? buildHookIdentity(item.event, "", meta.kind, meta.fullCommand, item.url, baseDir, meta.listed)
+        : meta.identity;
+      const legacyId = makeStableInlineId(opts.rootId, relPath, item.event, legacyIdentity.idHash.slice(0, 8), legacySeen, opts.reservedIds);
+      legacyIds[i] = legacyId;
+      // Reserve every pre-fix ID (kept and displaced) so matcher restoration never moves an ID onto another declaration.
+      reservedForDisplaced.add(legacyId);
+    }
+  }
+
   for (let i = 0; i < parsed.length; i += 1) {
     const item = parsed[i];
-    const kind: HookKind = item.type === "http" || (!item.type && item.url)
-      ? "http"
-      : item.type === "prompt"
-        ? "prompt"
-        : "command";
-    const fullCommand = item.command && item.args && item.args.length > 0
-      ? [item.command, ...item.args].join(" ")
-      : item.command;
-    const listed = item.command && item.args ? [item.command, ...item.args] : undefined;
+    if (opts.harness === "codex" && item.style !== "grok-event-table") continue;
+    const computed = itemMeta[i];
+    const kind: HookKind = computed
+      ? computed.kind
+      : item.type === "http" || (!item.type && item.url)
+        ? "http"
+        : item.type === "prompt"
+          ? "prompt"
+          : "command";
+    const fullCommand = computed
+      ? computed.fullCommand
+      : item.command && item.args && item.args.length > 0
+        ? [item.command, ...item.args].join(" ")
+        : item.command;
+    const listed = computed ? computed.listed : (item.command && item.args ? [item.command, ...item.args] : undefined);
     if (!Array.isArray(opts.records)) {
       opts.records.inSettings.push({ kind, command: fullCommand, env: item.env, [unknownHome]: item[unknownHome], ...(listed ? { argv: listed, explicitArgv: true } : {}), sourceFile: filePath });
       continue;
     }
-    const identity = buildHookIdentity(item.event, item.matcher, kind, fullCommand, item.url, baseDir, listed);
+    const identity = computed ? computed.identity : buildHookIdentity(item.event, item.matcher, kind, fullCommand, item.url, baseDir, listed);
     const normEvent = displayHookEvent(item.event);
     const grokHookName = grokNames?.get(i);
-    const itemEnforced = Boolean(opts.enforced || item.enforced);
+    const itemEnforced = Boolean(opts.enforced || (opts.harness !== "codex" && item.enforced));
     const reason = opts.policyReason ?? (item.enforced ? "Enforced by policy configuration; cannot be disabled" : undefined);
-    const id = makeStableInlineId(opts.rootId, relPath, item.event, identity.idHash.slice(0, 8), opts.seenIds, opts.reservedIds);
+    const id = trackLegacy && reservedForDisplaced
+      ? (item.legacyLostMatcher
+          ? makeStableInlineId(opts.rootId, relPath, item.event, identity.idHash.slice(0, 8), currentSeen, reservedForDisplaced)
+          : legacyIds[i])
+      : makeStableInlineId(opts.rootId, relPath, item.event, identity.idHash.slice(0, 8), opts.seenIds, opts.reservedIds);
+    if (trackLegacy && reservedForDisplaced && item.legacyLostMatcher) {
+      reservedForDisplaced.add(id);
+    }
     const name = `${normEvent}:${item.matcher || "*"}:${(fullCommand ?? item.url ?? "").trim()}`;
 
     let state: HarnessEntityState;
@@ -3777,6 +3891,14 @@ function scanTomlHookFile(
       };
     } else if (opts.allowManagedOnly === null) {
       state = unknownPolicy();
+    } else if (opts.harness === "codex") {
+      state = {
+        harness: "codex",
+        status: "read-only",
+        detail: "Defined in config.toml; edit it there",
+        canToggle: false,
+        mode: "read-only",
+      };
     } else if (opts.suppressedByManagedOnly && opts.allowManagedOnly) {
       state = {
         harness: "grok",
@@ -3835,7 +3957,7 @@ function scanTomlHookFile(
       };
     }
 
-    opts.records.push({
+    const record: HookRecord = {
       id,
       name,
       kind,
@@ -3866,7 +3988,19 @@ function scanTomlHookFile(
       ...(itemEnforced ? { enforced: true, ...(reason ? { policyReason: reason } : {}) } : {}),
       sha256: identity.sha256,
       duplicateStatus: { status: "unique" },
-    });
+    };
+    if (trackLegacy && item.legacyLostMatcher) {
+      legacyHookRefs.set(record, { legacyId: legacyIds[i], legacyMatcher: "" });
+    }
+    opts.records.push(record);
+  }
+  if (trackLegacy) {
+    for (const [key, count] of legacySeen) {
+      opts.seenIds.set(key, Math.max(opts.seenIds.get(key) ?? 0, count));
+    }
+    for (const [key, count] of currentSeen) {
+      opts.seenIds.set(key, Math.max(opts.seenIds.get(key) ?? 0, count));
+    }
   }
 }
 
@@ -4861,33 +4995,71 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held, un
 // Keep the id used by switches and saved references. Its hash drops quotes and joins arguments, so it cannot tell
 // which spelling of a command was tagged. Hash the full declaration without storing its text. Grok rows keep
 // relativePath as their source so tags saved before Grok hooks moved to hash-based ids stay attached.
+function settingsTagBase(hook: HookRecord, matcher: string): string {
+  const isGrok = hook.rootId === "grok" || hook.rootId === "grok-system";
+  // makeStableInlineId keeps the original file and event even in the stash, where relativePath is only a basename.
+  const stripped = hook.id.replace(/:[0-9a-f]{8}(?::\d+)?$/, "");
+  const source = isGrok && hook.rawEvent && stripped.startsWith(`${hook.rootId}:`) && stripped.endsWith(`:${hook.rawEvent}`)
+    ? stripped.slice(hook.rootId.length + 1, -(hook.rawEvent.length + 1))
+    : isGrok
+      ? hook.relativePath
+      : stripped;
+  return sha256Text(JSON.stringify([
+    hook.rootId, source, hook.groupName, hook.rawEvent, matcher, hook.shell,
+    hook.kind, hook.command, hook.explicitArgv ? hook.argv : null, hook.url,
+  ]));
+}
+
 function assignSettingsTagKeys(records: HookRecord[]): void {
-  const copies = new Map<string, HookRecord[]>();
+  const entries: Array<{
+    hook: HookRecord;
+    ref?: LegacyHookRef;
+    legacyBase: string;
+    currentBase: string;
+    keptTagKey?: string;
+  }> = [];
+  const legacyCopies = new Map<string, typeof entries>();
   for (const hook of records) {
     if (hook.storage !== "inline-json" && hook.storage !== "inline-toml" && hook.storage !== "policy") continue;
     const isGrok = hook.rootId === "grok" || hook.rootId === "grok-system";
     if (hook.kind !== "command" && !isGrok) continue;
-    // makeStableInlineId keeps the original file and event even in the stash, where relativePath is only a basename.
-    const stripped = hook.id.replace(/:[0-9a-f]{8}(?::\d+)?$/, "");
-    const source = isGrok && hook.rawEvent && stripped.startsWith(`${hook.rootId}:`) && stripped.endsWith(`:${hook.rawEvent}`)
-      ? stripped.slice(hook.rootId.length + 1, -(hook.rawEvent.length + 1))
-      : isGrok
-        ? hook.relativePath
-        : stripped;
-    const key = sha256Text(JSON.stringify([
-      hook.rootId, source, hook.groupName, hook.rawEvent, hook.matcher, hook.shell,
-      hook.kind, hook.command, hook.explicitArgv ? hook.argv : null, hook.url,
-    ]));
-    const group = copies.get(key) ?? [];
-    group.push(hook);
-    copies.set(key, group);
+    const ref = legacyHookRefs.get(hook);
+    const currentBase = settingsTagBase(hook, hook.matcher);
+    const legacyBase = ref ? settingsTagBase(hook, ref.legacyMatcher) : currentBase;
+    const entry = { hook, ref, legacyBase, currentBase };
+    entries.push(entry);
+    const group = legacyCopies.get(legacyBase) ?? [];
+    group.push(entry);
+    legacyCopies.set(legacyBase, group);
   }
   // Stashed rows come last in the scan but keep their old occurrence numbers. Count only identical declarations,
   // so inserting a different command with the same legacy hash cannot displace a tag.
-  const occurrence = (hook: HookRecord) => Number(/:[0-9a-f]{8}:(\d+)$/.exec(hook.id)?.[1] ?? 0);
-  for (const [key, group] of copies) {
-    group.sort((a, b) => occurrence(a) - occurrence(b));
-    group.forEach((hook, index) => { hook.tagKey = `hook:settings:${key}:${index}`; });
+  const occurrence = (id: string) => Number(/:[0-9a-f]{8}:(\d+)$/.exec(id)?.[1] ?? 0);
+  const reservedTagKeys = new Set<string>();
+  for (const [legacyBase, group] of legacyCopies) {
+    group.sort((a, b) => occurrence(a.ref?.legacyId ?? a.hook.id) - occurrence(b.ref?.legacyId ?? b.hook.id));
+    group.forEach((entry, index) => {
+      const slotKey = `hook:settings:${legacyBase}:${index}`;
+      reservedTagKeys.add(slotKey);
+      if (entry.ref) entry.ref.legacyTagKey = slotKey;
+      else entry.keptTagKey = slotKey;
+    });
+  }
+  const nextSlot = new Map<string, number>();
+  for (const entry of entries) {
+    if (!entry.ref) {
+      entry.hook.tagKey = entry.keptTagKey;
+      continue;
+    }
+    let idx = nextSlot.get(entry.currentBase) ?? 0;
+    let candidate = `hook:settings:${entry.currentBase}:${idx}`;
+    while (reservedTagKeys.has(candidate)) {
+      idx += 1;
+      candidate = `hook:settings:${entry.currentBase}:${idx}`;
+    }
+    nextSlot.set(entry.currentBase, idx + 1);
+    reservedTagKeys.add(candidate);
+    entry.hook.tagKey = candidate;
   }
 }
 
@@ -5243,6 +5415,16 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
     reservedIds,
     records,
   });
+  scanTomlHookFile(homes, path.join(homes.codex, "config.toml"), {
+    rootId: "codex",
+    packId: "installed:codex",
+    harness: "codex",
+    relativeBase: homes.codex,
+    state,
+    seenIds,
+    reservedIds,
+    records,
+  });
   scanStandaloneHookDirectory(path.join(homes.codex, "hooks"), {
     rootId: "codex",
     packId: "installed:codex",
@@ -5476,7 +5658,7 @@ function switchHook(
   const readBack = () => scanHooks(options.homes, destination.forRead()).find((item) => item.id === id);
   const hooks = scanHooks(options.homes, home);
   const hook = hooks.find((item) => item.id === id);
-  if (!hook) throw new PackdeckError(`no hook found with id ${id}`);
+  if (!hook) throw new PackdeckError(missingHookMessage(hooks, id));
 
   if (hook.enforced) {
     throw new PackdeckError(
@@ -5889,7 +6071,7 @@ export function switchNamedHooks(
   for (const id of new Set(ids)) {
     const hook = hooks.find((item) => item.id === id);
     if (!hook) {
-      reasons.push(`no hook found with id ${id}`);
+      reasons.push(missingHookMessage(hooks, id));
       continue;
     }
     if (hook.sourceKind === "library") {
@@ -6255,12 +6437,24 @@ function packScript(hook: HookRecord): { file: string; root: string; startsItsel
   return root && inPack(at) ? { file: path.join(root, words[at].slice(ROOT_WORD.length)), root, startsItself: at === 0 } : null;
 }
 
-function readScript(file: string, allowRoots: string[], startsItself = false): { scriptPath: string; scriptContent: string } | null {
+function readScript(
+  file: string,
+  allowRoots: string[],
+  startsItself = false,
+  excludeFile?: { path: string; stat: fs.BigIntStats },
+): { scriptPath: string; scriptContent: string } | null {
   const real = safeRealPath(file);
   if (!real || !insideRoot(real, allowRoots)) return null;
   try {
-    const stat = fs.statSync(real);
-    if (!stat.isFile() || stat.size > SOURCE_LIMITS.bytes) return null;
+    const stat = fs.statSync(real, { bigint: true });
+    if (!stat.isFile() || stat.size > BigInt(SOURCE_LIMITS.bytes)) return null;
+    if (
+      excludeFile &&
+      (sameSpelling(real) === sameSpelling(excludeFile.path) ||
+        (stat.ino !== 0n && excludeFile.stat.ino !== 0n && stat.dev === excludeFile.stat.dev && stat.ino === excludeFile.stat.ino))
+    ) {
+      return null;
+    }
     const bytes = fs.readFileSync(real);
     // A compiled program has no text to show. Only a file the hook starts itself can be left out as one: node runs a
     // script that opens with a program's first bytes, so a pack could hide the script it gives node behind them.
@@ -6441,9 +6635,16 @@ const shownSourceRoots = (homes: Homes, home: string) => [
   ...(homes.grokSystem ? [homes.grokSystem] : []),
 ];
 
+export function isCodexConfigTomlHook(hook: Pick<HookRecord, "storage" | "rootId" | "relativePath">): boolean {
+  return hook.storage === "inline-toml"
+    && hook.rootId === "codex"
+    && hook.relativePath === "config.toml";
+}
+
 export function readHookSource(homes: Homes, home: string, id: string): HookSourceRead {
-  const hook = scanHooks(homes, home).find((item) => item.id === id);
-  if (!hook) throw new PackdeckError(`no hook found with id ${id}`);
+  const hooks = scanHooks(homes, home);
+  const hook = hooks.find((item) => item.id === id);
+  if (!hook) throw new PackdeckError(missingHookMessage(hooks, id));
 
   if (hook.stashed) {
     const entry = loadStashedHooks(home).find((item) => item.id === id);
@@ -6472,7 +6673,7 @@ export function readHookSource(homes: Homes, home: string, id: string): HookSour
   if (!resolved || !insideRoot(resolved, allowRoots)) {
     throw new PackdeckError(`refusing to read hook source outside allowed folders: ${targetFile}`);
   }
-  const stat = fs.statSync(resolved);
+  const stat = fs.statSync(resolved, { bigint: true });
   if (stat.isDirectory()) {
     const idx = ["index.ts", "index.js"].map((f) => path.join(resolved, f)).find((f) => fs.existsSync(f));
     if (!idx) throw new PackdeckError(`hook folder ${targetFile} has no readable index file`);
@@ -6480,10 +6681,25 @@ export function readHookSource(homes: Homes, home: string, id: string): HookSour
     if (idxStat.size > SOURCE_LIMITS.bytes) throw new PackdeckError(`hook source exceeds size limit: ${idx}`);
     return { hook, content: fs.readFileSync(idx, "utf8") };
   }
-  if (!stat.isFile() || stat.size > SOURCE_LIMITS.bytes) {
+  if (!stat.isFile() || stat.size > BigInt(SOURCE_LIMITS.bytes)) {
     throw new PackdeckError(`hook source is unreadable or exceeds size limit: ${targetFile}`);
   }
-  const content = fs.readFileSync(resolved, "utf8");
+  const rawContent = fs.readFileSync(resolved, "utf8");
+  const isCodexConfigToml = isCodexConfigTomlHook(hook);
+  let content = rawContent;
+  if (isCodexConfigToml) {
+    const extracted = extractTomlHookDeclaration(rawContent, {
+      event: hook.rawEvent ?? hook.event,
+      groupIndex: hook.groupIndex ?? 0,
+      hookIndex: hook.hookIndex ?? 0,
+      command: hook.command,
+      url: hook.url,
+    });
+    if (extracted === null) {
+      throw new PackdeckError(`${targetFile} no longer contains hook ${hook.name}; rescan hooks and try again`);
+    }
+    content = extracted;
+  }
 
   const inPack = packScript(hook);
   if (inPack) return { hook, content, ...(readScript(inPack.file, [inPack.root], inPack.startsItself) ?? {}) };
@@ -6492,7 +6708,11 @@ export function readHookSource(homes: Homes, home: string, id: string): HookSour
   if (hook.command && hook.storage !== "standalone-file") {
     const { own, named } = shownScriptWords(hook, homeInShownCommand(homes));
     const baseDir = shownScriptBase(hook, () => resolved);
-    const read = (word: string | undefined, startsItself = false) => word ? readScript(path.resolve(baseDir, word), allowRoots, startsItself) : null;
+    const read = (word: string | undefined, startsItself = false) => {
+      if (!word) return null;
+      const candidate = path.resolve(baseDir, word);
+      return readScript(candidate, allowRoots, startsItself, isCodexConfigToml ? { path: resolved, stat } : undefined);
+    };
     script = read(own, true) ?? read(named);
   }
 

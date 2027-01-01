@@ -14,7 +14,7 @@ import { readHookHome, type HomeReading, type HookHome } from "./hook-home.ts";
 import { installedCommandFiles } from "./commands.ts";
 import { closedAgentFolders, emptiedAgentFolders, insideClosed, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { harnessReports } from "./harnesses.ts";
-import { antigravityGroupHooks, parseJsonOrJsonc, scanLoadoutHooks } from "./hooks.ts";
+import { antigravityGroupHooks, isCodexConfigTomlHook, parseJsonOrJsonc, scanLoadoutHooks } from "./hooks.ts";
 import { insideSource, packFilesRoot, pluginSlug, reachedThroughLink } from "./paths.ts";
 import { antigravityHookGrouped, antigravityMatcher, askedProgram, isPackInterpreter, packParts, targetEntry, type ExecPart, type Inventory, type PluginParts, type Target } from "./plugin-parts.ts";
 import { resolveLinks } from "./resolve-links.ts";
@@ -2014,10 +2014,11 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions,
       const writtenEvent = hook.rawEvent ?? hook.event;
       const ignored =
         !hook.enforced &&
-        hook.storage === "inline-json" &&
-        ((harness === "antigravity" && !antigravityRuns(writtenEvent)) ||
-          (harness === "codex" && !codexRuns(writtenEvent)));
-      const eligible = hook.enforced ? true : (!ignored && !hook.quarantined && !hook.stashed && state?.status === "on");
+        ((harness === "antigravity" && hook.storage === "inline-json" && !antigravityRuns(writtenEvent)) ||
+          (harness === "codex" &&
+            (hook.storage === "inline-json" || isCodexConfigTomlHook(hook)) &&
+            !codexRuns(writtenEvent)));
+      const eligible = hook.enforced ? true : (!ignored && !hook.quarantined && !hook.stashed && (state?.status === "on" || (isCodexConfigTomlHook(hook) && state?.status === "read-only")));
       const statusDetail = hook.enforced
         ? (hook.policyReason ?? "Enforced by policy")
         : (state?.detail ?? (!eligible ? (hook.quarantined ? "Quarantined" : hook.stashed ? "Stashed" : "Off") : undefined));
