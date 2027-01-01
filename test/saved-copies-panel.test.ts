@@ -17,7 +17,7 @@ test("the desktop app's notice and a saved copy's skill in the Library", async (
   let pack = "";
   // What `claude plugin install` leaves behind (Claude Code 2.1.358): a copy of the plugin folder and its record.
   let install = () => {};
-  const { doc, nav, refresh } = await setup(t, undefined, (dir) => {
+  const { doc, nav, refresh, requests } = await setup(t, undefined, (dir) => {
     const home = path.join(dir, "home");
     const homes = { ...defaultHomes(home), packdeck: path.join(dir, "packdeck") };
     for (const folder of [homes.claude, homes.cursor!]) fs.mkdirSync(folder, { recursive: true });
@@ -82,8 +82,13 @@ test("the desktop app's notice and a saved copy's skill in the Library", async (
   await refresh();
   await waitForDom(doc, "the renewed copy", () => skillRow(doc, key) && !skillRow(doc, key)!.textContent!.includes("Grok Build desktop kept on"));
 
+  const sent: unknown[] = [];
+  const toggleMany = requests["packdeck.installed.toggleMany"];
+  requests["packdeck.installed.toggleMany"] = (input) => { sent.push(input); return toggleMany(input); };
   notice()!.querySelector<HTMLButtonElement>('[data-focus-key="desktop-switch-off"]')!.click();
   await waitForDom(doc, "the notice to go", () => !notice() && doc.querySelector("#app[aria-busy=false]"));
+  // The engine reads a missing `enabled` as off too, so the request itself is checked.
+  assert.equal(JSON.stringify(sent), JSON.stringify([{ items: [{ packId: "installed:claude", relativePath: "meeting-notes", harness: "cursor" }], enabled: false }]));
   assert.equal(fs.existsSync(off), false, "the press moves the folder aside");
 });
 

@@ -31,7 +31,7 @@ export function DesktopNotice() {
           {held.length ? <p className="mt-1">{`${wordList(held)} also ${held.length === 1 ? "comes" : "come"} through a profile, so ${held.length === 1 ? "it stays" : "they stay"} on there until Claude Code's saved copy is renewed.`}</p> : null}
         </div>
         <Button variant="outline" className={`${SMALL} shrink-0 text-foreground`} data-focus-key="desktop-switch-off" disabled={state.busy}
-          onClick={() => actions.toggleSkillsBatch(left.map((item) => ({ packId: item.packId, relativePath: item.relativePath, harness: "cursor" as const })), [], false)}>
+          onClick={() => actions.toggleSkillsBatch(left.map((item) => ({ packId: item.packId, relativePath: item.relativePath, name: item.name, harness: "cursor" as const })), [], [], false)}>
           {`Switch ${one ? "it" : "them"} off there too`}
         </Button>
       </div>
