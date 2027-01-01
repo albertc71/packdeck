@@ -486,7 +486,8 @@
     margin: 0 1px;
     border: 1px solid var(--warning-border);
     border-radius: 4px;
-    background: var(--warning-soft);
+    /* Opaque, so a flagged or changed line's tint never adds to its own. */
+    background: var(--background);
     padding: 0 2px;
     color: var(--warning-foreground);
     font-size: 11px;
