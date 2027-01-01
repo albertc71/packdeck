@@ -110,6 +110,31 @@ test("with a damaged profiles.json a closed skill marks only a withdrawn hook un
   }
 });
 
+// Two gaps can meet: nobody can tell which hooks were approved, and a skill in Claude Code's copy is closed. The written
+// plugin still says what runs, so the closed folder alone decides which pairs are unchecked, as it does with the file readable.
+test("with a damaged approvals.json only the hooks of a closed skill are marked unchecked", { skip }, (t) => {
+  const { home, homes, engine } = agentFolders(t);
+  const plugin = skillHookProfile(t, engine, home, homes.claude, homes.packdeck, homes.codex);
+  fs.writeFileSync(path.join(homes.packdeck, "approvals.json"), "{}");
+  const read = (shut: string | undefined, hidden: string[]) => {
+    const warnings: string[] = [];
+    const rows = engine.hooks({ event: "PostToolUse" }, undefined, undefined, (folder) => warnings.push(folder));
+    assert.deepEqual(warnings, hidden.length ? [shut] : [], shut);
+    for (const name of ["ship", "review", "audit"]) {
+      const pair = rows.filter(({ command }) => command?.endsWith(` ${name} complete`));
+      const status = hidden.includes(name) ? "check-incomplete" : "active-duplicate";
+      assert.deepEqual(pair.map((row) => [row.sourceKind, row.duplicateStatus.status, row.duplicateStatus.harnesses]).sort(),
+        [["installed", status, ["claude"]], ["library", status, ["claude"]]], `${name}, ${shut ?? "all open"}`);
+      assert.equal(pair.find((row) => row.sourceKind === "library")!.approvalStatus, "unread", name);
+    }
+  };
+  read(undefined, []);
+  for (const [folder, hidden] of [["skills/ship", ["ship"]], ["skills/audit", ["audit"]], ["skills", ["ship", "audit"]], ["claude-skills/review", ["review"]], ["grok-skills", []]] as const) {
+    const shut = path.join(plugin, folder);
+    closed([shut], () => read(shut, [...hidden]));
+  }
+});
+
 test("packdeck hooks warns once beside plain and filtered JSON results without hiding either start", { skip }, (t) => {
   const { home, homes, engine } = agentFolders(t);
   const folder = path.join(skillHookProfile(t, engine, home, homes.claude, homes.packdeck), "skills");
