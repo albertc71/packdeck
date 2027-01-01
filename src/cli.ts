@@ -244,12 +244,17 @@ function withClosedNotices<T>(
   }
 }
 
-function printClosedFolders(folders: readonly ClosedFolder[]): void {
-  for (const folder of folders) {
-    const line = folder.emptied
-      ? `${couldNotOpen(folder)}, though it changed something there before, so what it holds is left out.`
-      : `${couldNotOpen(folder)}, so what it holds is left out.`;
-    console.error(visible(line));
+// reasons are what else a closed folder keeps from a list. One about a folder already named, or in one, goes on that line.
+function printClosedFolders(folders: readonly ClosedFolder[], reasons: readonly { folder: ClosedFolder; reason: string }[] = []): void {
+  const lines = folders.map((folder) => ({ folder, said: ["what it holds is left out"] }));
+  for (const { folder, reason } of reasons) {
+    const line = lines.find((named) => insideClosed([named.folder], folder.path));
+    if (!line) lines.push({ folder, said: [reason] });
+    else if (!line.said.includes(reason)) line.said.push(reason);
+  }
+  for (const { folder, said } of lines) {
+    const changed = folder.emptied ? ", though it changed something there before" : "";
+    console.error(visible(`${couldNotOpen(folder)}${changed}, so ${said.join(", and ")}.`));
   }
 }
 
@@ -738,7 +743,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       const harness = flag(rest, "--harness") as HarnessId | undefined;
       const sourceKind = flag(rest, "--source") as "installed" | "library" | "policy" | undefined;
       const event = flag(rest, "--event");
-      const closedPlugins = new Map<string, string>();
+      const reasons: { folder: ClosedFolder; reason: string }[] = [];
       let rejection = "";
       const { result: { list, unread, mods, unseen }, leftOut } = showingClosed(engine, (unopened) => ({
         list: engine.hooks({
@@ -749,12 +754,12 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
           if ((!harness || harness === "antigravity") && (!sourceKind || sourceKind === "installed")) {
             rejection = `Antigravity did not load any hooks from ${file}: ${reason}`;
           }
-        }, (folder, error, contents) => {
-          const reason = contents === "skills"
+        }, (folder, error, contents) => reasons.push({
+          folder: { path: folder, error },
+          reason: contents === "skills"
             ? "it could not check all the hooks Claude Code loads from skills there"
-            : "this list may not show which agents load a pack's hook from there";
-          closedPlugins.set(folder, `${couldNotOpen({ path: folder, error })}, so ${reason}.`);
-        }),
+            : "this list may not show which agents load a pack's hook from there",
+        })),
         unread: engine.unreadPackFiles({
           kind: "hook",
           ...(harness ? { harness } : {}),
@@ -791,8 +796,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
         console.log(MOD_WARNING);
       }
       for (const line of unseen) console.error(visible(`warning: ${line}`));
-      printClosedFolders(leftOut);
-      for (const warning of closedPlugins.values()) console.error(visible(warning));
+      printClosedFolders(leftOut, reasons);
       return;
     }
     if (action === "on" || action === "off") {

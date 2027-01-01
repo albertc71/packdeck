@@ -575,7 +575,7 @@ test("bounded check: closed hook, subagent, command and skill subfolders are nam
   }
 });
 
-test("real packdeck CLI lists ids usable for hooks off and mcp off beside closed folders, deduplicates trailing-slash env homes, suppresses false empty messages and rejects malformed open settings", { skip }, (t) => {
+test("real packdeck CLI lists ids usable for hooks off and mcp off beside closed folders, deduplicates trailing-slash and overlapping env homes, suppresses false empty messages and rejects malformed open settings", { skip }, (t) => {
   const { home } = preparedWorld(t);
   const claude = path.join(home, ".claude");
   const grok = path.join(home, ".grok");
@@ -664,6 +664,30 @@ test("real packdeck CLI lists ids usable for hooks off and mcp off beside closed
     assert.match(readAgent.stdout, /List the files the change touches/);
     assert.deepEqual(stderrLines(readAgent.stderr), [CLOSED_LINE(grok)]);
   });
+
+  // One folder can be both an agent's own and a place a profile's plugin loads from. hooks list names it once with both
+  // reasons, and keeps any other closed folder's line to its own.
+  const plugins = path.join(grok, "plugins");
+  const cursor = path.join(home, ".cursor");
+  const both = (folder: string) => CLOSED_LINE(folder).replace(/\.$/, ", and this list may not show which agents load a pack's hook from there.");
+  for (const [codexHome, shut, expected] of [
+    [plugins, [plugins], [both(plugins)]],
+    [`${plugins}/`, [plugins], [both(`${plugins}/`)]],
+    [path.join(plugins, "pd-daily"), [path.join(plugins, "pd-daily/hooks")], [both(path.join(plugins, "pd-daily/hooks"))]],
+    [plugins, [plugins, cursor], [CLOSED_LINE(cursor), both(plugins)]],
+  ] as const) {
+    closed([...shut], () => {
+      const json = spawnPackdeck(home, ["hooks", "list", "--json"], { CODEX_HOME: codexHome });
+      assert.equal(json.status, 0, json.stderr);
+      assert.deepEqual(stderrLines(json.stderr), expected, `hooks list --json, CODEX_HOME ${codexHome}, closed ${shut}`);
+      const plain = spawnPackdeck(home, ["hooks", "list"], { CODEX_HOME: codexHome });
+      assert.equal(plain.status, 0, plain.stderr);
+      assert.deepEqual(stderrLines(plain.stderr), expected, `hooks list, CODEX_HOME ${codexHome}, closed ${shut}`);
+      const ids = (JSON.parse(json.stdout) as Array<{ id: string }>).map((hook) => hook.id).sort();
+      assert.ok(ids.length > 0);
+      assert.deepEqual(plainIds(plain.stdout), ids);
+    });
+  }
 
   const claudeOnlyHome = scratchFolder(t, "packdeck-claude-only-");
   const write = (rel: string, text: string) => {
