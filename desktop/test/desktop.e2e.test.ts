@@ -5065,11 +5065,13 @@ test("Organizer refreshes an audit-only library and restores a checked reply and
   await restarted.page.getByTestId("create-line-toggle").getByText("Claude Code").waitFor({ timeout: ROUTES_CHECK_MS });
   await restarted.page.getByTestId("create-input").press("Enter");
   await pick(restarted.page).waitFor({ timeout: ROUTES_CHECK_MS });
+  await idle(restarted.page);
   assert.equal(await restarted.page.getByRole("button", { name: "Add 1 tag", exact: true }).isEnabled(), true);
   const folder = path.join(env.PACKDECK_HOME!, "organizer-replies");
   const [saved] = fs.readdirSync(folder);
   fs.writeFileSync(path.join(folder, saved), "Not a complete saved reply");
   await click(restarted.page, "Read the library again");
+  await restarted.page.getByTestId("tidy-reply-warning").filter({ hasText: "could not verify the saved reply" }).waitFor();
   await restarted.page.getByRole("button", { name: /^Add \d+ tag/ }).waitFor({ state: "detached" });
   assert.equal(fs.existsSync(path.join(env.PACKDECK_HOME!, "tags.json")), false);
 });
