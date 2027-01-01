@@ -7,7 +7,7 @@ import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 
 import { AgentStack } from "./home-parts"
-import { firstToggleableHookHarness } from "./hub-shared"
+import { firstToggleableHookHarness, hookIsReadOnly } from "./hub-shared"
 import { EntryFacts } from "./library-facts"
 import { tileHeight, useLibraryColumns, useVisibleLines } from "./library-lines"
 import { libraryLines, typeLabel, type LibraryEntry, type LibraryKind } from "./library-model"
@@ -111,6 +111,8 @@ const Item = React.memo(function Item({ entry, tile, details, selected, open, po
   const id = React.useId()
   const testable = entry.kind === "skills" || entry.kind === "agents"
   const agents = entry.agents.map((agent) => ({ id: agent, display: labels[agent] ?? agent }))
+  // Faded logos say off. A hook Packdeck only reads may well be running.
+  const faded = !entry.on && !(entry.kind === "hooks" && hookIsReadOnly(entry.record))
   const tick = (
     <Checkbox
       checked={selected}
@@ -165,7 +167,7 @@ const Item = React.memo(function Item({ entry, tile, details, selected, open, po
       {tick}
       {name}
       <span className="flex min-h-8 min-w-0 items-center gap-2">
-        <AgentStack agents={agents} off={!entry.on} max={entry.control.type === "fixed" || (entry.control.type === "switch" && entry.control.locked) ? 3 : 4} className="mr-auto" />
+        <AgentStack agents={agents} off={faded} max={entry.control.type === "fixed" || (entry.control.type === "switch" && entry.control.locked) ? 3 : 4} className="mr-auto" />
         {test}{control}
       </span>
     </div>
@@ -175,7 +177,7 @@ const Item = React.memo(function Item({ entry, tile, details, selected, open, po
       {tick}
       {name}
       {trouble}{test}
-      <AgentStack agents={agents} off={!entry.on} max={4} className="w-[90px] justify-end @max-[520px]/list:hidden" />
+      <AgentStack agents={agents} off={faded} max={4} className="w-[90px] justify-end @max-[520px]/list:hidden" />
       {control}
     </div>
   )

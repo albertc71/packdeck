@@ -1,6 +1,6 @@
 // Intent: parted Grok Build and read-only Codex config.toml hooks show in the Library's List, Tiles and Who has what,
-// with their true matcher in the hook's panel, no switch on read-only Codex entries and only the selected
-// declaration under Read the file.
+// with their true matcher in the hook's panel, no switch and no off look on read-only Codex entries and only
+// the selected declaration under Read the file.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -68,6 +68,11 @@ test("the Library's list, tiles, Who has what and hook panel show parted Grok an
     'type = "command"',
     'command = "npm run lint"',
     "",
+    "[[hooks.SessionEnd]]",
+    "[[hooks.SessionEnd.hooks]]",
+    'type = "command"',
+    'command = "npm run tidy"',
+    "",
     "[[hooks.Stop]]",
     "enforced = true",
     "[[hooks.Stop.hooks]]",
@@ -100,6 +105,7 @@ test("the Library's list, tiles, Who has what and hook panel show parted Grok an
   });
 
   fs.writeFileSync(path.join(dir, "grok", "config.toml"), grokConfig);
+  fs.writeFileSync(path.join(dir, "grok", "disabled-hooks"), "user:session_end[0].hooks[0]\n");
   fs.writeFileSync(path.join(dir, "codex", "config.toml"), codexConfig);
   fs.writeFileSync(path.join(dir, "codex", "hooks.json"), codexJson);
 
@@ -108,6 +114,7 @@ test("the Library's list, tiles, Who has what and hook panel show parted Grok an
   doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:hooks"]')!.click();
   const row = (command: string) => [...doc.querySelectorAll<HTMLElement>("[data-hook-id]")].find((el) => el.querySelector(`[title*="${command}"]`))!;
   const switches = (el: ParentNode) => el.querySelectorAll<HTMLButtonElement>('[role="switch"]');
+  const faded = (command: string, agent: string) => row(command).querySelector(`[role="img"][aria-label="${agent}"]`)!.classList.contains("grayscale");
   const showsEach = (layout: string) => {
     assert.ok(row("npm run audit"), `${layout} lists the separated hook`);
     assert.equal(switches(row("npm run audit"))[0]?.disabled, true, `${layout}: the separated hook cannot be switched off`);
@@ -115,6 +122,9 @@ test("the Library's list, tiles, Who has what and hook panel show parted Grok an
     assert.match(row("npm run docs").textContent!, /Read-only/, layout);
     assert.equal(switches(row("npm run docs")).length, 0, `${layout}: nothing to switch in Codex's config.toml`);
     assert.equal(switches(row("npm run start")).length, 1, `${layout}: Codex's hooks.json keeps its switch`);
+    assert.equal(switches(row("npm run tidy"))[0]?.getAttribute("aria-checked"), "false", `${layout}: this hook is off`);
+    assert.equal(faded("npm run tidy", "Grok Build terminal"), true, `${layout}: a hook that is off fades its agents`);
+    assert.equal(faded("npm run docs", "Codex"), false, `${layout}: a hook Packdeck only reads does not look off`);
     // A hook a policy enforces says so in words, unlike one that Packdeck only reads.
     assert.match(row("npm run policy-guard").textContent!, /Always on/, layout);
   };
@@ -165,7 +175,7 @@ test("the Library's list, tiles, Who has what and hook panel show parted Grok an
 
   await chooseMenu(doc, "View", "List");
   await waitForDom(doc, "list restored", () => row("npm run lint"));
-  fs.writeFileSync(path.join(dir, "grok", "disabled-hooks"), "user:post_tool_use[0].hooks[0]\n");
+  fs.writeFileSync(path.join(dir, "grok", "disabled-hooks"), "user:session_end[0].hooks[0]\nuser:post_tool_use[0].hooks[0]\n");
   await refresh();
   await waitForDom(doc, "disabled Grok hook reflected", () =>
     doc.querySelector('#app[aria-busy="false"]') && switches(row("npm run lint"))[0]?.getAttribute("aria-checked") === "false");
