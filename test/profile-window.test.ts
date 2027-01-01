@@ -12,7 +12,8 @@ import { agents } from "./agent-commands.ts";
 import { dropOut, filesOf } from "./agent-folders.ts";
 import { commandHome } from "./command-home.ts";
 
-function setup(t: TestContext) {
+// With linked, the Packdeck folder is a link to the folder that holds the library.
+function setup(t: TestContext, { linked = false } = {}) {
   const command = commandHome(t, "packdeck-profile-window-");
   const { home, write, skill } = command;
   // The hook below runs node, so the stand-in search path holds this one.
@@ -32,6 +33,10 @@ function setup(t: TestContext) {
   write("project/.claude/skills/local/SKILL.md", "---\nname: local\ndescription: Used here.\n---\n");
 
   const homes = homesFromEnv(process.env, home);
+  if (linked) {
+    fs.mkdirSync(path.join(home, "packdeck-data"));
+    fs.symlinkSync(path.join(home, "packdeck-data"), homes.packdeck, "junction");
+  }
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [home], registerWithCli: true, runner: agents(homes, {}, []) });
   const pack = engine.add(path.join(home, "team-pack"), []);
   engine.createProfile("writing");
@@ -263,4 +268,39 @@ test("an emptied Claude Code folder blocks only its own window, with no command 
   assert.deepEqual([claude.command, claude.canLaunch], ["", false]);
   assert.equal(preview("codex").profile!.blocked, null);
   putBack();
+});
+
+// A saved pack's skills name the Packdeck folder as it is set up, and the window writes to the folder it leads to.
+test("a window keeps a switched-on profile's approved parts when the Packdeck folder is a link", async (t) => {
+  const { engine, pack, open, generated } = setup(t, { linked: true });
+  const hook = engine.hooks({ sourceKind: "library" }).find((item) => item.packId === pack.id)!;
+  engine.allowPart(hook.id, hook.approvalHash!);
+  engine.on("writing");
+  const before = filesOf(generated);
+  assert.ok(fs.existsSync(path.join(generated, "hooks", "hooks.json")));
+
+  for (const agent of ["claude", "codex"]) {
+    const { status, stderr } = await open(agent);
+    assert.equal(status, 0, `${agent}: ${stderr}`);
+    assert.deepEqual(filesOf(generated), before, agent);
+  }
+});
+
+// A Gemini CLI file that cannot be read is left out of a switch, which goes on for the other agents.
+test("a window opens beside a Gemini CLI settings file that cannot be read", async (t) => {
+  const { home, open, engine } = setup(t);
+  engine.on("writing");
+  engine.off("writing");
+  const settings = path.join(home, ".gemini", "settings.json");
+  fs.mkdirSync(path.dirname(settings));
+  try {
+    fs.symlinkSync(settings, settings);
+  } catch (error) {
+    return t.skip(`this account cannot make file links: ${(error as NodeJS.ErrnoException).code}`);
+  }
+
+  for (const agent of ["claude", "codex"]) {
+    const { status, stderr } = await open(agent);
+    assert.equal(status, 0, `${agent}: ${stderr}`);
+  }
 });

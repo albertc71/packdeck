@@ -1507,7 +1507,7 @@ export function openEngine(options: EngineOptions) {
     const profile = loadProfiles(options.home).find((item) => item.name === name);
     if (!profile) throw new PackdeckError(`no profile ${name}`);
     assertCanTurnOn(options.home, profile);
-    const { agents, subagents } = closedFolders(options.homes);
+    const { agents, subagents, geminiCliFiles } = closedFolders(options.homes);
     const own = agents.find((folder) => insideClosed([folder], options.homes[agent]));
     // Answered rather than thrown, so the dialog keeps its choice of agent when only this one's folder is left out.
     if (own) {
@@ -1515,7 +1515,7 @@ export function openEngine(options: EngineOptions) {
       return { profile: name, agent, argv: [], env: [], outside: [], blocked, notices: [] };
     }
     // Beside another agent's folder it goes on as a switch does: the plugin both load keeps what was found there before.
-    return leavingOut([...agents, ...subagents], () => profileWindow(options.home, options, { name, agent, cwd, write }));
+    return leavingOut([...agents, ...subagents], () => profileWindow(options.home, options, { name, agent, cwd, write }), geminiCliFiles);
   };
   const resolveTerminalLaunchTarget = (
     target: TerminalTestTarget,
