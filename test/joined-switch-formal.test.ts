@@ -18,11 +18,18 @@ import { scratchFolder } from "./scratch-folder.ts";
 
 type Engine = ReturnType<typeof openEngine>;
 const SHARED = "pr-summary";
-const NAMES = ["style-guide", SHARED, "code-review", "release-notes", "sql-review"];
-const switches: Record<string, { run: (engine: Engine) => { effects: string[] }; first?: (engine: Engine) => unknown; bySettings: boolean }> = {
+const INNER = "diff-notes";
+const NAMES = ["style-guide", SHARED, INNER, "code-review", "release-notes", "sql-review"];
+// inner: another skill's folder lies in the shared skill's own.
+const switches: Record<string, { run: (engine: Engine) => { effects: string[] }; first?: (engine: Engine) => unknown; bySettings: boolean; inner?: boolean }> = {
   "every skill off": { run: (engine) => engine.allPacksOff(), bySettings: true },
   "a shared name off": { run: (engine) => engine.skillSwitch(SHARED, false), bySettings: false },
   "a shared name on": { run: (engine) => engine.skillSwitch(SHARED, true), first: (engine) => engine.skillSwitch(SHARED, false), bySettings: true },
+  "every skill off, the one inside another already off": { run: (engine) => engine.allPacksOff(), first: (engine) => engine.skillSwitch(INNER, false), bySettings: false, inner: true },
+  "a shared name on, around a skill that is on": {
+    run: (engine) => engine.skillSwitch(SHARED, true), bySettings: false, inner: true,
+    first: (engine) => { engine.skillSwitch(INNER, false); engine.skillSwitch(SHARED, false); engine.skillSwitch(INNER, true); },
+  },
 };
 
 const reload = (id: HarnessId) => reloadLine(harnessSpec(id)!);
@@ -31,7 +38,7 @@ const reload = (id: HarnessId) => reloadLine(harnessSpec(id)!);
 // profile that is on holds the shared skill, so a switch also writes its plugin again. With bySettings, Claude Code has
 // skills of its own and Grok Build terminal is found too, so settings are switched as well; without it only folders move
 // before the library's half, which is how the fault was reported.
-function library(t: TestContext, bySettings: boolean) {
+function library(t: TestContext, bySettings: boolean, inner = false) {
   const root = scratchFolder(t, "packdeck-joined-");
   const kept = scratchFolder(t, "packdeck-joined-kept-");
   const homes = defaultHomes(root);
@@ -43,6 +50,7 @@ function library(t: TestContext, bySettings: boolean) {
   const cursor = path.join(homes.cursor!, "skills"), own = path.join(homes.claude, "skills"), source = path.join(root, "work", "team");
   skill(cursor, "style-guide", "Checks the wording of the user guide");
   for (const folder of [cursor, path.join(source, "skills")]) skill(folder, SHARED, "Summarizes a pull request for its reviewer");
+  if (inner) skill(path.join(cursor, SHARED), INNER, "Lists what changed in each file");
   skill(path.join(source, "skills"), "sql-review", "Checks a migration for locks and lost data");
   if (bySettings) for (const name of ["code-review", "release-notes"]) skill(own, name, `Steps for ${name}`);
   const settings = path.join(homes.claude, "settings.json");
@@ -57,18 +65,27 @@ function library(t: TestContext, bySettings: boolean) {
   engine.on("Daily");
   if (bySettings) engine.skillSwitch("release-notes", false, "installed:claude");
   const text = (file: string) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "");
+  const place = (name: string) => (name === INNER ? path.join(SHARED, INNER) : name);
   // What decides whether an agent loads each skill and whether Packdeck calls it off, read from the files themselves.
   const loads = () => {
     const claude = (JSON.parse(text(settings)) as { skillOverrides?: Record<string, string> }).skillOverrides ?? {};
     const codex = text(path.join(homes.codex, "config.toml")).split("[[skills.config]]").slice(1).filter((entry) => entry.includes("enabled = false"));
     const grok = /^disabled = (\[.*\])$/m.exec(text(path.join(homes.grok, "config.toml")).split("[skills]")[1] ?? "")?.[1] ?? "[]";
     const saved = JSON.parse(text(path.join(homes.packdeck, "switches.json")) || "[]") as Array<{ packId: string; name: string; enabled: boolean }>;
-    const away = text(path.join(homes.packdeck, "disabled", "manifest.json"));
+    const away = JSON.parse(text(path.join(homes.packdeck, "disabled", "manifest.json")) || "[]") as Array<{ relativePath: string }>;
     return Object.fromEntries(NAMES.map((name) => [name, {
-      cursor: fs.existsSync(path.join(cursor, name, "SKILL.md")), own: fs.existsSync(path.join(own, name, "SKILL.md")),
+      cursor: fs.existsSync(path.join(cursor, place(name), "SKILL.md")), own: fs.existsSync(path.join(own, name, "SKILL.md")),
       claude: claude[name], codex: codex.filter((entry) => entry.includes(name)), grok: (JSON.parse(grok) as string[]).includes(name),
-      library: saved.filter((item) => item.name === name && item.packId === pack.id), away: away.includes(JSON.stringify(name)),
+      library: saved.filter((item) => item.name === name && item.packId === pack.id), away: away.some((entry) => entry.relativePath === place(name).replaceAll(path.sep, "/")),
     }]));
+  };
+  const texts = (folders: string[]) => folders.filter((folder) => fs.existsSync(folder)).flatMap((folder) => (fs.readdirSync(folder, { recursive: true }) as string[])
+    .filter((file) => path.basename(file) === "SKILL.md").map((file) => text(path.join(folder, file))));
+  const written = texts([cursor]);
+  // The skills of ~/.cursor whose text is neither there nor in Packdeck's folder.
+  const lost = () => {
+    const found = texts([cursor, path.join(homes.packdeck, "disabled")]);
+    return written.filter((one) => !found.includes(one));
   };
   // Every file below the scratch home with what it holds, or where it leads. Packdeck's notes on the profile's plugin name
   // inodes, and which agents to ask for its install again, so they change when it is written and put back.
@@ -101,7 +118,7 @@ function library(t: TestContext, bySettings: boolean) {
       return Object.keys(before).filter((step) => !isDeepStrictEqual(before[step], after[step]));
     }))].sort();
   };
-  return { root, homes, cursor, folders: bySettings ? [cursor, own] : [cursor], settings, open, loads, reloads, files, keep, back: () => copy(kept, root) };
+  return { root, homes, cursor, folders: bySettings ? [cursor, own] : [cursor], settings, open, loads, reloads, lost, files, keep, back: () => copy(kept, root) };
 }
 
 // The skills an error says are not as they were, each in the words that say so.
@@ -165,9 +182,9 @@ const ways = {
   "it alone fails, with the agents on another disk": { apart: true, short: true },
   "it and all after it fail, with the agents on another disk": { apart: true, onward: true },
 };
-for (const [what, { run, first, bySettings }] of Object.entries(switches)) {
+for (const [what, { run, first, bySettings, inner }] of Object.entries(switches)) {
   test(`bounded check: ${what}, whichever write or agent command fails, is undone or names each skill that stays switched`, (t) => {
-    const lab = library(t, bySettings);
+    const lab = library(t, bySettings, inner);
     first?.(lab.open());
     lab.keep();
     const before = lab.loads();
@@ -188,6 +205,7 @@ for (const [what, { run, first, bySettings }] of Object.entries(switches)) {
           // removed, and a finished copy stays when its record cannot be saved.
           if (!("onward" in how) && !("apart" in how) && changed.length > 0) assert.match(error.message, /^The switch went through for /, label);
         } else assert.deepEqual(now, after, label);
+        assert.deepEqual(lab.lost(), [], label);
         for (const name of lab.folders.flatMap((folder) => fs.readdirSync(folder))) assert.ok(NAMES.includes(name) || error?.message.includes(name), `${name} left behind: ${label}`);
         seen[!error ? "wentThrough" : !changed.length ? "undone" : error.message.startsWith("The switch went through") ? "finished" : "kept"]++;
       }
@@ -221,9 +239,9 @@ const damage: Record<string, (lab: ReturnType<typeof library>) => () => void> = 
     return () => fs.rmSync(records);
   },
 };
-for (const [what, { run, first }] of Object.entries(switches)) {
+for (const [what, { run, first, inner }] of Object.entries(switches)) {
   test(`a refused switch changes no file, and goes through once the reason is gone: ${what}`, (t) => {
-    const lab = library(t, false);
+    const lab = library(t, false, inner);
     first?.(lab.open());
     lab.keep();
     run(lab.open());
@@ -245,7 +263,7 @@ for (const [what, { run, first }] of Object.entries(switches)) {
 
   // The agent whose command may still run reads the profile's plugin, so nothing may write it, not even as it was.
   test(`an agent command that may still run leaves the profile's plugin alone: ${what}`, (t) => {
-    const lab = library(t, false);
+    const lab = library(t, false, inner);
     first?.(lab.open());
     lab.keep();
     const records = path.join(lab.homes.packdeck, "commands");

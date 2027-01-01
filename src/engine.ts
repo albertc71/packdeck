@@ -3190,6 +3190,9 @@ export function openEngine(options: EngineOptions) {
         loadState(options.home);
         assertCommandsStopped(options.home, { readOnly: true });
       }
+      // A folder is put back around the skills already in it, so those move too and a failure can leave them elsewhere.
+      const around = quarantineOps.flatMap((op) => (op.enabled && op.originalPath ? [op.originalPath] : []));
+      for (const skill of allPackSkills) if (around.some((folder) => isStrictDescendant(skill.directory, folder))) asked.add(skill);
       const before = standing([...asked], missing);
       let rescanned = false;
       // Restore outer skills before skills inside them using their live originalPath (not quarantinePath or symlinkTarget)

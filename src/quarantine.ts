@@ -387,7 +387,8 @@ export function undoMergedRestore(
       movedOuter = true;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EXDEV") throw error;
-      fs.cpSync(entry.originalPath, entry.quarantinePath, { recursive: true, verbatimSymlinks: true });
+      // The filter is there for the reason quarantineSkill gives.
+      fs.cpSync(entry.originalPath, entry.quarantinePath, { recursive: true, verbatimSymlinks: true, filter: () => true });
       if (entry.sha256 && hashSkill(entry.quarantinePath) !== entry.sha256) {
         removeTree(entry.quarantinePath, true);
         throw new PackdeckError(`Undo restore copy verification failed for ${entry.name}`);
@@ -477,13 +478,16 @@ function planMergeRestore(entry: QuarantineEntry, manifest: readonly QuarantineE
   return present;
 }
 
-function removeEmptyTree(dir: string): void {
+// removed gets each folder that went, innermost first, so a caller can make them again.
+function removeEmptyTree(dir: string, removed: Array<{ dir: string; mode: number }> = []): void {
+  const { mode } = fs.statSync(dir);
   for (const dirent of fs.readdirSync(dir, { withFileTypes: true })) {
     const child = path.join(dir, dirent.name);
-    if (!dirent.isSymbolicLink() && dirent.isDirectory()) removeEmptyTree(child);
+    if (!dirent.isSymbolicLink() && dirent.isDirectory()) removeEmptyTree(child, removed);
     else throw new PackdeckError(`Unexpected file left in ${dir}: ${child}`);
   }
   fs.rmdirSync(dir);
+  removed.push({ dir, mode });
 }
 
 export function checkQuarantineRestore(
@@ -599,6 +603,7 @@ export function restoreQuarantinedSkill(home: string, entry: QuarantineEntry, al
     let outerInPlace = false;
     const movedInner: string[] = [];
     const createdDirs: string[] = [];
+    const emptied: Array<{ dir: string; mode: number }> = [];
     try {
       try {
         fs.renameSync(entry.quarantinePath, entry.originalPath);
@@ -606,7 +611,8 @@ export function restoreQuarantinedSkill(home: string, entry: QuarantineEntry, al
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "EXDEV") throw error;
         crossDevice = true;
-        fs.cpSync(entry.quarantinePath, entry.originalPath, { recursive: true, verbatimSymlinks: true });
+        // The filter is there for the reason quarantineSkill gives.
+        fs.cpSync(entry.quarantinePath, entry.originalPath, { recursive: true, verbatimSymlinks: true, filter: () => true });
         if (entry.sha256 && hashSkill(entry.originalPath) !== entry.sha256) {
           throw new PackdeckError(`Restore copy verification failed for ${entry.name}; quarantined folder left intact`);
         }
@@ -624,9 +630,15 @@ export function restoreQuarantinedSkill(home: string, entry: QuarantineEntry, al
         fs.renameSync(path.join(aside, ...parts), path.join(entry.originalPath, ...parts));
         movedInner.push(rel);
       }
+      // Before the record, as an error after it would reach no undo.
+      removeEmptyTree(aside, emptied);
       saveQuarantine(home, remaining);
     } catch (error) {
       undoOrReport(error, `Packdeck could not put ${entry.originalPath} back as it was. Check ${aside}.`, () => {
+        for (const { dir, mode } of emptied.reverse()) {
+          fs.mkdirSync(dir);
+          fs.chmodSync(dir, mode);
+        }
         for (const rel of [...movedInner].reverse()) {
           const parts = rel.split("/");
           fs.renameSync(path.join(entry.originalPath, ...parts), path.join(aside, ...parts));
@@ -640,8 +652,7 @@ export function restoreQuarantinedSkill(home: string, entry: QuarantineEntry, al
         fs.renameSync(aside, entry.originalPath);
       });
     }
-    if (crossDevice) removeTree(entry.quarantinePath, true);
-    removeEmptyTree(aside);
+    if (crossDevice) removeRestored(entry);
     pruneEmptyDirs(path.dirname(entry.quarantinePath), path.join(home, "disabled"));
     return { present, createdDirs };
   }
