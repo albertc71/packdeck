@@ -1,6 +1,6 @@
-// Intent: in the desktop app, every single-agent hook switch (Hooks tab Card Grid & Compact List pills,
-// Hook Inspector per-agent switches, Coverage Matrix hook cells, and Hooks single-agent Batch Toolbar) either changes
-// only that agent or shows the shared file and every reading agent in a confirmation dialog before writing anything.
+// Intent: in the desktop app, every single-agent hook switch (the switches under Agents in a hook's panel, the hook cells of
+// Who has what, and the bulk switches of a Library filtered to one agent) either changes only that agent or shows the
+// shared file and every reading agent in a confirmation dialog before writing anything.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -12,7 +12,7 @@ import { createPanelRequests } from "../src/panel-requests.ts";
 import { homesFromEnv } from "../src/paths.ts";
 import { loadSwitchReceipts } from "../src/store.ts";
 import { canLinkFiles } from "./link-swap.ts";
-import { panelWindow, waitForDom } from "./panel-setup.ts";
+import { chooseFilter, chooseMenu, closePanel, itemPanel, openItem, openPart, panelWindow, waitForDom } from "./panel-setup.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 const command = (name: string) => ({ type: "command", command: `echo ${name}` });
@@ -110,13 +110,19 @@ async function setupHookPanel(t: import("node:test").TestContext, opts: { withSy
   doc.querySelector<HTMLButtonElement>('#nav [data-focus-key="nav:skills"]')!.click();
   await idle();
   doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:hooks"]')!.click();
-  await waitForDom(doc, "hook cards rendered", () => doc.querySelector(".hook-card"));
+  await waitForDom(doc, "hook rows rendered", () => doc.querySelector("[data-hook-id]"));
   await idle();
 
-  const findCard = (text: string) =>
-    [...doc.querySelectorAll<HTMLElement>(".hook-card")].find((node) => node.textContent?.includes(text))!;
   const findRow = (text: string) =>
-    [...doc.querySelectorAll<HTMLTableRowElement>("tr[data-hook-id]")].find((node) => node.textContent?.includes(text))!;
+    [...doc.querySelectorAll<HTMLElement>("[data-hook-id]")].find((node) => node.textContent?.includes(text))!;
+  // One agent's switch stands under Agents in the hook's panel, beside the list.
+  const agentSwitch = async (text: string, harness: string) => {
+    if (!findRow(text).querySelector('[data-focus-key^="hook-inspect:"][aria-expanded="true"]')) await openItem(doc, findRow(text));
+    const found = () => itemPanel(doc)?.querySelector<HTMLButtonElement>(`[data-focus-key="agent-switch:${harness}"]:not(:disabled)`);
+    await openPart(doc, "agents");
+    await waitForDom(doc, `${text} has a switch for ${harness}`, found);
+    return found()!;
+  };
   const dialog = () => doc.querySelector<HTMLElement>('[data-testid="shared-hook-confirm-dialog"]');
   const waitDialog = async () => {
     await waitForDom(doc, "shared hook confirm dialog", () => {
@@ -133,11 +139,11 @@ async function setupHookPanel(t: import("node:test").TestContext, opts: { withSy
     btn.click();
   };
 
-  return { dir, at, packdeckHome, doc, dom, requests, idle, findCard, findRow, dialog, waitDialog, waitNoDialog, clickButton };
+  return { dir, at, packdeckHome, doc, dom, requests, idle, findRow, agentSwitch, dialog, waitDialog, waitNoDialog, clickButton };
 }
 
-test("Hooks tab Card Grid, Compact List, single-agent-only switches, and main switch obey shared-reader confirmation", async (t) => {
-  const { at, packdeckHome, doc, idle, findCard, findRow, dialog, waitDialog, waitNoDialog, clickButton } = await setupHookPanel(t);
+test("one agent's switch in a hook's panel asks when others read the file, and native, single-reader and every-agent switches do not", async (t) => {
+  const { at, packdeckHome, idle, findRow, agentSwitch, dialog, waitDialog, waitNoDialog, clickButton } = await setupHookPanel(t);
   const claudeFile = at(".claude/settings.json");
   const codexFile = at(".codex/hooks.json");
   const grokFile = at(".grok/config.toml");
@@ -147,12 +153,7 @@ test("Hooks tab Card Grid, Compact List, single-agent-only switches, and main sw
   const grokOrig = fs.readFileSync(grokFile, "utf8");
   const geminiOrig = fs.readFileSync(geminiFile, "utf8");
 
-  const guardCard = findCard("echo guard");
-  const grokPill = guardCard.querySelector<HTMLButtonElement>('[data-focus-key^="hook-agent:grok:"]')!;
-  assert.ok(grokPill);
-  assert.match(grokPill.getAttribute("title") ?? "", /asks if another agent is affected/i);
-  assert.doesNotMatch(grokPill.getAttribute("title") ?? "", /\(stash\)/);
-  grokPill.click();
+  (await agentSwitch("echo guard", "grok")).click();
   const dlg = await waitDialog();
   assert.match(dlg.textContent!, /Claude Code/);
   assert.match(dlg.textContent!, /Grok Build terminal/);
@@ -168,78 +169,69 @@ test("Hooks tab Card Grid, Compact List, single-agent-only switches, and main sw
   assert.equal(fs.readFileSync(claudeFile, "utf8"), claudeOrig);
   assert.equal(loadSwitchReceipts(packdeckHome).receipts.length, 0);
 
-  doc.querySelector<HTMLButtonElement>('[data-focus-key="skills-layout:list"]')!.click();
-  await waitForDom(doc, "compact rows", () => doc.querySelector("tr[data-hook-id]"));
-  const guardRow = findRow("echo guard");
-  guardRow.querySelector<HTMLButtonElement>('[data-focus-key^="hook-agent:grok:"]')!.click();
-  const listDlg = await waitDialog();
-  assert.equal(fs.readFileSync(claudeFile, "utf8"), claudeOrig);
-  listDlg.querySelector<HTMLButtonElement>('[data-focus-key="confirm-shared-hook"]')!.click();
+  (await agentSwitch("echo guard", "grok")).click();
+  (await waitDialog()).querySelector<HTMLButtonElement>('[data-focus-key="confirm-shared-hook"]')!.click();
   await waitNoDialog();
   assert.equal(fs.readFileSync(claudeFile, "utf8").includes("echo guard"), false, "Confirm stashed shared hook");
 
-  findRow("echo guard").querySelector<HTMLButtonElement>('[data-focus-key^="hook-agent:grok:"]')!.click();
+  (await agentSwitch("echo guard", "grok")).click();
   const backDlg = await waitDialog();
   assert.equal(fs.readFileSync(claudeFile, "utf8").includes("echo guard"), false, "still stashed before Confirm on");
   backDlg.querySelector<HTMLButtonElement>('[data-focus-key="confirm-shared-hook"]')!.click();
   await waitNoDialog();
   assert.equal(fs.readFileSync(claudeFile, "utf8"), claudeOrig, "exact original bytes restored");
 
-  doc.querySelector<HTMLButtonElement>('[data-focus-key="skills-layout:grid"]')!.click();
-  await waitForDom(doc, "hook cards", () => doc.querySelector(".hook-card"));
-
-  findCard("style").querySelector<HTMLButtonElement>('[data-focus-key^="hook-agent:antigravity:"]')!.click();
+  (await agentSwitch("style", "antigravity")).click();
   await idle();
   assert.ok(!dialog(), "Antigravity native switch opens no dialog");
   assert.match(fs.readFileSync(geminiFile, "utf8"), /"enabled":\s*false/);
   assert.equal(fs.readFileSync(claudeFile, "utf8"), claudeOrig);
-  findCard("style").querySelector<HTMLButtonElement>('[data-focus-key^="hook-agent:antigravity:"]')!.click();
+  (await agentSwitch("style", "antigravity")).click();
   await idle();
   assert.deepEqual(JSON.parse(fs.readFileSync(geminiFile, "utf8")), JSON.parse(geminiOrig));
 
-  findCard("echo grok-ok").querySelector<HTMLButtonElement>('[data-focus-key^="hook-agent:grok:"]')!.click();
+  (await agentSwitch("echo grok-ok", "grok")).click();
   await idle();
   assert.ok(!dialog(), "Grok-only hook opens no dialog");
   assert.equal(fs.readFileSync(grokFile, "utf8").includes("echo grok-ok"), false);
   assert.equal(fs.readFileSync(claudeFile, "utf8"), claudeOrig);
-  findCard("echo grok-ok").querySelector<HTMLButtonElement>('[data-focus-key^="hook-agent:grok:"]')!.click();
+  (await agentSwitch("echo grok-ok", "grok")).click();
   await idle();
   assert.equal(fs.readFileSync(grokFile, "utf8"), grokOrig);
 
-  findCard("echo codex").querySelector<HTMLButtonElement>('[data-focus-key^="hook-agent:codex:"]')!.click();
+  (await agentSwitch("echo codex", "codex")).click();
   await idle();
   assert.ok(!dialog(), "Codex-only hook opens no dialog");
   assert.equal(fs.readFileSync(codexFile, "utf8").includes("echo codex"), false);
-  findCard("echo codex").querySelector<HTMLButtonElement>('[data-focus-key^="hook-agent:codex:"]')!.click();
+  (await agentSwitch("echo codex", "codex")).click();
   await idle();
   assert.equal(fs.readFileSync(codexFile, "utf8"), codexOrig);
 
-  findCard("echo guard").querySelector<HTMLButtonElement>('[data-focus-key^="hook-switch:"]')!.click();
+  findRow("echo guard").querySelector<HTMLButtonElement>('[data-focus-key^="hook-switch:"]')!.click();
   await idle();
   assert.ok(!dialog(), "main hook switch opens no single-agent dialog");
   assert.equal(fs.readFileSync(claudeFile, "utf8").includes("echo guard"), false);
-  findCard("echo guard").querySelector<HTMLButtonElement>('[data-focus-key^="hook-switch:"]')!.click();
+  findRow("echo guard").querySelector<HTMLButtonElement>('[data-focus-key^="hook-switch:"]')!.click();
   await idle();
   assert.equal(fs.readFileSync(claudeFile, "utf8"), claudeOrig);
 });
 
-test("Hook Inspector per-agent switch, Escape keeping Inspector open, 3-agent shared hook, and Coverage Matrix cells", async (t) => {
-  const { at, doc, idle, findCard, dialog, waitDialog, waitNoDialog, clickButton } = await setupHookPanel(t);
+test("a hook's panel says its file is shared and stays open after Escape, three readers are all named, and Who has what asks too", async (t) => {
+  const { at, doc, idle, findRow, agentSwitch, dialog, waitDialog, waitNoDialog, clickButton } = await setupHookPanel(t);
   const claudeFile = at(".claude/settings.json");
   const grokFile = at(".grok/config.toml");
   const agentsFile = at(".agents/hooks.json");
   const claudeOrig = fs.readFileSync(claudeFile, "utf8");
   const grokOrig = fs.readFileSync(grokFile, "utf8");
   const agentsOrig = fs.readFileSync(agentsFile, "utf8");
-  assert.equal(findCard("echo shared"), undefined, "~/.agents/hooks.json is not listed as an active personal hook");
+  assert.equal(findRow("echo shared"), undefined, "~/.agents/hooks.json is not listed as an active personal hook");
 
-  findCard("echo guard").querySelector<HTMLButtonElement>('[data-focus-key^="hook-inspect:"]')!.click();
-  await waitForDom(doc, "hook overview", () => doc.querySelector('[data-testid="hook-overview"]'));
-  assert.equal(doc.querySelectorAll('[data-testid="hook-shared-agents-note"]').length, 1, "one concise shared note under Per-agent status");
-  assert.match(doc.querySelector('[data-testid="hook-shared-agents-note"]')!.textContent!, /checks current readers and asks if another agent is affected/);
+  findRow("echo guard").querySelector<HTMLButtonElement>('[data-focus-key^="hook-inspect:"]')!.click();
+  await waitForDom(doc, "the hook's panel", () => itemPanel(doc)?.querySelector("h2"));
+  assert.match((await openPart(doc, "agents")).textContent!, /These agents read this hook from one file\. Before a switch here changes another agent, Packdeck checks who reads it now and asks\./);
 
   const inspGrokSwitch = () =>
-    [...doc.querySelectorAll<HTMLButtonElement>('.inspector-drawer button[role="switch"]')].find((node) =>
+    [...doc.querySelectorAll<HTMLButtonElement>('[data-item-panel] button[role="switch"]')].find((node) =>
       (node.getAttribute("aria-label") ?? "").includes("Grok Build terminal"),
     )!;
   assert.ok(inspGrokSwitch());
@@ -251,7 +243,7 @@ test("Hook Inspector per-agent switch, Escape keeping Inspector open, 3-agent sh
 
   doc.dispatchEvent(new doc.defaultView!.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
   await waitNoDialog();
-  assert.ok(doc.querySelector('[data-testid="hook-overview"]'), "Hook Inspector stays open after Escape");
+  assert.ok(itemPanel(doc), "the hook's panel stays open after Escape");
   assert.equal(fs.readFileSync(claudeFile, "utf8"), claudeOrig);
 
   inspGrokSwitch().click();
@@ -259,12 +251,12 @@ test("Hook Inspector per-agent switch, Escape keeping Inspector open, 3-agent sh
   await waitNoDialog();
   assert.equal(fs.readFileSync(claudeFile, "utf8").includes("echo guard"), false);
 
-  // Verify changed-readers warning stays pinned outside the scrollable body in the nested Hook Inspector dialog too.
+  // The changed-readers warning stays pinned outside the scrollable body when the switch is pressed in the panel too.
   inspGrokSwitch().click();
   const inspRetryDlg = await waitDialog();
   fs.writeFileSync(grokFile, `${grokOrig}\n[compat.claude]\nhooks = false\n`, "utf8");
   inspRetryDlg.querySelector<HTMLButtonElement>('[data-focus-key="confirm-shared-hook"]')!.click();
-  await waitForDom(doc, "updated Inspector confirm dialog", () => {
+  await waitForDom(doc, "updated confirm dialog over the panel", () => {
     const el = dialog();
     const busy = doc.querySelector("#app")?.getAttribute("aria-busy");
     return Boolean(el && busy === "false" && el.querySelector('[data-testid="shared-hook-readers-changed"]'));
@@ -274,44 +266,43 @@ test("Hook Inspector per-agent switch, Escape keeping Inspector open, 3-agent sh
   const inspReaders = updatedInspDlg.querySelector<HTMLElement>('[data-testid="shared-hook-readers"]')!;
   const inspBody = updatedInspDlg.querySelector<HTMLElement>('[data-testid="shared-hook-dialog-body"]')!;
   const inspChips = [...updatedInspDlg.querySelectorAll<HTMLElement>("[data-shared-reader]")];
-  assert.ok(inspReaders, "Inspector pinned readers section renders");
-  assert.ok(inspChips.length >= 1, "Inspector reader badges render");
-  assert.equal(inspBody.contains(inspAlert), false, "Inspector changed-readers warning stays outside scrollable body");
-  assert.equal(inspBody.contains(inspReaders), false, "Inspector reader badges stay outside scrollable body");
-  assert.equal(inspChips.every((chip) => !inspBody.contains(chip)), true, "every Inspector reader badge stays outside scrollable body");
+  assert.ok(inspReaders, "pinned readers section renders");
+  assert.ok(inspChips.length >= 1, "reader badges render");
+  assert.equal(inspBody.contains(inspAlert), false, "changed-readers warning stays outside scrollable body");
+  assert.equal(inspBody.contains(inspReaders), false, "reader badges stay outside scrollable body");
+  assert.equal(inspChips.every((chip) => !inspBody.contains(chip)), true, "every reader badge stays outside scrollable body");
   assert.equal(
     Boolean(inspAlert.compareDocumentPosition(inspReaders) & doc.defaultView!.Node.DOCUMENT_POSITION_FOLLOWING),
     true,
-    "Inspector changed-readers warning sits above pinned reader badges",
+    "changed-readers warning sits above pinned reader badges",
   );
   assert.equal(
     Boolean(inspReaders.compareDocumentPosition(inspBody) & doc.defaultView!.Node.DOCUMENT_POSITION_FOLLOWING),
     true,
-    "Inspector pinned reader badges sit above scrollable body",
+    "pinned reader badges sit above scrollable body",
   );
-  assert.equal(fs.readFileSync(claudeFile, "utf8").includes("echo guard"), false, "stale Inspector Confirm did not mutate disk");
+  assert.equal(fs.readFileSync(claudeFile, "utf8").includes("echo guard"), false, "stale Confirm did not mutate disk");
   fs.writeFileSync(grokFile, grokOrig, "utf8");
   clickButton(updatedInspDlg, "Cancel");
   await waitNoDialog();
-  assert.ok(doc.querySelector('[data-testid="hook-overview"]'), "Hook Inspector stays open after Cancel");
+  assert.ok(itemPanel(doc), "the hook's panel stays open after Cancel");
 
-  const headerSwitch = [...doc.querySelectorAll<HTMLButtonElement>('.inspector-drawer button[role="switch"]')].find((node) =>
+  const headerSwitch = [...doc.querySelectorAll<HTMLButtonElement>('[data-item-panel] button[role="switch"]')].find((node) =>
     (node.getAttribute("aria-label") ?? "").startsWith("Switch hook "),
   )!;
   assert.ok(headerSwitch);
   headerSwitch.click();
   await idle();
-  assert.ok(!dialog(), "Inspector header main switch opens no dialog");
+  assert.ok(!dialog(), "the panel's own switch for every agent opens no dialog");
   assert.equal(fs.readFileSync(claudeFile, "utf8"), claudeOrig);
 
-  doc.querySelector<HTMLButtonElement>('[data-focus-key="close-inspector"]')!.click();
-  await waitForDom(doc, "inspector closed", () => !doc.querySelector(".inspector-drawer"));
+  await closePanel(doc);
   assert.equal(fs.readFileSync(agentsFile, "utf8"), agentsOrig);
 
   if (canLinkFiles(t, scratchFolder(t, "packdeck-ui-3agent-probe-"))) {
     const copilotLink = at(".copilot/hooks.json");
     fs.symlinkSync(claudeFile, copilotLink, "file");
-    findCard("echo guard").querySelector<HTMLButtonElement>('[data-focus-key^="hook-agent:claude:"]')!.click();
+    (await agentSwitch("echo guard", "claude")).click();
     const threeDlg = await waitDialog();
     for (const name of ["Claude Code", "Grok Build terminal", "GitHub Copilot CLI"]) {
       assert.ok(threeDlg.textContent!.includes(name), `3-agent dialog names ${name}`);
@@ -323,8 +314,8 @@ test("Hook Inspector per-agent switch, Escape keeping Inspector open, 3-agent sh
     fs.rmSync(copilotLink, { force: true });
   }
 
-  doc.querySelector<HTMLButtonElement>('[data-focus-key="skills-layout:matrix"]')!.click();
-  await waitForDom(doc, "coverage matrix", () => doc.querySelector('[data-testid="coverage-matrix"]'));
+  await chooseMenu(doc, "View", "Who has what");
+  await waitForDom(doc, "Who has what", () => doc.querySelector('[data-testid="coverage-matrix"]'));
   const guardMatrixRow = () =>
     [...doc.querySelectorAll<HTMLTableRowElement>('tr[data-matrix-row-kind="hook"]')].find((row) =>
       row.textContent?.includes("echo guard"),
@@ -348,7 +339,7 @@ test("Hook Inspector per-agent switch, Escape keeping Inspector open, 3-agent sh
 
 test("Symlink reader, single-agent Batch Toolbar, and TOCTOU reader arrival while dialog is open", async (t) => {
   if (!canLinkFiles(t, scratchFolder(t, "packdeck-ui-link-probe-"))) return;
-  const { at, doc, dom, idle, findCard, dialog, waitDialog, waitNoDialog, clickButton } = await setupHookPanel(t, { withSymlink: true });
+  const { at, doc, dom, idle, findRow, agentSwitch, dialog, waitDialog, waitNoDialog, clickButton } = await setupHookPanel(t, { withSymlink: true });
   const claudeFile = at(".claude/settings.json");
   const grokFile = at(".grok/config.toml");
   const opencodePlugin = at(".config/opencode/plugins/notify.ts");
@@ -356,7 +347,7 @@ test("Symlink reader, single-agent Batch Toolbar, and TOCTOU reader arrival whil
   const grokOrig = fs.readFileSync(grokFile, "utf8");
   const opencodeOrig = fs.readFileSync(opencodePlugin, "utf8");
 
-  findCard("notify.ts").querySelector<HTMLButtonElement>('[data-focus-key^="hook-agent:opencode:"]')!.click();
+  (await agentSwitch("notify.ts", "opencode")).click();
   const symDlg = await waitDialog();
   assert.match(symDlg.textContent!, /Pi/);
   assert.match(symDlg.textContent!, /OpenCode/);
@@ -365,21 +356,15 @@ test("Symlink reader, single-agent Batch Toolbar, and TOCTOU reader arrival whil
   await waitNoDialog();
   assert.equal(fs.readFileSync(opencodePlugin, "utf8"), opencodeOrig);
 
-  doc.querySelector<HTMLButtonElement>("button[data-filters-trigger]")!.click();
-  await waitForDom(doc, "hook harness filter", () =>
-    doc.querySelector<HTMLSelectElement>('select[aria-label="Filter hooks by agent"]'),
-  );
-  const harnessSelect = doc.querySelector<HTMLSelectElement>('select[aria-label="Filter hooks by agent"]')!;
-  harnessSelect.value = "grok";
-  harnessSelect.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+  await chooseFilter(doc, "Filter by agent", "grok");
   await idle();
-  findCard("echo grok-ok").querySelector<HTMLElement>('[role="checkbox"]')!.click();
-  findCard("echo guard").querySelector<HTMLElement>('[role="checkbox"]')!.click();
+  findRow("echo grok-ok").querySelector<HTMLElement>('[role="checkbox"]')!.click();
+  findRow("echo guard").querySelector<HTMLElement>('[role="checkbox"]')!.click();
   await waitForDom(doc, "batch toolbar", () => doc.querySelector<HTMLElement>(".batch-toolbar"));
   const batchBar = doc.querySelector<HTMLElement>(".batch-toolbar")!;
   assert.match(batchBar.textContent!, /Grok Build terminal only/);
 
-  clickButton(batchBar, "Disable");
+  clickButton(batchBar, "Turn off");
   const batchDlg = await waitDialog();
   assert.match(batchDlg.textContent!, /Claude Code/);
   assert.match(batchDlg.textContent!, /Grok Build terminal/);
@@ -392,32 +377,32 @@ test("Symlink reader, single-agent Batch Toolbar, and TOCTOU reader arrival whil
   assert.equal(fs.readFileSync(grokFile, "utf8"), grokOrig);
   assert.equal(fs.readFileSync(claudeFile, "utf8"), claudeOrig);
 
-  clickButton(batchBar, "Disable");
+  clickButton(batchBar, "Turn off");
   (await waitDialog()).querySelector<HTMLButtonElement>('[data-focus-key="confirm-shared-hook"]')!.click();
   await waitNoDialog();
   assert.equal(fs.readFileSync(grokFile, "utf8").includes("echo grok-ok"), false);
   assert.equal(fs.readFileSync(claudeFile, "utf8").includes("echo guard"), false);
 
-  clickButton(batchBar, "Enable");
+  clickButton(batchBar, "Turn on");
   (await waitDialog()).querySelector<HTMLButtonElement>('[data-focus-key="confirm-shared-hook"]')!.click();
   await waitNoDialog();
   assert.equal(fs.readFileSync(grokFile, "utf8"), grokOrig);
   assert.equal(fs.readFileSync(claudeFile, "utf8"), claudeOrig);
 
-  findCard("echo grok-ok").querySelector<HTMLButtonElement>('[data-focus-key^="hook-agent:grok:"]')!.click();
+  (await agentSwitch("echo grok-ok", "grok")).click();
   await idle();
   assert.equal(fs.readFileSync(grokFile, "utf8").includes("echo grok-ok"), false);
-  clickButton(batchBar, "Disable");
+  clickButton(batchBar, "Turn off");
   const alreadyOffDlg = await waitDialog();
   assert.doesNotMatch(alreadyOffDlg.textContent!, /will switch off for Grok Build terminal only/);
   assert.match(alreadyOffDlg.textContent!, /Switch 1 hook off/);
   clickButton(alreadyOffDlg, "Cancel");
   await waitNoDialog();
-  findCard("echo grok-ok").querySelector<HTMLButtonElement>('[data-focus-key^="hook-agent:grok:"]')!.click();
+  (await agentSwitch("echo grok-ok", "grok")).click();
   await idle();
   assert.equal(fs.readFileSync(grokFile, "utf8"), grokOrig);
 
-  findCard("echo guard").querySelector<HTMLButtonElement>('[data-focus-key^="hook-agent:grok:"]')!.click();
+  (await agentSwitch("echo guard", "grok")).click();
   const toctouDlg = await waitDialog();
   assert.equal(toctouDlg.querySelectorAll("[data-shared-reader]").length, 2);
 
@@ -461,7 +446,7 @@ test("Symlink reader, single-agent Batch Toolbar, and TOCTOU reader arrival whil
   // that Grok Build terminal no longer reads the file and names the remaining reader (Claude Code) instead.
   fs.rmSync(at(".copilot/hooks.json"), { force: true });
   fs.writeFileSync(grokFile, `${grokOrig}\n[compat.claude]\nhooks = false\n`, "utf8");
-  findCard("echo guard").querySelector<HTMLButtonElement>('[data-focus-key^="hook-agent:grok:"]')!.click();
+  (await agentSwitch("echo guard", "grok")).click();
   const stoppedDlg = await waitDialog();
   assert.match(stoppedDlg.textContent!, /Switch hook on for Claude Code\?/);
   assert.match(stoppedDlg.textContent!, /Grok Build terminal no longer reads this file/);
@@ -471,7 +456,7 @@ test("Symlink reader, single-agent Batch Toolbar, and TOCTOU reader arrival whil
   clickButton(stoppedDlg, "Cancel");
   await waitNoDialog();
   assert.equal(fs.readFileSync(claudeFile, "utf8").includes("echo guard"), false);
-  findCard("echo guard").querySelector<HTMLButtonElement>('[data-focus-key^="hook-agent:grok:"]')!.click();
+  (await agentSwitch("echo guard", "grok")).click();
   (await waitDialog()).querySelector<HTMLButtonElement>('[data-focus-key="confirm-shared-hook"]')!.click();
   await waitNoDialog();
   assert.equal(fs.readFileSync(claudeFile, "utf8"), claudeOrig);
@@ -479,24 +464,20 @@ test("Symlink reader, single-agent Batch Toolbar, and TOCTOU reader arrival whil
 
 test("Batch reprompt drops approvals from earlier prompts when a symlink moves A -> B -> A", async (t) => {
   if (!canLinkFiles(t, scratchFolder(t, "packdeck-ui-reprompt-probe-"))) return;
-  const { at, doc, dom, idle, findCard, waitDialog, waitNoDialog, clickButton } = await setupHookPanel(t, { withCodexPair: true });
+  const { at, doc, dom, idle, findRow, agentSwitch, waitDialog, waitNoDialog, clickButton } = await setupHookPanel(t, { withCodexPair: true });
   const alphaFile = at(".codex/hooks/alpha.sh");
   const betaFile = at(".codex/hooks/beta.sh");
   const copilotLink = at(".copilot/hooks/linked.sh");
 
-  doc.querySelector<HTMLButtonElement>("button[data-filters-trigger]")!.click();
-  await waitForDom(doc, "hook harness filter", () => doc.querySelector<HTMLSelectElement>('select[aria-label="Filter hooks by agent"]'));
-  const harnessSelect = doc.querySelector<HTMLSelectElement>('select[aria-label="Filter hooks by agent"]')!;
-  harnessSelect.value = "codex";
-  harnessSelect.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+  await chooseFilter(doc, "Filter by agent", "codex");
   await idle();
 
-  findCard("alpha.sh").querySelector<HTMLElement>('[role="checkbox"]')!.click();
-  findCard("beta.sh").querySelector<HTMLElement>('[role="checkbox"]')!.click();
+  findRow("alpha.sh").querySelector<HTMLElement>('[role="checkbox"]')!.click();
+  findRow("beta.sh").querySelector<HTMLElement>('[role="checkbox"]')!.click();
   await waitForDom(doc, "batch toolbar", () => doc.querySelector<HTMLElement>(".batch-toolbar"));
   const batchBar = doc.querySelector<HTMLElement>(".batch-toolbar")!;
 
-  clickButton(batchBar, "Disable");
+  clickButton(batchBar, "Turn off");
   const dlg1 = await waitDialog();
   assert.match(dlg1.textContent!, /alpha\.sh/);
   assert.doesNotMatch(dlg1.textContent!, /beta\.sh/);
@@ -533,20 +514,16 @@ test("Batch reprompt drops approvals from earlier prompts when a symlink moves A
 
 test("Two-bundle Pi fallback completes through the shared-switch question with confirmedInitialReaders", async (t) => {
   if (!canLinkFiles(t, scratchFolder(t, "packdeck-ui-two-bundle-probe-"))) return;
-  const { at, doc, dom, idle, findCard, waitDialog, waitNoDialog, clickButton } = await setupHookPanel(t, { withTwoPiBundles: true });
+  const { at, doc, dom, idle, findRow, agentSwitch, waitDialog, waitNoDialog, clickButton } = await setupHookPanel(t, { withTwoPiBundles: true });
 
-  doc.querySelector<HTMLButtonElement>("button[data-filters-trigger]")!.click();
-  await waitForDom(doc, "hook harness filter", () => doc.querySelector<HTMLSelectElement>('select[aria-label="Filter hooks by agent"]'));
-  const harnessSelect = doc.querySelector<HTMLSelectElement>('select[aria-label="Filter hooks by agent"]')!;
-  harnessSelect.value = "opencode";
-  harnessSelect.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+  await chooseFilter(doc, "Filter by agent", "opencode");
   await idle();
 
   for (const name of ["a.ts", "b.ts", "c.ts", "d.ts"]) {
-    findCard(name).querySelector<HTMLElement>('[role="checkbox"]')!.click();
+    findRow(name).querySelector<HTMLElement>('[role="checkbox"]')!.click();
   }
   await waitForDom(doc, "batch toolbar", () => doc.querySelector<HTMLElement>(".batch-toolbar"));
-  clickButton(doc.querySelector<HTMLElement>(".batch-toolbar")!, "Disable");
+  clickButton(doc.querySelector<HTMLElement>(".batch-toolbar")!, "Turn off");
 
   const dlg1 = await waitDialog();
   assert.match(dlg1.textContent!, /a\.ts/);
@@ -584,21 +561,17 @@ test("Two-bundle Pi fallback completes through the shared-switch question with c
 // Intent: a switch beside a folder Packdeck cannot open goes on for the rest and names that folder. The confirmation
 // comes before anything is written, so its count and its words must already leave the hook in that folder out.
 test("the shared hook confirmation counts only the hooks that will switch and names a closed folder that keeps one out", { skip: readsEverything || passesThrough }, async (t) => {
-  const { at, doc, dom, idle, findCard, waitDialog, waitNoDialog, clickButton } = await setupHookPanel(t, { withCursorHook: true });
-  doc.querySelector<HTMLButtonElement>("button[data-filters-trigger]")!.click();
-  await waitForDom(doc, "hook harness filter", () => doc.querySelector('select[aria-label="Filter hooks by agent"]'));
-  const harnessSelect = doc.querySelector<HTMLSelectElement>('select[aria-label="Filter hooks by agent"]')!;
-  harnessSelect.value = "grok";
-  harnessSelect.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+  const { at, doc, idle, findRow, waitDialog, waitNoDialog, clickButton } = await setupHookPanel(t, { withCursorHook: true });
+  await chooseFilter(doc, "Filter by agent", "grok");
   await idle();
-  findCard("echo cursor").querySelector<HTMLElement>('[role="checkbox"]')!.click();
-  findCard("echo guard").querySelector<HTMLElement>('[role="checkbox"]')!.click();
+  findRow("echo cursor").querySelector<HTMLElement>('[role="checkbox"]')!.click();
+  findRow("echo guard").querySelector<HTMLElement>('[role="checkbox"]')!.click();
   await waitForDom(doc, "batch toolbar", () => doc.querySelector(".batch-toolbar"));
   const cursorFile = fs.readFileSync(at(".cursor/hooks.json"), "utf8");
 
   const reopen = denyRead(at(".cursor"));
   try {
-    clickButton(doc.querySelector<HTMLElement>(".batch-toolbar")!, "Disable");
+    clickButton(doc.querySelector<HTMLElement>(".batch-toolbar")!, "Turn off");
     const asked = await waitDialog();
     assert.match(asked.textContent!, /You asked to switch 2 hooks off for Grok Build terminal only\. One of them is read/);
     assert.ok(asked.textContent!.includes(`1 selected hook will not switch: Packdeck could not open ${at(".cursor")} (EACCES).`), asked.textContent!);

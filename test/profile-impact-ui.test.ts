@@ -11,7 +11,7 @@ test('profile switch previews before applying and records the change', async t =
   const { requests, doc, button, tick, until, dir, refresh } = await setup(t);
   requests['packdeck.profile.create']({ name: 'Daily' });
   requests['packdeck.profile.add']({ name: 'Daily', pack: 'matt', skill: 'tdd' });
-  refresh();
+  await refresh();
   await until('profile is ready', () => doc.querySelector('[data-focus-key="profile-switch:Daily"]') && doc.querySelector('#app[aria-busy=false]'));
   const before = fs.readFileSync(path.join(dir, 'packdeck', 'profiles.json'), 'utf8');
   const settings = fs.readFileSync(path.join(dir, 'claude', 'settings.json'), 'utf8');
@@ -36,7 +36,7 @@ test('a refused profile switch says why in its own dialog until the next press',
   const { requests, doc, button, tick, until, refresh } = await setup(t, (name, result) => name === 'packdeck.plugins.apply' && held ? held.then(() => result) : result);
   requests['packdeck.profile.create']({ name: 'Daily' });
   requests['packdeck.profile.add']({ name: 'Daily', pack: 'matt', skill: 'tdd' });
-  refresh();
+  await refresh();
   await until('profile is ready', () => doc.querySelector('[data-focus-key="profile-switch:Daily"]') && doc.querySelector('#app[aria-busy=false]'));
   const reason = () => doc.querySelector('[role="dialog"] [role="alert"]')?.textContent;
   const checked = () => until('impact is checked', () => confirmButton(doc)?.disabled === false);
@@ -84,7 +84,7 @@ async function preview(t: import('node:test').TestContext, answer?: Answer) {
   const { requests, doc, until, refresh } = panel;
   requests['packdeck.profile.create']({ name: 'Daily' });
   requests['packdeck.profile.add']({ name: 'Daily', pack: 'matt', skill: 'tdd' });
-  refresh();
+  await refresh();
   await until('profile is ready', () => doc.querySelector('[data-focus-key="profile-switch:Daily"]') && doc.querySelector('#app[aria-busy=false]'));
   profileSwitch(doc, 'Daily').click();
   const confirm = () => confirmButton(doc);
@@ -256,7 +256,7 @@ test('a switch preview refused when an agent folder closes names the closed fold
   requests['packdeck.scan']();
   requests['packdeck.profile.create']({ name: 'Daily' });
   requests['packdeck.profile.add']({ name: 'Daily', pack: 'installed:claude', skill: 'release-notes' });
-  refresh();
+  await refresh();
   await until('Daily profile ready', () => doc.querySelector('[data-focus-key="profile-switch:Daily"]') && doc.querySelector('#app[aria-busy=false]'));
 
   const claude = path.join(dir, 'claude');
@@ -287,7 +287,7 @@ test('a switch preview refused when an agent folder closes names the closed fold
     }
     if (!rescan) {
       requests['packdeck.scan']();
-      refresh();
+      await refresh();
       await until('panel refreshed with open folder', () => doc.querySelector('#app[aria-busy=false]'));
     }
   }
