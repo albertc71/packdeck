@@ -42,6 +42,11 @@ test("a hook's source is colored by its interpreter, else by its ending", () => 
   assert.equal(languageOf("guard.ts", "#!/usr/bin/env node\n"), "typescript");
   assert.equal(languageOf("guard.py", "#!/home/node/bin/python\n"), "python");
   assert.equal(languageOf("guard.unknown", "#!/usr/bin/lua\n"), null);
+  // The program a shebang runs decides; an argument that is called like another interpreter does not.
+  assert.equal(languageOf("guard", "#!/usr/bin/perl -I /some/path/python\n"), "perl");
+  assert.equal(languageOf("guard", "#!/usr/bin/env -S -u PYTHONPATH LANG=C bash /lib/python\n"), "bash");
+  assert.equal(languageOf("guard", "#!/usr/bin/awk -f /lib/python\n"), null);
+  assert.equal(languageOf("guard.sh", "#!/usr/bin/awk -f /lib/python\n"), "bash");
 });
 
 // One embedded data string could exhaust the regexp stack before the first element count check.

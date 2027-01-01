@@ -475,18 +475,27 @@ function copied(node: Element): string | null {
 
 // A tile shows two lines of a hook's command, which a character that turns text around would reorder.
 test("A hook tile's command preview names its hidden characters", async (t) => {
-  const { doc, nav } = await setupHub(t, { packHook: "echo \u202eelif eht daer\u200b" });
+  const { doc, nav } = await setupHub(t, { packHook: "echo \u202eelif eht daer\u200b", httpHook: "https://example.test/\u202egpj" });
+  const copies: string[] = [];
+  Object.defineProperty(doc.defaultView!.navigator, "clipboard", { configurable: true, value: { writeText: async (text: string) => { copies.push(text); } } });
   nav("skills");
   doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:hooks"]')!.click();
-  const listed = () => [...doc.querySelectorAll<HTMLElement>('[data-hook-id] [data-focus-key*="-inspect:"]')].map((button) => button.title);
-  assert.ok(listed().every((title) => !title.includes("\u202e")), "a row's tooltip names the command's hidden characters too");
+  const address = () => [...doc.querySelectorAll<HTMLElement>('[data-hook-id] [data-focus-key*="-inspect:"]')].find((button) => button.title.includes("example.test"));
+  await waitForDom(doc, "the installed HTTP hook's row", address);
+  assert.equal(address()!.title, "PreToolUse:Read:https://example.test/\\u{202e}gpj", "a row's tooltip names them too");
   await chooseMenu(doc, "View", "Tiles");
   const code = () => [...doc.querySelectorAll("[data-hook-id] code")].find((node) => node.textContent!.includes("elif"));
   await waitForDom(doc, "the pack hook's tile", code);
   const named = /echo '?\\u\{202e\}elif'? eht '?daer\\u\{200b\}'?$/;
   assert.match(code()!.textContent!, named);
-  assert.match(code()!.closest("[data-hook-id]")!.querySelector<HTMLElement>('[data-focus-key*="-inspect:"]')!.title, named);
-  assert.match(copied(code()!)!, /echo '?\u202eelif'? eht '?daer\u200b'?$/, "a copy of the preview is the command's own characters");
+  const tile = code()!.closest("[data-hook-id]")!;
+  assert.match(tile.querySelector<HTMLElement>('[data-focus-key*="-inspect:"]')!.title, named);
+  // The tile's open button lies over the preview, so its characters are copied with a button above that.
+  const copy = tile.querySelector<HTMLButtonElement>('[data-focus-key^="hook-copy:"]')!;
+  assert.ok(copy.classList.contains("z-10"));
+  copy.click();
+  assert.match(copies[0] ?? "", /echo '?\u202eelif'? eht '?daer\u200b'?$/, "a copy is the command's own characters");
+  assert.ok(!itemPanel(doc), "copying does not open the hook");
 });
 
 // Each hidden character is drawn as an element, so a long text full of them would stall a list that draws it whole.

@@ -31,7 +31,8 @@ import {
   type TriggerStatus,
 } from "../../../src/hook-trigger-preview"
 import { visible } from "./code/hidden.ts"
-import { CodeView, copySource, PREVIEW_CHARS, previewStart, withMarks } from "./code/view"
+import { PREVIEW_CHARS, previewStart } from "./code/text"
+import { CodeView, copySource, withMarks } from "./code/view"
 import { HookGuardrails } from "./hook-guardrails"
 import {
   buildHookTestRequest,

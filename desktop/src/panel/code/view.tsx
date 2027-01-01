@@ -7,8 +7,7 @@ import { Button } from "@/components/ui/button"
 
 import type { LineFlag } from "../../../../src/checks.ts"
 import { request } from "../model"
-import { HIDDEN } from "./hidden"
-import { blocksOf, codeLines, colorable, hiddenPieces, languageOf, pagesOf, PAGE_LINES, type Lang, type Piece } from "./text"
+import { blocksOf, codeLines, colorable, crowded, hiddenPieces, languageOf, pagesOf, PAGE_LINES, type Lang, type Piece } from "./text"
 
 export function Pieces({ pieces }: { pieces: Piece[] }) {
   return <>{pieces.map((piece, at) => piece.hidden !== undefined
@@ -20,12 +19,6 @@ export const withMarks = (text: string): React.ReactNode => {
   const pieces = hiddenPieces(text)
   return pieces.some((piece) => piece.hidden !== undefined) ? <Pieces pieces={pieces} /> : text
 }
-
-// Each hidden character is an element of its own, so a preview draws only the start of a long text,
-export const PREVIEW_CHARS = 500
-export const previewStart = (text: string) => text.slice(0, PREVIEW_CHARS).replace(/[\uD800-\uDBFF]$/, "")
-// and a view that would draw a whole text at once leaves one full of them to the viewer, which draws a page at a time.
-export const crowded = (text: string) => (text.match(HIDDEN)?.length ?? 0) > 5_000
 
 const ENDINGS: Record<string, string> = { CRLF: "\r\n", CR: "\r", LF: "\n" }
 
@@ -192,7 +185,7 @@ export function CodeView({ text, file, lang, checkAs = file ?? null, checked = t
           <span aria-live="polite">{`Page ${at + 1} of ${pages.length}`}</span>
         </div>
       ) : null}
-      {!colors && language ? <p className="text-xs text-muted-foreground">Too long to color, so it is shown as plain text.</p> : null}
+      {!colors && language ? <p className="text-xs text-muted-foreground">{crowded(text) ? "So much here is hidden characters that it is shown as plain text." : "Too long to color, so it is shown as plain text."}</p> : null}
       <pre key={at} ref={boxRef} data-testid={testId} aria-label={label} tabIndex={0} className={`code-box ${tall ? "" : `${height} overflow-auto`}`}
         onScroll={onScroll ? (event) => onScroll(event.currentTarget, at === last) : undefined}
         style={{ "--code-gutter": `${digits}ch` } as React.CSSProperties} onCopy={(event) => copySource(event)} onKeyDown={selectAllWithin}>

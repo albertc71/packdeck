@@ -1,8 +1,8 @@
 // The Markdown skill files use, drawn as elements. It never reads HTML, so a file cannot put its own markup in the panel.
 import * as React from "react"
 
-import { CodeView, copySource, crowded, FlagNotes, useFlags, withMarks } from "./code/view"
-import { fenceLanguage } from "./code/text"
+import { CodeView, copySource, FlagNotes, useFlags, withMarks } from "./code/view"
+import { crowded, fenceLanguage } from "./code/text"
 import type { LineFlag } from "../../../src/checks.ts"
 import { frontMatter } from "./model"
 

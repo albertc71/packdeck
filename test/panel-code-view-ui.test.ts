@@ -58,10 +58,20 @@ test('a selection of the rendered skill copies the file\'s own hidden characters
 });
 
 test('a skill full of hidden characters is read in the viewer, which draws a page at a time', async (t) => {
-  const { doc } = await openTdd(t, `---\nname: tdd\ndescription: x\n---\n# Title\n\n${'\u200b'.repeat(5001)}\n`);
+  const { doc } = await openTdd(t, `---\nname: tdd\ndescription: x\n---\n# Title\n\n${'\u200b'.repeat(12_001)}\n`);
   const says = await openPart(doc, 'says');
   assert.ok(!says.querySelector('h4'), 'the file is not drawn as a rendered document');
   assert.ok(says.querySelector('pre.code-box .code-line[data-n="5"]'), 'the file is shown numbered as it is written');
+  const drawn: number[] = [];
+  const next = () => says.querySelector<HTMLButtonElement>('[aria-label="Next lines"]')!;
+  for (;;) {
+    drawn.push(says.querySelectorAll('pre.code-box [data-cp]').length);
+    if (next().disabled) break;
+    next().click();
+    await waitForDom(doc, 'the next page', () => says.textContent!.includes(`Page ${drawn.length + 1} of`));
+  }
+  assert.ok(drawn.every((marks) => marks <= 5_000), String(drawn));
+  assert.equal(drawn.reduce((sum, marks) => sum + marks, 0), 12_001, String(drawn));
 });
 
 test('a lone carriage return is shown in the rendered skill and moves no line number', async (t) => {

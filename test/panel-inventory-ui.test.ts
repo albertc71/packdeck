@@ -110,6 +110,48 @@ test("Plugins and Instructions show read-only data and which files differ, and t
   assert.match(doc.body.textContent ?? "", /Go to Instructions/);
 });
 
+// Each hidden character is an element of its own, so files full of them are read a page at a time when compared.
+test("Compared files full of hidden characters are shown whole, each side a page at a time", async (t) => {
+  const full = `# Rules\r\n${"\u200b".repeat(12_001)}\n`;
+  const { doc, nav } = await setup(
+    t,
+    (_name, result) => result,
+    (dir) => {
+      const homes = { packdeck: path.join(dir, "packdeck"), claude: path.join(dir, "claude"), codex: path.join(dir, "codex"), gemini: path.join(dir, "gemini"), grok: path.join(dir, "grok"), userHome: dir, skillRoots: [] };
+      fs.mkdirSync(homes.claude, { recursive: true });
+      fs.mkdirSync(homes.codex, { recursive: true });
+      fs.writeFileSync(path.join(homes.claude, "CLAUDE.md"), full);
+      fs.writeFileSync(path.join(homes.codex, "AGENTS.md"), "# Rules\nUse loose types.\n");
+      return { homes };
+    },
+  );
+  nav("skills");
+  await waitForDom(doc, "the Instructions button", () => doc.querySelector('[data-focus-key="hub-tab:instructions"]'));
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:instructions"]')!.click();
+  const drift = () => doc.querySelector('[data-drift-panel="global:claude:CLAUDE.md::global:codex:AGENTS.md"]');
+  await waitForDom(doc, "the two files side by side", () => drift()?.querySelector("pre.code-box"));
+  const boxes = [...drift()!.querySelectorAll("pre.code-box")];
+  assert.equal(boxes.length, 2);
+  assert.ok(boxes.every((box) => box.querySelectorAll("[data-cp]").length <= 5_000));
+  assert.ok(!drift()!.querySelector('[role="table"]'));
+  assert.ok(drift()!.querySelector('[aria-label="Next lines"]'));
+  const copied = () => {
+    const box = drift()!.querySelector("pre.code-box")!;
+    let text = "";
+    const copy = new doc.defaultView!.Event("copy", { bubbles: true, cancelable: true });
+    Object.defineProperty(copy, "clipboardData", { value: { setData: (_type: string, value: string) => { text = value; } } });
+    doc.defaultView!.getSelection()!.selectAllChildren(box);
+    box.dispatchEvent(copy);
+    return text;
+  };
+  const first = copied();
+  assert.ok(first === "# Rules\r\n", `${first.length} characters copied`);
+  drift()!.querySelector<HTMLButtonElement>('[aria-label="Next lines"]')!.click();
+  await waitForDom(doc, "the next page", () => drift()!.textContent!.includes("Page 2 of"));
+  const second = copied();
+  assert.ok(second === "\u200b".repeat(5_000), `${second.length} characters copied`);
+});
+
 test("Plugins says so when the only ones there were made by Packdeck", async (t) => {
   const { doc, nav, button, type } = await setup(
     t,

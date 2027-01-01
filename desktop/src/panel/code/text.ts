@@ -20,8 +20,24 @@ const BY_EXTENSION: Record<string, Lang> = {
   diff: "diff", patch: "diff",
 }
 const BY_SHEBANG: Record<string, Lang> = { sh: "bash", bash: "bash", zsh: "bash", dash: "bash", ksh: "bash", fish: "bash", node: "javascript", deno: "typescript", python: "python", ruby: "ruby", perl: "perl", pwsh: "powershell" }
-// The interpreter is a whole name, after a folder or a space, with any version it carries.
-const SHEBANG = new RegExp(`^#![^\\n]*[/ ](${Object.keys(BY_SHEBANG).join("|")})[\\d.]*(?=\\s|$)`)
+// The program a shebang line runs, by its own name without a version: the first word, or the one env is given after
+// its options and settings. A later word is an argument, whatever it is called.
+function programOf(text: string): string {
+  const words = /^#!(.*)/.exec(text)?.[1].trim().split(/\s+/) ?? []
+  let program = words[0] ?? ""
+  if (/(^|\/)env$/.test(program)) {
+    program = ""
+    for (let at = 1; at < words.length; at++) {
+      const word = words[at].replace(/^(-S|--split-string=)/, "").replace(/["']/g, "")
+      if (/^(-[uC]|--unset|--chdir)$/.test(word)) at++
+      else if (word && !/^-|=/.test(word)) {
+        program = word
+        break
+      }
+    }
+  }
+  return program.split("/").pop()!.replace(/[\d.]+$/, "")
+}
 
 const NAMES: Lang[] = ["bash", "javascript", "typescript", "json", "yaml", "toml", "python", "powershell", "ruby", "perl", "markdown", "markup", "diff"]
 
@@ -40,7 +56,8 @@ export function languageOf(file: string | undefined, text: string): Lang | null 
   const base = file?.split(/[\\/]/).pop() ?? ""
   const extension = /\.([a-z0-9]+)$/i.exec(base)?.[1].toLowerCase()
   const named = extension ? byExtension(extension) : null
-  const interpreter = SHEBANG.exec(text)?.[1]
+  const program = programOf(text)
+  const interpreter = Object.hasOwn(BY_SHEBANG, program) ? program : undefined
   // Node runs TypeScript too, which the JavaScript colors would misread.
   if (interpreter) return interpreter === "node" && named === "typescript" ? named : BY_SHEBANG[interpreter]
   if (extension) return named
@@ -57,10 +74,25 @@ export function languageOf(file: string | undefined, text: string): Lang | null 
 export const COLOR_CHARS = 100_000
 export const COLOR_LINE_CHARS = 2_000
 
+// Each hidden character is drawn as an element, so a page, or a view that draws a whole text at once, takes only this
+// many of them.
+export const PAGE_MARKS = 5_000
+export function crowded(text: string): boolean {
+  let found = 0
+  for (const _ of text.matchAll(HIDDEN)) if (++found > PAGE_MARKS) return true
+  return false
+}
+
+// Each hidden character is an element of its own, so a preview draws only the start of a long text, never cutting a
+// character of two units in half.
+export const PREVIEW_CHARS = 500
+export const previewStart = (text: string) => text.slice(0, /[\uD800-\uDBFF][\uDC00-\uDFFF]/.test(text.slice(PREVIEW_CHARS - 1, PREVIEW_CHARS + 1)) ? PREVIEW_CHARS - 1 : PREVIEW_CHARS)
+
 // Only the size bounds JSON, whose patterns stay quick on a long line, as a reply that is one line needs, and prose,
 // whose fenced blocks are each bounded by their own language.
 export function colorable(text: string, lang: Lang | null): boolean {
-  if (text.length > COLOR_CHARS) return false
+  // A crowded text is cut into pages inside its lines, which the colored whole is not.
+  if (text.length > COLOR_CHARS || crowded(text)) return false
   if (lang === "json" || lang === "mixed") return true
   for (let at = 0; at < text.length; ) {
     const end = text.indexOf("\n", at)
@@ -285,17 +317,22 @@ export type Page = { from: number; to: number; line: number; continued: boolean 
 // of thousands of lines, or one line of megabytes, and drawing it all at once stalls the window.
 export function pagesOf(text: string): Page[] {
   const pages: Page[] = []
+  const marks = Array.from(text.matchAll(HIDDEN), (found) => found.index)
+  let mark = 0
   let line = 1
   for (let from = 0; from < text.length; ) {
+    // A page ends before the first hidden character past its share.
+    while (marks[mark] < from) mark++
+    const limit = Math.min(from + PAGE_CHARS, marks[mark + PAGE_MARKS] ?? text.length)
     let to = from
     for (let lines = 0; to < text.length && lines < PAGE_LINES; lines++) {
       const end = text.indexOf("\n", to)
       const next = end < 0 ? text.length : end + 1
-      if (next - from > PAGE_CHARS) break
+      if (next > limit) break
       to = next
     }
     if (to === from) {
-      to = from + PAGE_CHARS
+      to = limit
       // Never between the two halves of one character, or between a carriage return and its line feed.
       if (/[\uD800-\uDBFF\r]/.test(text[to - 1])) to--
     }

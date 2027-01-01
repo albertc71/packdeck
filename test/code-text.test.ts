@@ -2,10 +2,10 @@
 // shown, not dropped."
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { codeLines, fenceLanguage, languageOf, pagesOf, type Lang, type Piece } from '../desktop/src/panel/code/text.ts';
+import { codeLines, fenceLanguage, languageOf, PAGE_MARKS, pagesOf, previewStart, type Lang, type Piece } from '../desktop/src/panel/code/text.ts';
 import { hookTitle } from '../desktop/src/panel/hub-shared.ts';
 
-const LANGS: (Lang | null)[] = [null, 'bash', 'javascript', 'typescript', 'json', 'yaml', 'toml', 'python', 'powershell', 'ruby', 'markdown', 'markup', 'diff', 'mixed'];
+const LANGS: (Lang | null)[] = [null, 'bash', 'javascript', 'typescript', 'json', 'yaml', 'toml', 'python', 'powershell', 'ruby', 'perl', 'markdown', 'markup', 'diff', 'mixed'];
 const HIDDEN = ['\r', '\u202e', '\u200b', '\ufeff', '\u00ad', '\u0000', '\u2028', '\u{e0041}', '\u3164', '\ufe00'];
 // What opens, closes or breaks a token in the languages above, and each kind of hidden character.
 const FRAGMENTS = ['a', ' ', '\n', '\r\n', '\t', '"', "'", '#', '$x', '`', '```', '{', '}', ':', '<<E\n', '/*', '\\', '<!--', 'https://a.test', '\ufe0f', ...HIDDEN];
@@ -62,6 +62,20 @@ test('the pages of a long text read back as the text, numbered by its own lines'
   assert.equal(pages.map((page) => text.slice(page.from, page.to)).join(''), text);
   assert.deepEqual(pages.map((page) => [page.line, page.continued]), [[1, false], [1001, false], [2001, false], [2501, false], [2501, true], [2501, true]]);
   for (const page of pages) assert.doesNotMatch(text.slice(page.from, page.to), /^[\udc00-\udfff]|[\ud800-\udbff]$|^\n/u);
+});
+
+test('a page ends before it holds too many hidden characters, inside a line if it must', () => {
+  const text = `a\n${'\u200b'.repeat(2 * PAGE_MARKS + 1)}\nb\n`;
+  const pages = pagesOf(text);
+  assert.equal(pages.map((page) => text.slice(page.from, page.to)).join(''), text);
+  assert.deepEqual(pages.map((page) => [page.line, page.continued]), [[1, false], [2, false], [2, true], [2, true]]);
+  for (const page of pages) assert.ok(text.slice(page.from, page.to).split('\u200b').length - 1 <= PAGE_MARKS);
+});
+
+test('a preview cuts no character in half, and a short text loses nothing', () => {
+  assert.equal(previewStart('echo \ud800'), 'echo \ud800');
+  assert.equal(previewStart(`${'x'.repeat(499)}😀tail`), 'x'.repeat(499));
+  assert.equal(previewStart(`${'x'.repeat(499)}\ud800tail`), `${'x'.repeat(499)}\ud800`);
 });
 
 test('a script is colored by what its words are', () => {

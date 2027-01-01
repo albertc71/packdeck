@@ -7,7 +7,8 @@ import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 
 import { visible } from "./code/hidden.ts"
-import { copySource, previewStart, withMarks } from "./code/view"
+import { previewStart } from "./code/text"
+import { withMarks } from "./code/view"
 import { AgentStack, COLUMN } from "./home-parts"
 import { firstToggleableHookHarness, hookIsReadOnly } from "./hub-shared"
 import { EntryFacts } from "./library-facts"
@@ -138,7 +139,7 @@ const Item = React.memo(function Item({ entry, tile, details, selected, open, po
       </button>
       {entry.kind === "skills" && !entry.record.savedOnly ? <SkillLine entry={entry} id={`${id}-line`} tile={tile} /> : <Line entry={entry} id={`${id}-line`} tile={tile} />}
       {note ? <span title={entry.trouble?.why} className="block truncate text-[13px] leading-[18px] text-warning-foreground">{note}</span> : null}
-      {preview ? <code className="mt-1 line-clamp-2 font-mono text-xs leading-[18px] text-muted-foreground [overflow-wrap:anywhere]" onCopy={(event) => copySource(event)}>{withMarks(previewStart(preview))}</code> : null}
+      {preview ? <code className="mt-1 line-clamp-2 font-mono text-xs leading-[18px] text-muted-foreground [overflow-wrap:anywhere]">{withMarks(previewStart(preview))}</code> : null}
       {details ? <EntryFacts entry={entry} labels={labels} /> : null}
     </span>
   )
@@ -157,6 +158,21 @@ const Item = React.memo(function Item({ entry, tile, details, selected, open, po
       Test
     </Button>
   ) : null
+  // The tile's open button covers the preview, so its own characters are copied from a button of their own.
+  const said = entry.kind === "hooks" && entry.record.kind === "http" ? "address" : "command"
+  const copy = preview ? (
+    <Button
+      variant="outline"
+      size="sm"
+      aria-label={`Copy the ${said} of ${entry.name}`}
+      title={`Copy the ${said}`}
+      data-focus-key={`hook-copy:${entry.key}`}
+      onClick={() => void navigator.clipboard.writeText(preview).then(() => set({ notice: `Copied the ${said}.` }), (error: Error) => set({ error: error.message }))}
+      className={`${above} h-8 rounded-lg px-3 text-[13px] font-[550] ${onRequest}`}
+    >
+      Copy
+    </Button>
+  ) : null
   const control = <EntryControl entry={entry} tile={tile} latestActions={latestActions} />
   const place = { [ITEM_ATTRIBUTE[entry.kind]]: entry.key, "data-item": entry.key, "aria-setsize": size, "aria-posinset": position }
   return tile ? (
@@ -166,7 +182,7 @@ const Item = React.memo(function Item({ entry, tile, details, selected, open, po
       {name}
       <span className="flex min-h-8 min-w-0 items-center gap-2">
         <AgentStack agents={agents} off={faded} max={entry.control.type === "fixed" || (entry.control.type === "switch" && entry.control.locked) ? 3 : 4} className="mr-auto" />
-        {test}{control}
+        {test}{copy}{control}
       </span>
     </div>
   ) : (

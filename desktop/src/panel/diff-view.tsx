@@ -5,8 +5,8 @@ import * as React from "react"
 import { Button } from "@/components/ui/button"
 
 import { splitLines, type DiffRow } from "../../../src/line-diff.ts"
-import { codeLines, hiddenPieces, languageOf, type Piece } from "./code/text"
-import { copySource, FlagNotes, Pieces, selectAllWithin, useFlags } from "./code/view"
+import { codeLines, crowded, hiddenPieces, languageOf, type Piece } from "./code/text"
+import { CodeView, copySource, FlagNotes, Pieces, selectAllWithin, useFlags } from "./code/view"
 
 // The tint alone: the text keeps its syntax colors.
 const SIDE_CLASS = {
@@ -24,6 +24,25 @@ export const EndingMark = ({ end }: { end: string }) => (
 // A long text is drawn this many lines at a time: a file within its size limit can hold tens of thousands of
 // lines, and drawing them all at once stalls the window.
 const PAGE = 500
+
+const ENDINGS = { LF: "\n", CRLF: "\r\n", CR: "\r", "no line break": "" }
+
+// Each hidden character is drawn as an element, so sides full of them are read in the viewer, which draws a page at a time.
+function CrowdedSides({ sides }: { sides: { label: string; text: string; file?: string; checkAs?: string | null }[] }) {
+  return (
+    <div className="px-2.5 py-1.5 text-muted-foreground">
+      <div>So much here is hidden characters that both sides are shown whole, a page at a time.</div>
+      <div className="grid grid-cols-2 gap-2 text-foreground">
+        {sides.map(({ label, text, file, checkAs = null }, side) => (
+          <div key={side} className="min-w-0">
+            <div className="py-1 font-sans text-xs">{label}</div>
+            <CodeView text={text} file={file} checkAs={checkAs} label={`Whole ${label}`} height="max-h-72" showReturns />
+          </div>
+        ))}
+      </div>
+    </div>
+  )
+}
 
 export function SideBySideWhole({
   leftLabel,
@@ -49,6 +68,8 @@ export function SideBySideWhole({
   const sides = ([["left", leftKey, leftLabel, leftText, leftAriaLabel], ["right", rightKey, rightLabel, rightText, rightAriaLabel]] as const).map(
     ([side, key, label, text, ariaLabel]) => ({ side, key, label, text, ariaLabel, lines: splitLines(text) }),
   )
+  const full = React.useMemo(() => crowded(leftText) || crowded(rightText), [leftText, rightText])
+  if (full) return <CrowdedSides sides={[{ label: leftLabel, text: leftText }, { label: rightLabel, text: rightText }]} />
   return (
     <div className="px-2.5 py-1.5 text-muted-foreground">
       <div>{`Too long to compare line by line, so both sides are shown whole, each ${PAGE} lines at a time. A boxed CRLF is a Windows line ending and a boxed CR a lone carriage return; typed characters are never boxed.`}</div>
@@ -108,6 +129,14 @@ export function SideBySideTable({
   const sides = React.useMemo(() => ({ left: sideOf(rows, "left", leftFile), right: sideOf(rows, "right", rightFile) }), [rows, leftFile, rightFile])
   const { flags, failed } = useFlags(checked ? rightFile : null, sides.right.text)
   const flagged = new Set(flags.map((flag) => flag.line))
+  const full = React.useMemo(() => crowded(sides.left.text) || crowded(sides.right.text), [sides])
+  if (full) {
+    const whole = (side: "left" | "right") => rows.flatMap((row) => row[side] ? [row[side].text + ENDINGS[row[side].end ?? "LF"]] : []).join("")
+    return <CrowdedSides sides={[
+      { label: leftHeader ?? leftFile, text: whole("left"), file: leftFile },
+      { label: rightHeader ?? rightFile, text: whole("right"), file: rightFile, checkAs: checked ? rightFile : null },
+    ]} />
+  }
   return (
     <>
     <div role="table" aria-label={ariaLabel} tabIndex={0} className={`${maxHeightClass} overflow-auto bg-surface`} onCopy={(event) => copySource(event, "[role=cell], [role=columnheader]")} onKeyDown={selectAllWithin}>
