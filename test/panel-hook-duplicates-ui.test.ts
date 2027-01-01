@@ -1,4 +1,4 @@
-// Intent: the Hooks list and the Inspector mark a pack's hook that an agent's own settings already run, where they used to
+// Intent: the Library and a hook's panel mark a pack's hook that an agent's own settings already run, where the app used to
 // call it unique, and offer Deduplicate only where it changes something. That holds too where the settings name the
 // script through the home folder, which gives the pair two fingerprints, where Antigravity's settings give a tool
 // Antigravity's own name (while an event Antigravity lacks is never marked as active in Antigravity), and where both
@@ -11,13 +11,13 @@ import { agents } from "./agent-commands.ts";
 import { installStandIns } from "./agent-env.ts";
 import { passesThrough } from "./agent-folders.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
-import { setup, waitForDom } from "./panel-setup.ts";
+import { closePanel, itemPanel, openItem, setup, showDetails, waitForDom } from "./panel-setup.ts";
 
 installStandIns("sh", "echo");
 const echo = process.env.PATH!.split(path.delimiter).map((folder) => path.join(folder, process.platform === "win32" ? "echo.exe" : "echo")).find((file) => fs.existsSync(file));
 
-test("pack hooks show Duplicate, not loaded until their plugin runs them beside the same settings hooks, however those name the program or every tool, then Duplicate load, with Deduplicate only where it clears that, and Duplicate, on standby once it has the pack's hook stand by", async (t) => {
-  const { dir, requests, doc, button, until } = await setup(t, undefined, (dir) => ({
+test("pack hooks distinguish another copy, two active copies and standby, with Deduplicate only where it clears a duplicate", async (t) => {
+  const { dir, requests, doc, refresh, until } = await setup(t, undefined, (dir) => ({
     homes: { packdeck: path.join(dir, "packdeck"), claude: path.join(dir, "claude"), codex: path.join(dir, "codex"), gemini: path.join(dir, "gemini"), grok: path.join(dir, "grok"), skillRoots: [], userHome: dir },
   }));
   const declared = (commands: Record<string, string>) => JSON.stringify({ hooks: { PreToolUse: Object.entries(commands).map(([matcher, command]) => ({ matcher, hooks: [{ type: "command", command }] })) } });
@@ -40,25 +40,23 @@ test("pack hooks show Duplicate, not loaded until their plugin runs them beside 
   const packHooks = requests["packdeck.hooks.list"]({ sourceKind: "library" });
   for (const { id, approvalHash } of packHooks) requests["packdeck.part.allow"]({ id, hash: approvalHash! });
   addSettings();
+  await showDetails(doc);
   doc.querySelector<HTMLButtonElement>('#nav [data-focus-key="nav:skills"]')!.click();
   doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:hooks"]')!.click();
 
-  const known = ["Duplicate load", "Duplicate, not loaded", "Duplicate, on standby"];
-  const badges = (within: string) => [...doc.querySelectorAll(`${within} [data-slot="badge"]`)].map((badge) => badge.textContent!.trim()).filter((text) => known.includes(text));
-  const shows = async (id: string, label: string, offersDeduplicate: boolean) => {
-    const card = `.hook-card[data-hook-id="${id}"]`;
-    await until(`the list shows ${label}`, () => badges(card).includes(label));
-    assert.deepEqual(badges(card), [label]);
-    doc.querySelector<HTMLButtonElement>(`${card} [data-focus-key="hook-inspect:${id}"]`)!.click();
-    const section = () => [...doc.querySelectorAll(".inspector-drawer section")].find((item) => item.textContent!.includes("Duplicate / shadow status"));
-    await waitForDom(doc, "the Inspector's duplicate section", section);
-    assert.deepEqual(badges(".inspector-drawer"), [label]);
-    assert.equal([...section()!.querySelectorAll("button")].some((item) => item.textContent!.trim() === "Deduplicate"), offersDeduplicate, `${id}: ${label}`);
-    button("Close inspector").click();
-    await waitForDom(doc, "the Inspector closes", () => !doc.querySelector(".inspector-drawer"));
+  const known = ["Loads twice", "Another copy runs instead", "Duplicate, on standby"];
+  const row = (id: string) => doc.querySelector<HTMLElement>(`[data-hook-id="${id}"]`);
+  const says = (part: HTMLElement | null) => known.filter((words) => part?.textContent?.includes(words));
+  const shows = async (id: string, words: string, offersDeduplicate: boolean) => {
+    await until(`the row says ${words}`, () => says(row(id)).includes(words));
+    assert.deepEqual(says(row(id)), [words]);
+    const panel = await openItem(doc, row(id));
+    assert.deepEqual(says(panel), [words]);
+    assert.equal(Boolean(panel.querySelector('[data-focus-key="panel-deduplicate"]')), offersDeduplicate, `${id}: ${words}`);
+    await closePanel(doc);
   };
-  button("Refresh").click();
-  for (const { id } of packHooks) await shows(id, "Duplicate, not loaded", false);
+  await refresh();
+  for (const { id } of packHooks) await shows(id, "Another copy runs instead", false);
   write(claude, declared(before));
   for (const file of [codex, antigravity]) fs.rmSync(file);
   requests["packdeck.profile.create"]({ name: "Work" });
@@ -66,7 +64,7 @@ test("pack hooks show Duplicate, not loaded until their plugin runs them beside 
   requests["packdeck.profile.switch"]({ name: "Work", enabled: true });
   fs.cpSync(path.join(dir, "packdeck", "generated", "marketplace", "plugins", "pd-work"), path.join(dir, "gemini", "plugins", "pd-work"), { recursive: true });
   addSettings();
-  button("Refresh").click();
+  await refresh();
   // The settings start the pack's script directly in Claude Code for Bash, for Grep and for every tool, which the pack writes
   // as *, and in Codex for Write, which the switch left out for Claude Code alone. On Windows the agent's shell picks the
   // program for them, so Deduplicate keeps both there. It never changes Antigravity's copy.
@@ -74,19 +72,19 @@ test("pack hooks show Duplicate, not loaded until their plugin runs them beside 
   const offers: Record<string, boolean> = { "*": direct, Bash: direct, Edit: true, Glob: true, Grep: direct, Read: false, Write: direct };
   const twice = requests["packdeck.hooks.list"]({}).filter(({ duplicateStatus }) => duplicateStatus.status === "active-duplicate");
   assert.deepEqual(twice.map(({ sourceKind, matcher }) => `${sourceKind} ${matcher || "*"}`).sort(), ["installed", "library"].flatMap((kind) => Object.keys(offers).map((matcher) => `${kind} ${kind === "installed" && matcher === "Read" ? agyRead : matcher}`)).sort());
-  for (const { id, matcher } of twice) await shows(id, "Duplicate load", offers[matcher === agyRead ? "Read" : matcher || "*"]);
+  for (const { id, matcher } of twice) await shows(id, "Loads twice", offers[matcher === agyRead ? "Read" : matcher || "*"]);
   requests["packdeck.dedupe"]({ fix: true });
-  button("Refresh").click();
-  const after = (matcher: string) => matcher === "Read" || !offers[matcher] ? "Duplicate load" : ["Edit", "Glob"].includes(matcher) ? "Duplicate, not loaded" : "Duplicate, on standby";
+  await refresh();
+  const after = (matcher: string) => matcher === "Read" || !offers[matcher] ? "Loads twice" : ["Edit", "Glob"].includes(matcher) ? "Another copy runs instead" : "Duplicate, on standby";
   for (const { id, matcher } of packHooks) await shows(id, after(matcher || "*"), false);
 
   // Even after deleting the pack, its old Antigravity copy still runs the hook and Deduplicate cannot remove it.
   requests["packdeck.profile.remove"]({ name: "Work", pack: "guard" });
   requests["packdeck.pack.remove"]({ pack: "guard" });
-  button("Refresh").click();
+  await refresh();
   const personal = twice.find((hook) => hook.matcher === agyRead)!;
   await until("the pack is gone from Hooks", () => !doc.querySelector(`[data-hook-id="${packHooks[0].id}"]`) && doc.querySelector(`[data-hook-id="${personal.id}"]`));
-  await shows(personal.id, "Duplicate load", false);
+  await shows(personal.id, "Loads twice", false);
 });
 
 // Intent source: the report that Codex runs a hook twice after it could not install a profile again. Deduplicate must then
@@ -111,7 +109,7 @@ test("Deduplicate says how many duplicate loads remain when Codex's old copy sti
   requests["packdeck.profile.switch"]({ name: "Work", enabled: true });
   refused.agent = "codex";
   write(path.join(dir, "codex", "hooks.json"), declared);
-  refresh();
+  await refresh();
   const press = async (key: string) => {
     await waitForDom(doc, `${key}, to press`, () => doc.querySelector(`[data-focus-key="${key}"]:not(:disabled)`));
     doc.querySelector<HTMLButtonElement>(`[data-focus-key="${key}"]`)!.click();
@@ -126,8 +124,9 @@ test("Deduplicate says how many duplicate loads remain when Codex's old copy sti
   assert.match(said(), /Deduplication applied\. 1 duplicate load and 0 shadowed items remain\. Open Home to see why\./);
   assert.match(doc.querySelector('[data-testid="dedupe-details"]')?.textContent ?? "", /The copy of pd-work installed in Codex still carries hook/);
 });
-test("the Hooks list and Inspector never mark a pack hook as active in Antigravity for an event Antigravity lacks", async (t) => {
-  const { dir, requests, doc, button, until } = await setup(t, undefined, (dir) => ({
+
+test("the Library and hook panel never mark a pack hook as active in Antigravity for an event Antigravity lacks", async (t) => {
+  const { dir, requests, doc, refresh, until } = await setup(t, undefined, (dir) => ({
     homes: { packdeck: path.join(dir, "packdeck"), claude: path.join(dir, "claude"), codex: path.join(dir, "codex"), gemini: path.join(dir, "gemini"), grok: path.join(dir, "grok"), skillRoots: [], userHome: dir },
   }));
   const write = (file: string, text: string) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text, { mode: 0o755 }); };
@@ -153,46 +152,43 @@ test("the Hooks list and Inspector never mark a pack hook as active in Antigravi
   const preHook = packHooks.find((item) => item.rawEvent === "PreToolUse")!;
   const promptHook = packHooks.find((item) => item.rawEvent === "UserPromptSubmit")!;
 
+  await showDetails(doc);
   doc.querySelector<HTMLButtonElement>('#nav [data-focus-key="nav:skills"]')!.click();
   doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:hooks"]')!.click();
 
-  const known = ["Duplicate load", "Duplicate, not loaded"];
-  const badges = (within: string) => [...doc.querySelectorAll(`${within} [data-slot="badge"]`)].map((badge) => badge.textContent!.trim()).filter((text) => known.includes(text));
-  const duplicateSection = () => [...doc.querySelectorAll(".inspector-drawer section")].find((item) => item.textContent!.includes("Duplicate / shadow status"));
+  const known = ["Loads twice", "Another copy runs instead"];
+  const row = (id: string) => doc.querySelector<HTMLElement>(`[data-hook-id="${id}"]`);
+  const says = (part: HTMLElement | null) => known.filter((words) => part?.textContent?.includes(words));
 
-  button("Refresh").click();
-  await until("supported PreToolUse hook shows Duplicate, not loaded", () => badges(`.hook-card[data-hook-id="${preHook.id}"]`).includes("Duplicate, not loaded"));
-  assert.deepEqual(badges(`.hook-card[data-hook-id="${promptHook.id}"]`), []);
+  await refresh();
+  await until("supported PreToolUse hook shows Another copy runs instead", () => says(row(preHook.id)).includes("Another copy runs instead"));
+  assert.deepEqual(says(row(promptHook.id)), []);
 
-  doc.querySelector<HTMLButtonElement>(`.hook-card[data-hook-id="${promptHook.id}"] [data-focus-key="hook-inspect:${promptHook.id}"]`)!.click();
-  await waitForDom(doc, "Inspector opens for UserPromptSubmit hook", () => doc.querySelector('[data-testid="hook-overview"]'));
-  assert.deepEqual(badges(".inspector-drawer"), []);
-  assert.ok(!duplicateSection(), "UserPromptSubmit Inspector should have no Duplicate / shadow status section");
-  button("Close inspector").click();
-  await waitForDom(doc, "Inspector closes", () => !doc.querySelector(".inspector-drawer"));
+  const promptPanel = await openItem(doc, row(promptHook.id));
+  assert.deepEqual(says(promptPanel), []);
+  assert.doesNotMatch(promptPanel.textContent ?? "", /Not loaded in/);
+  await closePanel(doc);
 
   write(claude, JSON.stringify({
     hooks: {
       UserPromptSubmit: [{ hooks: [{ type: "command", command: "echo prompt-ui" }] }],
     },
   }));
-  button("Refresh").click();
-  await until("UserPromptSubmit hook shows Duplicate, not loaded for Claude Code", () => badges(`.hook-card[data-hook-id="${promptHook.id}"]`).includes("Duplicate, not loaded"));
-  doc.querySelector<HTMLButtonElement>(`.hook-card[data-hook-id="${promptHook.id}"] [data-focus-key="hook-inspect:${promptHook.id}"]`)!.click();
-  await waitForDom(doc, "Inspector shows duplicate section for Claude Code", duplicateSection);
-  assert.deepEqual(badges(".inspector-drawer"), ["Duplicate, not loaded"]);
-  const detailText = duplicateSection()!.textContent!;
+  await refresh();
+  await until("UserPromptSubmit hook shows Another copy runs instead for Claude Code", () => says(row(promptHook.id)).includes("Another copy runs instead"));
+  const claudePanel = await openItem(doc, row(promptHook.id));
+  assert.deepEqual(says(claudePanel), ["Another copy runs instead"]);
+  const detailText = claudePanel.textContent ?? "";
   assert.match(detailText, /Not loaded in claude, grok, where the same hook is already active from claude/);
   assert.doesNotMatch(detailText, /\b(?:antigravity|gemini)\b/);
-  button("Close inspector").click();
-  await waitForDom(doc, "Inspector closes after Claude check", () => !doc.querySelector(".inspector-drawer"));
+  await closePanel(doc);
 });
 
 // Intent: when a pack's hook changes after its yes while Claude Code's or Grok Build's plugin still holds the old hook,
-// the Hooks page and Inspector flag a personal hook running that old hook and offer Deduplicate, do not flag a personal
+// the Library and hook panel flag a personal hook running that old hook and offer Deduplicate, do not flag a personal
 // hook running the edited library script instead, and clear the warning once Deduplicate rebuilds the plugin.
-test("Hooks page and Inspector mark a personal hook beside a changed pack's old Claude Code and Grok Build copies, omit false matches, and clear after Deduplicate", async (t) => {
-  const { dir, requests, doc, button, until } = await setup(t, undefined, (dir) => ({
+test("the Library and hook panel mark a personal hook beside a changed pack's old Claude Code and Grok Build copies, omit false matches, and clear after Deduplicate", async (t) => {
+  const { dir, requests, doc, refresh, until } = await setup(t, undefined, (dir) => ({
     homes: { packdeck: path.join(dir, "packdeck"), claude: path.join(dir, "claude"), codex: path.join(dir, "codex"), gemini: path.join(dir, "gemini"), grok: path.join(dir, "grok"), skillRoots: [], userHome: dir },
   }));
   const write = (file: string, text: string) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text, { mode: 0o755 }); };
@@ -217,69 +213,60 @@ test("Hooks page and Inspector mark a personal hook beside a changed pack's old 
   write(own, old);
   write(claude, JSON.stringify({ ...baseClaude, ...declared(command) }, null, 2));
 
+  await showDetails(doc);
   doc.querySelector<HTMLButtonElement>('#nav [data-focus-key="nav:skills"]')!.click();
   doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:hooks"]')!.click();
 
-  const known = ["Duplicate load", "Duplicate, not loaded"];
-  const badges = (within: string) => [...doc.querySelectorAll(`${within} [data-slot="badge"]`)].map((b) => b.textContent!.trim()).filter((text) => known.includes(text));
+  const row = (id: string) => doc.querySelector<HTMLElement>(`[data-hook-id="${id}"]`);
+  const warning = (id: string) => [...(row(id)?.querySelectorAll("span[title]") ?? [])].find((node) => node.textContent === "Loads twice");
+  const noWarning = (id: string) => {
+    const hook = row(id);
+    return hook && !/Loads twice|Another copy runs instead|Duplicate, on standby/.test(hook.textContent!);
+  };
   const personalId = () => requests["packdeck.hooks.list"]({ sourceKind: "installed" })[0].id;
-  const openInspector = async (id: string) => {
-    const card = `.hook-card[data-hook-id="${id}"]`;
-    await until("the hook card is shown", () => Boolean(doc.querySelector(card)));
-    doc.querySelector<HTMLButtonElement>(`${card} [data-focus-key="hook-inspect:${id}"]`)!.click();
-    await waitForDom(doc, "Hook overview", () => doc.querySelector(".inspector-drawer")?.textContent?.includes("Hook overview"));
-    return [...doc.querySelectorAll(".inspector-drawer section")].find((item) => item.textContent!.includes("Duplicate / shadow status"));
-  };
-  const closeInspector = async () => {
-    button("Close inspector").click();
-    await waitForDom(doc, "Inspector closes", () => !doc.querySelector(".inspector-drawer"));
-  };
+  const duplicate = () => itemPanel(doc)?.querySelector('[data-testid="duplicate-status"]');
 
-  button("Refresh").click();
+  await refresh();
   let id = personalId();
-  await until("Duplicate load badge appears for both agents", () => badges(`.hook-card[data-hook-id="${id}"]`).includes("Duplicate load"));
-  assert.deepEqual(badges(`.hook-card[data-hook-id="${part.id}"]`), []);
-  let dupSection = await openInspector(id);
+  await until("the personal hook loads twice", () => warning(id));
+  assert.ok(noWarning(part.id));
+  await openItem(doc, row(id));
+  const dupSection = duplicate();
   assert.ok(dupSection);
   assert.match(dupSection.textContent!, /Claude Code's copy of pd-work/);
   assert.match(dupSection.textContent!, /Grok Build terminal's copy of pd-work/);
   assert.equal([...dupSection.querySelectorAll("button")].some((b) => b.textContent!.trim() === "Deduplicate"), true);
-  await closeInspector();
+  await closePanel(doc);
 
   write(grok, '[plugins]\ndisabled = ["pd-work"]\n');
-  button("Refresh").click();
+  await refresh();
   await until("detail updates to Claude Code only", () => {
-    const badge = [...doc.querySelectorAll(`.hook-card[data-hook-id="${id}"] [data-slot="badge"]`)].find((b) => b.textContent?.trim() === "Duplicate load");
-    const title = badge?.getAttribute("title") ?? "";
+    const title = warning(id)?.getAttribute("title") ?? "";
     return title.includes("Claude Code's copy of pd-work") && !title.includes("Grok Build");
   });
 
   write(grok, '[plugins]\nenabled = ["pd-work"]\n');
   write(own, edited);
-  button("Refresh").click();
+  await refresh();
   id = personalId();
-  await until("different script shows no duplicate badge", () => Boolean(doc.querySelector(`.hook-card[data-hook-id="${id}"]`)) && badges(`.hook-card[data-hook-id="${id}"]`).length === 0);
-  dupSection = await openInspector(id);
-  assert.equal(dupSection, undefined);
-  await closeInspector();
+  await until("different script shows no duplicate warning", () => noWarning(id));
+  await openItem(doc, row(id));
+  assert.ok(duplicate() === null);
+  await closePanel(doc);
 
   write(libraryScript, old);
   write(path.join(part.pluginRoot!, "scripts", "options.json"), "{}\n");
   write(own, old);
-  button("Refresh").click();
+  await refresh();
   id = personalId();
-  await until("sibling change keeps Duplicate load on both hooks", () =>
-    badges(`.hook-card[data-hook-id="${id}"]`).includes("Duplicate load") &&
-    badges(`.hook-card[data-hook-id="${part.id}"]`).includes("Duplicate load"));
-  dupSection = await openInspector(id);
-  assert.ok(dupSection);
-  const dedupeBtn = [...dupSection.querySelectorAll("button")].find((b) => b.textContent!.trim() === "Deduplicate");
+  await until("sibling change keeps both duplicate warnings", () => warning(id) && warning(part.id));
+  await openItem(doc, row(id));
+  const dedupeBtn = duplicate()?.querySelector<HTMLButtonElement>('[data-focus-key="panel-deduplicate"]');
   assert.ok(dedupeBtn, "Deduplicate should be offered for an unapproved still-active copy");
   dedupeBtn.click();
-  await until("Deduplicate clears the duplicate section", () =>
-    ![...doc.querySelectorAll(".inspector-drawer section")].some((item) => item.textContent!.includes("Duplicate / shadow status")));
-  await closeInspector();
-  assert.deepEqual(badges(`.hook-card[data-hook-id="${id}"]`), []);
+  await until("Deduplicate clears the duplicate section", () => duplicate() === null);
+  await closePanel(doc);
+  assert.ok(noWarning(id));
 });
 
 // Goal: identify the old Codex plugin on both the settings and pack rows only when the installed copy still loads
@@ -304,20 +291,20 @@ test("Hooks names the old Codex copy only when it supplies the extra run", async
   fs.writeFileSync(path.join(dir, "codex/hooks.json"), declared);
   nav("skills");
   doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:hooks"]')!.click();
-  const badges = () => [...doc.querySelectorAll('.hook-card [data-slot="badge"]')].map(item => item.textContent).filter(text => text?.includes("Duplicate") || text?.includes("Codex cop"));
+  const badges = () => [...doc.querySelectorAll('[data-hook-id] span[title]')].map(item => item.textContent).filter(text => text === "Loads twice" || text?.includes("Codex cop"));
   const check = async (expected: string[]) => {
-    refresh();
-    await waitForDom(doc, "updated hook badges", () => JSON.stringify(badges()) === JSON.stringify(expected));
+    await refresh();
+    await waitForDom(doc, "updated hook warnings", () => JSON.stringify(badges()) === JSON.stringify(expected));
     assert.deepEqual(badges(), expected);
   };
-  await check(["Duplicate load", "Duplicate load"]);
+  await check(["Loads twice", "Loads twice"]);
   requests["packdeck.dedupe"]({ fix: true });
   const rows = requests["packdeck.hooks.list"]({});
   assert.deepEqual(rows.map(row => row.duplicateStatus.codexCopies), [["pd-work"], ["pd-work"]]);
   await check(["Old Codex copy runs too", "Old Codex copy runs too"]);
-  doc.querySelector<HTMLButtonElement>(`[data-focus-key="hook-inspect:${part.id}"]`)!.click();
-  await waitForDom(doc, "the inspector identifies the installed profile", () => doc.querySelector(".inspector-drawer")?.textContent?.includes("pd-work"));
-  const inspectorText = doc.querySelector(".inspector-drawer")!.textContent!;
+  const panel = await openItem(doc, doc.querySelector(`[data-hook-id="${part.id}"]`));
+  await waitForDom(doc, "the panel identifies the installed profile", () => panel.textContent?.includes("pd-work"));
+  const inspectorText = panel.textContent!;
   assert.match(inspectorText, /Old Codex copy runs too/);
   assert.doesNotMatch(inspectorText, /\btwice\b/i);
 
@@ -329,8 +316,8 @@ test("Hooks names the old Codex copy only when it supplies the extra run", async
   const otherManifest = JSON.parse(fs.readFileSync(path.join(otherInstalled, ".codex-plugin/plugin.json"), "utf8"));
   fs.writeFileSync(path.join(otherInstalled, ".codex-plugin/plugin.json"), JSON.stringify({ ...otherManifest, name: "pd-other" }, null, 2) + "\n");
   await check(["Old Codex copies run too", "Old Codex copies run too"]);
-  await waitForDom(doc, "the inspector names both installed profiles", () => doc.querySelector(".inspector-drawer")?.textContent?.includes("pd-other"));
-  const multiText = doc.querySelector(".inspector-drawer")!.textContent!;
+  await waitForDom(doc, "the panel names both installed profiles", () => panel.textContent?.includes("pd-other"));
+  const multiText = panel.textContent!;
   assert.match(multiText, /pd-work, pd-other/);
   assert.doesNotMatch(multiText, /\btwice\b/i);
 

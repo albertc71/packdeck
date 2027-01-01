@@ -11,7 +11,7 @@ import { defaultHomes } from "../src/paths.ts";
 import { passesThrough } from "./agent-folders.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
 import { canLinkFiles } from "./link-swap.ts";
-import { chooseFilter, setup, waitForDom } from "./panel-setup.ts";
+import { chooseFilter, chooseMenu, itemPanel, openItem, openPart, setup, waitForDom } from "./panel-setup.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 const md = (name: string, description: string) => `---\nname: ${name}\ndescription: ${description}\n---\n\nList each problem.\n`;
@@ -31,7 +31,7 @@ async function subagents(t: TestContext, more: Record<string, string> = {}) {
     }
     return { homes: defaultHomes(dir) };
   });
-  const { dir, doc, dom, button } = world;
+  const { dir, doc, dom } = world;
   const at = (file: string) => path.join(dir, file);
   const press = (selector: string) => {
     const found = doc.querySelector<HTMLElement>(selector);
@@ -58,35 +58,39 @@ async function subagents(t: TestContext, more: Record<string, string> = {}) {
   };
   // Every subagent file, so a switch that moved another one shows too.
   const present = () => Object.fromEntries(Object.keys(FILES).filter((file) => file.endsWith(".md")).map((file) => [path.basename(file, ".md"), fs.existsSync(at(file))]));
-  const batch = async (choice: "Enable" | "Disable") => {
+  // One agent's switch stands under Agents in the subagent's panel, which stays open beside the list.
+  const agentSwitches = async (id: string) => {
+    await openItem(doc, doc.querySelector(`[data-focus-key="agent-inspect:${id}"]`));
+    await openPart(doc, "agents");
+  };
+  const batch = async (choice: "Turn on" | "Turn off") => {
     const button = () => [...doc.querySelectorAll<HTMLButtonElement>(".batch-toolbar button")].find((item) => item.textContent === choice);
-    await waitForDom(doc, `${choice} in the batch toolbar`, button);
+    await waitForDom(doc, `${choice} in the selection bar`, button);
     button()!.click();
   };
   press('#nav [data-focus-key="nav:skills"]');
-  button("All Skills").click();
   press('[data-focus-key="hub-tab:agents"]');
   await waitForDom(doc, "the subagents", () => doc.querySelector('[data-focus-key="agent-switch:claude:agent:agents/reviewer.md"]'));
-  return { ...world, at, press, idle, question, said, named, listed, confirm, answer, batch, present };
+  return { ...world, at, press, idle, question, said, named, listed, confirm, answer, agentSwitches, batch, present };
 }
 
 const REVIEWER = "claude:agent:agents/reviewer.md", PLANNER = "claude:agent:agents/planner.md", CODER = "codex:agent:agents/coder.md";
 const ALL_ON = { planner: true, reviewer: true, coder: true };
 
-const PLACES: Record<string, { open?: string[]; control: string }> = {
-  "the card's button": { control: `[data-focus-key="agent-harness:claude:${REVIEWER}"]` },
-  "the compact list's button": { open: ['[data-focus-key="skills-layout:list"]'], control: `[data-focus-key="agent-harness:claude:${REVIEWER}"]` },
-  "the inspector's switch": { open: [`[data-focus-key="agent-inspect:${REVIEWER}"]`], control: `.inspector-drawer [role="switch"][aria-label="Toggle reviewer for ${harnessSpec("claude")!.short}"]` },
-  "the coverage matrix's cell": { open: ['[data-focus-key="skills-layout:matrix"]'], control: `[data-matrix-cell="${REVIEWER}::claude"] button` },
+type World = Awaited<ReturnType<typeof subagents>>;
+const forClaude = '[data-item-panel] [data-focus-key="agent-switch:claude"]';
+const claudeCell = `[data-matrix-cell="${REVIEWER}::claude"] button`;
+const PLACES: Record<string, { open: (world: World) => Promise<void>; control: string }> = {
+  "the switch in the subagent's panel": { open: ({ agentSwitches }) => agentSwitches(REVIEWER), control: forClaude },
+  "the cell in Who has what": { open: ({ doc }) => chooseMenu(doc, "View", "Who has what"), control: claudeCell },
 };
 
-for (const [place, { open = [], control }] of Object.entries(PLACES)) {
+for (const [place, { open, control }] of Object.entries(PLACES)) {
   test(`${place} for one agent names every agent that reads the subagent before it switches anything`, async (t) => {
-    const { doc, at, press, idle, said, named, answer, present } = await subagents(t);
-    for (const selector of open) {
-      press(selector);
-      await waitForDom(doc, control, () => doc.querySelector(control));
-    }
+    const world = await subagents(t);
+    const { doc, at, press, idle, said, named, answer, present } = world;
+    await open(world);
+    await waitForDom(doc, control, () => doc.querySelector(control));
     const file = at(".claude/agents/reviewer.md");
     for (const [turn, on] of [["off", true], ["on", false]] as const) {
       for (const choice of ["Cancel", "Escape", "Switch"] as const) {
@@ -107,7 +111,7 @@ for (const [place, { open = [], control }] of Object.entries(PLACES)) {
 }
 
 test("a switch that reaches one agent goes at once and leaves the others' files alone, and so does the main switch for every agent", async (t) => {
-  const { doc, at, press, idle, question, present } = await subagents(t);
+  const { doc, at, press, idle, question, agentSwitches, present } = await subagents(t);
   const goes = async (control: string, then: () => boolean) => {
     press(control);
     await waitForDom(doc, `${control} to switch`, () => question() || (doc.querySelector("#app[aria-busy=false]") && then()));
@@ -115,27 +119,27 @@ test("a switch that reaches one agent goes at once and leaves the others' files 
     await idle();
   };
   const grokOff = () => /^reviewer = false$/m.test(fs.readFileSync(at(".grok/config.toml"), "utf8"));
-  await goes(`[data-focus-key="agent-harness:grok:${REVIEWER}"]`, grokOff);
+  await agentSwitches(REVIEWER);
+  await goes(`[data-item-panel] [data-focus-key="agent-switch:grok"]`, grokOff);
   assert.deepEqual(present(), ALL_ON, `${GROK} keeps its own list`);
-  await goes(`[data-focus-key="agent-harness:grok:${REVIEWER}"]`, () => !grokOff());
-  await goes(`[data-focus-key="agent-harness:codex:${CODER}"]`, () => !present().coder);
+  await goes(`[data-item-panel] [data-focus-key="agent-switch:grok"]`, () => !grokOff());
+  await agentSwitches(CODER);
+  await goes(`[data-item-panel] [data-focus-key="agent-switch:codex"]`, () => !present().coder);
   assert.deepEqual(present(), { ...ALL_ON, coder: false }, `only ${CODEX} reads it`);
-  await goes(`[data-focus-key="agent-harness:codex:${CODER}"]`, () => present().coder);
+  await goes(`[data-item-panel] [data-focus-key="agent-switch:codex"]`, () => present().coder);
   await goes(`[data-focus-key="agent-switch:${REVIEWER}"]`, () => !present().reviewer);
-  press(`[data-focus-key="agent-inspect:${REVIEWER}"]`);
-  const inspected = '.inspector-drawer [role="switch"][aria-label="Switch agent reviewer"]';
-  await waitForDom(doc, inspected, () => doc.querySelector(inspected));
-  await goes(inspected, () => present().reviewer);
+  await openItem(doc, doc.querySelector(`[data-focus-key="agent-inspect:${REVIEWER}"]`));
+  await goes('[data-item-panel] [role="switch"][aria-label="Switch agent reviewer"]', () => present().reviewer);
   assert.deepEqual(present(), ALL_ON);
 });
 
 test("a selection filtered to one agent names each shared subagent and its agents once, before it switches any of them", async (t) => {
   const { doc, at, press, said, listed, answer, batch, present } = await subagents(t);
-  await chooseFilter(doc, "Filter subagents by coding agent", "claude");
+  await chooseFilter(doc, "Filter by agent", "claude");
   await waitForDom(doc, "only its subagents", () => !doc.querySelector(`[data-focus-key="agent-switch:${CODER}"]`));
   for (const id of [REVIEWER, PLANNER]) press(`[data-focus-key="agent-select:${id}"]`);
   for (const choice of ["Cancel", "Switch"] as const) {
-    await batch("Disable");
+    await batch("Turn off");
     const asked = await said("Switch 2 shared subagents off for every reading agent?");
     assert.deepEqual(listed(asked), [["planner", at(".claude/agents/planner.md"), [CLAUDE, GROK]], ["reviewer", at(".claude/agents/reviewer.md"), [CLAUDE, GROK]]]);
     assert.deepEqual(present(), ALL_ON);
@@ -147,11 +151,11 @@ test("a selection filtered to one agent names each shared subagent and its agent
 test("a selection says which file a shared subagent comes from when the one agent has another with that name", async (t) => {
   const mine = ".codex/agents/reviewer.md", team = ".agents/agents/reviewer.md";
   const { doc, at, press, idle, said, listed, answer, batch } = await subagents(t, { [mine]: md("reviewer", "Reviews a pull request before it is merged"), [team]: md("reviewer", "Reviews a pull request before it is merged") });
-  await chooseFilter(doc, "Filter subagents by coding agent", "codex");
+  await chooseFilter(doc, "Filter by agent", "codex");
   const ids = ["codex:agent:agents/reviewer.md", "agents:agent:agents/reviewer.md"];
   await waitForDom(doc, `${CODEX}'s subagents`, () => ids.every((id) => doc.querySelector(`[data-focus-key="agent-select:${id}"]`)));
   for (const id of ids) press(`[data-focus-key="agent-select:${id}"]`);
-  await batch("Disable");
+  await batch("Turn off");
   const asked = await said("Switch 1 shared subagent off for every reading agent?");
   assert.deepEqual(listed(asked).map(([name, file]) => [name, file]), [["reviewer", at(team)]]);
   assert.ok(asked.textContent!.includes(`The other 1 selected subagent will switch off for ${CODEX} only.`));
@@ -166,14 +170,14 @@ test("a selection says which file a shared subagent comes from when the one agen
 test("a selection's question counts only the subagents that will switch and names a closed folder that keeps one out", { skip: readsEverything || passesThrough }, async (t) => {
   const team = ".agents/agents/release-notes.md", shared = "agents:agent:agents/release-notes.md";
   const { doc, at, press, idle, said, answer, batch } = await subagents(t, { [team]: md("release-notes", "Drafts release notes from merged changes") });
-  await chooseFilter(doc, "Filter subagents by coding agent", "codex");
+  await chooseFilter(doc, "Filter by agent", "codex");
   for (const id of [CODER, shared]) {
     await waitForDom(doc, id, () => doc.querySelector(`[data-focus-key="agent-select:${id}"]`));
     press(`[data-focus-key="agent-select:${id}"]`);
   }
   const reopen = denyRead(at(".codex"));
   try {
-    await batch("Disable");
+    await batch("Turn off");
     const asked = await said("Switch 1 shared subagent off for every reading agent?");
     const text = asked.textContent!;
     assert.ok(text.includes(`You asked to switch 2 subagents off for ${CODEX} only. One of them is read`), text);
@@ -192,7 +196,7 @@ test("a selection's question counts only the subagents that will switch and name
 test("a selection with no agent filter is for every agent, so it goes at once", async (t) => {
   const { doc, press, idle, question, batch, present } = await subagents(t);
   for (const id of [REVIEWER, CODER]) press(`[data-focus-key="agent-select:${id}"]`);
-  for (const [choice, on] of [["Disable", false], ["Enable", true]] as const) {
+  for (const [choice, on] of [["Turn off", false], ["Turn on", true]] as const) {
     await batch(choice);
     await waitForDom(doc, choice, () => question() || (doc.querySelector("#app[aria-busy=false]") && present().reviewer === on && present().coder === on));
     assert.ok(!question(), `${choice} asks nothing`);
@@ -203,17 +207,17 @@ test("a selection with no agent filter is for every agent, so it goes at once", 
 
 test("the question is shown over a skill opened while the switch was under way", async (t) => {
   const { doc, press, idle, said, answer, holdSnapshot, present } = await subagents(t, { ".claude/skills/deploy-check/SKILL.md": md("deploy-check", "Checks a release before it goes out") });
-  press('[data-focus-key="skills-layout:matrix"]');
-  const control = PLACES["the coverage matrix's cell"].control, skill = '[data-matrix-row="installed:claude:deploy-check"] button';
+  await chooseMenu(doc, "View", "Who has what");
+  const control = claudeCell, skill = '[data-matrix-row="installed:claude:deploy-check"] button';
   await waitForDom(doc, "the matrix", () => doc.querySelector(control));
   press('[data-matrix-kind="all"]');
   await waitForDom(doc, "its skills", () => doc.querySelector(skill));
-  const inspector = () => doc.querySelector('.inspector-drawer[aria-label="Inspect deploy-check"]');
+  const inspector = () => itemPanel(doc)?.querySelector("h2")?.textContent === "deploy-check";
   for (const choice of ["Cancel", "Escape", "Switch"] as const) {
     const release = holdSnapshot();
     press(control);
     press(skill);
-    await waitForDom(doc, "the skill's inspector", inspector);
+    await waitForDom(doc, "the skill's panel", inspector);
     assert.ok(doc.querySelector("#app[aria-busy=true]"), "the switch is still under way");
     release();
     await said("Switch subagent off for all 2 agents?");
@@ -221,20 +225,21 @@ test("the question is shown over a skill opened while the switch was under way",
     await answer(choice);
     assert.ok(inspector(), `${choice} leaves the skill open`);
     assert.deepEqual(present(), { ...ALL_ON, reviewer: choice !== "Switch" }, choice);
-    press('[data-focus-key="close-inspector"]');
-    await waitForDom(doc, "the inspector to close", () => !inspector());
+    press('[data-item-panel] [aria-label="Close panel"]');
+    await waitForDom(doc, "the panel to close", () => !inspector());
     await idle();
   }
 });
 
 test("the window's shortcuts wait until the question is answered", async (t) => {
-  const { doc, dom, press, said, question, answer } = await subagents(t);
+  const { doc, dom, press, said, question, answer, agentSwitches } = await subagents(t);
   const taken = (key: string) => {
     const event = new dom.window.KeyboardEvent("keydown", { key, ctrlKey: true, bubbles: true, cancelable: true });
     doc.body.dispatchEvent(event);
     return event.defaultPrevented;
   };
-  press(`[data-focus-key="agent-harness:claude:${REVIEWER}"]`);
+  await agentSwitches(REVIEWER);
+  press(forClaude);
   await said("Switch subagent off for all 2 agents?");
   assert.deepEqual(["f", "j", "k"].filter(taken), []);
   assert.ok(question());
@@ -244,8 +249,9 @@ test("the window's shortcuts wait until the question is answered", async (t) => 
 
 test("an agent that starts reading the subagent while the question is open is named before anything is switched", async (t) => {
   if (!canLinkFiles(t, scratchFolder(t, "packdeck-panel-subagent-link-"))) return;
-  const { at, press, said, named, confirm, answer, present } = await subagents(t);
-  press(`[data-focus-key="agent-harness:claude:${REVIEWER}"]`);
+  const { at, press, said, named, confirm, answer, agentSwitches, present } = await subagents(t);
+  await agentSwitches(REVIEWER);
+  press(forClaude);
   await said("Switch subagent off for all 2 agents?");
   fs.mkdirSync(at(".copilot/agents"), { recursive: true });
   fs.symlinkSync(at(".claude/agents/reviewer.md"), at(".copilot/agents/reviewer.md"), "file");

@@ -11,14 +11,14 @@ import { readsEverything } from "./deny-read.ts";
 import { installStandIns } from "./agent-env.ts";
 import { scopeExecutableSearch, writeExecutableStandIn } from "./executable-stand-in.ts";
 import { scratchFolder } from "./scratch-folder.ts";
-import { setup, waitForDom } from "./panel-setup.ts";
+import { closePanel, openItem, setup, showDetails } from "./panel-setup.ts";
 
 installStandIns("echo", "node");
 
-// The Inspector's Deduplicate must remove at least one of this hook's duplicate loads. As the README explains,
+// Deduplicate in a hook's panel must remove at least one of this hook's duplicate loads. As the README explains,
 // regeneration can leave a hook out of a plugin, but never removes settings entries or merges separate profiles.
-test("bounded check: the Hook Inspector offers Deduplicate only for a matching load the profile can drop", async (t) => {
-  const { dir, requests, doc, button, nav, until } = await setup(t);
+test("bounded check: a hook's panel offers Deduplicate only for a matching load the profile can drop", async (t) => {
+  const { dir, requests, doc, nav, refresh, until } = await setup(t);
   const group = (command: string, matcher?: string) => ({ matcher, hooks: [{ type: "command", command }] });
   const settings = [
     { agent: "codex", before: "echo audit", files: ["codex/hooks.json", "codex/hooks/extra.json"] },
@@ -34,17 +34,14 @@ test("bounded check: the Hook Inspector offers Deduplicate only for a matching l
     }
   };
   const inspect = async (id: string, expected: "ignored" | "warning" | "action", where: string) => {
-    const card = `.hook-card[data-hook-id="${id}"]`;
-    await until(`hook row for ${where}`, () => doc.querySelector(card));
-    assert.equal(doc.querySelector(card)!.textContent.includes("Duplicate load"), expected !== "ignored", `card: ${where}`);
-    doc.querySelector<HTMLButtonElement>(`${card} [data-focus-key="hook-inspect:${id}"]`)!.click();
-    const drawer = () => doc.querySelector(".inspector-drawer");
-    await waitForDom(doc, `hook overview in ${where}`, () => drawer()?.querySelector('[data-focus-key="hook-open-test-run"]'));
-    assert.equal(drawer()!.textContent.includes("Active duplicate load"), expected !== "ignored", `drawer: ${where}`);
-    const offer = [...drawer()!.querySelectorAll("button")].some((item) => item.textContent?.trim() === "Deduplicate");
+    const row = `[data-hook-id="${id}"]`;
+    await until(`hook row for ${where}`, () => doc.querySelector(row));
+    assert.equal(doc.querySelector(row)!.textContent.includes("Loads twice"), expected !== "ignored", `row: ${where}`);
+    const panel = await openItem(doc, doc.querySelector(row));
+    assert.equal(panel.textContent.includes("Loads twice"), expected !== "ignored", `panel: ${where}`);
+    const offer = [...panel.querySelectorAll("button")].some((item) => item.textContent?.trim() === "Deduplicate");
     assert.equal(offer, expected === "action", where);
-    button("Close inspector").click();
-    await waitForDom(doc, "the Inspector closes", () => !drawer());
+    await closePanel(doc);
   };
   const check = async (stage: "settings only" | "profile on" | "regenerated") => {
     const list = requests["packdeck.hooks.list"]({});
@@ -63,9 +60,10 @@ test("bounded check: the Hook Inspector offers Deduplicate only for a matching l
     }
   };
   putSettings(true);
+  await showDetails(doc);
   nav("skills");
   doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:hooks"]')!.click();
-  button("Refresh").click();
+  await refresh();
   await check("settings only");
 
   const finish = { SessionEnd: [group("echo finish")] };
@@ -87,7 +85,7 @@ test("bounded check: the Hook Inspector offers Deduplicate only for a matching l
   writeJson(path.join(dir, "codex/hooks.json"), { hooks: { ...declared(commands), ...bash } });
   const run = group("echo review", "run_command");
   writeJson(path.join(dir, "gemini/hooks.json"), { hooks: { PreToolUse: [run, run] } });
-  button("Refresh").click();
+  await refresh();
   const list = requests["packdeck.hooks.list"]({});
   const other = list.find((hook) => hook.packId === "other")!;
   await inspect(other.id, "warning", "Work omitted this hook but Home still loads it");
@@ -97,8 +95,8 @@ test("bounded check: the Hook Inspector offers Deduplicate only for a matching l
   await inspect(personal.id, "warning", "only Antigravity reads run_command as Bash, not Codex");
   await check("profile on");
   requests["packdeck.dedupe"]({ fix: true });
-  button("Refresh").click();
-  await until("the pack no longer duplicates Bash in Codex", () => doc.querySelector(`.hook-card[data-hook-id="${packBash.id}"]`)?.textContent?.includes("Duplicate, not loaded"));
+  await refresh();
+  await until("the pack no longer duplicates Bash in Codex", () => doc.querySelector(`[data-hook-id="${packBash.id}"]`)?.textContent?.includes("Another copy runs instead"));
   await check("regenerated");
 
   // The README promises to leave a Grok Build folder edited by hand, even if its hooks file still matches.
@@ -106,7 +104,7 @@ test("bounded check: the Hook Inspector offers Deduplicate only for a matching l
   const grok = requests["packdeck.snapshot"]().hooks.find((hook) => hook.rootId === "grok")!;
   assert.equal(grok.canDeduplicate, true, "Grok Build still has the plugin Packdeck published");
   fs.writeFileSync(path.join(dir, "grok/plugins/pd-work/notes.txt"), "Reviewed locally");
-  button("Refresh").click();
+  await refresh();
   await inspect(grok.id, "warning", "Grok Build keeps the edited plugin folder");
   await inspect(packBash.id, "warning", "the only remaining duplicate is in the edited Grok Build folder");
 });
@@ -134,7 +132,7 @@ function matchingProfiles(t: TestContext, present: ("claude" | "grok" | "gemini"
   return { homes, engine, generated, hooks, snapshot: createPanelRequests(engine)["packdeck.snapshot"] };
 }
 
-// The Inspector promises fewer starts, not a different winner among equivalent parts in a profile.
+// The panel promises fewer starts, not a different winner among equivalent parts in a profile.
 test("Deduplicate counts ordinary starts once each across both Work orders beside Home", (t) => {
   // Both readers of the generated plugin need a home so both start with one Work declaration.
   const { homes, engine, generated, snapshot } = matchingProfiles(t, ["claude", "codex"]);
@@ -295,7 +293,7 @@ test("Deduplicate retries an owned Codex copy after a different script was appro
   assert.equal(own().duplicateStatus.status, "unique");
 });
 
-// The Inspector can remove the stale install even when two settings entries or two other profiles will still match.
+// Deduplicate can remove the stale install even when two settings entries or two other profiles will still match.
 test("Deduplicate retries the old Codex copy beside both settings and profile duplicates, leaving those pairs intact", (t) => {
   const root = scratchFolder(t, "packdeck-hook-pairs-");
   const homes = defaultHomes(root);
@@ -376,7 +374,7 @@ test("Deduplicate follows whether the next plugin keeps an approved skill hook",
   }
 });
 
-// The Inspector must recognize the same pack-file argument from the library and from settings naming its published path.
+// The panel must recognize the same pack-file argument from the library and from settings naming its published path.
 for (const form of ["echo", "script", "renamed script", "script in a $& folder"]) test(`Deduplicate follows a pack file passed to a program when Claude Code keeps or displaces its skill (${form})`, (t) => {
   const root = scratchFolder(t, "pd-argument-");
   const homes = defaultHomes(path.join(root, form === "script in a $& folder" ? "First $& Last" : "First Last"));

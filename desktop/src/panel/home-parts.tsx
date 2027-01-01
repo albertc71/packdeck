@@ -28,11 +28,14 @@ export function Fold({ title, open, children }: { title: string; open?: boolean;
   )
 }
 
-export function AgentStack({ agents, off, has }: { agents: AgentIdentity[]; off?: boolean; has?: Set<string> }) {
-  const shown = has ? agents.filter((agent) => has.has(agent.id)) : agents
+export function AgentStack({ agents, off, has, max = Infinity, className = "" }: { agents: Array<Pick<AgentIdentity, "id" | "display">>; off?: boolean; has?: Set<string>; max?: number; className?: string }) {
+  const all = has ? agents.filter((agent) => has.has(agent.id)) : agents
+  const shown = all.length > max ? all.slice(0, max - 1) : all
+  const names = all.map((agent) => agent.display).join(", ")
   return (
-    <span role="img" aria-label={shown.length ? shown.map((agent) => agent.display).join(", ") : "No agent yet"} className={`flex shrink-0 items-center gap-1.5 transition-opacity duration-150 ${off ? "opacity-35 grayscale" : ""}`}>
+    <span role="img" aria-label={names || "No agent yet"} title={all.length > shown.length ? names : undefined} className={`flex shrink-0 items-center gap-1.5 transition-opacity duration-150 ${off ? "opacity-35 grayscale" : ""} ${className}`}>
       {shown.map((agent) => <HarnessIcon key={agent.id} harness={agent.id} className="size-[18px]" />)}
+      {all.length > shown.length ? <span className="text-xs">{`+${all.length - shown.length}`}</span> : null}
     </span>
   )
 }
@@ -54,9 +57,9 @@ export function ReloadSteps({ steps }: { steps: Reload[] }) {
   )
 }
 
-export function Sheet({ title, description, onClose, busy, wide, footer, bodyRef, children, testId }: { title: string; description?: React.ReactNode; onClose: () => void; busy?: boolean; wide?: boolean; footer?: React.ReactNode; bodyRef?: React.Ref<HTMLDivElement>; children: React.ReactNode; testId?: string }) {
-  // The control that opened a sheet can be gone when it closes: a menu item, or the search box. The keyboard then goes
-  // on from the screen's heading instead of from the top of the window.
+// The control that opened a dialog can be gone when it closes: a menu item, or the search box. The keyboard then goes on
+// from the screen's heading instead of from the top of the window.
+export function useKeyboardBack() {
   const opener = React.useRef(document.activeElement)
   React.useEffect(() => {
     const from = opener.current
@@ -68,6 +71,10 @@ export function Sheet({ title, description, onClose, busy, wide, footer, bodyRef
       })
     }
   }, [])
+}
+
+export function Sheet({ title, description, onClose, busy, wide, footer, bodyRef, children, testId }: { title: string; description?: React.ReactNode; onClose: () => void; busy?: boolean; wide?: boolean; footer?: React.ReactNode; bodyRef?: React.Ref<HTMLDivElement>; children: React.ReactNode; testId?: string }) {
+  useKeyboardBack()
   return (
     <Dialog open onOpenChange={(open) => { if (!open && !busy) onClose() }}>
       {footer ? (

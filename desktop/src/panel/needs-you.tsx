@@ -81,7 +81,7 @@ export function NeedsYou() {
   )
 }
 
-function ClashDialog({ need: { clash, versions: different }, onClose }: { need: ClashNeed; onClose: () => void }) {
+export function ClashDialog({ need: { clash, versions: different }, onClose }: { need: ClashNeed; onClose: () => void }) {
   const { state, run, profiles, packFor, memberSkills, hooks, subagents, mcpServers, commands, wantMany, generation, actions } = usePanel()
   const [refused, setRefused] = React.useState("")
   const holdsOtherParts = (packId: string) => [hooks, subagents, mcpServers, commands].some((items) => items.some((item) => item.packId === packId))

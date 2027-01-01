@@ -9,7 +9,7 @@ import { defaultHomes } from "../src/paths.ts";
 import { PARTS_RECORD } from "../src/plugin-parts.ts";
 import { loadState, saveState } from "../src/store.ts";
 import { scopeExecutableSearch, scopeHomeFolder, writeExecutableStandIn } from "./executable-stand-in.ts";
-import { setup, waitForDom } from "./panel-setup.ts";
+import { chooseMenu, setup, waitForDom } from "./panel-setup.ts";
 
 test("Loadout view stays hidden behind a default-off Settings switch and renders per-agent cost, profile deltas, and workspace badges when enabled", async (t) => {
   const { dir, doc, dom, nav, requests } = await setup(t);
@@ -138,7 +138,7 @@ const outOfReach = [
   },
 ];
 for (const { how, skip, leave, short, title, cell, state, why, notice } of outOfReach) test(`the Library, Settings and the Loadout keep an agent whose folder ${how} and say so, instead of calling it not found or counting what it loads`, { skip }, async (t) => {
-  const { dir, doc, button, nav, requests } = await setup(t);
+  const { dir, doc, nav, requests } = await setup(t);
   requests["packdeck.profile.create"]({ name: "Work" });
   requests["packdeck.profile.switch"]({ name: "Work", enabled: true });
   nav("settings");
@@ -150,9 +150,9 @@ for (const { how, skip, leave, short, title, cell, state, why, notice } of outOf
   const reopen = leave(path.join(dir, "claude"));
   try {
     nav("skills");
-    await waitForDom(doc, "the layouts", () => doc.querySelector('[data-focus-key="skills-layout:matrix"]'));
-    doc.querySelector<HTMLButtonElement>('[data-focus-key="skills-layout:matrix"]')!.click();
-    button("Refresh").click();
+    await waitForDom(doc, "the View menu's button", () => doc.querySelector("#library-view"));
+    await chooseMenu(doc, "View", "Who has what");
+    await chooseMenu(doc, "View", "Refresh");
     const column = (id: string) => doc.querySelector(`[data-testid="coverage-matrix"] th[data-matrix-harness="${id}"]`);
     await waitForDom(doc, "the agent's column", () => column("claude")?.textContent?.includes(short));
     const [named, ...others] = doc.querySelectorAll('section[aria-label^="Agent folders"]');
@@ -168,7 +168,7 @@ for (const { how, skip, leave, short, title, cell, state, why, notice } of outOf
     const absent = [...doc.querySelectorAll('th[data-matrix-harness]')].filter((head) => head.textContent?.includes("Not found")).length;
     doc.querySelector<HTMLButtonElement>('[data-testid="matrix-show-all-agents"]')!.click();
     await waitForDom(doc, "only the agents here", () => !column("cursor"));
-    assert.equal(doc.querySelector('[data-testid="matrix-show-all-agents"]')!.textContent, `Show all agents (+${absent})`);
+    assert.equal(doc.querySelector('[data-testid="matrix-show-all-agents"]')!.textContent, `Agents not found (${absent})`);
 
     nav("settings");
     await waitForDom(doc, "the agent in Settings", () => doc.querySelector('[data-settings-agent="claude"]')?.textContent?.includes(state));
@@ -222,7 +222,7 @@ test("Loadout lists all an agent loads for its whole name, old ones included, an
 test("the notices of a closed agent folder and a closed subagent folder both say that switches still work", {
   skip: readsEverything || (process.platform === "win32" && "Windows lets a path pass through a folder it may not list"),
 }, async (t) => {
-  const { dir, doc, button, nav } = await setup(t);
+  const { dir, doc, nav } = await setup(t);
   const reviewer = path.join(dir, "claude", "agents", "reviewer");
   fs.mkdirSync(reviewer, { recursive: true });
   fs.writeFileSync(path.join(reviewer, "agent.md"), "---\nname: reviewer\ndescription: Reviews a change before it is merged\n---\n\nReport each problem with its line.\n");
@@ -234,12 +234,13 @@ test("the notices of a closed agent folder and a closed subagent folder both say
   const reopen = [denyRead(path.join(dir, "codex"))];
   try {
     nav("skills");
-    button("Refresh").click();
+    await waitForDom(doc, "the View menu's button", () => doc.querySelector("#library-view"));
+    await chooseMenu(doc, "View", "Refresh");
     await waitForDom(doc, "the closed agent folder", agents);
     const works = /Switches, profile changes, Undo and Restore still work for your other agents and change nothing in it/;
     assert.match(agents(), works);
     reopen.push(denyRead(reviewer));
-    button("Refresh").click();
+    await chooseMenu(doc, "View", "Refresh");
     await waitForDom(doc, "the closed subagent folder", subagents);
     assert.match(subagents(), /Switches, profile changes, Undo and Restore still work for everything outside it and change nothing in it until you can open it again/);
     assert.match(agents(), works);
