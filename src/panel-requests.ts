@@ -18,6 +18,7 @@ import { shownMod } from "./mods.ts";
 import { createSharedReads } from "./dedupe.ts";
 import { isExactExcludeMatch } from "./harness-state.ts";
 import { skillLinkName } from "./paths.ts";
+import { skillNamesIn } from "./skill-folder.ts";
 import { createSnapshotSource, type SnapshotStamp } from "./snapshot-parts.ts";
 import type { RestoreScope } from "./restore-groups.ts";
 import type { RestoreLeftoverDetail } from "./restore-leftovers.ts";
@@ -487,7 +488,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       // The duplicate scan can quote malformed JSON. The named read notice already covers the file.
       if (library.errors.size) dedupe.warnings = dedupe.warnings.filter((warning) =>
         warning.code !== "unreadable-path" || !warning.path || !library.errors.has(warning.path));
-      const skillsLoaded = Object.fromEntries(harnesses.filter(({ harness }) => !unknown.has(harness)).map(({ harness, activeItems, emittedProfileItems, publishedSkills = [] }) =>
+      const skillsLoaded: Record<string, string[]> = Object.fromEntries(harnesses.filter(({ harness }) => !unknown.has(harness)).map(({ harness, activeItems, emittedProfileItems, publishedSkills = [] }) =>
         [harness, [...new Set([
           ...activeItems.flatMap((item) => item.kind === "skill" ? [item.name] : []),
           ...emittedProfileItems.flatMap((item) => item.kind === "skill" ? [item.name] : []).filter((name) => !heldOff(harness, name)),
@@ -495,6 +496,13 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
           ...(harness === "antigravity" ? publishedSkills : publishedSkills.filter((name) => !heldOff(harness, name))),
           ...keptByPlugin.flatMap((item) => item.harness === harness ? [item.name] : []),
         ])].sort()]));
+      const savedCopies = engine.savedCopies(status.profiles);
+      // The desktop app has its profiles' skills from Claude Code's saved copies, which no folder or plugin it is written shows.
+      if (savedCopies.length && !unknown.has("cursor")) {
+        const names = [...packs.flatMap((pack) => pack.skills), ...installed].map((skill) => skill.name);
+        const loaded = skillNamesIn(savedCopies.flatMap((copy) => copy.skills), names);
+        skillsLoaded.cursor = [...new Set([...skillsLoaded.cursor ?? [], ...loaded])].sort();
+      }
       const allClashes = status.profiles.every((profile) => profile.on)
         ? status.clashes
         : engine.allClashes(status.profiles, status.switches);
@@ -513,6 +521,8 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
         dedupe,
         // Without the profiles, what they wrote for each agent is not known, and a list short of it reads as skills that are off.
         ...(status.profilesError ? {} : { skillsLoaded }),
+        // Read from Claude Code's own files, so it holds without the profiles: leaving it out would show a held skill as off.
+        savedCopies,
         keptByPlugin,
         drift: engine.snapshotDrift(installed),
         crew: engine.crewPanel(installed, packs),

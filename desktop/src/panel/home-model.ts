@@ -87,15 +87,31 @@ export const versionsText = (n: number) => `${NUMBER[n] ?? n} versions`
 
 // What agents do with the copies a clash is between. A profile reaches Claude Code, Codex and the Grok Build terminal,
 // each as a plugin of its own, and they keep what two plugins bring apart. A tool server is the exception: Codex and the Grok
-// Build terminal tell servers apart by name alone, and Claude Code by what they start or connect to.
-export const clashEffect = ({ kind }: Clash) => kind === "mcp" ? `${agentName("claude")} uses each different one. ${agentName("codex")} and ${agentName("grok")} use only one.` : `Agents ${kind === "hook" ? "run" : "load"} every one they get.`
+// Build terminal tell servers apart by name alone, and Claude Code by what they start or connect to. The Grok Build desktop
+// app, which has Claude Code's copies of the plugins, tells them apart by plugin, except that it uses a web address once.
+export const clashEffect = ({ kind }: Clash, desktop: DesktopServer = null) => kind === "mcp"
+  ? `${desktop === "address" ? `${agentName("claude")} and ${agentName("cursor")} use` : `${agentName("claude")} uses`} each different one. ${agentName("codex")} and ${agentName("grok")} use only one.${startsEach(desktop)}`
+  : `Agents ${kind === "hook" ? "run" : "load"} every one they get.`
+const startsEach = (desktop: DesktopServer) => desktop === "program" ? ` ${agentName("cursor")} starts it once for each profile that has it.` : ""
+
+export type DesktopServer = "program" | "address" | null
+// How the desktop app gets a tool server that profiles clash over: null when it gets none of their copies.
+export function desktopServer(clash: Clash, agents: AgentIdentity[], profiles: Profile[], contents: (profile: Profile) => { servers: Pick<McpServerRecord, "name" | "command" | "url">[] }): DesktopServer {
+  if (clash.kind !== "mcp") return null
+  const { reached, unreached } = agentReach(agents)
+  if (!reached.some((agent) => agent.id === "claude") || !unreached.some((agent) => agent.id === "cursor")) return null
+  const held = profiles.filter((profile) => clash.profiles.includes(profile.name)).flatMap((profile) => contents(profile).servers)
+    .filter((server) => server.name.toLowerCase() === clash.name.toLowerCase())
+  if (!held.length) return null
+  return held.some((server) => server.url) && !held.some((server) => server.command) ? "address" : "program"
+}
 
 // What a set the coding agent staged is called, on its change card and on Home.
 export const stagedTitle = (item: Pick<StagedSet, "name" | "set">) => item.set.title?.trim() || item.name
 
 // Everything waiting for the person, each thing once: Home draws a row for each and the sidebar counts these same rows.
 // Reload steps are left out while the first minute's last screen is showing them.
-export function homeNeeds(input: { clashes: Clash[]; parts: PartItem[]; dedupe: Snapshot["dedupe"]; reload: Reload[]; packTitle: (id: string) => string | undefined; versions?: (clash: Clash) => number; reloadShown?: boolean; staged?: StagedSet[]; stagedError?: string; health?: Health; mcpServers?: McpServerRecord[]; named?: string[]; noProfile?: boolean }): Need[] {
+export function homeNeeds(input: { clashes: Clash[]; parts: PartItem[]; dedupe: Snapshot["dedupe"]; reload: Reload[]; packTitle: (id: string) => string | undefined; versions?: (clash: Clash) => number; desktop?: (clash: Clash) => DesktopServer; reloadShown?: boolean; staged?: StagedSet[]; stagedError?: string; health?: Health; mcpServers?: McpServerRecord[]; named?: string[]; noProfile?: boolean }): Need[] {
   const needs: Need[] = []
   const clashes = new Map<string, Clash>()
   for (const clash of input.clashes) {
@@ -106,11 +122,12 @@ export function homeNeeds(input: { clashes: Clash[]; parts: PartItem[]; dedupe: 
   for (const [key, clash] of clashes) {
     const n = clash.profiles.length, versions = input.versions?.(clash) ?? n
     const what = `${CLASH_NOUN[clash.kind ?? "skill"]}${clash.name}`
+    const desktop = input.desktop?.(clash) ?? null
     // A second copy of a hook runs its command again, so its row says that even when the profiles hold the same one.
     needs.push({
       id: `clash:${key}`, kind: "clash", clash, versions,
       title: versions === 1 ? `${(NUMBER[n] ?? `${n}`)} profiles hold ${what}` : `${versionsText(versions)} of ${what}`,
-      detail: versions === 1 ? `${list(clash.profiles)} hold the same one. ${clash.kind === "hook" ? clashEffect(clash) : "Agents need it once."}` : `${list(clash.profiles)} each have one. ${clashEffect(clash)}`,
+      detail: versions === 1 ? `${list(clash.profiles)} hold the same one. ${clash.kind === "hook" ? clashEffect(clash) : `Agents need it once.${startsEach(desktop)}`}` : `${list(clash.profiles)} each have one. ${clashEffect(clash, desktop)}`,
     })
   }
   const waiting = new Map<string, PartItem[]>()
@@ -193,6 +210,23 @@ export function loadedCoverage(names: string[], loaded: Snapshot["skillsLoaded"]
   const found = new Map(installedCoverage(installed, loaded).map((row) => [row.name, row.have]))
   const agents = Object.entries(loaded ?? {}).map(([agent, skills]) => [agent, new Set(skills)] as const)
   return names.map((name) => ({ name, have: new Set([...found.get(name) ?? [], ...agents.flatMap(([agent, skills]) => skills.has(name) ? [agent] : [])]) }))
+}
+
+// The installed skills that every other agent has off and the Grok Build desktop app still reads from a folder. The app
+// has no switch for one skill, so switching one off there moves its folder.
+export function desktopLeftovers(installed: InstalledSkill[], loaded: Snapshot["skillsLoaded"], agents: AgentIdentity[]): InstalledSkill[] {
+  // With no list of what agents load, as when the profiles cannot be read, no skill is known to be off everywhere else.
+  if (!loaded || !agents.some((agent) => agent.id === "cursor" && !agent.paused && harnessCapabilities(agent).detected)) return []
+  // An installed record lists the Grok Build terminal as on even when its own settings stop it reading the folder.
+  const off = (name: string, { harness, status }: InstalledSkill["states"][number]) =>
+    status === "off-packdeck" || status === "off-external" || status === "quarantined" || (harness === "grok" && status === "on" && loaded?.grok?.includes(name) === false)
+  const candidates = installed.filter((item) => {
+    const others = item.states.filter((state) => state.harness !== "cursor")
+    return !item.system && !item.quarantined && others.length > 0 && others.every((state) => off(item.name, state))
+      && item.states.some((state) => state.harness === "cursor" && state.status === "on" && state.canToggle)
+  })
+  const have = loadedCoverage(candidates.map((item) => item.name), loaded, installed)
+  return candidates.filter((_, index) => [...have[index].have].every((agent) => agent === "cursor"))
 }
 
 // What a switch of one skill's copy says once it is done. Agents can have the skill all the same: a profile that is on

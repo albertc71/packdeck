@@ -65,7 +65,7 @@ test("two presses share installed skills with every agent a profile reaches, and
     "commit-message": ["has it", "does not have it", "does not have it", "has it"],
     "release-notes": ["has it", "does not have it", "does not have it", "has it"],
   });
-  assert.match(doc.querySelector("#content")!.textContent!, new RegExp(`Profiles do not reach (Pi and ${DESKTOP}|${DESKTOP} and Pi)\\. They keep what they have\\.`));
+  assert.ok(doc.querySelector("#content")!.textContent!.includes(`${DESKTOP} gets your profiles through Claude Code. Profiles do not reach Pi. It keeps what it has.`));
 
   const before = tree(agents), library = tree(path.join(dir, "packdeck"));
   button("Save my current setup").click();

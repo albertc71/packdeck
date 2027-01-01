@@ -166,6 +166,16 @@ export interface KeptByPlugin {
   name: string;
 }
 
+// A profile's plugin as the Grok Build desktop app loads it, from Claude Code's saved copy.
+export interface SavedCopy {
+  profile: string;
+  // Folder names.
+  skills: string[];
+  // Skills the copy still holds that Claude Code's plugin no longer does, and the commands that bring the copy up to date.
+  behind: string[];
+  refresh: string[];
+}
+
 // on-elsewhere is a copy Packdeck moved away while the agent still loads a same-named one from another folder.
 export type HarnessSkillStateKind = "on" | "off-packdeck" | "off-external" | "custom-external" | "quarantined" | "on-elsewhere" | "read-only";
 

@@ -8,6 +8,7 @@ import { Checkbox } from "@/components/ui/checkbox"
 import { Input } from "@/components/ui/input"
 
 import type { CurrentStateProfilePreview } from "../../../src/engine"
+import { agentName } from "../../../src/harness-registry"
 import { agentReach, installedCoverage, loadedCoverage, nameList, type CoverageRow } from "./home-model"
 import { BIG, COLUMN, Fold, MEDIUM, PAGE, QUIET, Refusal, ReloadSteps, ScreenHeading, Sheet, SheetEnd, SheetRow, SMALL } from "./home-parts"
 import { count, request, type Snapshot } from "./model"
@@ -59,8 +60,15 @@ function Coverage({ rows, agents, picked, onPick, gets }: { rows: CoverageRow[];
   )
 }
 
-const unreachedNote = (agents: AgentIdentity[]) => agents.length
-  ? `Profiles do not reach ${nameList(agents.map((agent) => agent.display))}. ${agents.length === 1 ? "It keeps what it has" : "They keep what they have"}.` : ""
+// The Grok Build desktop app takes no profile of its own, and has each one through the copy Claude Code saves of it.
+const unreachedNote = (reached: AgentIdentity[], unreached: AgentIdentity[]) => {
+  const through = reached.some((agent) => agent.id === "claude") && unreached.some((agent) => agent.id === "cursor")
+  const rest = unreached.filter((agent) => !(through && agent.id === "cursor"))
+  return [
+    through ? `${agentName("cursor")} gets your profiles through ${agentName("claude")}.` : "",
+    rest.length ? `Profiles do not reach ${nameList(rest.map((agent) => agent.display))}. ${rest.length === 1 ? "It keeps what it has" : "They keep what they have"}.` : "",
+  ].filter(Boolean).join(" ")
+}
 
 // A library that could not be read is not an empty one, so nothing here says what the person has.
 export function Unread({ what = "skills and profiles", embedded = false }: { what?: string; embedded?: boolean }) {
@@ -127,7 +135,7 @@ export function FirstRun({ onImport }: { onImport: () => void }) {
             <div className="mt-3 -ml-1">{otherWays}</div>
           </>
         )}
-        {unreached.length ? <p className="mt-[18px] text-[13px] text-muted-foreground">{unreachedNote(unreached)}</p> : null}
+        {unreached.length ? <p className="mt-[18px] text-[13px] text-muted-foreground">{unreachedNote(reached, unreached)}</p> : null}
         <div className="mt-7 empty:hidden"><NeedsYou /></div>
       </div>
       {other ? (
@@ -246,7 +254,7 @@ function CheckStep({ rows, reached, unreached, onBack }: { rows: CoverageRow[]; 
         </div>
         <Fold title="Files Packdeck will write">
           {files.length ? <ul className="list-disc space-y-1 pl-4">{files.map(([file, ids]) => <li key={file}>{nameList(ids.map(agentName))}: {file}</li>)}</ul> : <p>{checking ? "Checking" : "Nothing yet"}</p>}
-          <p>Your own skill files stay as they are.{unreached.length ? ` ${unreachedNote(unreached)}` : ""}</p>
+          <p>Your own skill files stay as they are.{unreached.length ? ` ${unreachedNote(reached, unreached)}` : ""}</p>
         </Fold>
         {otherOmitted.length ? (
           <Fold title="What is not saved in this profile">
@@ -274,7 +282,7 @@ export function FirstDone({ done }: { done: { name: string; skills: string[] } }
           <Button variant="brand" className={BIG} data-focus-key="first-finish" onClick={() => set({ firstDone: null, reload: [], notice: "" })}>Done</Button>
           <Button variant="ghost" className={QUIET} disabled={state.busy} onClick={() => { set({ firstDone: null }); actions.toggleProfile(done.name, false) }}>Undo</Button>
         </div>
-        <StayedAsItWas extra={unreachedNote(unreached)} />
+        <StayedAsItWas extra={unreachedNote(reached, unreached)} />
         <div className="mt-7 empty:hidden"><NeedsYou /></div>
       </div>
     </div>

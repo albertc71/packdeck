@@ -132,7 +132,7 @@ You only see agents whose folder Packdeck found on this computer. After a switch
 
 ### Home and your profiles
 
-**The first minute.** If your agents already have skills, the first screen shows which agent has which skill. **Save my current setup** shows what the new profile will hold, and **Turn on** saves it and turns it on, so every agent a profile can reach gets the same skills. Agents a profile cannot reach, such as Pi and the Grok Build desktop app, are named under the grid. Nothing is written before Turn on. **Other ways to start** adds a link or folder, imports profiles or starts an empty profile. With no skills found, the first screen leads with adding a link or folder and creating a profile.
+**The first minute.** If your agents already have skills, the first screen shows which agent has which skill. **Save my current setup** shows what the new profile will hold, and **Turn on** saves it and turns it on, so every agent a profile can reach gets the same skills. Agents a profile cannot reach, such as Pi, are named under the grid, which also says that the Grok Build desktop app gets your profiles through Claude Code. Nothing is written before Turn on. **Other ways to start** adds a link or folder, imports profiles or starts an empty profile. With no skills found, the first screen leads with adding a link or folder and creating a profile.
 
 **Home** shows each profile as a card with its own switch. **Needs you** lists what waits for you, each thing once: a skill that two profiles both bring, code waiting for your yes, changes your coding agent staged, duplicates, agents to reload, and the problems below. The sidebar shows the same count beside Home. A switch shows **Undo** for 6 seconds, and Undo passes the same checks as any switch. A first, changed or risky switch opens a read-only preview that names the hooks and tool servers waiting for you.
 
@@ -250,7 +250,7 @@ The `packdeck` command and the desktop app share the same engine.
 | OpenCode | Yes | Skills only |
 | Gemini CLI | No; its MCP servers only | No |
 | Shared `~/.agents/skills` | Yes | No |
-| Grok Build desktop, formerly Cursor | Yes | No |
+| Grok Build desktop, formerly Cursor | Yes | Through Claude Code |
 | Custom skill folders added in Settings | Yes | No |
 
 Profiles stack. Each has its own on/off switch, and a profile can mix single skills from different authors or hold a whole pack.
@@ -271,6 +271,10 @@ The desktop app loads skills from several folders:
 - When two of those folders hold a skill with the same name, it loads both copies. `packdeck dedupe --check` and Loadout report each extra copy as a duplicate.
 - It skips a skill inside a hidden folder, and the few skills in `~/.codex/skills` that share a name with one Codex brings.
 - Its own setting **Include Third-Party Plugins, Skills, and Other Configs** covers the `.claude`, `.codex` and `.grok` folders. That setting is on by default. Packdeck cannot see it and takes it as on, so if you turned it off, Packdeck still lists those skills for the app.
+
+A profile reaches the desktop app through Claude Code. The app loads the profile plugins Claude Code has turned on, from the copy Claude Code saved when it installed each one. While such a copy holds a skill, Packdeck shows the app as on for it and names the profile. Claude Code itself reads Packdeck's folder, so it does not renew the copy when you switch a skill off, and neither does `/reload-plugins`. Until you run `claude plugin uninstall pd-<profile>@packdeck --scope user --keep-data` and then `claude plugin install pd-<profile>@packdeck --scope user`, the app keeps the skill. Packdeck names these commands after the switch and in the skill's panel. The app starts a tool server that runs a program once for each profile that has it, and uses a web address once.
+
+When your other agents all have one of your skills off and the app still reads its folder, the Library says so. Its button moves the folder aside, and nothing moves until you press it.
 
 When Packdeck applies a profile, it looks through your agents' own folders and any skill folders you added. If a harness already loads an identical skill, hook or agent from a folder it reads, Packdeck leaves that item out of the harness's generated profile plugin. While an agent's folder, or its folder of skills or subagents, cannot be opened, or an agent's folder Packdeck wrote in is empty, Packdeck goes by the skills and subagents it found there at the last switch before that. A hook in that folder and in a profile can run twice until you switch again with the folder open and its files back. On macOS and Linux, a settings hook that names its program, script or argument as `~/…` or `"$HOME/…"` counts as giving the full path only when its shell reads that home folder. Packdeck keeps the pack's copy if the hook names a shell other than Bash, leaves a quote open, or sets `HOME` to another folder. For hooks in Claude Code's settings, Packdeck checks `HOME` in both `settings.json` and `settings.local.json` too. A quoted `~` or single-quoted `$HOME` stays literal. A backslash is read as a shell reads it too, so `grep "\\.ts"` counts as the same hook as `grep '\.ts'`, and not as `grep '\\.ts'`. Quotes round a pattern count too: `check.sh '*.ts'` gets the pattern itself, while `check.sh *.ts` gets the names of the files that match, so the two are different hooks. On Windows this counts only for Claude Code's own settings, and only when Packdeck can tell that the hook will start: it finds Git Bash through your `PATH` or `CLAUDE_CODE_GIT_BASH_PATH`, or the hook sets `"shell": "powershell"` and gives its script as `"$HOME/…"`, and nothing names another home folder. Otherwise both copies stay, since a hook that runs twice is better than one that never runs. If you remove Git for Windows, run `packdeck dedupe --fix` so Claude Code gets the pack's copy back.
 
@@ -333,7 +337,7 @@ Packdeck keeps a library under `~/.packdeck`. It packages each profile with loca
 
 Moving a folder switches a skill off for an agent only when no other folder that agent reads holds a skill with the same name. While one does, Packdeck shows the skill as **still on** for that agent and names the folder. Switching the skill back on returns the moved copy.
 
-A library skill reaches your agents inside the plugins of the profiles that hold it. Switching it off also takes it out of every profile that is on, for each agent you switch it off for, because Claude Code's own setting does not reach a skill that a plugin brings, and the entry Packdeck writes for Codex names the library's copy, not the plugin's. The profile still lists the skill, and switching it on puts it back. An agent can keep the skill in [three cases](#an-agent-that-keeps-a-skill), and Packdeck then names that agent and the reason.
+A library skill reaches your agents inside the plugins of the profiles that hold it. Switching it off also takes it out of every profile that is on, for each agent you switch it off for, because Claude Code's own setting does not reach a skill that a plugin brings, and the entry Packdeck writes for Codex names the library's copy, not the plugin's. The profile still lists the skill, and switching it on puts it back. An agent can keep the skill in [four cases](#an-agent-that-keeps-a-skill), and Packdeck then names that agent and the reason.
 
 A skill is switched only for agents whose folder Packdeck found, as `packdeck harnesses` reports. A file sitting where an agent's folder belongs does not count. If you switch a skill for an agent with no folder, for example with `packdeck skill off <skill> --harness grok` when there is no `~/.grok`, Packdeck refuses and changes nothing. It does not create that agent's settings or move a folder for it, and it names reload steps only for the agents it found. A folder that no found agent reads shows no switch, though you can still switch a folder back on if Packdeck moved it earlier.
 
@@ -435,7 +439,7 @@ Sometimes another skill's switch is what holds a skill off for an agent. The pan
 
 #### An agent that keeps a skill
 
-A library skill you switched off can stay in an agent in three cases.
+A library skill you switched off can stay in an agent in four cases.
 
 The first is the Grok Build terminal, when a folder it reads holds another skill with the same name that Packdeck does not manage. Its list of switched-off skills goes by name and would take that one too, so Packdeck leaves the name off the list and takes only the library skill out of your profiles. Its own settings then decide that name:
 
@@ -445,6 +449,8 @@ The first is the Grok Build terminal, when a folder it reads holds another skill
 The second is Claude Code or Codex, when the skill's pack is also [installed there as the agent's own plugin](#installed-plugins) and that plugin is on. Packdeck switches an installed plugin only as a whole, so the plugin keeps giving the skill. The skill then shows **Claude kept on** or **Codex kept on**, and the panel names the plugin. To be without the skill there, turn on `single-skill-switch` and hold the pack's other skills one by one in a profile, which switches the installed plugin off.
 
 The third is Codex, when it could not install a profile's updated plugin again and its old copy still holds the skill; Home still counts the skill for Codex until Codex has the new copy, and `packdeck dedupe --fix` tries installing the plugin again.
+
+The fourth is the Grok Build desktop app, when Claude Code's saved copy of an enabled profile still holds the skill. The skill then shows as on there through that profile, and [the panel names the commands that renew the copy](#agents-and-folders).
 
 #### What you can do in the app
 

@@ -5,7 +5,7 @@ import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
 
 import { switchClashes } from "../../../src/profile-preview-rule"
-import { clashEffect, impactSwitches, nameList } from "./home-model"
+import { clashEffect, desktopServer, impactSwitches, nameList } from "./home-model"
 import { Fold, MEDIUM, Refusal, Sheet, SheetEnd, SheetRow, SMALL, useContents } from "./home-parts"
 import { count, request } from "./model"
 import { markProfileImpactSeen, usePanel, viewOn } from "./panel-state"
@@ -90,9 +90,9 @@ export function ProfileImpact() {
       {clash.length ? <p className="mt-3 text-warning-foreground">{clash.map((item) => {
         if (item.profiles.includes(impact.name)) {
           const others = item.profiles.filter((name) => name !== impact.name)
-          return `${nameList(others)} also ${others.length === 1 ? "has" : "have"} ${item.name}. ${clashEffect(item)}`
+          return `${nameList(others)} also ${others.length === 1 ? "has" : "have"} ${item.name}. ${clashEffect(item, desktopServer(item, agents, profiles, contentsOf))}`
         }
-        return `${nameList(item.profiles)} ${item.profiles.length === 2 ? "both" : "all"} have ${item.name}. ${clashEffect(item)}`
+        return `${nameList(item.profiles)} ${item.profiles.length === 2 ? "both" : "all"} have ${item.name}. ${clashEffect(item, desktopServer(item, agents, profiles, contentsOf))}`
       }).join(" ")}</p> : null}
       {code.length ? (
         <ul aria-label="Parts that run code" className="mt-3 list-none p-0">
