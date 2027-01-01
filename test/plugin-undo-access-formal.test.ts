@@ -14,6 +14,7 @@ import { assignableSecondaryGid } from "./assignable-gid.ts";
 import { only, scratch as harnessScratch } from "./harness-fixture.ts";
 import { canLinkFiles } from "./link-swap.ts";
 import { plainFolder, scratchFolder } from "./scratch-folder.ts";
+import { writtenPath } from "./written-path.ts";
 
 // Intent: Undoing a plugin change set that modified an agent settings file preserves its permissions, owner, secondary
 // group, and custom access rules, or refuses untouched when they cannot be preserved.
@@ -156,10 +157,11 @@ test("bounded check: plugins.apply and plugins.undo preserve modes, secondary gr
       const origEnsure = settingsAclOps.ensurePrivateStaging;
       const origCp = fs.cpSync;
       const allSettings = new Set(Object.values(files).map((f) => path.resolve(f)));
-      t.mock.method(settingsAclOps, "ensurePrivateStaging", (sourceFile: string, target: string, identity: fs.BigIntStats) => {
+      t.mock.method(settingsAclOps, "ensurePrivateStaging", (...args: Parameters<typeof origEnsure>) => {
+        const target = args[1];
         const st = fs.lstatSync(target, { bigint: true });
         stagedZeroModes.push({ target, size: st.size, mode: Number(st.mode & 0o777n) });
-        return origEnsure(sourceFile, target, identity);
+        return origEnsure(...args);
       });
       t.mock.method(fs, "cpSync", (src: fs.PathLike, dest: fs.PathLike, options?: fs.CopySyncOptions) => {
         const resolvedSrc = path.resolve(String(src));
@@ -328,9 +330,9 @@ test("bounded check: held Codex and Antigravity safeUndoAgentSettings writes and
     const beforeInode = fs.lstatSync(config, { bigint: true }).ino;
     let applyAclCalls = 0;
     const origApplyAcl = settingsAclOps.applyAcl;
-    t.mock.method(settingsAclOps, "applyAcl", (file: string, target: string, access: Parameters<typeof origApplyAcl>[2]) => {
-      if (path.resolve(file) === path.resolve(config)) applyAclCalls++;
-      return origApplyAcl(file, target, access);
+    t.mock.method(settingsAclOps, "applyAcl", (...args: Parameters<typeof origApplyAcl>) => {
+      if (path.resolve(args[0]) === path.resolve(config)) applyAclCalls++;
+      return origApplyAcl(...args);
     });
 
     engine.plugins.undo(set.id);
@@ -590,11 +592,11 @@ test("bounded check: Undo refuses untouched across links, read-only, foreign own
     const codexAfter = fs.readFileSync(files.codex, "utf8");
 
     const origApply = settingsAclOps.applyAcl;
-    t.mock.method(settingsAclOps, "applyAcl", (file: string, target: string, access: Parameters<typeof origApply>[2]) => {
-      if (path.resolve(file) === path.resolve(files.codex)) {
-        throw new Error(`${file} has custom access rules, and Packdeck needs setfacl to preserve them`);
+    t.mock.method(settingsAclOps, "applyAcl", (...args: Parameters<typeof origApply>) => {
+      if (path.resolve(args[0]) === path.resolve(files.codex)) {
+        throw new Error(`${args[0]} has custom access rules, and Packdeck needs setfacl to preserve them`);
       }
-      return origApply(file, target, access);
+      return origApply(...args);
     });
     assert.throws(() => engine.plugins.undo(set.id), /custom access rules/);
     t.mock.restoreAll();
@@ -666,7 +668,8 @@ test("bounded check: Undo refuses untouched across links, read-only, foreign own
       throw new Error(`Packdeck could not ensure private staging access for ${sourceFile}`);
     });
     t.mock.method(fs, "writeFileSync", (target: fs.PathOrFileDescriptor, data: string | NodeJS.ArrayBufferView, options?: fs.WriteFileOptions) => {
-      if (typeof target === "string" && path.dirname(target) === path.resolve(homes.claude) && target.endsWith(".tmp")) {
+      const file = writtenPath(target, dirs);
+      if (file?.endsWith(".tmp") && dirs.some((dir) => path.dirname(file) === path.resolve(dir))) {
         wroteUndoTemp = true;
       }
       return (origWriteFile as (...args: unknown[]) => unknown)(target, data, options);
@@ -950,7 +953,7 @@ test("real two-process concurrent reads during plugins.apply and plugins.undo ob
 
   const marketplace = path.join(homes.packdeck, "generated", "marketplace");
   const claudeOn = `{\n  "enabledPlugins": {"pd-daily@packdeck": true},\n  "extraKnownMarketplaces": {"packdeck": {"source":{"source":"directory","path":${JSON.stringify(marketplace)}}}},"theme":"dark"}\n`;
-  const codexOn = `model = "gpt-5"\n\n[marketplaces.packdeck]\nsource_type = "local"\nsource = ${JSON.stringify(marketplace)}\n\n[plugins."pd-daily@packdeck"]\nenabled = true\n`;
+  const codexOn = `model = "gpt-5"\n\n[marketplaces.packdeck]\nsource_type = "local"\nsource = ${JSON.stringify(marketplace.split(path.sep).join("/"))}\n\n[plugins."pd-daily@packdeck"]\nenabled = true\n`;
 
   const stopFlag = path.join(root, "stop");
   const readerScript = `

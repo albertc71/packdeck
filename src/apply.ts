@@ -24,6 +24,7 @@ import { ownFileText } from "./profile-previews.ts";
 import { PATH_REFUSED, profileOwnFile } from "./quarantine.ts";
 import { skillsKeptByPlugins } from "./native-plugins.ts";
 import { assertPlainWritableSettingsTarget, type SettingsAccess } from "./settings-access.ts";
+import { whileLinksSettle } from "./settings-staging.ts";
 import { atomicRemoveSettings, atomicWrite, atomicWriteSettings } from "./transaction.ts";
 import { assignmentValue, CodexSkillConfigError, editTomlStringArray, findTables, hasDottedTableConflict, removeAssignment, replaceAssignmentValue, skillsConfigValue, tableExists, tableIsBare, tableIsEmpty, arrayIsBare, tomlArrayValueItems, tomlKeyExists, tomlStringArrayItems, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
 import type { AgentId, ApplyReport, Clash, CommandRunner, FileJournal, GrokDedupeMode, HarnessId, Homes, InstalledCopy, PackRecord, Profile, ProfileMember, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
@@ -3380,7 +3381,9 @@ function readPackFile(from: string, compare?: CompareHelper): PackFile | null {
 // A file as the handle its create returned showed it: its volume, file number and creation time.
 type Made = { dev: bigint; ino: bigint; birth: bigint };
 const madeOf = (stat: fs.BigIntStats): Made => ({ dev: stat.dev, ino: stat.ino, birth: stat.birthtimeNs });
-const isMade = (made: Made, stat: fs.BigIntStats | undefined) => stat !== undefined && stat.dev === made.dev && stat.ino === made.ino && stat.birthtimeNs === made.birth;
+// A rename can change a file's creation time on Windows, but not a folder's; see sameSavedFile.
+const isMade = (made: Made, stat: fs.BigIntStats | undefined) => stat !== undefined && stat.dev === made.dev && stat.ino === made.ino &&
+  (stat.birthtimeNs === made.birth || (process.platform === "win32" && stat.isFile()));
 
 function writeAll(fd: number, bytes: Buffer): void {
   for (let done = 0; done < bytes.length; ) done += fs.writeSync(fd, bytes, done, bytes.length - done, done);
@@ -8166,9 +8169,10 @@ function registerCodex(
     // The settings are read, the cache is checked, and the settings are read again: they must still name Packdeck's
     // marketplace as written, while other settings may change before that last reading. The cache is checked once more
     // after it, so a copy put there during any reading is not installed over, and last the settings place must still
-    // hold the very file and version that last reading read, so the marketplace add uses is the one checked. A change
-    // after that, before Codex reads its settings, is outside what Packdeck can see. The settings were already written
-    // by now, so settings Packdeck cannot read stop only this install, never the switch.
+    // hold the very file and version that last reading read, so the marketplace add uses is the one checked. The steps
+    // from the last reading on are repeated together, so they keep this order. A change after that, before Codex reads
+    // its settings, is outside what Packdeck can see. The settings were already written by now, so settings Packdeck
+    // cannot read stop only this install, never the switch.
     const reading = () => {
       try {
         return readCodexSettings(place, roots);
@@ -8183,16 +8187,20 @@ function registerCodex(
       notices.push(`Codex plugin ${id} is installed, but this Packdeck library cannot verify it installed that copy, so Packdeck did not install over it; ${codexChoices(verified, id)}`);
       continue;
     }
-    const last = reading();
-    if (foreignCodexCopy(book, verified, id)) {
-      notices.push(`Codex plugin ${id} is installed, but this Packdeck library cannot verify it installed that copy, so Packdeck did not install over it; ${codexChoices(verified, id)}`);
-      continue;
-    }
-    let unchanged = last !== null && marketplaceAsWritten(last.text, marketplace);
+    let foreign = false;
+    let unchanged = true;
     try {
-      unchanged &&= codexSettingsVersion(place, roots) === last!.version;
+      whileLinksSettle([place], [fs.lstatSync(place, { bigint: true, throwIfNoEntry: false })], () => {
+        const last = reading();
+        foreign = foreignCodexCopy(book, verified, id);
+        if (!foreign && (last === null || !marketplaceAsWritten(last.text, marketplace) || codexSettingsVersion(place, roots) !== last.version)) throw new PackdeckError(`${place} changed`);
+      });
     } catch {
       unchanged = false;
+    }
+    if (foreign) {
+      notices.push(`Codex plugin ${id} is installed, but this Packdeck library cannot verify it installed that copy, so Packdeck did not install over it; ${codexChoices(verified, id)}`);
+      continue;
     }
     if (placeIf(place, roots) !== place) {
       notices.push(`Codex: did not install ${id}, since Codex's settings file is no longer at ${place} as Packdeck wrote it`);
@@ -8320,11 +8328,13 @@ function restoreCodex(home: string, options: ApplyOptions, state: StateFile, boo
       // reading read, at the place Codex runs from. A change meanwhile sends nothing and keeps the install for a later
       // restore; a change after these checks, before Codex acts, is outside what Packdeck can see.
       try {
-        const last = readCodexSettings(book.path, options.allowRoots);
-        if (last.text !== current) throw new PackdeckError(`config.toml changed while Packdeck was reading it; Codex's copy of ${id} was not removed`);
-        if (codexVersions(codex, slug) !== original) throw new PackdeckError(`Codex's copy of ${id} changed while Packdeck was checking it; it was not removed`);
-        if (codexSettingsVersion(book.path, options.allowRoots) !== last.version) throw new PackdeckError(`config.toml changed while Packdeck was reading it; Codex's copy of ${id} was not removed`);
-        samePlace(book.path, book.path, options);
+        whileLinksSettle([book.path], [fs.lstatSync(book.path, { bigint: true, throwIfNoEntry: false })], () => {
+          const last = readCodexSettings(book.path, options.allowRoots);
+          if (last.text !== current) throw new PackdeckError(`config.toml changed while Packdeck was reading it; Codex's copy of ${id} was not removed`);
+          if (codexVersions(codex, slug) !== original) throw new PackdeckError(`Codex's copy of ${id} changed while Packdeck was checking it; it was not removed`);
+          if (codexSettingsVersion(book.path, options.allowRoots) !== last.version) throw new PackdeckError(`config.toml changed while Packdeck was reading it; Codex's copy of ${id} was not removed`);
+          samePlace(book.path, book.path, options);
+        });
       } catch (error) {
         giveBack();
         throw error;

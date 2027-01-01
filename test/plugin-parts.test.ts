@@ -10,6 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
+import { getCallSites } from "node:util";
 import { loadApprovals, saveApprovals, type Approval } from "../src/approvals.ts";
 import { pluginWriteActive, replacePluginPath, recoverPluginWrites, withPluginWrites, writeDigest } from "../src/plugin-writes.ts";
 import { activeCopies, activeLine, copyDigest, grokCustodyOf, OWNERSHIP_LIMITS, refreshUndoPlugins, restoreLines, stillActive, writeProfilePlugins } from "../src/apply.ts";
@@ -23,6 +24,7 @@ import type { CommandRunner } from "../src/types.ts";
 import { installStandIns, standInPath, useStandInPath } from "./agent-env.ts";
 import { runInTerminal, terminalSkipReason } from "./terminal-pty.ts";
 import { plainFolder } from "./scratch-folder.ts";
+import { lateReader } from "./windows-files.ts";
 
 const repo = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const toolkit = fileURLToPath(new URL("fixtures/toolkit/", import.meta.url));
@@ -7159,9 +7161,9 @@ test("restore sends no Codex removal when the settings change after the install 
   assert.match(fs.readFileSync(config, "utf8"), /# mine/);
 });
 
-// Whether a call is made on behalf of the named function in src/apply.ts, so a stand-in file system change lands at one
-// exact step of a switch or restore.
-const calledFrom = (name: string) => (new Error().stack ?? "").includes(name);
+// A state publication can put the restore caller beyond the default ten error frames.
+// Inspect function names without changing the process-wide stack limit.
+const calledFrom = (name: string) => getCallSites(40, { sourceMap: false }).some((frame) => frame.functionName === name);
 
 // Points the Codex home at another folder holding the same settings bytes; returns how to put it back.
 function moveCodexHome(homes: ReturnType<typeof defaultHomes>): () => void {
@@ -7602,6 +7604,44 @@ test("codex settings changed while the copy is checked stop add and remove", (t)
       assert.ok(fs.existsSync(cache), label);
       if (!replace) assert.match(fs.readFileSync(config, "utf8"), /note = "mine"/);
     }
+    t.mock.restoreAll();
+  }
+});
+
+// Intent: a virus scanner reading the settings Packdeck just wrote must not stop a profile switch on Windows. It lets go of them
+// during the look at the copy that follows the last reading, so only the look at their version can tell.
+test("codex settings whose change time Windows moves while the copy is checked stop neither add nor remove", (t) => {
+  for (const step of ["add", "remove"] as const) {
+    const sent: string[][] = [];
+    const { homes, engine } = withRunner(t, (homes, agent, args) => {
+      if (agent === "codex") sent.push(args);
+      if (agent === "codex" && args[1] === "add") codexAdd(homes, args[2]);
+      if (agent === "codex" && args[1] === "remove") fs.rmSync(path.join(homes.codex, "plugins", "cache", "packdeck", "pd-work"), { recursive: true, force: true });
+    });
+    const config = path.join(homes.codex, "config.toml");
+    const cache = path.join(homes.codex, "plugins", "cache", "packdeck", "pd-work");
+    const caller = step === "add" ? "registerCodex" : "restoreCodex";
+    engine.off("Work");
+    const close = lateReader(t, (place) => path.dirname(place) === homes.codex && place.endsWith(".tmp"));
+    if (step === "remove") engine.on("Work");
+    const { readFileSync, readdirSync } = fs;
+    let reads = 0;
+    let closed = false;
+    t.mock.method(fs, "readFileSync", (target: fs.PathOrFileDescriptor, options?: unknown) => {
+      if (calledFrom("readCodexSettings") && calledFrom(caller)) reads++;
+      return readFileSync(target, options as never);
+    });
+    t.mock.method(fs, "readdirSync", (target: fs.PathLike, options?: unknown) => {
+      if (reads === 2 && !closed && calledFrom(caller) && path.resolve(String(target)).toLowerCase().startsWith(path.resolve(cache).toLowerCase())) {
+        closed = true;
+        close(config);
+      }
+      return readdirSync(target, options as never);
+    });
+    sent.length = 0;
+    const said = step === "add" ? engine.on("Work").effects : engine.restore();
+    assert.equal(closed, true, step);
+    assert.deepEqual(sent.filter((args) => args[1] === step), [["plugin", step, "pd-work@packdeck"]], said.join("\n"));
     t.mock.restoreAll();
   }
 });
