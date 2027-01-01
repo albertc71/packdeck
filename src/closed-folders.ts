@@ -214,6 +214,26 @@ export function outermostClosed(folder: string): ClosedFolder | undefined {
   return { path: outermost, error };
 }
 
+// The closed folder keeping Packdeck from opening target's parent or looking up target inside it, if any.
+export function unopenedParent(target: string): ClosedFolder | undefined {
+  const parent = path.dirname(target);
+  try {
+    fs.lstatSync(target, { throwIfNoEntry: false });
+  } catch (error) {
+    if (isGone(error)) return undefined;
+    return outermostClosed(target) ?? { path: target, error: error as NodeJS.ErrnoException };
+  }
+  const closed = outermostClosed(parent);
+  if (closed) return closed;
+  try {
+    fs.opendirSync(parent).closeSync();
+    return undefined;
+  } catch (error) {
+    if (isGone(error)) return undefined;
+    return outermostClosed(parent) ?? { path: parent, error: error as NodeJS.ErrnoException };
+  }
+}
+
 // What is directly in folder, or nothing when it is not there or cannot be opened, which unopened then hears.
 export function folderEntries(folder: string, unopened: DiscoverOptions["unopened"]): fs.Dirent[] {
   let entries: fs.Dirent[];
