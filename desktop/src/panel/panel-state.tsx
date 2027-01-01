@@ -276,11 +276,24 @@ type Patch = Partial<State> | ((state: State) => Partial<State>)
 
 type SkillSource = { pack: string; skill: string; studioKey?: string; relativePath?: string }
 
-async function readSkill(source: SkillSource): Promise<{ files: string[]; file: string; text: string; skillDetails?: SkillDetails }> {
+type FirstRead = { files: string[]; file: string; text: string; skillDetails?: SkillDetails; readerError: string }
+
+// A first file that cannot be read is part of the answer, not a failure of it, so the list it stands in is kept and the
+// other files can still be opened.
+async function readFirst(files: string[], file: string, load: () => Promise<{ text?: string; skillDetails?: SkillDetails }>): Promise<FirstRead> {
+  if (!file) return { files, file, text: "", readerError: "" }
+  try {
+    const { text, skillDetails } = await load()
+    return { files, file, text: text ?? "", skillDetails, readerError: "" }
+  } catch (error) {
+    return { files, file, text: "", readerError: (error as Error)?.message || String(error) }
+  }
+}
+
+async function readSkill(source: SkillSource): Promise<FirstRead> {
   const { files } = await request("packdeck.read", source) as { files: string[] }
   const file = files.includes("SKILL.md") ? "SKILL.md" : files[0] ?? ""
-  const result = file ? await request("packdeck.read", { ...source, file }) : null
-  return { files, file, text: result?.text ?? "", skillDetails: result?.skillDetails }
+  return readFirst(files, file, () => request("packdeck.read", { ...source, file }))
 }
 
 type DescriptionRequest = { pack: string; studioKey?: string; skill: string; relativePath?: string }
@@ -618,25 +631,32 @@ function usePanelState() {
   // Reader requests stay outside the write lock and never mix with a running write. When idle, opening the inspector
   // refreshes snapshot/drafts after showing the file so outside CLI switches are picked up before an inspector write;
   // writeEpoch and refreshSeq drop superseded, closed, or mid-write refreshes without dispatching wasted IPCs.
-  const read = React.useCallback((start: Partial<State>, load: () => Promise<{ files?: string[]; file?: string; text: string; skillDetails?: SkillDetails }>, refreshWhenIdle = false) => {
+  const read = React.useCallback((start: Partial<State>, load: () => Promise<{ files?: string[]; file?: string; text: string; skillDetails?: SkillDetails; readerError?: string }>, refreshWhenIdle = false) => {
     const seq = ++readSeq.current
     const shouldRefresh = refreshWhenIdle && !busy.current
     const rSeq = shouldRefresh ? ++refreshSeq.current : refreshSeq.current
     const epoch = writeEpoch.current
     set({ ...start, text: null, skillDetails: null, readerError: "", ...(shouldRefresh ? { readerRefreshing: true } : {}) })
+    // No snapshot follows a failed read: one can leave out a skill whose SKILL.md is a dead link, and then the files
+    // beside it no longer open.
+    const failed = (message: string, list: Partial<State> = {}) => set({
+      ...list,
+      readerError: message,
+      text: "",
+      ...(shouldRefresh && refreshSeq.current === rSeq ? { readerRefreshing: false } : {}),
+    })
     void load().then(
       async (result) => {
         if (readSeq.current !== seq) {
           if (shouldRefresh && refreshSeq.current === rSeq) set({ readerRefreshing: false })
           return
         }
-        set({
+        const list = {
           ...(result.files !== undefined ? { files: result.files } : {}),
           ...(result.file !== undefined ? { file: result.file } : {}),
-          text: result.text,
-          skillDetails: result.skillDetails ?? null,
-          readerError: "",
-        })
+        }
+        if (result.readerError) return failed(result.readerError, list)
+        set({ ...list, text: result.text, skillDetails: result.skillDetails ?? null, readerError: "" })
         if (!shouldRefresh) return
         if (busy.current || writeEpoch.current !== epoch || refreshSeq.current !== rSeq) return
         try {
@@ -655,13 +675,7 @@ function usePanelState() {
           if (shouldRefresh && refreshSeq.current === rSeq) set({ readerRefreshing: false })
           return
         }
-        const message = (error as Error)?.message || String(error)
-        set({
-          error: message,
-          readerError: message,
-          text: "",
-          ...(shouldRefresh && refreshSeq.current === rSeq ? { readerRefreshing: false } : {}),
-        })
+        failed((error as Error)?.message || String(error))
       },
     )
   }, [set, requestSnapshot, readAgain])
@@ -1521,14 +1535,15 @@ function usePanelState() {
         files: [], file: "", hookRead: null, agentRead: null, mcpRead: null, commandRead: null,
       }, () => readSkill(source), true)
     },
-    // Reads the open skill's file again once files on disk moved, and leaves what is shown when that read fails.
+    // Reads the open skill again once files on disk moved. When its first file cannot be read, a text on show stays; a
+    // reason on show gives way to the current one, with the current list.
     rereadSkill: () => {
       const open = currentReader.current
       if (!open || (open.kind && open.kind !== "skill") || open.draft) return
       const seq = readSeq.current
       const { pack, skill, studioKey, relativePath } = open
       void readSkill({ pack, skill, studioKey, ...(relativePath ? { relativePath } : {}) }).then(
-        (result) => { if (readSeq.current === seq) set({ ...result, readerError: "" }) },
+        (result) => { if (readSeq.current === seq) set((s) => result.readerError && !s.readerError ? {} : result) },
         () => undefined,
       )
     },
@@ -1676,8 +1691,7 @@ function usePanelState() {
       }, async () => {
         const { files } = await request("packdeck.draft.read", { id }) as { files: string[] }
         const file = files.find((f) => /(?:^|\/)SKILL\.md$/.test(f)) ?? files[0] ?? ""
-        const result = file ? await request("packdeck.draft.read", { id, file }) : null
-        return { files, file, text: result?.text ?? "", skillDetails: result?.skillDetails }
+        return readFirst(files, file, () => request("packdeck.draft.read", { id, file }))
       })
     },
     closeReader: () => {

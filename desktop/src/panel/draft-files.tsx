@@ -27,7 +27,7 @@ export function DraftFiles() {
         {state.readerError ? <Refusal>{state.readerError}</Refusal> : text === null ? <p className="text-muted-foreground">Loading…</p> : isMarkdown(file) && !raw ? <Markdown text={text} /> : <Code tall>{text}</Code>}
       </div>
       <SheetEnd>
-        {isMarkdown(file) ? <Button variant="ghost" className={SMALL} aria-pressed={raw} data-focus-key="draft-raw" onClick={() => setRaw(!raw)}>Raw text</Button> : null}
+        {isMarkdown(file) && !state.readerError ? <Button variant="ghost" className={SMALL} aria-pressed={raw} data-focus-key="draft-raw" onClick={() => setRaw(!raw)}>Raw text</Button> : null}
         <CopyButton key={file} text={state.readerError ? null : text} />
         <Button variant="outline" className={MEDIUM} onClick={actions.closeReader}>Close</Button>
       </SheetEnd>
