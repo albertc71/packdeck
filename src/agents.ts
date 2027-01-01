@@ -978,8 +978,8 @@ export interface AgentSourceRead {
   body: string;
 }
 
-export function readAgentSource(homes: Homes, home: string, id: string): AgentSourceRead {
-  const agent = scanAgents(homes, home).find((item) => item.id === id);
+export function readAgentSource(homes: Homes, home: string, id: string, unopened?: DiscoverOptions["unopened"]): AgentSourceRead {
+  const agent = scanAgents(homes, home, { unopened }).find((item) => item.id === id);
   if (!agent) throw new PackdeckError(`no agent found with id ${id}`);
 
   const allowRoots = [

@@ -8,7 +8,7 @@ import { approvedNow, loadApprovals, type Approval } from "./approvals.ts";
 import { COPY_HARNESSES, givenHarnesses } from "./copy-switches.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { HARNESSES, agentName, harnessSpec, loadsSkillAt } from "./harness-registry.ts";
-import { closedBy, couldNotOpen, folderEntries, isLeftOut, isShowing, outermostClosed, whileShowing, type ClosedFolder } from "./closed-folders.ts";
+import { closedBy, couldNotOpen, folderEntries, isLeftOut, isShowing, noteSkippedWhileShowing, outermostClosed, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { isOpenFolder, withPresentAgents } from "./harnesses.ts";
 import { antigravityExcludes, antigravityRefusedEntries, buildInstalledInventory, isExactExcludeMatch, normalizePath, readAntigravitySettings, readJsonSettings, skillKey, unknownSetting, type SettingsReader } from "./harness-state.ts";
 import { normalizeHookEvent } from "./hook-blocking.ts";
@@ -2041,6 +2041,9 @@ function scanAgentDirectory(
       fs.statSync(dir);
     } catch (error) {
       pushLinkWarning(warnings, dir, error, harness);
+      if (!isGone(error) && (error as NodeJS.ErrnoException).code !== "ELOOP") {
+        noteSkippedWhileShowing(dir, error as NodeJS.ErrnoException);
+      }
       return;
     }
   }
@@ -2049,6 +2052,13 @@ function scanAgentDirectory(
     entries = fs.readdirSync(dir, { withFileTypes: true });
   } catch (error) {
     pushWarningOnce(warnings, { code: "unreadable-path", harness, path: dir, message: `${dir} could not be listed (${(error as NodeJS.ErrnoException)?.code ?? "error"})` });
+    if (!isGone(error)) noteSkippedWhileShowing(dir, error as NodeJS.ErrnoException);
+    return;
+  }
+  const dirClosed = isShowing() ? closedBy(dir) : undefined;
+  if (dirClosed) {
+    pushWarningOnce(warnings, { code: "unreadable-path", harness, path: dir, message: `${dir} could not be opened (${dirClosed.code ?? "error"})` });
+    noteSkippedWhileShowing(dir, dirClosed);
     return;
   }
   const checkBound = (target: string): boolean => {
@@ -2068,6 +2078,7 @@ function scanAgentDirectory(
     } catch (error) {
       if (!boundary && !passOver) throw error;
       pushWarningOnce(warnings, { code: "unreadable-path", harness, path: parent, message: `${parent} could not be opened (${(error as NodeJS.ErrnoException).code ?? "error"})` });
+      noteSkippedWhileShowing(parent, error as NodeJS.ErrnoException);
       return;
     }
     const identity = canonicalFileIdentity(nested, warnings, harness);
@@ -2093,6 +2104,9 @@ function scanAgentDirectory(
         }
       } catch (error) {
         pushLinkWarning(warnings, full, error, harness);
+        if (!isGone(error) && (error as NodeJS.ErrnoException).code !== "ELOOP") {
+          noteSkippedWhileShowing(full, error as NodeJS.ErrnoException);
+        }
         continue;
       }
     }

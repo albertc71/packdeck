@@ -21,6 +21,7 @@ export interface ClosedFolder {
 
 let showing = false;
 let shownEmptied: ClosedFolder[] = [];
+let shownSkipped: ((folder: string, error: NodeJS.ErrnoException) => void) | undefined;
 let leftOut: { folder: ClosedFolder; places: string[] }[] = [];
 
 // For work that only shows what is on this computer: an agent's own folder, or a folder inside its agents folder, that
@@ -31,18 +32,27 @@ let leftOut: { folder: ClosedFolder; places: string[] }[] = [];
 // An agent whose folder is among emptied is shown like one whose folder is closed: what Packdeck wrote there and the
 // settings that decide what the agent loads are out of sight, not gone. Work inside that names none keeps those named
 // around it.
-export function whileShowing<T>(work: () => T, emptied: ClosedFolder[] = shownEmptied): T {
-  const outer = { showing, shownEmptied };
+export function whileShowing<T>(
+  work: () => T,
+  emptied: ClosedFolder[] = shownEmptied,
+  onSkipped: ((folder: string, error: NodeJS.ErrnoException) => void) | undefined = shownSkipped,
+): T {
+  const outer = { showing, shownEmptied, shownSkipped };
   showing = true;
   shownEmptied = emptied;
+  shownSkipped = onSkipped;
   try {
     return work();
   } finally {
-    ({ showing, shownEmptied } = outer);
+    ({ showing, shownEmptied, shownSkipped } = outer);
   }
 }
 
 export const isShowing = (): boolean => showing;
+
+export function noteSkippedWhileShowing(folder: string, error: NodeJS.ErrnoException): void {
+  if (showing) shownSkipped?.(folder, error);
+}
 
 // For a switch or Restore while an agent's own folder is closed, lost, emptied or missing. Only the folders found so
 // before it started read as absent, for as long as it runs: one that opens meanwhile stays left out, since part of the
@@ -238,12 +248,15 @@ export function agentFolders(homes: Homes): string[] {
 // Each folder is named once, by the outermost closed one: with ~/.config closed, nothing can say whether
 // ~/.config/opencode is there. A person's custom folders are not agents' own, and the skill scan names those itself.
 export function closedAgentFolders(homes: Homes): ClosedFolder[] {
-  const closed = new Map<string, NodeJS.ErrnoException>();
+  const closed = new Map<string, ClosedFolder>();
   for (const folder of agentFolders(homes)) {
     const found = outermostClosed(folder);
-    if (found && !closed.has(found.path)) closed.set(found.path, found.error);
+    if (found) {
+      const key = path.resolve(found.path);
+      if (!closed.has(key)) closed.set(key, found);
+    }
   }
-  return [...closed].map(([at, error]) => ({ path: at, error }));
+  return [...closed.values()];
 }
 
 type OwnerAgent = Exclude<keyof ReturnType<typeof resolveHarnessHomes>, "userHome" | "grokSystem">;
@@ -588,7 +601,14 @@ function lostAgentFolders(home: string, homes: Homes, showing = false, waiting?:
     }
     return undefined;
   };
-  return [...new Map(gapsByFolder.flatMap(({ gaps }) => lost(gaps) ?? []).map((folder) => [folder.path, folder])).values()];
+  const found = new Map<string, ClosedFolder>();
+  for (const { gaps } of gapsByFolder) {
+    const folder = lost(gaps);
+    if (!folder) continue;
+    const key = path.resolve(folder.path);
+    if (!found.has(key)) found.set(key, folder);
+  }
+  return [...found.values()];
 }
 
 // showing leaves one that lists no names but refuses to look at any to closedAgentFolders, so that it is not named twice.

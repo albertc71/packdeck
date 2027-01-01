@@ -45,6 +45,7 @@ import { entityAllowRoots, insideRoot, packFilesRoot, reachedThroughLink } from 
 import { CODEX_EVENTS, packParts, type ExecPart, type Inventory } from "./plugin-parts.ts";
 import { removeTree } from "./remove-tree.ts";
 import { resolveLinks } from "./resolve-links.ts";
+import type { DiscoverOptions } from "./skills.ts";
 import { loadEntityQuarantine, loadPacks, packageRunnersAllowed, PackdeckError, StopNotConfirmed } from "./store.ts";
 import { parseTomlHooks, stashedTomlHookText } from "./toml-edit.ts";
 import { atomicWrite } from "./transaction.ts";
@@ -2488,8 +2489,8 @@ function guardrailsForHook(
 // makeStableInlineId in hooks.ts), so each script edit gives it a new ID. What comes before names its root, file and event.
 const INLINE_ID_HASH = /:[0-9a-f]{8}(?::\d+)?$/;
 
-function guardrailTarget(homes: Homes, home: string, id: string, fixtures: HookGuardrail[]): { id: string; key: string; hook: HookRecord; hooks: HookRecord[] } {
-  const hooks = scanHooks(homes, home);
+function guardrailTarget(homes: Homes, home: string, id: string, fixtures: HookGuardrail[], unopened?: DiscoverOptions["unopened"]): { id: string; key: string; hook: HookRecord; hooks: HookRecord[] } {
+  const hooks = scanHooks(homes, home, { unopened });
   const exact = hooks.find((hook) => hook.id === id);
   if (exact) return { id, key: guardrailHookKey(exact), hook: exact, hooks };
   // The ID the cases were saved under names their declaration. An ID read after a later edit no longer matches it and
@@ -2517,9 +2518,9 @@ function guardrailTarget(homes: Homes, home: string, id: string, fixtures: HookG
   return { id: target.id, key: guardrailHookKey(target), hook: target, hooks };
 }
 
-export function hookGuardrails(homes: Homes, home: string, hookId: string): HookGuardrail[] {
+export function hookGuardrails(homes: Homes, home: string, hookId: string, unopened?: DiscoverOptions["unopened"]): HookGuardrail[] {
   const fixtures = readGuardrails(home);
-  const target = guardrailTarget(homes, home, hookId, fixtures);
+  const target = guardrailTarget(homes, home, hookId, fixtures, unopened);
   return guardrailsForHook(target.hooks, target.hook, fixtures);
 }
 

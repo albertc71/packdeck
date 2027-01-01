@@ -11,7 +11,7 @@ import test, { type TestContext } from "node:test";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import type { AgentSwitch } from "../src/agents.ts";
 import type { HarnessId } from "../src/types.ts";
-import { commandHome } from "./command-home.ts";
+import { commandHome, withEveryReader } from "./command-home.ts";
 import { canLinkFiles } from "./link-swap.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
@@ -226,7 +226,7 @@ interface Listed {
 const targetOf = (agent: Listed) => agent.quarantineTarget ?? agent.sourceFile;
 const nameOf = (agent: Listed) => `${agent.id.split(":")[0]} ${path.basename(targetOf(agent))}`;
 
-function setup(t: TestContext, { files = {}, links = {}, grokAbsent, cursorCompatOff, later, ignoresCase }: Layout) {
+function setup(t: TestContext, { files = {}, links = {}, grokAbsent, grokEmptied, cursorCompatOff, later, ignoresCase }: Layout) {
   if (ignoresCase && process.platform === "linux") {
     const real = Object.getOwnPropertyDescriptor(process, "platform")!;
     t.after(() => { Object.defineProperty(process, "platform", real); });
@@ -300,7 +300,10 @@ function setup(t: TestContext, { files = {}, links = {}, grokAbsent, cursorCompa
       ...(agent === "grok" ? { config: lookConfig(".grok/config.toml") } : {}),
     }];
   }));
-  const agents = async (): Promise<Listed[]> => JSON.parse((await packdeck("agents", "--json")).stdout);
+  const agents = async (): Promise<Listed[]> => {
+    const listed: Listed[] = JSON.parse((await packdeck("agents", "--json")).stdout);
+    return grokEmptied ? withEveryReader(home, "agents", listed) : listed;
+  };
   const ok = async (...words: string[]) => {
     const { status, stderr } = await packdeck("agents", ...words);
     assert.equal(status, 0, `${words.join(" ")}: ${stderr}`);
