@@ -9,7 +9,7 @@ import { joinNotices } from "./notice-rule"
 import { flushSync } from "react-dom"
 
 import { needsPreview, switchClashes } from "../../../src/profile-preview-rule"
-import { buildCatalogSkills, count, findOpenHook, frontMatter, grokOnly, keptByLink, notesOf, packTitle, report, request, requestWithNotes, restorable, skillFile, type AgentRecord, type AgentSourceRead, type CatalogSkill, type Clash, type CommandSourceRead, type DraftSummary, type DuplicateStatus, type HarnessId, type HealthReport, type HookRecord, type HookSharedReaders, type HookSourceRead, type InstalledSkill, type McpServerRecord, type McpSourceRead, type McpTransportKind, type PartItem, type Profile, type ProfileMemberKind, type Reload, type SkillDetails, type SlashCommandRecord, type Snapshot, type TerminalTestTarget, type TrayCommand } from "./model"
+import { buildCatalogSkills, count, findOpenHook, frontMatter, grokOnly, keptByLink, notesOf, packTitle, report, request, requestWithNotes, restorable, skillFile, type AgentRecord, type AgentSourceRead, type CatalogSkill, type Clash, type CommandSourceRead, type DraftSummary, type DuplicateStatus, type HarnessId, type HealthReport, type HookLeftOut, type HookRecord, type HookSharedReaders, type HookSourceRead, type InstalledSkill, type McpServerRecord, type McpSourceRead, type McpTransportKind, type PartItem, type Profile, type ProfileMemberKind, type Reload, type SkillDetails, type SlashCommandRecord, type Snapshot, type TerminalTestTarget, type TrayCommand } from "./model"
 import { buildSkillDuplicateMap, dedupeIssueCounts } from "./hub-shared"
 import { clashVersions, homeNeeds, impactSwitches, skillSwitchedText, undoSwitches, type ProfileImpactRequest, type ProfileSwitch } from "./home-model"
 import { covers, type Health } from "./health-needs"
@@ -76,6 +76,7 @@ export type SharedHookConfirm = {
   enabled: boolean
   requestedHarness: HarnessId
   items: HookSharedReaders[]
+  leftOut?: HookLeftOut[]
   batch?: {
     targets: Array<{ id: string; enabled: boolean; harness?: HarnessId }>
   }
@@ -1117,7 +1118,7 @@ function usePanelState() {
   ) =>
     void run(send, activity, undefined, undefined, ({ value, error }) => {
       if (error) return opts.confirming ? { confirmSharedHook: null } : undefined
-      const raw = (value as { needsConfirmation?: HookSharedReaders | HookSharedReaders[] } | undefined)?.needsConfirmation
+      const { needsConfirmation: raw, leftOut } = (value ?? {}) as { needsConfirmation?: HookSharedReaders | HookSharedReaders[]; leftOut?: HookLeftOut[] }
       const items = Array.isArray(raw) ? raw : raw ? [raw] : []
       if (items.length && (opts.requestedHarness || items[0]?.requestedHarness)) {
         return {
@@ -1125,6 +1126,7 @@ function usePanelState() {
             enabled: opts.enabled,
             requestedHarness: opts.requestedHarness ?? items[0]!.requestedHarness,
             items,
+            leftOut,
             ...(opts.batchTargets ? { batch: { targets: opts.batchTargets } } : {}),
             ...(opts.confirming ? { readersChanged: true } : {}),
           },

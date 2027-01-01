@@ -7,16 +7,21 @@
 // what was in it, so once the files were back Restore left Packdeck's entries there and reported success. A fourth:
 // because Grok Build also reads ~/.cursor/hooks.json as a compatibility hook file, Restore leaves a stashed Cursor hook
 // off and names ~/.grok/disabled-hooks (EACCES) while ~/.grok cannot be opened, then puts it back once ~/.grok opens.
+// A closed folder also blocked Undo, edits to an active profile, hook and tool server switches and mixed change sets.
+// Subagent and slash command switches went through but left the saved profiles unwritten.
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
+import { fileURLToPath } from "node:url";
 import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { homesFromEnv, withCustomSkillRoots } from "../src/paths.ts";
-import { loadProfiles, loadSwitches } from "../src/store.ts";
+import { loadProfiles, loadState, loadSwitches } from "../src/store.ts";
 import { agents, readJson, source, writeJson } from "./agent-commands.ts";
+import { fileOnlyEnv } from "./agent-env.ts";
 import { agentFiles, agentFolders, closed, filesOf, inside, passesThrough } from "./agent-folders.ts";
 import { denyEntry, denyRead, readsEverything } from "./deny-read.ts";
 import { linearSpec } from "./mcp-translate-fixture.ts";
@@ -37,6 +42,7 @@ const outer = folders.filter((folder) => !folders.some((other) => folder.startsW
 function prepared(t: TestContext, linked: string[] = [], everywhere = false) {
   const { home, homes, engine, write, skill, snapshot } = agentFolders(t);
   for (const folder of subagentFolders) write(`${folder}/${subagent}/agent.md`, `---\nname: ${subagent}\ndescription: Runs the checks a release needs, from ${folder}\n---\n\nReport each check that fails.\n`);
+  write(".cursor/commands/ship.md", "Run the release checks.\n");
   for (const folder of linked) {
     fs.mkdirSync(path.dirname(path.join(home, "dotfiles", folder)), { recursive: true });
     fs.renameSync(path.join(home, folder), path.join(home, "dotfiles", folder));
@@ -47,6 +53,9 @@ function prepared(t: TestContext, linked: string[] = [], everywhere = false) {
   fs.writeFileSync(path.join(home, "team/.claude-plugin/plugin.json"), `${JSON.stringify({ name: "team", version: "1.0.0", description: "The team's skills" }, null, 2)}\n`);
   fs.writeFileSync(path.join(home, "team/hooks/hooks.json"), `${JSON.stringify({ hooks: { PostToolUse: [{ matcher: "Edit", hooks: [{ type: "command", command: "${CLAUDE_PLUGIN_ROOT}/hooks/changed-files.sh" }] }] } }, null, 2)}\n`);
   fs.writeFileSync(path.join(home, "team/hooks/changed-files.sh"), "#!/bin/sh\ngit diff --name-only main\n", { mode: 0o755 });
+  // The same subagent as Claude Code's own, so a profile gives it to Claude Code only while that one is switched off.
+  fs.mkdirSync(path.join(home, "team/agents"));
+  fs.copyFileSync(path.join(home, ".claude/agents/reviewer.md"), path.join(home, "team/agents/reviewer.md"));
   skill("bugs/skills/triage", "Sorts new bugs by area");
   for (const name of ["glossary", "outline", "summary"]) skill(`writing/skills/${name}`, `Writes the ${name} of a document`);
   const original = filesOf(home);
@@ -56,9 +65,9 @@ function prepared(t: TestContext, linked: string[] = [], everywhere = false) {
   }
   const writing = engine.add(path.join(home, "writing")).id;
   snapshot();
-  const hooks = engine.parts();
+  const hooks = engine.parts().filter((part) => part.kind === "hook");
   assert.equal(hooks.length, 1);
-  for (const part of hooks) engine.allowPart(part.id, (part as { hash: string }).hash);
+  for (const { id, hash } of hooks) engine.allowPart(id, hash!);
   engine.on("Daily");
   engine.toggleHook(snapshot().hooks.find((hook) => hook.command === "npm run format")!.id, false);
   engine.toggleMcpServer(snapshot().mcpServers.find((server) => server.name === "docs")!.id, false);
@@ -79,26 +88,61 @@ type World = ReturnType<typeof prepared>;
 // What a switch and Restore say about each closed folder.
 const LEFT = {
   switch: "so it changed nothing there and kept its record of what it wrote there. Once you can open that folder, switch again.",
+  // Of what asking again would not repeat.
+  edit: "so it changed nothing there and kept its record of what it wrote there. Once you can open that folder, your next profile switch brings it up to date.",
   Restore: "so it restored nothing there and kept its record of what it wrote there; hooks and tool servers there may still run. Once you can open that folder, run Restore again.",
   fix: "so it changed nothing there and kept its record of what it wrote there. Once you can open that folder, run packdeck dedupe --fix again.",
   // Of a folder of subagents, which holds no hook or tool server of its own.
   subagents: "so it restored nothing there and kept its record of what it wrote there. Once you can open that folder, run Restore again.",
 };
 
+// A hook's id holds where this computer keeps the program it runs, so it is looked up by its command.
+const hookId = (engine: World["engine"], command: string) => createPanelRequests(engine)["packdeck.snapshot"]().hooks.find((hook) => hook.command === command)!.id;
+// The tool server, subagents and slash command the agents' own folders hold, as every list names them.
+const DOCS = "codex:mcp:docs";
+const REVIEWER = "claude:agent:agents/reviewer.md";
+const PLANNER = "cursor:agent:agents/planner.md";
+const SHIP = "cursor:command:ship.md";
+
+// The packdeck command as a script starts it, with no terminal to ask in.
+function packdeck(home: string, ...line: string[]) {
+  const { status, stdout, stderr } = spawnSync(process.execPath, [fileURLToPath(new URL("../src/cli.ts", import.meta.url)), ...line], { env: fileOnlyEnv(home), encoding: "utf8" });
+  return { status, stdout, stderr: stderr.trim() };
+}
+
 // What a person selects in the app beside a skill Packdeck moved out of its folder earlier, as it did with issue-triage.
 const selected = { ".copilot": "issue-triage", ".cursor": "refactor" };
 const selection = (engine: World["engine"], enabled: boolean, without: string[] = []) => engine.toggleInstalledMany({ enabled, items: Object.entries(selected)
   .filter(([folder]) => !inside(folder, without)).map(([folder, relativePath]) => ({ packId: `installed:${folder.slice(1)}`, relativePath })) }).effects;
 
-// Each switch the app and the command line offer. One of an installed skill needs the folders it names, and a selection
-// can be asked for without the skills in some folders. "moves" is each skill it moves, by the folder that holds it.
-const switches: Array<{ name: string; needs?: string[]; moves?: Record<string, string>; again?: true; left?: string; run: (engine: World["engine"], writing: string, without?: string[]) => string[] }> = [
+// A set that edits one profile and switches another, checked and then applied as the person was shown it.
+const mixed = [{ op: "add-member", profile: "profile:Daily", pack: "pack:bugs" }, { op: "switch", id: "profile:Release", enabled: true }];
+const applySet = (engine: World["engine"], operations: object[]) => engine.plugins.apply({ operations }, engine.plugins.check({ operations }).digest).effects;
+const hookYes = (engine: World["engine"], yes: boolean) => createPanelRequests(engine)["packdeck.parts"]().filter((part) => part.kind === "hook").flatMap(({ id, hash }) => (yes ? engine.allowPart(id, hash!) : engine.denyPart(id)).effects);
+
+// Each switch and edit the app and the command line offer. One of something installed needs the folders it names, and a
+// selection can be asked for without the skills in some folders. "moves" is each skill it moves, by the folder that holds
+// it, and "open" is what happens before any folder closes.
+const switches: Array<{ name: string; needs?: string[]; needsDisabledHooks?: true; moves?: Record<string, string>; again?: true; left?: string; open?: (engine: World["engine"]) => unknown; run: (engine: World["engine"], writing: string, without?: string[]) => string[] }> = [
+  { name: "Undo of a set applied before the folder closed", left: LEFT.edit, open: (engine) => applySet(engine, mixed), run: (engine) => engine.plugins.undo().effects },
   { name: "a profile on", run: (engine) => engine.on("Release").effects },
   { name: "a profile off", run: (engine) => engine.off("Daily").effects },
-  { name: "a previewed switch", run: (engine) => {
-    const operations = [{ op: "switch", id: "profile:Release", enabled: false }, { op: "switch", id: "profile:Daily", enabled: true }];
-    return engine.plugins.apply({ operations }, engine.plugins.check({ operations }).digest).effects;
-  } },
+  { name: "a previewed switch", run: (engine) => applySet(engine, [{ op: "switch", id: "profile:Release", enabled: false }, { op: "switch", id: "profile:Daily", enabled: true }]) },
+  { name: "a pack added to a profile that is on", left: LEFT.edit, run: (engine) => engine.addToProfile("Daily", "bugs").report!.effects },
+  { name: "a pack taken out of a profile that is on", left: LEFT.edit, run: (engine) => engine.removeFromProfile("Daily", "bugs").report!.effects },
+  { name: "several packs added to a profile that is on", left: LEFT.edit, run: (engine) => engine.addManyToProfile("Daily", [{ packId: "bugs" }]).report!.effects },
+  { name: "a set that edits a profile and switches others", run: (engine) => applySet(engine, [{ op: "remove-member", profile: "profile:Daily", pack: "pack:bugs" }, { op: "switch", id: "profile:Release", enabled: true }]) },
+  { name: "Undo of that set", left: LEFT.edit, run: (engine) => engine.plugins.undo().effects },
+  { name: "the yes to a pack's hook taken back", left: LEFT.edit, run: (engine) => hookYes(engine, false) },
+  { name: "the yes to a pack's hook given again", left: LEFT.edit, run: (engine) => hookYes(engine, true) },
+  { name: "an installed hook on", left: LEFT.edit, needs: [".cursor"], needsDisabledHooks: true, run: (engine) => engine.toggleHook(hookId(engine, "npm run format"), true).effects },
+  { name: "an installed hook off", left: LEFT.edit, needs: [".cursor"], run: (engine) => engine.toggleHook(hookId(engine, "npm run format"), false).effects },
+  { name: "a tool server on", left: LEFT.edit, needs: [".codex"], run: (engine) => engine.toggleMcpServer(DOCS, true).effects },
+  { name: "a tool server off", left: LEFT.edit, needs: [".codex"], run: (engine) => engine.toggleMcpServer(DOCS, false).effects },
+  { name: "a subagent on", left: LEFT.edit, needs: [".claude/agents"], run: (engine) => engine.toggleAgent(REVIEWER, true).effects },
+  { name: "a subagent off", left: LEFT.edit, needs: [".claude/agents"], run: (engine) => engine.toggleAgent(REVIEWER, false).effects },
+  { name: "a slash command off", left: LEFT.edit, needs: [".cursor"], run: (engine) => engine.toggleCommand(SHIP, false).effects },
+  { name: "a slash command on", left: LEFT.edit, needs: [".cursor"], run: (engine) => engine.toggleCommand(SHIP, true).effects },
   { name: "a library skill off", run: (engine) => engine.skillSwitch("triage", false).effects },
   { name: "a library skill on", again: true, run: (engine) => engine.skillSwitch("glossary", true).effects },
   { name: "a library skill on in the app", again: true, run: (engine, writing) => engine.skillSwitchMany([{ packId: writing, name: "outline", enabled: true }]).effects },
@@ -114,15 +158,15 @@ const switches: Array<{ name: string; needs?: string[]; moves?: Record<string, s
   } },
 ];
 
-// Bounded check of one rule on the real engine: whichever of the folders a test below tries cannot be opened, each switch,
-// All off, the duplicate fix and Restore changes every file outside them exactly as with every folder open (except leaving
-// ~/.cursor/hooks.json stashed during Restore while ~/.grok cannot be opened, with a notice naming ~/.grok/disabled-hooks),
-// says nothing more than it says then but for one line on each closed folder and that refusal, and changes nothing inside
-// those; once they open, a later switch leaves every file as if they had never been closed, and Restore puts each back as
-// it was before Packdeck. Two switches have to be asked for again. A library skill switched on stays recorded as off for
-// the agents whose own folders were closed, since their settings still hold that, and selected skills kept in a closed
-// folder stay as they were. No profile here holds a skill or subagent that an agent already has. Separate tests cover
-// omissions based on recorded copies and the fallback when only one subagent's directory is closed.
+// Bounded check on the real engine: whichever folders below are closed or emptied after a recorded write, each switch,
+// change to a profile, change set, Undo, All off, the duplicate fix and Restore changes every file outside them exactly as
+// with every folder open, except for a stashed Cursor hook while Grok Build's disabled hooks cannot be read. Each step
+// names the folders and any such refusal, and changes nothing in the folders left out. Once they open, a later switch
+// leaves every file as if they had never been closed, and Restore puts each back as it was before Packdeck.
+// Two switches have to be asked for again. A library skill switched on stays recorded as
+// off for the agents whose own folders were closed, since their settings still hold that, and selected skills kept in a
+// closed folder stay as they were. The profile's copy of reviewer starts with Claude Code's own copy switched off.
+// Separate tests cover omissions based on recorded copies and the fallback when only one subagent's directory is closed.
 type Closed = { shut: string[]; linked?: string[]; hidden?: string[]; deny?: typeof denyRead };
 
 // Leaves the empty folder a drive was mounted on. Putting the files back fails if anything was written there meanwhile.
@@ -137,6 +181,9 @@ function dropOut(folder: string): () => void {
   };
 }
 
+const disabledHooksRefusal = (home: string, file: string) =>
+  `${home}/.grok/disabled-hooks could not be read (EACCES), so Packdeck cannot check whether editing ${file} would shift a disabled hook`;
+
 function goesOnBeside(t: TestContext, cases: Closed[]): void {
   // The same steps with every folder open, for each choice of switches and selected skills a case leaves out.
   const everyFolderOpen = new Map<string, Array<{ said: string[]; files: Map<string, string> }>>();
@@ -150,20 +197,29 @@ function goesOnBeside(t: TestContext, cases: Closed[]): void {
     steps.push((engine) => engine.on("Release").effects, (engine) => engine.restore());
     if (!everyFolderOpen.has(key)) {
       const { home, engine, writing } = prepared(t, linked, emptied);
+      for (const { open } of run) open?.(engine);
       everyFolderOpen.set(key, steps.map((step) => ({ said: step(engine, writing).map((line) => line.replaceAll(home, "~")), files: filesOf(home) })));
     }
     const expected = everyFolderOpen.get(key)!;
     const [later, restored] = expected.slice(-2);
 
     const { home, engine, original, writing, recordedOff } = prepared(t, linked, emptied);
+    for (const { open } of run) open?.(engine);
     const at = hidden.map((folder) => path.join(home, folder));
     const kept = () => new Map([...filesOf(home)].filter(([name]) => inside(name, hidden)));
     const lines = (what: string, ofSubagents = what) => shut.map((folder) => emptied
       ? `Packdeck found ~/${folder} empty, ${what.replace("Once you can open that folder", "Once its files are back")} If you emptied it yourself, put any file in it first.`
       : `Packdeck could not open ~/${folder} (EACCES), ${folders.includes(folder) ? what : ofSubagents}`);
+    const grokBlocksCursorHook = !emptied && inside(".grok", shut) && !inside(".cursor", shut);
     const before = kept();
     closed(at, () => {
-      for (const [index, { name, moves, left = LEFT.switch, run: step }] of run.entries()) {
+      for (const [index, { name, needsDisabledHooks, moves, left = LEFT.switch, run: step }] of run.entries()) {
+        if (needsDisabledHooks && grokBlocksCursorHook) {
+          const untouched = filesOf(home, hidden);
+          assert.throws(() => step(engine, writing), { message: disabledHooksRefusal(home, `${home}/.cursor/hooks.json`) }, label);
+          assert.deepEqual(filesOf(home, hidden), untouched, `${name} refused, ${label}`);
+          continue;
+        }
         const more = step(engine, writing).map((line) => line.replaceAll(home, "~")).filter((line) => !expected[index].said.includes(line));
         const moved = Object.entries(moves ?? {}).filter(([folder]) => !inside(folder, shut)).map(([, skill]) => skill);
         const [from, them, it] = moved.length > 1 ? ["their folders", "them", "the skill"] : ["its folder", "it", "it"];
@@ -181,8 +237,7 @@ function goesOnBeside(t: TestContext, cases: Closed[]): void {
     engine.on("Release");
     assert.deepEqual(filesOf(home), later.files, `a later switch, opened again: ${label}`);
 
-    const cursorHookRefusal = "Packdeck could not restore stashed hook afterFileEdit:*:npm run format in ~/.cursor/hooks.json: ~/.grok/disabled-hooks could not be read (EACCES), so Packdeck cannot check whether editing ~/.cursor/hooks.json would shift a disabled hook";
-    const grokBlocksCursorHook = !emptied && inside(".grok", shut) && !inside(".cursor", shut);
+    const cursorHookRefusal = `Packdeck could not restore stashed hook afterFileEdit:*:npm run format in ~/.cursor/hooks.json: ${disabledHooksRefusal("~", "~/.cursor/hooks.json")}`;
     const on = kept();
     closed(at, () => {
       const more = engine.restore().map((line) => line.replaceAll(home, "~")).filter((line) => !restored.said.includes(line));
@@ -201,7 +256,7 @@ function goesOnBeside(t: TestContext, cases: Closed[]): void {
 
 // Each of the fifteen agents' own folders is closed alone, all of them together but for each of the four agents a profile
 // is turned on in, and two that are links into one closed folder.
-test("whichever agents' own folders cannot be opened, every switch and Restore goes on for the other agents, names those folders and keeps the record of what is in them", { skip }, (t) => {
+test("whichever agents' own folders cannot be opened, every switch, profile change, change set, Undo and Restore goes on for the other agents, names those folders and keeps the record of what is in them", { skip }, (t) => {
   const cases: Closed[] = [
     ...folders.map((folder) => ({ shut: [folder] })),
     ...[".claude", ".codex", ".grok", ".gemini"].map((open) => ({ shut: outer.filter((folder) => folder !== open) })),
@@ -226,7 +281,7 @@ test("whichever agents' own folders are empty though Packdeck has something in t
 // The bound: each of the twelve folders of subagents closed alone, the folder inside each closed alone, all twelve of
 // either kind, and the two kinds in turn. Then one case each of a folder that still lists its names, a link to a closed
 // folder, a link into one, and a folder beside an agent's own closed one, which alone is named for everything in it.
-test("whichever folders of subagents cannot be opened, every switch and Restore goes on outside them, names those folders and keeps the record of what is in them", { skip }, (t) => {
+test("whichever folders of subagents cannot be opened, every switch, profile change, change set, Undo and Restore goes on outside them, names those folders and keeps the record of what is in them", { skip }, (t) => {
   const within = subagentFolders.map((folder) => `${folder}/${subagent}`);
   const link = `.claude/agents/${subagent}`;
   const cases: Closed[] = [
@@ -706,6 +761,491 @@ test("a switch names no closed folder of subagents for what it never looks in", 
     assert.deepEqual(warnings.map((warning) => warning.code), ["unreadable-path"]);
     assert.match(warnings[0].message, /ELOOP/);
   });
+});
+
+// Two library packs in a profile each, both off, and every file before Packdeck writes one. Restore gives the list in
+// Grok Build's settings back byte for byte only while the record keeps its entries in the order Packdeck wrote them.
+function profilesOff(t: TestContext) {
+  const { home, engine, write, skill, snapshot } = agentFolders(t);
+  write(".grok/config.toml", "[plugins]\nenabled = [\n  'notes' # used every day\n]\n");
+  skill("team/skills/sprint-notes", "Writes the notes of a sprint");
+  skill("bugs/skills/triage", "Sorts new bugs by area");
+  for (const [profile, pack] of [["Daily", "team"], ["Release", "bugs"]]) {
+    engine.createProfile(profile);
+    engine.addToProfile(profile, engine.add(path.join(home, pack)).id);
+  }
+  snapshot();
+  return { home, engine, original: filesOf(home) };
+}
+// Packdeck's record of what it wrote in a folder: settings, plugin folders and the agents' homes in it. "undoHeld" is what
+// Undo itself marks an entry with.
+function recordOf(home: string, folder: string) {
+  const at = path.join(fs.realpathSync(home), folder);
+  const { files, grokPlugins, antigravityCopies, agentHomes } = loadState(path.join(home, ".packdeck"));
+  const within = <T,>(kept: Record<string, T> = {}) => Object.fromEntries(Object.entries(kept).filter(([place]) => inside(place, [at])));
+  return {
+    settings: Object.values(within(files)).map((book) => ({ ...book, entries: book.entries.map(({ undoHeld: _, ...entry }) => entry) })),
+    plugins: within({ ...grokPlugins, ...antigravityCopies }),
+    homes: Object.values(agentHomes ?? {}).flat().filter((place) => inside(place, [at])),
+  };
+}
+const dailyOn = [{ op: "switch", id: "profile:Daily", enabled: true }];
+// The folder of each agent a profile is turned on in.
+const profileFolders = [".claude", ".codex", ".gemini", ".grok"];
+
+// README.md: while a folder is left out, a plugin goes by the last switch that could read it. Undo lost that record
+// for the first set, or brought back a copy since removed or switched off in settings outside the copy's own folder.
+test("Undo keeps the last readable copies and settings for the next profile switch beside a closed or emptied folder", { skip }, (t) => {
+  for (const deny of [denyRead, dropOut]) for (const first of [true, false]) {
+    const { home, engine, skill, write } = agentFolders(t);
+    skill("team/skills/sprint-notes", "Writes the notes of a sprint");
+    const own = ".codex/skills/deploy-checks";
+    const shared = ".agents/skills/house-style";
+    for (const folder of [own, shared]) write(`team/skills/${path.basename(folder)}/SKILL.md`, fs.readFileSync(path.join(home, folder, "SKILL.md"), "utf8"));
+    engine.createProfile("Daily");
+    engine.addToProfile("Daily", engine.add(path.join(home, "team")).id);
+    const plugin = path.join(home, ".packdeck/generated/marketplace/plugins/pd-daily");
+    const given = () => [own, shared].map((folder) => ["skills", "codex-skills"].filter((dir) => fs.existsSync(path.join(plugin, dir, path.basename(folder), "SKILL.md"))).length);
+    if (!first) {
+      engine.off("Daily");
+      assert.deepEqual(given(), [0, 0]);
+      fs.rmSync(path.join(home, own), { recursive: true });
+      fs.appendFileSync(path.join(home, ".codex/config.toml"), `\n[[skills.config]]\npath = ${JSON.stringify(path.join(home, shared, "SKILL.md"))}\nenabled = false\n`);
+    }
+    applySet(engine, dailyOn);
+    const expected = first ? [0, 0] : [1, 1];
+    assert.deepEqual(given(), expected, "with Codex's folder open");
+    closed([path.join(home, ".codex")], () => {
+      engine.plugins.undo();
+      engine.on("Daily");
+      assert.ok(fs.existsSync(path.join(plugin, "skills/sprint-notes/SKILL.md")));
+      assert.deepEqual(given(), expected, `after Undo with Codex's folder ${deny === dropOut ? "emptied" : "closed"}`);
+    }, deny);
+  }
+});
+
+// What Packdeck wrote in a folder is on record only since the set Undo takes back, and the record Undo puts back is older.
+// Each folder is closed in turn, before any other change.
+test("Undo of the sets that first wrote in a folder closed since keeps what they wrote there on record, so Restore still takes it out", { skip }, (t) => {
+  for (const folder of profileFolders) {
+    const { home, engine, original } = profilesOff(t);
+    applySet(engine, dailyOn);
+    applySet(engine, mixed);
+    const inFolder = () => new Map([...filesOf(home)].filter(([name]) => inside(name, [folder])));
+    const [written, onRecord] = [inFolder(), recordOf(home, folder)];
+    assert.notDeepEqual(written, new Map([...original].filter(([name]) => inside(name, [folder]))), folder);
+    closed([path.join(home, folder)], () => {
+      for (const set of ["the newest set", "the set before"]) {
+        const { effects } = engine.plugins.undo();
+        assert.equal(effects.filter((line) => line === `Packdeck could not open ${path.join(home, folder)} (EACCES), ${LEFT.edit}`).length, 1, `${set}, ${folder}`);
+      }
+      assert.deepEqual(filesOf(home, [folder]), new Map([...original].filter(([name]) => !inside(name, [folder]))), folder);
+      assert.deepEqual(loadProfiles(path.join(home, ".packdeck")).map(({ name, on, members }) => [name, on, members.length]), [["Daily", false, 1], ["Release", false, 1]]);
+    });
+    assert.deepEqual([inFolder(), recordOf(home, folder)], [written, onRecord], folder);
+    engine.restore();
+    assert.deepEqual(agentFiles(home), original, folder);
+  }
+});
+
+// Intent: a review's finding. The newer set was undone while the folder was closed, so what it wrote there stayed. Undo of
+// the older set, with the folder open again, then dropped that from the record. When the folder was closed for the older
+// set too, that set wrote nothing there and says nothing of it.
+test("what a set wrote in a folder closed for its Undo stays on record through Undo of an older set once the folder opens, so Restore takes it out", { skip }, (t) => {
+  for (const folder of profileFolders) {
+    for (const shutBefore of [false, true]) {
+      const { home, engine, original } = profilesOff(t);
+      const at = [path.join(home, folder)];
+      const which = `${folder}, the older set applied with it ${shutBefore ? "closed" : "open"}`;
+      closed(shutBefore ? at : [], () => applySet(engine, dailyOn));
+      applySet(engine, mixed);
+      const onRecord = recordOf(home, folder);
+      closed(at, () => engine.plugins.undo());
+      engine.plugins.undo();
+      assert.deepEqual(filesOf(home, [folder]), new Map([...original].filter(([name]) => !inside(name, [folder]))), which);
+      // Once Grok Build's home is moved, the record alone says where its plugin folders were left.
+      if (shutBefore && folder === ".grok") assert.deepEqual(recordOf(home, folder), onRecord);
+      engine.restore();
+      assert.deepEqual(agentFiles(home), original, which);
+    }
+  }
+});
+
+// Intent: the request for all of this asks that Packdeck keeps its record of what it wrote in a closed folder. Undo leaves
+// out a folder it found closed even once that opens. Looked at then, a home with no plugin installed in it and a plugin
+// folder a person changed since would both drop out of the record.
+test("what Packdeck wrote in a closed folder stays on record when the folder opens while Undo runs", { skip }, (t) => {
+  for (const folder of profileFolders) {
+    const { home, engine } = profilesOff(t);
+    applySet(engine, mixed);
+    const at = path.join(home, folder);
+    const onRecord = recordOf(home, folder);
+    assert.equal(onRecord.homes.length, 1, folder);
+    for (const plugin of Object.keys(onRecord.plugins)) fs.appendFileSync(path.join(plugin, "plugin.json"), "\n");
+    const saved = path.join(fs.realpathSync(home), ".packdeck/plugin-history");
+    const read = fs.readFileSync;
+    const open = denyRead(at);
+    let opened = false;
+    const reads = t.mock.method(fs, "readFileSync", ((file: string, options: never) => {
+      if (!opened && String(file).startsWith(`${saved}${path.sep}`)) { opened = true; open(); }
+      return read(file, options);
+    }) as never);
+    try {
+      assert.ok(engine.plugins.undo().effects.includes(`Packdeck could not open ${at} (EACCES), ${LEFT.edit}`), folder);
+    } finally {
+      reads.mock.restore();
+      if (!opened) open();
+    }
+    assert.ok(opened, `${folder} opened during Undo`);
+    assert.deepEqual(recordOf(home, folder), onRecord, folder);
+  }
+});
+
+// Nothing later moves a skill back out of the folder, as the next profile switch does with an agent's settings.
+// docs/plugins.md: "Undo is all or nothing."
+test("Undo of a set that put a skill back into a folder closed since refuses, names the folder and changes nothing until it opens", { skip }, (t) => {
+  const { home, engine } = prepared(t);
+  const at = path.join(home, ".copilot");
+  const skill = path.join(at, "skills/issue-triage");
+  const operations = [{ op: "remove", id: "pack:installed:copilot" }, { op: "switch", id: "profile:Release", enabled: true }];
+  closed([at], () => {
+    const { ok, refusals } = engine.plugins.check({ operations });
+    assert.ok(!ok && refusals.some(({ text }) => text.includes(at)), "a set that has to write in the folder is refused before anything changes");
+  });
+  applySet(engine, operations);
+  assert.ok(fs.existsSync(skill));
+  const before = filesOf(home);
+  closed([at], () => {
+    assert.throws(() => engine.plugins.undo(), (error: Error) => error.message.includes(`Packdeck could not open ${at} (EACCES), and this set changed ${skill}`));
+  });
+  assert.deepEqual(filesOf(home), before);
+  engine.plugins.undo();
+  assert.ok(!fs.existsSync(skill));
+});
+
+// History holds only a settings file's bytes, not its access rules, so Undo still refuses a settings file recorded as
+// absent after the set even when its agent folder is emptied or closed, including legacy History without settingsFile.
+test("Undo refuses a settings file recorded as absent after the set even while its agent folder is emptied or closed", { skip }, (t) => {
+  for (const mode of ["emptied", "closed"] as const) for (const legacy of [false, true]) {
+    const { home, engine } = profilesOff(t);
+    applySet(engine, dailyOn);
+    const setId = engine.plugins.history().sets[0].id;
+    const claude = path.join(fs.realpathSync(home), ".claude");
+    const settings = path.join(claude, "settings.json");
+    const historyPath = path.join(home, ".packdeck", "plugin-history.json");
+    const history = JSON.parse(fs.readFileSync(historyPath, "utf8")) as {
+      sets: Array<{ targets: Array<{ path: string; after?: string; settingsFile?: boolean }> }>;
+    };
+    const label = `${mode}, legacy=${legacy}`;
+    const target = history.sets[0].targets.find((item) => path.resolve(item.path) === path.resolve(settings));
+    assert.ok(target, label);
+    target.after = "-";
+    if (legacy) delete target.settingsFile;
+    const damaged = JSON.stringify(history, null, 2) + "\n";
+    fs.writeFileSync(historyPath, damaged);
+    const hidden = mode === "closed" ? [".claude"] : [];
+    const check = () => {
+      const before = filesOf(home, hidden);
+      assert.throws(() => engine.plugins.undo(setId), /cannot preserve access rules for missing settings file/, label);
+      assert.equal(fs.readFileSync(historyPath, "utf8"), damaged, label);
+      assert.deepEqual(filesOf(home, hidden), before, label);
+    };
+    if (mode === "emptied") {
+      for (const entry of fs.readdirSync(claude)) fs.rmSync(path.join(claude, entry), { recursive: true });
+      check();
+      assert.equal(fs.existsSync(settings), false, label);
+    } else {
+      closed([claude], check);
+    }
+  }
+});
+
+test("the check of a set that edits a profile and switches another names the closed folder before Apply", { skip }, (t) => {
+  const { home, engine } = prepared(t);
+  const at = path.join(home, ".claude");
+  closed([at], () => {
+    const { ok, note } = engine.plugins.check({ operations: mixed });
+    assert.ok(ok && note!.split("\n").includes(`Packdeck could not open ${at} (EACCES), so this changes nothing there and keeps its record of what it wrote there. Once you can open that folder, switch again.`), note);
+  });
+});
+
+// Nothing is left to go on with when all that is asked for is in the closed folder. The Grok Build terminal also
+// loads the hooks and subagents in ~/.cursor, but its own folder decides which.
+test("a hook, tool server, subagent or slash command kept in a closed folder is refused with the folder's name, and does not stop the others selected with it", { skip }, (t) => {
+  const { home, engine, write, snapshot } = agentFolders(t);
+  const [deploy, triager] = ["claude:command:deploy.md", "copilot:agent:agents/triager.md"];
+  write(".copilot/agents/triager.md", "---\nname: triager\ndescription: Sorts new issues\n---\n\nLabel each issue.\n");
+  write(".claude/commands/deploy.md", "Deploy the branch that is checked out.\n");
+  write(".cursor/commands/ship.md", "Run the release checks.\n");
+  write(".codex/hooks.json", JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "npm run audit" }] }] } }));
+  snapshot();
+  const [lint, format, audit] = ["npm run lint", "npm run format", "npm run audit"].map((command) => hookId(engine, command));
+  const refused = (folder: string, what: string) => ({ message: `Packdeck could not open ${path.join(home, folder)} (EACCES), so it cannot switch ${what}` });
+  const named = (folder: string) => `Packdeck could not open ${path.join(home, folder)} (EACCES), ${LEFT.switch}`;
+  const before = filesOf(home);
+  closed([path.join(home, ".claude")], () => {
+    assert.throws(() => engine.toggleHook(lint, false), refused(".claude", "the hooks in it"));
+    assert.throws(() => engine.toggleHooksMany([{ id: lint, enabled: false }]), refused(".claude", "the hooks in it"));
+    assert.throws(() => engine.toggleAgent(REVIEWER, false), refused(".claude", "the subagents in it"));
+    assert.throws(() => engine.toggleAgentsMany([{ id: REVIEWER, enabled: false }]), refused(".claude", "the subagents in it"));
+    assert.throws(() => engine.toggleCommand(deploy, false), refused(".claude", "the slash commands in it"));
+  });
+  closed([path.join(home, ".claude/agents")], () => assert.throws(() => engine.toggleAgent(REVIEWER, false), refused(".claude/agents", "the subagents in it")));
+  closed([path.join(home, ".codex")], () => assert.throws(() => engine.toggleMcpServer(DOCS, false), refused(".codex", "the MCP servers in it")));
+  closed([path.join(home, ".grok")], () => {
+    assert.throws(() => engine.toggleHook(format, false, "grok"), refused(".grok", "hooks for Grok Build terminal"));
+    assert.throws(() => engine.toggleHooksMany([{ id: format, enabled: false, harness: "grok" }]), refused(".grok", "hooks for Grok Build terminal"));
+    assert.throws(() => engine.toggleAgent(PLANNER, false, "grok"), refused(".grok", "subagents for Grok Build terminal"));
+    assert.throws(() => engine.toggleAgentsMany([{ id: PLANNER, enabled: false, harness: "grok" }]), refused(".grok", "subagents for Grok Build terminal"));
+    // It never loads a subagent of Copilot CLI, so its closed folder is not the reason.
+    assert.throws(() => engine.toggleAgent(triager, false, "grok"), { message: `agent ${triager} does not apply to harness grok` });
+  });
+  assert.deepEqual(filesOf(home), before);
+
+  closed([path.join(home, ".claude")], () => {
+    assert.ok(engine.toggleHooksMany([{ id: lint, enabled: false }, { id: format, enabled: false }]).effects.includes(named(".claude")));
+    assert.ok(engine.toggleAgentsMany([{ id: REVIEWER, enabled: false }, { id: PLANNER, enabled: false }]).effects.includes(named(".claude")));
+    const { effects, errors } = engine.toggleCommandsMany([{ id: deploy, enabled: false }, { id: SHIP, enabled: false }]);
+    assert.ok(effects.includes(named(".claude")));
+    assert.deepEqual(errors, [{ id: deploy, error: refused(".claude", "the slash commands in it").message }]);
+  });
+  closed([path.join(home, ".claude/agents")], () => {
+    assert.ok(engine.toggleAgentsMany([{ id: REVIEWER, enabled: false }, { id: PLANNER, enabled: true }, { id: PLANNER, enabled: false }]).effects.includes(named(".claude/agents")));
+  });
+  closed([path.join(home, ".grok")], () => {
+    // Grok can also read Cursor's hooks. Only the independent Codex hook can be switched safely here.
+    assert.throws(() => engine.toggleHooksMany([{ id: lint, enabled: true, harness: "grok" }, { id: format, enabled: true }]),
+      { message: disabledHooksRefusal(home, `${home}/.cursor/hooks.json`) });
+    for (const enabled of [false, true]) {
+      const result = engine.toggleHooksMany([{ id: lint, enabled: true, harness: "grok" }, { id: audit, enabled }]);
+      assert.ok(result.effects.includes(named(".grok")));
+      assert.equal(fs.readFileSync(path.join(home, ".codex/hooks.json"), "utf8").includes("npm run audit"), enabled);
+    }
+    assert.ok(engine.toggleAgentsMany([{ id: REVIEWER, enabled: false, harness: "grok" }, { id: PLANNER, enabled: true }, { id: PLANNER, enabled: false }]).effects.includes(named(".grok")));
+  });
+  closed([path.join(home, ".codex")], () => {
+    const { effects, errors } = engine.toggleMcpServersMany([{ id: DOCS, enabled: false }, { id: "claude-json:mcp:tracker", enabled: false }]);
+    assert.ok(effects.includes(named(".codex")));
+    assert.deepEqual(errors, [{ id: DOCS, error: refused(".codex", "the MCP servers in it").message }]);
+  });
+  const changed = [...filesOf(home)].filter(([file, text]) => before.get(file) !== text).map(([file]) => file);
+  const gone = [...before.keys()].filter((file) => !fs.existsSync(path.join(home, file)));
+  assert.deepEqual([changed.sort(), gone.sort()], [[".claude.json", ".cursor/hooks.json"], [".cursor/agents/planner.md", ".cursor/commands/ship.md"]]);
+});
+
+// A command a profile holds is published from where Packdeck moved it, so its switch can write the saved profiles too.
+test("a slash command a profile holds is switched beside another agent's closed folder as with every folder open, and names the folder", { skip }, (t) => {
+  const release = "claude:command:release.md";
+  const steps = (shut?: string) => {
+    const { home, engine, write, snapshot } = agentFolders(t);
+    write(".claude/commands/release.md", "---\ndescription: Runs the release checks\n---\n\nRun the release checks and report each one that fails.\n");
+    snapshot();
+    engine.createProfile("Daily");
+    engine.addToProfile("Daily", "", undefined, undefined, { kind: "command", memberId: release });
+    engine.on("Daily");
+    const seen: Array<{ said: string[]; files: Map<string, string> }> = [];
+    const switched = () => {
+      for (const enabled of [false, true]) {
+        const said = engine.toggleCommand(release, enabled).effects.map((line) => line.replaceAll(home, "~"));
+        assert.equal(fs.existsSync(path.join(home, ".claude/commands/release.md")), enabled);
+        seen.push({ said, files: filesOf(home, shut ? [shut] : []) });
+      }
+    };
+    if (shut) closed([path.join(home, shut)], switched);
+    else switched();
+    return seen;
+  };
+  const open = steps();
+  for (const shut of [".codex", ".cursor/agents"]) {
+    const expected = open.map(({ said, files }) => ({
+      said: [...said, `Packdeck could not open ~/${shut} (EACCES), ${LEFT.edit}`],
+      files: new Map([...files].filter(([file]) => !inside(file, [shut]))),
+    }));
+    assert.deepEqual(steps(shut), expected, `closed: ${shut}`);
+  }
+});
+
+// The command first asks where the server comes from, before the switch that leaves the folder out.
+test("packdeck mcp off switches a tool server beside a closed folder and names the folder", { skip }, (t) => {
+  const { home } = agentFolders(t);
+  const at = path.join(home, ".claude");
+  closed([at], () => {
+    const { status, stdout, stderr } = packdeck(home, "mcp", "off", DOCS);
+    assert.equal(status, 0, stderr);
+    assert.ok((JSON.parse(stdout) as { effects: string[] }).effects.includes(`Packdeck could not open ${at} (EACCES), ${LEFT.edit}`), stdout);
+  });
+  assert.match(fs.readFileSync(path.join(home, ".codex/config.toml"), "utf8"), /\[mcp_servers\.docs\][^[]*enabled = false/);
+});
+
+// The yes itself is a person's, given in a terminal, so what a script is told shows how far the command came.
+test("packdeck parts allow finds a pack's hook beside a closed folder and asks for the yes in a terminal", { skip }, (t) => {
+  const { home } = prepared(t);
+  const parts = JSON.parse(packdeck(home, "parts").stdout) as Array<{ id?: string; kind: string }>;
+  const id = parts.find((part) => part.kind === "hook")!.id!;
+  closed([path.join(home, ".claude")], () => {
+    assert.deepEqual(packdeck(home, "parts", "allow", id), { status: 1, stdout: "", stderr: "parts allow asks you in a terminal; run it yourself, not from a script or an agent" });
+  });
+});
+
+// README.md: --harness never changes a hook for an unnamed agent. Grok Build was missing from the list of readers
+// precisely when Packdeck could not tell whether it also read the hook.
+test("packdeck hooks with --harness refuses a change Grok Build may also read while its folder is closed or emptied", { skip }, (t) => {
+  for (const deny of [denyRead, dropOut]) {
+    const { home, engine } = profilesOff(t);
+    engine.on("Daily");
+    const at = path.join(home, ".grok");
+    fs.mkdirSync(path.join(home, ".cursor/hooks"));
+    fs.writeFileSync(path.join(home, ".cursor/hooks/audit.sh"), "#!/bin/sh\ngit diff --check\n");
+    const hooks = JSON.parse(packdeck(home, "hooks", "list", "--json").stdout) as Array<{ id: string; command?: string; sourceFile: string }>;
+    const hookFor = (command: string) => hooks.find((hook) => hook.command === command)!;
+    const groups = { claude: [hookFor("npm run lint")], cursor: [hookFor("npm run format"), hookFor(path.join(home, ".cursor/hooks/audit.sh"))] };
+    const why = deny === denyRead ? `Packdeck could not open ${at} (EACCES)` : `Packdeck found ${at} empty`;
+    for (const [harness, items] of Object.entries(groups)) {
+      const ids = items.map((item) => item.id);
+      for (const action of ["off", "on"]) {
+        closed([at], () => {
+          const before = filesOf(home, [".grok"]);
+          const named = (what: string) => packdeck(home, "hooks", what, ...ids, "--harness", harness);
+          const refusal = named(action);
+          assert.equal(refusal.status, 1, refusal.stderr);
+          assert.equal(
+            refusal.stderr,
+            `${items.map((item) => `hook ${item.id} comes from ${item.sourceFile}, which Grok Build terminal may also read (${why}), so it cannot be switched for ${harness} alone`).join("; ")}; ${items.length > 1 ? "nothing was switched" : "nothing was changed"}`,
+          );
+          assert.deepEqual(filesOf(home, [".grok"]), before);
+          const noop = named(action === "on" ? "off" : "on");
+          assert.equal(noop.status, 0, noop.stderr);
+          assert.deepEqual(filesOf(home, [".grok"]), before);
+          const all = packdeck(home, "hooks", action, ...ids);
+          if (deny === denyRead) {
+            assert.equal(all.status, 1, all.stderr);
+            assert.ok(all.stderr.includes(disabledHooksRefusal(home, items[0].sourceFile)), all.stderr);
+            assert.deepEqual(filesOf(home, [".grok"]), before);
+          } else {
+            assert.equal(all.status, 0, all.stderr);
+            assert.notDeepEqual(filesOf(home, [".grok"]), before);
+          }
+        }, deny);
+        // Set up the opposite direction only once Grok's disabled positions can be checked.
+        if (deny === denyRead) {
+          const retried = packdeck(home, "hooks", action, ...ids);
+          assert.equal(retried.status, 0, retried.stderr);
+        }
+      }
+    }
+    closed([at], () => {
+      const toggle = createPanelRequests(engine)["packdeck.hooks.toggle"];
+      const switchLint = (enabled: boolean) => toggle({ id: hookId(engine, "npm run lint"), harness: "claude", enabled });
+      if (deny === denyRead) assert.throws(() => switchLint(false), { message: disabledHooksRefusal(home, groups.claude[0].sourceFile) });
+      else for (const enabled of [false, true]) assert.ok(switchLint(enabled).changed);
+    }, deny);
+  }
+});
+
+// Intent: two of the maintainer's rulings that meet here. A switch for one agent in the app names every agent that reads
+// the hook's file and changes nothing until confirmed, and a hook switch goes on beside a folder Packdeck cannot use. Grok
+// Build reads the file again once its folder is back, so the app must still name it.
+test("in the app, a hook switch for one agent still asks about Grok Build while its folder is closed or emptied, and a selection leaves out a hook in a closed folder", { skip }, (t) => {
+  for (const deny of [denyRead, dropOut]) {
+    const { home, engine } = profilesOff(t);
+    engine.on("Daily");
+    const app = createPanelRequests(engine);
+    const lint = hookId(engine, "npm run lint");
+    const settings = path.join(home, ".claude/settings.json");
+    closed([path.join(home, ".grok")], () => {
+      const before = filesOf(home, [".grok"]);
+      const ask = { id: lint, harness: "claude" as const, enabled: false, singleAgent: true };
+      const asked = app["packdeck.hooks.toggle"](ask);
+      assert.deepEqual([...asked.needsConfirmation!.readers].sort(), ["claude", "grok"]);
+      assert.equal(asked.needsConfirmation!.sourceFile, settings);
+      assert.deepEqual(filesOf(home, [".grok"]), before);
+      const confirm = () => app["packdeck.hooks.toggle"]({ ...ask, confirmedReaders: ["claude", "grok"] });
+      if (deny === denyRead) {
+        assert.throws(confirm, { message: disabledHooksRefusal(home, settings) });
+        assert.deepEqual(filesOf(home, [".grok"]), before);
+      } else {
+        const said = confirm();
+        assert.ok(said.changed);
+        assert.ok(said.effects.some((line) => line.startsWith(`Packdeck found ${path.join(home, ".grok")} empty, so it changed nothing there`)), said.effects.join("\n"));
+        assert.doesNotMatch(fs.readFileSync(settings, "utf8"), /npm run lint/);
+      }
+    }, deny);
+  }
+
+  const { home, engine } = profilesOff(t);
+  const app = createPanelRequests(engine);
+  const [format, lint] = ["npm run format", "npm run lint"].map((command) => ({ id: hookId(engine, command), harness: "grok" as const, enabled: false }));
+  const at = path.join(home, ".cursor");
+  closed([at], () => {
+    const before = filesOf(home, [".cursor"]);
+    const asked = app["packdeck.hooks.toggleMany"]({ items: [format, lint], singleAgent: true });
+    assert.deepEqual(asked.needsConfirmation!.map(({ id, readers }) => [id, [...readers].sort()]), [[lint.id, ["claude", "grok"]]]);
+    assert.deepEqual(filesOf(home, [".cursor"]), before);
+    const said = app["packdeck.hooks.toggleMany"]({ items: [format, { ...lint, confirmedReaders: ["claude", "grok"] }], singleAgent: true });
+    assert.ok(said.changed);
+    assert.ok(said.effects.some((line) => line.startsWith(`Packdeck could not open ${at} (EACCES), so it changed nothing there`)), said.effects.join("\n"));
+    assert.doesNotMatch(fs.readFileSync(path.join(home, ".claude/settings.json"), "utf8"), /npm run lint/);
+  });
+  assert.match(fs.readFileSync(path.join(at, "hooks.json"), "utf8"), /npm run format/);
+});
+
+// Intent: the app asks about a shared hook only when the answer can switch one. With every selected hook left out, it says
+// at once which folder keeps them, as it does for one hook.
+test("in the app, a selection none of whose hooks can switch beside a closed or emptied Grok Build folder is refused at once, without asking about shared hooks", { skip }, (t) => {
+  for (const deny of [denyRead, dropOut]) {
+    const { home, engine } = profilesOff(t);
+    engine.on("Daily");
+    const app = createPanelRequests(engine);
+    const lint = hookId(engine, "npm run lint");
+    engine.toggleHook(lint, false);
+    const items = [{ id: lint, harness: "grok" as const, enabled: true }];
+    const at = path.join(home, ".grok");
+    const why = deny === denyRead ? `Packdeck could not open ${at} (EACCES)` : `Packdeck found ${at} empty`;
+    closed([at], () => {
+      const before = filesOf(home, [".grok"]);
+      assert.throws(() => app["packdeck.hooks.toggleMany"]({ items, singleAgent: true }), { message: `${why}, so it cannot switch hooks for Grok Build terminal` });
+      assert.deepEqual(filesOf(home, [".grok"]), before);
+    }, deny);
+  }
+});
+
+// Intent: the maintainer's ruling for a command that names several skills, one of them kept off by a closed folder. It
+// switches nothing and is run again without that one, so a script never reads success for a switch that was not made.
+// Hooks and subagents follow the same ruling.
+test("packdeck hooks off and agents off with several ids switch none while one of them needs a closed folder, and the others once it is left out", { skip }, (t) => {
+  const { home } = agentFolders(t);
+  // The id of a hook depends on which programs its reader finds, so it is taken from the command's own list.
+  const hooks = JSON.parse(packdeck(home, "hooks", "list", "--json").stdout) as Array<{ id: string; command?: string }>;
+  const [lint, format] = ["npm run lint", "npm run format"].map((command) => hooks.find((hook) => hook.command === command)!.id);
+  const at = path.join(home, ".claude");
+  const before = filesOf(home);
+  const refused = (ids: readonly string[], folder: string, harness?: string) => ({ status: 1, stdout: "", stderr: `${ids.map((id) => `${id} cannot be switched${harness ? ` for ${harness}` : ""}: Packdeck could not open ${folder} (EACCES)`).join("; ")}; nothing was switched` });
+  closed([at], () => {
+    for (const [line, id, other] of [["hooks", lint, format], ["agents", REVIEWER, PLANNER]]) {
+      assert.deepEqual(packdeck(home, line, "off", other, id), refused([id], at), line);
+    }
+  });
+  // The Grok Build terminal's own folder decides which hooks and subagents in ~/.claude and ~/.cursor it loads, but not
+  // the shared subagent in ~/.agents.
+  const grok = path.join(home, ".grok");
+  closed([grok], () => {
+    const { status, stdout, stderr } = packdeck(home, "agents", "off", "agents:agent:agents/researcher.md", REVIEWER, PLANNER, "--harness", "grok");
+    assert.equal(status, 1);
+    assert.equal(stdout, "");
+    assert.ok(stderr.startsWith("agent agents:agent:agents/researcher.md comes from "), stderr);
+    assert.ok(stderr.endsWith(`cannot be switched for grok alone; ${refused([REVIEWER, PLANNER], grok, "grok").stderr}`), stderr);
+    assert.deepEqual(packdeck(home, "hooks", "off", lint, format, "--harness", "grok"), refused([lint, format], grok, "grok"));
+  });
+  assert.deepEqual(filesOf(home), before);
+  closed([at], () => {
+    for (const [line, other] of [["hooks", format], ["agents", PLANNER]]) {
+      const { status, stderr } = packdeck(home, line, "off", other);
+      assert.equal(status, 0, `${line}: ${stderr}`);
+    }
+  });
+  const files = filesOf(home);
+  const changed = [...new Set([...before.keys(), ...files.keys()])].filter((file) => before.get(file) !== files.get(file)).sort();
+  assert.deepEqual(changed, [".cursor/agents/planner.md", ".cursor/hooks.json"]);
 });
 
 // Packdeck never writes Grok's own settings. With ~/.grok closed it cannot tell whether a file's second name on disk is

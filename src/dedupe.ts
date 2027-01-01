@@ -2389,6 +2389,23 @@ export function copiesOutOfSight(home: string, homes: Homes, recorded: readonly 
   });
 }
 
+// Undo puts back the saved settings of open agents only. A copy left out belongs to the latest scan, as does a closed
+// agent's choice to load (or not load) a copy in a shared folder that Undo can still see.
+export function copiesAfterUndo(home: string, homes: Homes, saved: InstalledCopy[] = [], current: InstalledCopy[] = []): InstalledCopy[] {
+  const closed = agentsLeftOut(homes);
+  const key = (copy: InstalledCopy) => `${copy.kind}\0${copy.path}`;
+  const kept = new Map(copiesOutOfSight(home, homes, current).map((copy) => [key(copy), copy]));
+  const restored = saved.flatMap((copy) => {
+    if (outOfSight(copy)) return [];
+    if (!closed.length) return [copy];
+    const latest = kept.get(key(copy));
+    kept.delete(key(copy));
+    const loadedBy = [...copy.loadedBy.filter((agent) => !closed.includes(agent)), ...latest?.loadedBy ?? []];
+    return loadedBy.length ? [{ ...latest ?? copy, loadedBy }] : [];
+  });
+  return [...restored, ...kept.values()];
+}
+
 // Apply checks duplicates against pending settings; the audits supply bounded reads of the current Codex config.
 export function scanRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, readSettings?: SettingsReader, recorded: readonly InstalledCopy[] = []): RootScan {
   if (!sharedReads || readSettings || recorded.length) return readRootItems(homes, home, grokMode, readSettings, recorded);

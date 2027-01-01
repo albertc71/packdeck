@@ -20,7 +20,7 @@ import {
 } from "./apply.ts";
 import { programKind } from "./checks.ts";
 import { publicHookRecord } from "./hook-env.ts";
-import { closedBy, folderEntries, isLeftOut, isShowing, outermostClosed, refuseLeftOut, reportClosedEntry } from "./closed-folders.ts";
+import { closedBy, couldNotOpen, folderEntries, isLeftOut, isShowing, leftOutAt, leftOutItem, leftOutSwitch, outermostClosed, refuseLeftOut, reportClosedEntry, type ClosedFolder } from "./closed-folders.ts";
 import { parseHookBackground, parseHookOnFailure } from "./hook-blocking.ts";
 import {
   antigravityPluginEnabled,
@@ -3365,6 +3365,7 @@ function scanStandardJsonHookFile(
     rootId: string;
     packId: string;
     harnesses: HarnessId[];
+    mayReadGrok?: ClosedFolder;
     storage: "inline-json" | "standalone-file";
     grokStem?: string;
     grokDisabledState?: { names: Set<string>; unreadable?: string };
@@ -3381,7 +3382,7 @@ function scanStandardJsonHookFile(
     parsed?: NonNullable<ReturnType<typeof parseJsonOrJsonc>>;
   },
 ): void {
-  noteReaders(opts.records, filePath, opts.harnesses);
+  noteReaders(opts.records, filePath, opts.harnesses, false, opts.mayReadGrok);
   const settings = opts.rootId === "claude" && opts.storage === "inline-json";
   const text = opts.parsed ? null : safeReadText(filePath, settings);
   const parsed = opts.parsed ?? (text ? parseJsonOrJsonc(text) : null);
@@ -3876,6 +3877,7 @@ function scanStandaloneHookDirectory(
     rootId: string;
     packId: string;
     harnesses: HarnessId[];
+    mayReadGrok?: ClosedFolder;
     relativeBase: string;
     grokDir?: boolean;
     grokDisabledState?: { names: Set<string>; unreadable?: string };
@@ -3891,7 +3893,7 @@ function scanStandaloneHookDirectory(
     unopened: DiscoverOptions["unopened"];
   },
 ): void {
-  noteReaders(opts.records, dir, opts.harnesses, true);
+  noteReaders(opts.records, dir, opts.harnesses, true, opts.mayReadGrok);
   for (const entry of folderEntries(dir, opts.unopened)) {
     if (entry.name.startsWith(".")) continue;
     const full = path.join(dir, entry.name);
@@ -3909,6 +3911,7 @@ function scanStandaloneHookDirectory(
         rootId: opts.rootId,
         packId: opts.packId,
         harnesses: opts.harnesses,
+        mayReadGrok: opts.mayReadGrok,
         storage: "standalone-file",
         ...(opts.grokDir
           ? {
@@ -4970,12 +4973,17 @@ interface HookReaders {
   agents: HarnessId[];
   places: string[];
   folder?: string;
+  mayReadGrok?: ClosedFolder;
 }
 
-function noteReaders(records: HookRecord[] | FoundCommands, at: string, agents: HarnessId[], folder = false): void {
+function noteReaders(records: HookRecord[] | FoundCommands, at: string, agents: HarnessId[], folder = false, mayReadGrok?: ClosedFolder): void {
   if (Array.isArray(records) || !records.readBy) return;
   const places = linkPlaces(at);
-  records.readBy.push(folder ? { agents, places: [...places, ...linksIn(at).flatMap(linkPlaces)], folder: places.at(-1) } : { agents, places });
+  const entry: HookReaders = folder
+    ? { agents, places: [...places, ...linksIn(at).flatMap(linkPlaces)], folder: places.at(-1) }
+    : { agents, places };
+  if (mayReadGrok) entry.mayReadGrok = mayReadGrok;
+  records.readBy.push(entry);
 }
 
 function hookReaders(homes: Homes, home: string): HookReaders[] {
@@ -5017,26 +5025,40 @@ function sameReaders(readers: readonly HarnessId[], confirmed?: readonly Harness
   return seen.size === expected.size && [...expected].every((agent) => seen.has(agent));
 }
 
-// Which agents currently read the same file or folder as this hook when switching it for harness would affect another
-// agent too, or null when the switch affects harness alone or changes nothing. Looked up live: a saved record only
-// names readers from when the hook was switched off, and a link can lead another agent to the same file. An agent's
-// own off list, such as Antigravity's enabled or Grok Build's disabled-hooks, holds for that agent alone.
-function sharedHookReaders(readBy: HookReaders[], hook: HookRecord, enabled: boolean, harness: HarnessId): HarnessId[] | null {
+// The readers of this hook's file or folder, or null when the switch changes nothing or holds for harness alone. Looked up
+// live: a saved record only names readers from when the hook was switched off, and a link can lead another agent to the
+// same file. An agent's own off list, such as Antigravity's enabled or Grok Build's disabled-hooks, holds for that agent
+// alone.
+function hookFileReaders(readBy: HookReaders[], hook: HookRecord, enabled: boolean, harness: HarnessId): HookReaders[] | null {
   const state = hook.states.find((item) => item.harness === harness);
   if (!state || (state.mode !== "stash" && state.mode !== "quarantine")) return null;
   if (enabled !== Boolean(hook.stashed || hook.quarantined)) return null;
   const hookFolder = sameSpelling(linkPlaces(path.dirname(hook.sourceFile)).at(-1)!);
   const place = path.join(hookFolder, sameSpelling(path.basename(hook.sourceFile)));
-  const agents = [...new Set(readBy.filter(({ places, folder }) => {
+  return readBy.filter(({ places, folder }) => {
     return (folder !== undefined && sameSpelling(folder) === hookFolder) || places.some((at) => insideRoot(sameSpelling(at), [place]));
-  }).flatMap(({ agents }) => agents))];
+  });
+}
+
+// Which agents the app must name before it switches this hook for harness, or null when no other agent reads it.
+// A left-out Grok Build counts too: its files can come back, and the switch would then have changed the hook for it unasked.
+function sharedHookReaders(readBy: HookReaders[], hook: HookRecord, enabled: boolean, harness: HarnessId): HarnessId[] | null {
+  const agents = [...new Set((hookFileReaders(readBy, hook, enabled, harness) ?? []).flatMap(({ agents }) => agents))];
   return agents.every((agent) => agent === harness) ? null : agents;
 }
 
 function sharedHookHarness(readBy: HookReaders[], hook: HookRecord, enabled: boolean, harness: HarnessId): string | null {
-  const agents = sharedHookReaders(readBy, hook, enabled, harness);
-  if (!agents) return null;
-  return `hook ${hook.id} comes from ${hook.sourceFile}, which ${hookAgentList.format(agents)} read${agents.length === 1 ? "s" : ""}, so it cannot be switched for ${harness} alone`;
+  const matching = hookFileReaders(readBy, hook, enabled, harness);
+  if (!matching) return null;
+  const agents = new Set(matching.flatMap(({ agents, mayReadGrok }) => (mayReadGrok ? agents.filter((agent) => agent !== "grok") : agents)));
+  if (![...agents].every((agent) => agent === harness)) {
+    return `hook ${hook.id} comes from ${hook.sourceFile}, which ${hookAgentList.format(agents)} read${agents.size === 1 ? "s" : ""}, so it cannot be switched for ${harness} alone`;
+  }
+  const mayReadGrok = matching.find((entry) => entry.mayReadGrok)?.mayReadGrok;
+  if (mayReadGrok && harness !== "grok") {
+    return `hook ${hook.id} comes from ${hook.sourceFile}, which ${agentName("grok")} may also read (${couldNotOpen(mayReadGrok)}), so it cannot be switched for ${harness} alone`;
+  }
+  return null;
 }
 
 function linksIn(folder: string): string[] {
@@ -5109,22 +5131,24 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
   const getGrokReaderStates = () => (cachedGrokReaderStates ??= discoverGrokReaderStates(homes, grokCompatHooks));
   const forReaders = !Array.isArray(records) && records.readBy !== undefined;
   const allowManagedOnly = readAllowManagedHooksOnly(homes, { skipLeftOut: forReaders });
-  // Count a left-out ~/.grok (emptied, lost or closed) as a reader of Claude Code and Cursor hooks in
+  // Count a left-out ~/.grok (emptied, lost or closed) as a possible reader of Claude Code and Cursor hooks in
   // hookReaders alone so its returning files keep those hooks, without adding Grok states or skipping
   // Grok policy files during scanHooks.
-  const grokLeftOut = forReaders && isLeftOut(homes.grok);
-  const grokExists = grokLeftOut || isOpenFolder(homes.grok);
+  const grokLeftOut = forReaders ? leftOutAt(homes.grok) : undefined;
+  const grokExists = Boolean(grokLeftOut) || isOpenFolder(homes.grok);
   // The live watcher doesn't need plugin records.
   const wantsReaders = Array.isArray(records) || records.readBy !== undefined;
 
   const claudeHarnesses: HarnessId[] = grokExists && grokCompat.claude.hooks && allowManagedOnly === false
     ? ["claude", "grok"]
     : ["claude"];
+  const claudeMayReadGrok = grokLeftOut && claudeHarnesses.includes("grok") ? grokLeftOut : undefined;
   for (const name of ["settings.json", "settings.local.json"]) {
     scanStandardJsonHookFile(path.join(homes.claude, name), {
       rootId: "claude",
       packId: "installed:claude",
       harnesses: claudeHarnesses,
+      mayReadGrok: claudeMayReadGrok,
       storage: "inline-json",
       state,
       relativeBase: homes.claude,
@@ -5328,10 +5352,12 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
   const cursorHarnesses: HarnessId[] = grokExists && grokCompat.cursor.hooks && allowManagedOnly === false
     ? ["cursor", "grok"]
     : ["cursor"];
+  const cursorMayReadGrok = grokLeftOut && cursorHarnesses.includes("grok") ? grokLeftOut : undefined;
   scanStandardJsonHookFile(path.join(resolved.cursor, "hooks.json"), {
     rootId: "cursor",
     packId: "installed:cursor",
     harnesses: cursorHarnesses,
+    mayReadGrok: cursorMayReadGrok,
     storage: "inline-json",
     state,
     relativeBase: resolved.cursor,
@@ -5343,6 +5369,7 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
     rootId: "cursor",
     packId: "installed:cursor",
     harnesses: cursorHarnesses,
+    mayReadGrok: cursorMayReadGrok,
     relativeBase: resolved.cursor,
     state,
     seenIds,
@@ -5381,6 +5408,14 @@ export interface HooksToggleManyResult {
   notices: string[];
   commands?: ApplyReport["commands"];
   needsConfirmation?: HookSharedReaders[];
+  // Beside needsConfirmation: the items the confirmed switch will pass over, so the person is not told they will switch.
+  leftOut?: HookLeftOut[];
+}
+
+export interface HookLeftOut {
+  id: string;
+  harness?: HarnessId;
+  why: string;
 }
 
 export function toggleHook(
@@ -5474,6 +5509,8 @@ function switchHook(
   destination.check();
   const home = destination.configured;
   const readBack = () => scanHooks(options.homes, destination.forRead()).find((item) => item.id === id);
+  const closed = leftOutSwitch(options.homes, id, harness);
+  if (closed) throw new PackdeckError(`${couldNotOpen(closed)}, so it cannot switch ${leftOutItem(options.homes, id) ? "the hooks in it" : `hooks for ${agentName("grok")}`}`);
   const hooks = scanHooks(options.homes, home);
   const hook = hooks.find((item) => item.id === id);
   if (!hook) throw new PackdeckError(`no hook found with id ${id}`);
@@ -5622,12 +5659,20 @@ export function toggleHooksMany(
   mode?: { askShared: true },
 ): HooksToggleManyResult {
   const destination = publicationHome(home);
+  const open: HookBatchItem[] = [];
+  const leftOut: HookLeftOut[] = [];
+  for (const item of items) {
+    const closed = leftOutSwitch(options.homes, item.id, item.harness);
+    if (closed) leftOut.push({ id: item.id, harness: item.harness, why: couldNotOpen(closed) });
+    else open.push(item);
+  }
+  const targets = open.length ? open : items;
   const collectShared = (hooks: HookRecord[]) => {
     const readBy = hookReaders(options.homes, destination.forRead());
     const shared: HookSharedReaders[] = [];
     let needsAsk = false;
-    for (let index = 0; index < items.length; index += 1) {
-      const item = items[index]!;
+    for (let index = 0; index < targets.length; index += 1) {
+      const item = targets[index]!;
       if (item.harness === undefined) continue;
       const hook = hooks.find((candidate) => candidate.id === item.id);
       if (!hook || hook.enforced || hook.sourceKind === "library") continue;
@@ -5668,11 +5713,12 @@ export function toggleHooksMany(
         throw new PackdeckError(`${libraryHookHarness(hook.id, item.harness)}; nothing was changed`);
       }
     }
-    // Check shared readers across the whole batch before mutating any earlier single-agent item.
-    if (mode?.askShared) {
+    // Check shared readers across the whole batch before mutating any earlier single-agent item. With every item left out
+    // there is nothing to confirm, and the switch below refuses, naming the folder.
+    if (mode?.askShared && open.length) {
       const { shared, needsAsk } = collectShared(hooks);
       if (needsAsk && shared.length > 0) {
-        return { hooks: hooks.map(publicHookRecord), changed: false, effects: [], notices: [], needsConfirmation: shared };
+        return { hooks: hooks.map(publicHookRecord), changed: false, effects: [], notices: [], needsConfirmation: shared, leftOut };
       }
     }
   }
@@ -5685,7 +5731,7 @@ export function toggleHooksMany(
     return { ...settled, notices: [...new Set(done.flatMap((item) => item.notices))] };
   };
   try {
-    for (const item of items) {
+    for (const item of targets) {
       const itemMode = mode?.askShared && item.harness !== undefined
         ? { askShared: true as const, ...(item.confirmedReaders !== undefined ? { confirmedReaders: item.confirmedReaders } : {}) }
         : undefined;
@@ -5751,7 +5797,7 @@ export function toggleHooksMany(
         const nextShared = [...new Set(items.flatMap((batchItem) => (batchItem.harness !== undefined ? [keyOf(batchItem.id, batchItem.harness)] : [])))]
           .map((key) => nextByKey.get(key))
           .filter((entry): entry is HookSharedReaders => entry !== undefined);
-        return { hooks: restored.map(publicHookRecord), changed: false, effects: [], notices: [], needsConfirmation: nextShared };
+        return { hooks: restored.map(publicHookRecord), changed: false, effects: [], notices: [], needsConfirmation: nextShared, leftOut };
       }
       done.push(res);
       if (mode?.askShared) {
@@ -5887,6 +5933,11 @@ export function switchNamedHooks(
     reasons.push(`${id} cannot be switched${harness ? ` for ${harness}` : ""}: ${error instanceof Error ? error.message : String(error)}`);
   };
   for (const id of new Set(ids)) {
+    const closed = leftOutSwitch(options.homes, id, harness);
+    if (closed) {
+      refuse(id, couldNotOpen(closed));
+      continue;
+    }
     const hook = hooks.find((item) => item.id === id);
     if (!hook) {
       reasons.push(`no hook found with id ${id}`);

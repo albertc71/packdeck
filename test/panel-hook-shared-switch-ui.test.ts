@@ -5,6 +5,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
+import { passesThrough } from "./agent-folders.ts";
+import { denyRead, readsEverything } from "./deny-read.ts";
 import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { homesFromEnv } from "../src/paths.ts";
@@ -16,7 +18,7 @@ import { scratchFolder } from "./scratch-folder.ts";
 const command = (name: string) => ({ type: "command", command: `echo ${name}` });
 const bash = (...names: string[]) => `${JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: names.map(command) }] } }, null, 2)}\n`;
 
-async function setupHookPanel(t: import("node:test").TestContext, opts: { withSymlink?: boolean; withCodexPair?: boolean; withTwoPiBundles?: boolean } = {}) {
+async function setupHookPanel(t: import("node:test").TestContext, opts: { withSymlink?: boolean; withCodexPair?: boolean; withTwoPiBundles?: boolean; withCursorHook?: boolean } = {}) {
   const { dir, dom, mount } = panelWindow(t);
   const at = (...parts: string[]) => path.join(dir, ...parts);
   for (const folder of [
@@ -51,6 +53,9 @@ async function setupHookPanel(t: import("node:test").TestContext, opts: { withSy
     "utf8",
   );
   fs.writeFileSync(at(".agents/hooks.json"), bash("shared"), "utf8");
+  if (opts.withCursorHook) {
+    fs.writeFileSync(at(".cursor/hooks.json"), `${JSON.stringify({ version: 1, hooks: { beforeShellExecution: [{ command: "echo cursor" }] } }, null, 2)}\n`, "utf8");
+  }
   fs.writeFileSync(at(".pi/agent/settings.json"), '{\n  "extensions": []\n}\n', "utf8");
   fs.writeFileSync(at(".config/opencode/plugins/notify.ts"), "export default function () {}\n", "utf8");
   if (opts.withSymlink) {
@@ -574,4 +579,35 @@ test("Two-bundle Pi fallback completes through SharedHookSwitchDialog with confi
   for (const name of ["a.ts", "b.ts", "c.ts", "d.ts"]) {
     assert.equal(fs.existsSync(at(`.config/opencode/plugins/${name}`)), false, `${name} disabled after confirming all fallbacks`);
   }
+});
+
+// Intent: a switch beside a folder Packdeck cannot open goes on for the rest and names that folder. The confirmation
+// comes before anything is written, so its count and its words must already leave the hook in that folder out.
+test("the shared hook confirmation counts only the hooks that will switch and names a closed folder that keeps one out", { skip: readsEverything || passesThrough }, async (t) => {
+  const { at, doc, dom, idle, findCard, waitDialog, waitNoDialog, clickButton } = await setupHookPanel(t, { withCursorHook: true });
+  doc.querySelector<HTMLButtonElement>("button[data-filters-trigger]")!.click();
+  await waitForDom(doc, "hook harness filter", () => doc.querySelector('select[aria-label="Filter hooks by agent"]'));
+  const harnessSelect = doc.querySelector<HTMLSelectElement>('select[aria-label="Filter hooks by agent"]')!;
+  harnessSelect.value = "grok";
+  harnessSelect.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+  await idle();
+  findCard("echo cursor").querySelector<HTMLElement>('[role="checkbox"]')!.click();
+  findCard("echo guard").querySelector<HTMLElement>('[role="checkbox"]')!.click();
+  await waitForDom(doc, "batch toolbar", () => doc.querySelector(".batch-toolbar"));
+  const cursorFile = fs.readFileSync(at(".cursor/hooks.json"), "utf8");
+
+  const reopen = denyRead(at(".cursor"));
+  try {
+    clickButton(doc.querySelector<HTMLElement>(".batch-toolbar")!, "Disable");
+    const asked = await waitDialog();
+    assert.match(asked.textContent!, /You asked to switch 2 hooks off for Grok Build terminal only\. One of them is read/);
+    assert.ok(asked.textContent!.includes(`1 selected hook will not switch: Packdeck could not open ${at(".cursor")} (EACCES).`), asked.textContent!);
+    assert.doesNotMatch(asked.textContent!, /other \d+ selected hook/);
+    clickButton(asked, "Switch 1 hook off");
+    await waitNoDialog();
+  } finally {
+    reopen();
+  }
+  assert.equal(fs.readFileSync(at(".claude/settings.json"), "utf8").includes("echo guard"), false);
+  assert.equal(fs.readFileSync(at(".cursor/hooks.json"), "utf8"), cursorFile);
 });
