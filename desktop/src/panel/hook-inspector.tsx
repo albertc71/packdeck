@@ -546,7 +546,7 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
         </Alert>
       ) : null}
 
-      {/* The 320-372 px panel cannot hold Dialect's longest agent name beside Timeout at narrow widths, so Timeout wraps
+      {/* The 340 px panel beside the list cannot hold Dialect's longest agent name next to Timeout, so Timeout wraps
           instead of clipping either menu; Event preset shows the bare event name because Dialect already names the agent. */}
       <section className="flex flex-wrap gap-2">
         <div className="flex grow flex-col gap-1">
