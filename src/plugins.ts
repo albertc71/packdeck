@@ -1294,6 +1294,8 @@ function leftOutTrouble(home: string, entry: HistoryEntry, item: Saved): string 
   return `${couldNotOpen(folder)}, and this set changed ${item.path}`;
 }
 
+const CODEX_KEY = /^toml-key:\[(?:marketplaces\.packdeck\]|plugins\.")/;
+
 // Registration after commit may change install ownership, but never grants Undo permission to replace other settings
 // journal entries. An ownership-only book can survive Undo even when the previous journal had no such book.
 function journalView(file: string): { digest: string; reversible: string } | null {
@@ -1316,7 +1318,11 @@ function journalView(file: string): { digest: string; reversible: string } | nul
     const { antigravityCopies, installedCopies, files, ...rest } = state;
     const clean = Object.fromEntries(Object.entries(files).flatMap(([place, book]) => {
       const { codexInstalls, codexCopies, ...owned } = book;
-      return codexInstalls?.length && owned.entries.length === 0 ? [] : [[place, owned]];
+      if (codexInstalls?.length && owned.entries.length === 0) return [];
+      // An earlier version kept no value for the Codex keys it wrote. The next write adds it without changing a setting, and
+      // Undo checks config.toml itself, so the value alone is no reason to refuse either.
+      const entries = owned.entries.map((entry) => CODEX_KEY.test(entry.pointer) ? { ...entry, wrote: undefined } : entry);
+      return [[place, { ...owned, entries }]];
     }));
     return { digest: `f:${createHash("sha256").update(bytes).digest("hex")}`, reversible: stamp({ ...rest, files: clean }) };
   } catch {

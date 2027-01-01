@@ -11,6 +11,7 @@
 // Subagent and slash command switches went through but left the saved profiles unwritten.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -19,6 +20,7 @@ import { fileURLToPath } from "node:url";
 import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes, homesFromEnv, withCustomSkillRoots } from "../src/paths.ts";
+import { readHistory } from "../src/plugins.ts";
 import { loadProfiles, loadState, loadSwitches } from "../src/store.ts";
 import { assignmentValue } from "../src/toml-edit.ts";
 import { agents, readJson, source, writeJson } from "./agent-commands.ts";
@@ -1665,4 +1667,48 @@ test("reopening Codex, Claude or Antigravity after turning single-skill-switch o
     assert.equal(fs.readFileSync(path.join(homes.codex, "config.toml"), "utf8"), originals.codex);
     assert.equal(fs.readFileSync(path.join(homes.grok, "config.toml"), "utf8"), originals.grok);
   }
+});
+
+// An earlier Packdeck kept no value it wrote for a Codex key, and the next write adds it without changing a setting.
+test("Undo still takes back a change set an earlier Packdeck applied once a later write names what it wrote in Codex's config", (t) => {
+  const fixtures = fileURLToPath(new URL("./fixtures", import.meta.url));
+  const home = scratchFolder(t, "packdeck-undo-earlier-set-");
+  const homes = defaultHomes(home);
+  for (const [fixture, folder, file] of [["claude-settings.json", homes.claude, "settings.json"], ["codex-config.toml", homes.codex, "config.toml"],
+    ["gemini-config.json", homes.gemini, "config.json"], ["gemini-skills.json", homes.gemini, "skills.json"], ["grok-config.toml", homes.grok, "config.toml"]]) {
+    fs.mkdirSync(folder, { recursive: true });
+    fs.copyFileSync(path.join(fixtures, "settings", fixture), path.join(folder, file));
+  }
+  const codexConfig = path.join(homes.codex, "config.toml");
+  const original = fs.readFileSync(codexConfig, "utf8");
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [home], registerWithCli: false });
+  const { id } = engine.add(path.join(fixtures, "pstack"));
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", id);
+  const set = engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Daily", enabled: true }] });
+
+  // The record and History as the earlier version left them.
+  const stateFile = path.join(homes.packdeck, "state.json");
+  const state = loadState(homes.packdeck);
+  const named = () => Object.values(loadState(homes.packdeck).files).flatMap(({ entries }) => entries).filter((entry) => entry.pointer.startsWith("toml-key:") && entry.wrote !== undefined).length;
+  const codexKeys = named();
+  assert.ok(codexKeys > 0);
+  for (const { entries } of Object.values(state.files)) for (const entry of entries) if (entry.pointer.startsWith("toml-key:")) delete entry.wrote;
+  const bytes = `${JSON.stringify(state, null, 2)}\n`;
+  fs.writeFileSync(stateFile, bytes);
+  const sum = (text: string) => createHash("sha256").update(text).digest("hex");
+  const history = readHistory(homes.packdeck);
+  const target = history.sets.find((item) => item.id === set.id)!.targets.find((item) => item.path.endsWith("state.json"))!;
+  const { antigravityCopies, installedCopies, files, ...rest } = state;
+  Object.assign(target, { after: `f:${sum(bytes)}`, afterJournal: sum(JSON.stringify({ ...rest, files })) });
+  writeJson(path.join(homes.packdeck, "plugin-history.json"), history);
+
+  const applied = fs.readFileSync(codexConfig, "utf8");
+  engine.dedupe({ fix: true });
+  assert.equal(fs.readFileSync(codexConfig, "utf8"), applied);
+  assert.equal(named(), codexKeys);
+
+  engine.plugins.undo(set.id);
+  assert.equal(fs.readFileSync(codexConfig, "utf8"), original);
+  assert.equal(loadProfiles(homes.packdeck)[0].on, false);
 });
