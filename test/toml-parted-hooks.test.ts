@@ -1000,6 +1000,7 @@ test("bounded check: no 1- or 2-switch sequence redirects Grok IDs, tag slots, o
         `[[hooks.PreToolUse]]\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(RECOVERY_COMMAND)}\ntimeout = 22\n`,
       ].join("\n"),
       expectedOldIdByTimeout: { 11: RECOVERY_ID_BASH_0, 22: RECOVERY_ID_EMPTY_0 } as Record<number, string>,
+      expectedRefused: {} as Record<string, RegExp>,
     },
     {
       name: "1-separator-post-group-then-empty",
@@ -1011,6 +1012,10 @@ test("bounded check: no 1- or 2-switch sequence redirects Grok IDs, tag slots, o
       ].join("\n"),
       expectedOldIdByTimeout: { 11: RECOVERY_ID_EMPTY_0, 22: RECOVERY_ID_EMPTY_1 } as Record<number, string>,
       partedTimeout: 11,
+      expectedRefused: {
+        "PostToolUse:sep": /rejoin a separated Grok Build hook/,
+        "PreToolUse:11": /cannot splice safely/,
+      } as Record<string, RegExp>,
     },
     {
       name: "2-separators-post-and-ui-then-empty",
@@ -1023,6 +1028,9 @@ test("bounded check: no 1- or 2-switch sequence redirects Grok IDs, tag slots, o
       ].join("\n"),
       expectedOldIdByTimeout: { 11: RECOVERY_ID_EMPTY_0, 22: RECOVERY_ID_EMPTY_1 } as Record<number, string>,
       partedTimeout: 11,
+      expectedRefused: {
+        "PreToolUse:11": /cannot splice safely/,
+      } as Record<string, RegExp>,
     },
     {
       name: "interleaved-post-prompt-child-with-subtable",
@@ -1036,6 +1044,10 @@ test("bounded check: no 1- or 2-switch sequence redirects Grok IDs, tag slots, o
         `[[hooks.PreToolUse]]\nmatcher = "Bash"\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(RECOVERY_COMMAND)}\ntimeout = 22\n`,
       ].join("\n"),
       expectedOldIdByTimeout: { 11: RECOVERY_ID_BASH_0, 22: RECOVERY_ID_BASH_1 } as Record<number, string>,
+      expectedRefused: {
+        "PostToolUse:sep": /cannot splice safely/,
+        "PreToolUse:11": /cannot splice safely/,
+      } as Record<string, RegExp>,
     },
   ];
 
@@ -1085,10 +1097,29 @@ test("bounded check: no 1- or 2-switch sequence redirects Grok IDs, tag slots, o
       );
       const oldPartedId = fx.partedTimeout !== undefined ? fx.expectedOldIdByTimeout[fx.partedTimeout] : undefined;
       for (const idx of seq) {
-        const targetId = env.initial[idx].id;
+        const target = env.initial[idx];
+        const targetKey = `${target.event}:${target.timeout ?? "sep"}`;
+        const expectedRefusal = fx.expectedRefused[targetKey];
+        const cfgBeforeSwitch = fs.readFileSync(env.cfg, "utf8");
+        const stashBeforeSwitch = loadStashedHooks(env.homes.packdeck);
         try {
-          env.engine.toggleHook(targetId, false);
-        } catch {
+          env.engine.toggleHook(target.id, false);
+          if (expectedRefusal) {
+            failures.push(`${fx.name} [${seqLabel}]: ${targetKey} unexpectedly succeeded`);
+          }
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          if (!expectedRefusal) {
+            failures.push(`${fx.name} [${seqLabel}]: ${targetKey} unexpectedly refused: ${message}`);
+          } else if (!expectedRefusal.test(message)) {
+            failures.push(`${fx.name} [${seqLabel}]: ${targetKey} refused with unexpected message: ${message}`);
+          }
+          if (fs.readFileSync(env.cfg, "utf8") !== cfgBeforeSwitch) {
+            failures.push(`${fx.name} [${seqLabel}]: refused ${targetKey} modified config.toml`);
+          }
+          if (JSON.stringify(loadStashedHooks(env.homes.packdeck)) !== JSON.stringify(stashBeforeSwitch)) {
+            failures.push(`${fx.name} [${seqLabel}]: refused ${targetKey} modified disabled-hooks.json`);
+          }
           continue;
         }
         const after = env.engine.hooks({ harness: "grok" });
