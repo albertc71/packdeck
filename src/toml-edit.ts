@@ -424,7 +424,7 @@ function lexAfter(line: string, lex: Lex, strictStack?: string[]): Lex {
 
 type TableBlock = { header: string; start: number; headerEnd: number; end: number };
 
-function* tableBlocks(text: string): IterableIterator<TableBlock> {
+export function* tableBlocks(text: string): IterableIterator<TableBlock> {
   let block: Omit<TableBlock, "end"> | undefined;
   let lex: Lex = { quote: null, depth: 0 };
   let start = 0;
@@ -544,6 +544,27 @@ function statementValue(text: string, start: number): string {
     end = lineEnd;
   } while (inValue(lex) && end < text.length);
   return text.slice(start, end);
+}
+
+// Each table a header opens and each key an assignment sets, as the whole path it names however that is spelled. under is
+// how many of the path's keys its table header gave; header is null on an assignment.
+export function* tomlPaths(text: string): IterableIterator<{ path: string[]; under: number; header: "table" | "array" | null }> {
+  let table: string[] = [];
+  for (const statement of tomlStatements(text)) {
+    if ("header" in statement) {
+      table = Array.from(statement.header.replace(/^\[+|\]+$/g, "").matchAll(headerKey), ([key]) => keyName(key) ?? key);
+      yield { path: table, under: table.length, header: statement.header.startsWith("[[") ? "array" : "table" };
+    } else if (statement.keys) yield { path: [...table, ...statement.keys], under: table.length, header: null };
+  }
+}
+
+// The id of every plugin a Codex settings file says anything about.
+export function codexPluginIds(text: string): string[] {
+  const inline = readTomlTopLevel(text).plugins;
+  return [...new Set([
+    ...(inline && typeof inline === "object" ? Object.keys(inline) : []),
+    ...[...tomlPaths(text)].flatMap(({ path }) => (path[0] === "plugins" && path.length > 1 ? [path[1]] : [])),
+  ])];
 }
 
 const keyLine = new RegExp(String.raw`^\uFEFF?[ \t]*(${headerKey.source}(?:[ \t]*\.[ \t]*${headerKey.source})*)[ \t]*=[ \t]*`);
@@ -687,7 +708,7 @@ function decodeBasicString(body: string): string {
   });
 }
 
-function quoteToml(value: string, preferLiteral = true): string {
+export function quoteToml(value: string, preferLiteral = true): string {
   if (!value.isWellFormed()) throw new Error("Cannot write invalid Unicode to TOML");
   // Single-line literals cannot escape apostrophes or control characters. TOML allows a raw tab but, unlike JSON, not DEL.
   if (preferLiteral && !/['\u0000-\u0008\u000a-\u001f\u007f]/.test(value)) return `'${value}'`;

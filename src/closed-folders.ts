@@ -403,6 +403,7 @@ function rawBesideJournals(home: string): RawBesideEntry[] {
         return typeof rec?.file === "string" ? [{ place: rec.file, rootId: nonEmptyString(rec.target) }] : [];
       }) : [];
     }),
+    ...entriesIn<unknown>(home, "codex-profile-files.json", (data) => Object.keys(asRecord(data) ?? {}).map((place) => ({ place, rootId: "codex" }))),
   ];
 }
 
