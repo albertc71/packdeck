@@ -130,10 +130,16 @@ function windowsListing(targets: string[]): string {
 
 const powershell = () => system32("WindowsPowerShell\\v1.0\\powershell");
 
+// A descriptor names some accounts by two letters, such as LA for the built-in Administrator, and only Windows knows
+// which account they mean on this computer: another domain's Administrator has an identifier that ends the same way. So
+// an owner given as letters is followed by a line with the letters and that account's full identifier, as LA=S-1-5-21-...-500.
+// ConvertFrom-SddlString is Windows' own command, so a limited PowerShell still runs it.
+const describeTargets = (targets: string) => `foreach ($target in ${targets} -split "\`n") { $sddl = (Get-Acl -LiteralPath $target).Sddl; $sddl; if ($sddl -cmatch '^O:([A-Z]{2})') { $name = $Matches[1]; if (!$named[$name]) { $named[$name] = (ConvertFrom-SddlString "O:$name").RawDescriptor.Owner.Value }; "$name=$($named[$name])" } }`;
+
 // A synchronous check cannot wait on the shared reader below, so it starts PowerShell for itself. The paths go
 // through the environment, never the command line, so no path can be read as PowerShell.
 function windowsDescriptorCommand(targets: string[]) {
-  const script = "$ErrorActionPreference = 'Stop'; foreach ($target in $env:PACKDECK_SECURITY_PATHS -split \"`n\") { (Get-Acl -LiteralPath $target).Sddl }";
+  const script = `$ErrorActionPreference = 'Stop'; $named = @{}; ${describeTargets("$env:PACKDECK_SECURITY_PATHS")}`;
   return {
     file: powershell(),
     args: ["-NoProfile", "-NonInteractive", "-Command", script],
@@ -146,7 +152,7 @@ function windowsDescriptorCommand(targets: string[]) {
 // files stand when it reads them. A request reaches it as a line of JSON on its input, never as code, and the answer
 // repeats its number; any error fails the whole request.
 export const READER_IDLE_MS = 10_000;
-const readerScript = "$ErrorActionPreference = 'Stop'; $input | ForEach-Object { $request = $_ | ConvertFrom-Json; try { foreach ($target in $request.text -split \"`n\") { (Get-Acl -LiteralPath $target).Sddl }; \"END $($request.id)\" } catch { \"FAILED $($request.id)\" } }";
+const readerScript = `$ErrorActionPreference = 'Stop'; $named = @{}; $input | ForEach-Object { $request = $_ | ConvertFrom-Json; try { ${describeTargets("$request.text")}; "END $($request.id)" } catch { "FAILED $($request.id)" } }`;
 const windowsReader = descriptorReader(() => ({
   file: powershell(),
   args: ["-NoProfile", "-NonInteractive", "-Command", readerScript],
@@ -154,11 +160,17 @@ const windowsReader = descriptorReader(() => ({
 }), { timeoutMs: CHECK_TIMEOUT_MS, idleMs: READER_IDLE_MS });
 
 // Get-Acl always names the file's primary group between its owner and its access list. The group grants nothing by
-// itself, so it is left out before the rest is judged.
-function windowsDescriptorLines(targets: string[], output: string, hooks?: PrivacyHooks): string[] {
+// itself, so it is left out before the rest is judged. Letters Windows explained are written out as the identifier.
+export function windowsDescriptorLines(targets: string[], output: string, hooks?: PrivacyHooks): string[] {
   const account = "(?:S-1-[0-9-]+|[A-Z]{2})";
   const group = new RegExp(`^(O:${account})G:${account}(?=D:)`);
-  const lines = output.split(/\r?\n/).filter((line) => line.startsWith("O:")).map((line) => line.replace(group, "$1"));
+  const answer = output.split(/\r?\n/);
+  const named = new Map(answer.flatMap((line) => {
+    const [, letters, sid] = /^([A-Z]{2})=(S-1-[0-9-]+)$/.exec(line) ?? [];
+    return sid ? [[letters, sid]] : [];
+  }));
+  const lines = answer.filter((line) => line.startsWith("O:"))
+    .map((line) => line.replace(group, "$1").replace(/(?<=^O:|;)[A-Z]{2}(?=D:|\))/g, (letters) => named.get(letters) ?? letters));
   if (lines.length !== targets.length) return [];
   return hooks?.descriptor ? lines.map((sddl, index) => hooks.descriptor!(targets[index], sddl)) : lines;
 }
@@ -197,7 +209,7 @@ function judgeMac(what: string, output: string | null): void {
   if (macAclAllows(output)) throw new PackdeckError(`${what} can be opened by other users through an access entry; remove it or set PACKDECK_ACCOUNTS_HOME to a new folder`, "REFUSED");
 }
 
-function judgeWindows(items: [target: string, what: string][], descriptors: string[], sid: string): void {
+export function judgeWindows(items: [target: string, what: string][], descriptors: string[], sid: string): void {
   items.forEach(([target, what], index) => {
     if (descriptors[index] === undefined) throw new PackdeckError(`cannot read who owns or may open ${what}`);
     const sddl = descriptors[index];
