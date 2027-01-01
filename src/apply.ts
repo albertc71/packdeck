@@ -8082,7 +8082,8 @@ function codexChoices(codex: string, id: string): string {
 }
 
 // Each install's copy is looked at once, and that one reading decides it. Returns the installs left on record because
-// their copy could not be checked, each named in notices, so their settings are kept for a later restore.
+// their copy could not be checked, so their settings are kept for a later restore. notices names each of them, except
+// behind a place Packdeck cannot open: that place is named once, however many installs it holds back.
 function restoreCodex(home: string, options: ApplyOptions, state: StateFile, book: StateFile["files"][string], notices: string[], run?: RestoreRun, deniedPaths?: Set<string>): string[] {
   if (placeIf(book.path, options.allowRoots) !== book.path || book.path !== copyKey(path.join(options.homes.codex, "config.toml"))) {
     throw new PackdeckError("restore needs the Codex home Packdeck installed into");

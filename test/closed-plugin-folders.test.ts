@@ -1643,7 +1643,6 @@ test("Restore with recorded Codex installs names a closed slug folder or shared 
     return { ...world, at, sent };
   };
 
-  // Single recorded install: closed slug folder (denyRead, denyList, denyEntry) and closed shared parent (denyRead, denyEntry).
   for (const [label, rel, modes] of [
     ["one install, closed slug folder", CODEX, [denyRead, denyList, denyEntry]],
     ["one install, closed shared cache parent", ".codex/plugins/cache/packdeck", [denyRead, denyEntry]],
@@ -1674,7 +1673,6 @@ test("Restore with recorded Codex installs names a closed slug folder or shared 
     }
   }
 
-  // Two recorded installs (Daily and Release): closed slug holds only Daily while Release uninstalls; closed shared parent holds both with 1 notice and 1 row.
   for (const [label, rel, sharedParent, modes] of [
     ["two installs, closed pd-daily slug", CODEX, false, [denyRead]],
     ["two installs, closed shared cache parent", ".codex/plugins/cache/packdeck", true, [denyRead, denyEntry]],
