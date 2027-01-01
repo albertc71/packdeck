@@ -1598,11 +1598,127 @@ test("Restore leftover summary marks closed recorded Antigravity and Claude cach
       }
       assert.ok(leftovers.folders.some((row) => row.folder === target), `${label}: names ${target}`);
       assert.equal(leftovers.details.filter((line) => line === unchecked(target)).length, 1, `${label}: names closed target once`);
+      assert.ok(!leftovers.details.some((line) => line.includes("installed_plugins.json")), `${label}: closed cache must not blame installed_plugins.json`);
+      assert.deepEqual(leftovers.other.filter((line) => line.includes(".claude") || line.includes("installed_plugins.json") || line.includes("Packdeck could not check ")), [], `${label}: closed Claude cache/copy leaves no ungrouped notice in other`);
       if (expectSuperseded) {
         assert.ok(leftovers.superseded?.some((line) => line.includes(cacheDir) && line.includes("you can delete that folder")), `${label}: supersedes cache delete advice`);
       } else {
         assert.ok(!leftovers.details.some((line) => line.includes("you can delete that folder")), `${label}: closed cache omits delete advice`);
       }
     }, denyRead);
+  }
+});
+
+// Intent: when Packdeck installed Codex plugins itself (agent commands on) and Codex's cache slug folder or a parent
+// folder above it is closed, Restore must emit one combined permission notice and one non-removable leftover row at the
+// closed path (never N+1 notices or rows), keep affected Codex settings deferred, preserve today's line for links, and
+// finish removing deferred installs once the folder opens.
+test("Restore with recorded Codex installs names a closed slug folder or shared parent once across notices, preview and leftover rows", { skip }, (t) => {
+  const codexRestoreUnchecked = (place: string) => `Packdeck could not check ${place}, since it cannot open it; the affected Codex plugin settings were left as they are, and it may still hold hooks or tool servers`;
+  const setupRegistered = (twoProfiles: boolean) => {
+    const sent: string[][] = [];
+    const world = agentFolders(t, {
+      registerWithCli: true,
+      runner: {
+        run: (agent, args) => {
+          sent.push([agent, ...args]);
+          if (agent === "codex") return codexStandIn(world.homes, args);
+          return { code: 0, stdout: "", stderr: "" };
+        },
+      },
+    });
+    const at = (file: string) => path.join(world.home, file);
+    world.skill("team/skills/sprint-notes", "Writes the notes of a sprint");
+    world.snapshot();
+    const pack = world.engine.add(at("team")).id;
+    world.engine.createProfile("Daily");
+    world.engine.addToProfile("Daily", pack);
+    world.engine.on("Daily");
+    if (twoProfiles) {
+      world.engine.createProfile("Release");
+      world.engine.addToProfile("Release", "installed:grok", "release-notes");
+      world.engine.on("Release");
+    }
+    sent.length = 0;
+    return { ...world, at, sent };
+  };
+
+  // Single recorded install: closed slug folder (denyRead, denyList, denyEntry) and closed shared parent (denyRead, denyEntry).
+  for (const [label, rel, modes] of [
+    ["one install, closed slug folder", CODEX, [denyRead, denyList, denyEntry]],
+    ["one install, closed shared cache parent", ".codex/plugins/cache/packdeck", [denyRead, denyEntry]],
+  ] as const) {
+    for (const deny of modes) {
+      const { engine, at, sent } = setupRegistered(false);
+      const target = at(rel);
+      const configPath = at(".codex/config.toml");
+      closed([target], () => {
+        const plan = engine.restorePlan();
+        const closedNotes = plan.changes.filter((change) => change.group === "kept" && change.file === target);
+        assert.equal(closedNotes.length, 1, `${label} (${deny.name}) preview closed-path note: ${JSON.stringify(plan.changes)}`);
+        assert.ok(plan.changes.some((change) => change.group === "kept" && change.name === "Codex plugin pd-daily@packdeck" && change.file === configPath), `${label} (${deny.name}) preview held setting`);
+        const { leftovers } = createPanelRequests(engine)["packdeck.restore"]({});
+        assert.ok(leftovers, `${label} (${deny.name}): leftovers returned`);
+        assert.deepEqual(leftovers.folders.map((row) => ({ folder: row.folder, removable: row.removable })), [{ folder: target, removable: false }], `${label} (${deny.name}): exactly one unverified leftover row`);
+        assert.match(leftovers.folders[0].summary, /Packdeck could not check or verify this folder and left it as it is/, `${label} (${deny.name}): summary`);
+        assert.doesNotMatch(leftovers.folders[0].summary, /\b(?:remove|delete|uninstall|reinstall)\b/i, `${label} (${deny.name}): no removal advice in summary`);
+        assert.deepEqual(leftovers.other, [], `${label} (${deny.name}): combined denial covered by folder row`);
+        assert.deepEqual(leftovers.details.filter((line) => line.includes("Packdeck could not check ") || line.includes("could not be checked") || COPY_ADVICE.test(line)), [codexRestoreUnchecked(target)], `${label} (${deny.name}): exactly one combined notice`);
+        assert.equal(sent.length, 0, `${label} (${deny.name}): zero codex commands while closed`);
+        assert.match(fs.readFileSync(configPath, "utf8"), /\[plugins\."pd-daily@packdeck"\]/, `${label} (${deny.name}): pd-daily setting stays held`);
+      }, deny);
+      const afterOpen = engine.restore();
+      assert.deepEqual(afterOpen.filter((line) => line.includes("Packdeck could not check ") || line.includes("could not be checked")), [], `${label} (${deny.name}): clean after reopen`);
+      assert.ok(sent.some((cmd) => cmd[0] === "codex" && cmd.includes("pd-daily@packdeck")), `${label} (${deny.name}): codex uninstall ran once reopened`);
+      assert.ok(!fs.existsSync(configPath) || !fs.readFileSync(configPath, "utf8").includes("pd-daily@packdeck"), `${label} (${deny.name}): pd-daily setting cleared once reopened`);
+    }
+  }
+
+  // Two recorded installs (Daily and Release): closed slug holds only Daily while Release uninstalls; closed shared parent holds both with 1 notice and 1 row.
+  for (const [label, rel, sharedParent, modes] of [
+    ["two installs, closed pd-daily slug", CODEX, false, [denyRead]],
+    ["two installs, closed shared cache parent", ".codex/plugins/cache/packdeck", true, [denyRead, denyEntry]],
+  ] as const) {
+    for (const deny of modes) {
+      const { engine, at, sent } = setupRegistered(true);
+      const target = at(rel);
+      const configPath = at(".codex/config.toml");
+      closed([target], () => {
+        const plan = engine.restorePlan();
+        const closedNotes = plan.changes.filter((change) => change.group === "kept" && change.file === target);
+        assert.equal(closedNotes.length, 1, `${label} (${deny.name}) preview names closed path once: ${JSON.stringify(plan.changes)}`);
+        assert.ok(plan.changes.some((change) => change.group === "kept" && change.name === "Codex plugin pd-daily@packdeck" && change.file === configPath));
+        assert.ok(plan.changes.some((change) => change.group === (sharedParent ? "kept" : "removed") && change.name === "Codex plugin pd-release@packdeck" && change.file === configPath));
+        const { leftovers } = createPanelRequests(engine)["packdeck.restore"]({});
+        assert.ok(leftovers, `${label} (${deny.name}): leftovers returned`);
+        assert.deepEqual(leftovers.folders.map((row) => ({ folder: row.folder, removable: row.removable })), [{ folder: target, removable: false }], `${label} (${deny.name}): one leftover row, never N+1`);
+        assert.deepEqual(leftovers.other, [], `${label} (${deny.name}): no ungrouped notice in other`);
+        assert.deepEqual(leftovers.details.filter((line) => line.includes("Packdeck could not check ") || line.includes("could not be checked") || COPY_ADVICE.test(line)), [codexRestoreUnchecked(target)], `${label} (${deny.name}): one combined notice, never N+1`);
+        const cfg = fs.readFileSync(configPath, "utf8");
+        assert.match(cfg, /\[plugins\."pd-daily@packdeck"\]/, `${label} (${deny.name}): pd-daily setting stays held`);
+        if (sharedParent) {
+          assert.match(cfg, /\[plugins\."pd-release@packdeck"\]/, `${label} (${deny.name}): pd-release setting stays held behind closed parent`);
+          assert.equal(sent.length, 0, `${label} (${deny.name}): zero codex commands behind closed parent`);
+        } else {
+          assert.doesNotMatch(cfg, /\[plugins\."pd-release@packdeck"\]/, `${label} (${deny.name}): open pd-release setting restored`);
+          assert.ok(sent.some((cmd) => cmd[0] === "codex" && cmd.includes("pd-release@packdeck")) && !sent.some((cmd) => cmd.includes("pd-daily@packdeck")), `${label} (${deny.name}): only open pd-release removed`);
+        }
+      }, deny);
+      const afterOpen = engine.restore();
+      assert.deepEqual(afterOpen.filter((line) => line.includes("Packdeck could not check ") || line.includes("could not be checked")), [], `${label} (${deny.name}): clean after reopen`);
+      assert.ok(!fs.existsSync(configPath) || !fs.readFileSync(configPath, "utf8").includes("@packdeck"), `${label} (${deny.name}): all deferred installs cleared once reopened`);
+    }
+  }
+
+  // A linked Codex cache is not a permission error and keeps today's unchecked-copy line.
+  {
+    const { engine, at } = setupRegistered(false);
+    const slugDir = at(CODEX);
+    const elsewhere = at("elsewhere-codex-daily");
+    fs.renameSync(slugDir, elsewhere);
+    fs.symlinkSync(elsewhere, slugDir);
+    const notices = engine.restore();
+    assert.ok(notices.some((line) => line.startsWith("Codex's copy of pd-daily@packdeck could not be checked, since the Codex home now leads elsewhere")), notices.join("\n"));
+    assert.ok(!notices.some((line) => line.includes("Packdeck could not check ")), notices.join("\n"));
   }
 });

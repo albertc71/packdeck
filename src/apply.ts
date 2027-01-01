@@ -1218,7 +1218,7 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
         moved[key] = journal;
         continue;
       }
-      const deferred = journal.codexInstalls?.length ? restoreCodex(home, writeOptions, state, journal, notices, run) : [];
+      const deferred = journal.codexInstalls?.length ? restoreCodex(home, writeOptions, state, journal, notices, run, deniedPaths) : [];
       // An install whose copy could not be checked stays on record, with the settings entries kept for it, so a later
       // restore can finish once its route is plain again.
       const retry = journal.codexInstalls?.length ? journal : null;
@@ -8083,7 +8083,7 @@ function codexChoices(codex: string, id: string): string {
 
 // Each install's copy is looked at once, and that one reading decides it. Returns the installs left on record because
 // their copy could not be checked, each named in notices, so their settings are kept for a later restore.
-function restoreCodex(home: string, options: ApplyOptions, state: StateFile, book: StateFile["files"][string], notices: string[], run?: RestoreRun): string[] {
+function restoreCodex(home: string, options: ApplyOptions, state: StateFile, book: StateFile["files"][string], notices: string[], run?: RestoreRun, deniedPaths?: Set<string>): string[] {
   if (placeIf(book.path, options.allowRoots) !== book.path || book.path !== copyKey(path.join(options.homes.codex, "config.toml"))) {
     throw new PackdeckError("restore needs the Codex home Packdeck installed into");
   }
@@ -8091,13 +8091,33 @@ function restoreCodex(home: string, options: ApplyOptions, state: StateFile, boo
   const deferred: string[] = [];
   for (const id of book.codexInstalls ?? []) {
     const slug = id.split("@")[0];
-    const copy = codexVersions(codex, slug);
+    const { value: copy, denied } = readCodexVersions(codex, slug);
     if (copy === UNCHECKED) {
       deferred.push(id);
-      run?.note("kept", `Codex plugin ${id}`, book.path, "its copy could not be checked, so Packdeck leaves it and its settings");
-      const line = `Codex's copy of ${id} could not be checked, since the Codex home now leads elsewhere, a folder on the way to it is a link, or its folder in Codex's cache cannot be read, so Packdeck left it and its Codex settings as they are; a later packdeck restore removes it only once Packdeck can read it in the Codex home ${codex} and it is still the copy Packdeck installed`;
-      notices.push(line);
-      run?.leftover({ kind: "unverified", folder: codexCache(codex, slug) }, line);
+      if (denied) {
+        const key = path.resolve(denied.path);
+        const already = deniedPaths?.has(key) ?? false;
+        deniedPaths?.add(key);
+        if (!already) {
+          const line = `Packdeck could not check ${denied.path}, since it cannot open it; the affected Codex plugin settings were left as they are, and it may still hold hooks or tool servers`;
+          notices.push(line);
+          const label = insideRoot(denied.path, [codexCache(codex, slug)])
+            ? `Codex's copy of ${id}`
+            : insideRoot(denied.path, [path.join(codex, "plugins", "cache")])
+              ? "Codex's plugin cache"
+              : insideRoot(denied.path, [path.join(codex, "plugins")])
+                ? "Codex's plugins folder"
+                : "Codex's home folder";
+          run?.note("kept", label, denied.path, "Packdeck cannot open it, so the affected Codex plugin settings are left as they are and it may still hold hooks or tool servers");
+          run?.leftover({ kind: "unverified", folder: closedPlace(denied, codexCache(codex, slug)) }, line);
+        }
+        run?.note("kept", `Codex plugin ${id}`, book.path, "left as it is while its copy cannot be opened");
+      } else {
+        run?.note("kept", `Codex plugin ${id}`, book.path, "its copy could not be checked, so Packdeck leaves it and its settings");
+        const line = `Codex's copy of ${id} could not be checked, since the Codex home now leads elsewhere, a folder on the way to it is a link, or its folder in Codex's cache cannot be read, so Packdeck left it and its Codex settings as they are; a later packdeck restore removes it only once Packdeck can read it in the Codex home ${codex} and it is still the copy Packdeck installed`;
+        notices.push(line);
+        run?.leftover({ kind: "unverified", folder: codexCache(codex, slug) }, line);
+      }
       continue;
     }
     const original = book.codexCopies?.[id];
