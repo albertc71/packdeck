@@ -178,6 +178,12 @@ test("a later yes, removing the pack and Restore each forget a refusal", (t) => 
   engine.allowPart(first.id!, first.hash!);
   engine.denyPart(first.id!);
   assert.equal(refusals(), 2, "taking the yes back asks again");
+  // A narrower Restore keeps approvals, so it keeps the refusals too and lists none.
+  for (const scope of [{ kind: "agent", agent: "claude" }, { kind: "switched-off" }] as const) {
+    assert.deepEqual(engine.restorePlan(scope).changes.filter((change) => change.name.startsWith("your refusal")), [], scope.kind);
+    engine.restore(false, { scope });
+    assert.equal(refusals(), 2, scope.kind);
+  }
   engine.restore();
   assert.equal(refusals(), 0, "after Restore");
   refuseAll();
