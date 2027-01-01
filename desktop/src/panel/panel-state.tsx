@@ -14,6 +14,7 @@ import { buildCatalogSkills, count, findOpenHook, frontMatter, grokOnly, keptByL
 import { buildSkillDuplicateMap, dedupeIssueCounts, hookTitle, type SkillDuplicateStatus } from "./hub-shared"
 import { NO_FILTERS, type LibraryFilters } from "./library-model"
 import { clashVersions, homeNeeds, impactSwitches, skillSwitchedText, undoSwitches, type ProfileImpactRequest, type ProfileSwitch } from "./home-model"
+import { agentUndoItem, commandUndoItem, hookUndoItem, mcpUndoItem, batchEntityUndo, resolveEntityUndo, switchesOneAgent, type EntityUndoItem, type SkillBatchUndoTarget } from "./undo-model"
 import { covers, type Health } from "./health-needs"
 import { indexSkillSwitches } from "./skill-switches"
 import type { StagedSet } from "./staged-sets"
@@ -82,7 +83,15 @@ const namedFolders = (unopened: Snapshot["unopenedFolders"] = []) =>
   unopened.filter((folder) => folder.agentFolder || folder.subagentFolder || folder.hookFolder || folder.commandFolder || folder.pluginFolder || folder.profilePlugin).map((folder) => folder.path)
 // The opposite switch goes through the same actions as any switch, so it meets the same preview and refusals.
 // until is set once the switch is done, so a message drawn again keeps the time it had left.
-export type Undo = { text: string; until?: number; back?: { profiles: ProfileSwitch[] } | { skill: { pack: string; name: string; relativePath?: string; installed: boolean }; enabled: boolean } }
+export type Undo = {
+  text: string
+  until?: number
+  back?:
+    | { profiles: ProfileSwitch[] }
+    | { skill: { pack: string; name: string; relativePath?: string; installed: boolean }; enabled: boolean }
+    | { entities: EntityUndoItem[] }
+    | { skillsBatch: SkillBatchUndoTarget }
+}
 export type State = {
   data: Snapshot | null
   // data is the library from the last launch, whose files this one has not checked yet.
@@ -513,6 +522,7 @@ function usePanelState() {
     activity = "Working…",
     undo?: Undo,
     undoText?: (data: Snapshot) => string,
+    resolveUndo?: (value: unknown, data: Snapshot) => Undo | undefined,
     after?: (outcome: { value?: unknown; error?: unknown }) => Partial<State> | void,
   ) => {
     if (busy.current) return
@@ -557,7 +567,8 @@ function usePanelState() {
         watchNeedsDescForget.current = false
         forgetDescriptions()
       }
-      if (done.undo && undoText) done.undo.text = undoText(done.data)
+      if (resolveUndo) done.undo = resolveUndo(value, done.data)
+      else if (done.undo && undoText) done.undo.text = undoText(done.data)
       if (done.data?.partSummaries) {
         done.parts = done.data.partSummaries
         done.partsError = ""
@@ -1164,9 +1175,10 @@ function usePanelState() {
       requestedHarness?: HarnessId
       batchTargets?: Array<{ id: string; enabled: boolean; harness?: HarnessId }>
       confirming?: boolean
+      undo?: (value: unknown) => Undo | undefined
     },
   ) =>
-    void run(send, activity, undefined, undefined, ({ value, error }) => {
+    void run(send, activity, undefined, undefined, opts.undo, ({ value, error }) => {
       if (error) return opts.confirming ? { sharedSwitch: null } : undefined
       const { needsConfirmation: raw, leftOut } = (value ?? {}) as { needsConfirmation?: HookSharedReaders | HookSharedReaders[]; leftOut?: HookLeftOut[] }
       const items = Array.isArray(raw) ? raw : raw ? [raw] : []
@@ -1185,8 +1197,20 @@ function usePanelState() {
       }
       return opts.confirming ? { sharedSwitch: null } : undefined
     })
+  // Both answer from what the engine changed, so a refused, asked or unchanged switch offers no Undo.
+  const undoOne = (planned: EntityUndoItem | null, what: string) => planned ? (value: unknown): Undo | undefined => {
+    const back = resolveEntityUndo(planned, value)
+    return back.length ? { text: `Switched ${planned.enabled ? "off" : "on"} ${what}`, back: { entities: back } } : undefined
+  } : undefined
+  const undoMany = (kind: EntityUndoItem["kind"], noun: string, items: Array<{ id: string; enabled: boolean; harness?: HarnessId }>, enabled: boolean) => (value: unknown): Undo | undefined => {
+    const back = batchEntityUndo(kind, items, value)
+    return back.length ? { text: `Switched ${enabled ? "on" : "off"} ${count(back.length, noun)}`, back: { entities: back } } : undefined
+  }
   const switchSubagents = (items: AgentSwitch[], batch: boolean, confirming = false) => {
     const [{ id, enabled, harness }] = items
+    const agent = subagents.find((item) => item.id === id)
+    const what = agent?.name ?? id
+    const forAgent = harness && !confirming ? ` for ${labels[harness] ?? harness}` : ""
     runSharedSwitch(
       "subagent",
       async () => {
@@ -1196,8 +1220,16 @@ function usePanelState() {
       },
       batch
         ? `${enabled ? "Enabling" : "Disabling"} ${count(items.length, "agent")}`
-        : `Switching agent ${subagents.find((item) => item.id === id)?.name ?? id} ${enabled ? "on" : "off"}${harness && !confirming ? ` for ${labels[harness] ?? harness}` : ""}`,
-      { enabled, requestedHarness: harness, ...(batch ? { batchTargets: items } : {}), confirming },
+        : `Switching agent ${what} ${enabled ? "on" : "off"}${forAgent}`,
+      {
+        enabled,
+        requestedHarness: harness,
+        ...(batch ? { batchTargets: items } : {}),
+        confirming,
+        undo: batch
+          ? undoMany("agent", "subagent", items, enabled)
+          : undoOne(agentUndoItem(agent, enabled, harness), switchesOneAgent("agent", agent?.states, harness) ? `${what}${forAgent}` : what),
+      },
     )
   }
 
@@ -1279,6 +1311,22 @@ function usePanelState() {
         else set({ undo: null })
         return
       }
+      if ("entities" in back) {
+        set({ undo: null })
+        const items = back.entities
+        if (items.length === 0) return
+        const first = items[0]
+        if (first.kind === "hook") actions.toggleHooksBatch(items, first.enabled)
+        else if (first.kind === "agent") actions.toggleAgentsBatch(items)
+        else if (first.kind === "mcp") actions.toggleMcpBatch(items, first.enabled)
+        else actions.toggleCommandsBatch(items, first.enabled)
+        return
+      }
+      if ("skillsBatch" in back) {
+        set({ undo: null })
+        actions.toggleSkillsBatch(back.skillsBatch.installed, [], back.skillsBatch.library, back.skillsBatch.enabled)
+        return
+      }
       const [only, ...more] = back.profiles
       if (!more.length) { set({ undo: null }); actions.toggleProfile(only.name, only.enabled); return }
       // Several profiles move together, so they go as one checked set, previewed when any one of them would be.
@@ -1314,15 +1362,24 @@ function usePanelState() {
         "hook",
         () => request("packdeck.hooks.toggle", { id, enabled: nextEnabled, ...(harness ? { harness } : {}), ...(singleAgent ? { singleAgent: true } : {}) }),
         `Switching hook ${what} ${nextEnabled ? "on" : "off"}${forAgent}`,
-        { enabled: nextEnabled, requestedHarness: harness },
+        {
+          enabled: nextEnabled,
+          requestedHarness: harness,
+          undo: undoOne(hookUndoItem(hook, nextEnabled, harness), switchesOneAgent("hook", hook?.states, harness) ? `${what}${forAgent}` : what),
+        },
       )
     },
-    toggleHooksBatch: (items: Array<{ id: string; enabled: boolean; harness?: HarnessId }>, nextEnabled: boolean, singleAgentHarness?: HarnessId) =>
+    toggleHooksBatch: (items: Array<{ expect?: string; id: string; enabled: boolean; harness?: HarnessId }>, nextEnabled: boolean, singleAgentHarness?: HarnessId) =>
       runSharedSwitch(
         "hook",
         () => request("packdeck.hooks.toggleMany", { items, ...(singleAgentHarness ? { singleAgent: true } : {}) }),
         `${nextEnabled ? "Enabling" : "Disabling"} ${count(items.length, "hook")}`,
-        { enabled: nextEnabled, requestedHarness: singleAgentHarness, ...(singleAgentHarness ? { batchTargets: items } : {}) },
+        {
+          enabled: nextEnabled,
+          requestedHarness: singleAgentHarness,
+          ...(singleAgentHarness ? { batchTargets: items } : {}),
+          undo: undoMany("hook", "hook", items, nextEnabled),
+        },
       ),
     cancelSharedSwitch: () => set({ sharedSwitch: null }),
     confirmSharedSwitch: () => {
@@ -1351,12 +1408,13 @@ function usePanelState() {
           "hook",
           () => request("packdeck.hooks.toggleMany", { items: sendTargets, singleAgent: true }),
           `${confirm.enabled ? "Enabling" : "Disabling"} ${count(sendTargets.length, "hook")}`,
-          { enabled: confirm.enabled, requestedHarness: confirm.requestedHarness, batchTargets: confirm.batch.targets, confirming: true },
+          { enabled: confirm.enabled, requestedHarness: confirm.requestedHarness, batchTargets: confirm.batch.targets, confirming: true, undo: undoMany("hook", "hook", confirm.batch.targets, confirm.enabled) },
         )
         return
       }
       const item = confirm.items[0]
       if (!item) return
+      const hook = hooks.find(({ id }) => id === item.id)
       runSharedSwitch(
         "hook",
         () => request("packdeck.hooks.toggle", {
@@ -1367,7 +1425,8 @@ function usePanelState() {
           confirmedReaders: item.readers,
         }),
         `Switching hook ${item.name} ${confirm.enabled ? "on" : "off"}`,
-        { enabled: confirm.enabled, requestedHarness: confirm.requestedHarness, confirming: true },
+        // Every agent that reads the file switched with it, so the message names no single agent.
+        { enabled: confirm.enabled, requestedHarness: confirm.requestedHarness, confirming: true, undo: undoOne(hookUndoItem(hook, confirm.enabled, confirm.requestedHarness), hook ? hookTitle(hook) : item.name) },
       )
     },
     approveHookPart: (id: string, hash: string, name?: string) =>
@@ -1391,13 +1450,20 @@ function usePanelState() {
       void run(
         () => request("packdeck.mcp.toggle", { id, enabled: nextEnabled, ...(harness ? { harness } : {}) }),
         `Switching tool server ${what} ${nextEnabled ? "on" : "off"}${forAgent}`,
+        undefined,
+        undefined,
+        undoOne(mcpUndoItem(mcp, nextEnabled, harness), switchesOneAgent("mcp", mcp?.states, harness) ? `${what}${forAgent}` : what),
       )
     },
-    toggleMcpBatch: (items: Array<{ id: string; enabled: boolean; harness?: HarnessId }>, nextEnabled: boolean) =>
+    toggleMcpBatch: (items: Array<{ expect?: string; id: string; enabled: boolean; harness?: HarnessId }>, nextEnabled: boolean) => {
       void run(
         () => request("packdeck.mcp.toggleMany", { items }),
         `${nextEnabled ? "Enabling" : "Disabling"} ${count(items.length, "tool server")}`,
-      ),
+        undefined,
+        undefined,
+        undoMany("mcp", "tool server", items, nextEnabled),
+      )
+    },
     approveMcpPart: (id: string, hash: string, name?: string) =>
       void run(
         () => request("packdeck.part.allow", { id, hash }),
@@ -1414,13 +1480,20 @@ function usePanelState() {
       void run(
         () => request("packdeck.commands.toggle", { id, enabled: nextEnabled }),
         `Switching command ${what} ${nextEnabled ? "on" : "off"}`,
+        undefined,
+        undefined,
+        undoOne(commandUndoItem(cmd, nextEnabled), what),
       )
     },
-    toggleCommandsBatch: (items: Array<{ id: string; enabled: boolean }>, nextEnabled: boolean) =>
+    toggleCommandsBatch: (items: Array<{ expect?: string; id: string; enabled: boolean }>, nextEnabled: boolean) => {
       void run(
         () => request("packdeck.commands.toggleMany", { items }),
         `${nextEnabled ? "Enabling" : "Disabling"} ${count(items.length, "command")}`,
-      ),
+        undefined,
+        undefined,
+        undoMany("command", "command", items, nextEnabled),
+      )
+    },
     runDeduplicate: () =>
       void run(async () => {
         const res = await request("packdeck.dedupe", { fix: true })
@@ -1506,45 +1579,61 @@ function usePanelState() {
       )
     },
     toggleSkillsBatch: (
-      switchedItems: Array<{ packId: string; relativePath: string; name: string; harness?: HarnessId }>,
+      switchedItems: Array<{ expect?: string; packId: string; relativePath: string; name: string; harness?: HarnessId }>,
       leftOutItems: Array<{ packId: string; relativePath: string; harness?: HarnessId }>,
-      libraryItems: Array<{ name: string; packId: string; harness?: HarnessId }>,
+      libraryItems: Array<{ expect?: string; name: string; packId: string; harness?: HarnessId }>,
       nextEnabled: boolean,
-    ) => void run(async () => {
-      const effects: string[] = []
-      const commands: Array<{ code: number; command: string; stderr?: string; stdout?: string }> = []
-      const switched = new Set<string>()
-      const collect = (res: any) => {
-        const value = res?.report ?? res
-        for (const e of (value?.effects ?? []) as string[]) {
-          if (!effects.includes(e)) effects.push(e)
+    ) => {
+      const back: SkillBatchUndoTarget = { installed: [], library: [], enabled: !nextEnabled }
+      const place = (item: { packId: string; relativePath: string }) => `${item.packId}:${item.relativePath}`
+      const names = new Map(switchedItems.map((item) => [place(item), item.name]))
+      void run(async () => {
+        const effects: string[] = []
+        const commands: Array<{ code: number; command: string; stderr?: string; stdout?: string }> = []
+        const switched = new Set<string>()
+        const collect = (res: any) => {
+          const value = res?.report ?? res
+          for (const e of (value?.effects ?? []) as string[]) {
+            if (!effects.includes(e)) effects.push(e)
+          }
+          for (const c of (value?.commands ?? []) as Array<{ code: number; command: string; stderr?: string; stdout?: string }>) {
+            commands.push(c)
+          }
+          for (const id of (value?.switched ?? []) as string[]) switched.add(id)
         }
-        for (const c of (value?.commands ?? []) as Array<{ code: number; command: string; stderr?: string; stdout?: string }>) {
-          commands.push(c)
+        const installedItems = [...switchedItems.map(({ name: _name, ...item }) => item), ...leftOutItems]
+        if (installedItems.length) {
+          const result = await request("packdeck.installed.toggleMany", { items: installedItems, enabled: nextEnabled })
+          collect(result)
+          back.installed = ((result.changedSkills ?? []) as Array<{ packId: string; relativePath: string }>).map((item) => ({ ...item, name: names.get(place(item)) ?? item.relativePath }))
         }
-        for (const id of (value?.switched ?? []) as string[]) switched.add(id)
-      }
-      const installedItems = [...switchedItems.map(({ name: _name, ...item }) => item), ...leftOutItems]
-      if (installedItems.length) {
-        collect(await request("packdeck.installed.toggleMany", { items: installedItems, enabled: nextEnabled }))
-      }
-      if (libraryItems.length) {
-        try {
-          collect(await request("packdeck.skill.switchMany", {
-            items: libraryItems.map((item) => ({ ...item, enabled: nextEnabled })),
-          }))
-        } catch (error) {
-          if (!installedItems.length) throw error
-          const names = [...new Set(switchedItems.filter((item) => switched.has(`${item.packId}:${item.relativePath}`)).map((item) => item.name))]
-          const agent = switchedItems[0]?.harness
-          const already = names.length
-            ? `${names.join(", ")} ${names.length === 1 ? "is" : "are"} now ${nextEnabled ? "on" : "off"}${agent ? ` for ${labels[agent] ?? agent}` : ""}, but the selected library skills did not switch: `
-            : ""
-          return { effects, commands, refusal: `${already}${(error as Error)?.message || String(error)}` }
+        if (libraryItems.length) {
+          try {
+            const result = await request("packdeck.skill.switchMany", {
+              items: libraryItems.map((item) => ({ ...item, enabled: nextEnabled })),
+            })
+            collect(result)
+            back.library = result.changedSkills ?? []
+          } catch (error) {
+            if (!installedItems.length) throw error
+            const done = [...new Set(switchedItems.filter((item) => switched.has(place(item))).map((item) => item.name))]
+            const agent = switchedItems[0]?.harness
+            const already = done.length
+              ? `${done.join(", ")} ${done.length === 1 ? "is" : "are"} now ${nextEnabled ? "on" : "off"}${agent ? ` for ${labels[agent] ?? agent}` : ""}, but the selected library skills did not switch: `
+              : ""
+            return { effects, commands, refusal: `${already}${(error as Error)?.message || String(error)}` }
+          }
         }
-      }
-      return { effects, commands }
-    }, `${nextEnabled ? "Enabling" : "Disabling"} ${count(switchedItems.length + leftOutItems.length + libraryItems.length, "skill")}`),
+        return { effects, commands }
+      }, `${nextEnabled ? "Enabling" : "Disabling"} ${count(switchedItems.length + leftOutItems.length + libraryItems.length, "skill")}`,
+      undefined,
+      undefined,
+      () => {
+        const total = back.installed.length + back.library.length
+        if (!total) return undefined
+        return { text: `Switched ${nextEnabled ? "on" : "off"} ${count(total, "skill")}`, back: { skillsBatch: back } }
+      })
+    },
     readDraftFile: (file: string) => {
       const r = state.reader
       if (!r || (r.kind && r.kind !== "skill") || !r.draft) return

@@ -831,6 +831,7 @@ test("restoring legacy shared hooks reports restored files, not active switches 
       for (const result of results) {
         assert.equal(result.changed, true, route);
         assert.ok(result.effects.every((line) => !line.startsWith("Claude Code:") && !line.startsWith("Grok Build terminal:")), route);
+        if ("undoKeys" in result) assert.deepEqual(result.undoKeys, {}, "no switch is left to put it back with");
         if ("hook" in result) {
           assert.deepEqual([result.hook.stashed, result.hook.quarantined, result.hook.harnesses, result.hook.states], [undefined, undefined, [], []], route);
         } else {

@@ -337,6 +337,60 @@ test("a hook's panel says its file is shared and stays open after Escape, three 
   assert.equal(guardMatrixRow().querySelector('td[data-matrix-cell$="::grok"]')?.getAttribute("data-matrix-state"), "stashed");
 });
 
+// Intent: the Undo message covers hook and batch switches (asked for with scoped Restore), and VISION.md, no surprises:
+// it reverses the whole switch the person confirmed.
+test("Undo after a confirmed shared hook switch reverses it for every agent that reads the file", async (t) => {
+  const { at, doc, idle, findRow, agentSwitch, dialog, waitDialog, waitNoDialog, clickButton } = await setupHookPanel(t);
+  const claudeFile = at(".claude/settings.json");
+  const grokFile = at(".grok/config.toml");
+  const claudeOrig = fs.readFileSync(claudeFile, "utf8");
+  const grokOrig = fs.readFileSync(grokFile, "utf8");
+  const message = () => doc.querySelector<HTMLElement>('[data-testid="undo-message"]');
+  const grokSwitch = async () => (await agentSwitch("echo guard", "grok")).click();
+  const confirm = async () => {
+    const open = await waitDialog();
+    assert.equal(message(), null, "nothing to undo before Confirm");
+    open.querySelector<HTMLButtonElement>('[data-focus-key="confirm-shared-hook"]')!.click();
+    await waitNoDialog();
+  };
+  const undo = async (said: string) => {
+    assert.equal(message()?.textContent, `${said}Undo`);
+    clickButton(message()!, "Undo");
+    await waitForDom(doc, "undone", () => !message() && doc.querySelector('#app[aria-busy="false"]'));
+    assert.equal(dialog(), null, "Undo asks nothing again");
+    assert.doesNotMatch(doc.body.textContent!, /Cannot undo|does not apply/);
+  };
+
+  await grokSwitch();
+  await confirm();
+  assert.doesNotMatch(fs.readFileSync(claudeFile, "utf8"), /echo guard/);
+  await undo("Switched off echo guard");
+  assert.equal(fs.readFileSync(claudeFile, "utf8"), claudeOrig);
+
+  await chooseFilter(doc, "Filter by agent", "grok");
+  await idle();
+  for (const name of ["echo grok-ok", "echo guard"]) findRow(name).querySelector<HTMLElement>('[role="checkbox"]')!.click();
+  await waitForDom(doc, "batch toolbar", () => doc.querySelector(".batch-toolbar"));
+  clickButton(doc.querySelector(".batch-toolbar")!, "Turn off");
+  await confirm();
+  assert.doesNotMatch(fs.readFileSync(claudeFile, "utf8"), /echo guard/);
+  assert.doesNotMatch(fs.readFileSync(grokFile, "utf8"), /echo grok-ok/);
+  await undo("Switched off 2 hooks");
+  assert.equal(fs.readFileSync(claudeFile, "utf8"), claudeOrig);
+  assert.equal(fs.readFileSync(grokFile, "utf8"), grokOrig);
+
+  // Grok Build stops reading the file while the hook is off. Its switch still puts the hook back, for Claude Code alone,
+  // and only Claude Code's switch can take it out again.
+  await grokSwitch();
+  await confirm();
+  fs.writeFileSync(grokFile, `${grokOrig}\n[compat.claude]\nhooks = false\n`, "utf8");
+  await grokSwitch();
+  await confirm();
+  assert.equal(fs.readFileSync(claudeFile, "utf8"), claudeOrig);
+  await undo("Switched on echo guard");
+  assert.doesNotMatch(fs.readFileSync(claudeFile, "utf8"), /echo guard/);
+});
+
 test("Symlink reader, single-agent Batch Toolbar, and TOCTOU reader arrival while dialog is open", async (t) => {
   if (!canLinkFiles(t, scratchFolder(t, "packdeck-ui-link-probe-"))) return;
   const { at, doc, dom, idle, findRow, agentSwitch, dialog, waitDialog, waitNoDialog, clickButton } = await setupHookPanel(t, { withSymlink: true });
@@ -578,9 +632,44 @@ test("the shared hook confirmation counts only the hooks that will switch and na
     assert.doesNotMatch(asked.textContent!, /other \d+ selected hook/);
     clickButton(asked, "Switch 1 hook off");
     await waitNoDialog();
+    assert.equal(fs.readFileSync(at(".claude/settings.json"), "utf8").includes("echo guard"), false);
+    // Undo covers what was switched, while the closed folder is still closed.
+    const message = doc.querySelector<HTMLElement>('[data-testid="undo-message"]')!;
+    assert.equal(message.textContent, "Switched off 1 hookUndo");
+    clickButton(message, "Undo");
+    await waitForDom(doc, "undone", () => !doc.querySelector('[data-testid="undo-message"]') && doc.querySelector('#app[aria-busy="false"]'));
   } finally {
     reopen();
   }
-  assert.equal(fs.readFileSync(at(".claude/settings.json"), "utf8").includes("echo guard"), false);
+  assert.ok(fs.readFileSync(at(".claude/settings.json"), "utf8").includes("echo guard"));
   assert.equal(fs.readFileSync(at(".cursor/hooks.json"), "utf8"), cursorFile);
+});
+
+// Intent: the Undo message covers hook and batch switches (asked for with scoped Restore), also while Packdeck cannot open
+// Grok Build's folder. Packdeck looks there for who reads a hook, even one that only another agent reads.
+test("a hook switched while Grok Build's folder is closed still gets an Undo", { skip: readsEverything || passesThrough }, async (t) => {
+  const { at, doc, idle, findRow, clickButton } = await setupHookPanel(t);
+  const files = [at(".codex/hooks.json"), at(".gemini/config/hooks.json")];
+  const read = () => files.map((file) => JSON.parse(fs.readFileSync(file, "utf8")));
+  const before = read();
+  const undone = async (said: string) => {
+    const message = () => doc.querySelector<HTMLElement>('[data-testid="undo-message"]');
+    await idle();
+    assert.notDeepEqual(read()[0], before[0]);
+    assert.equal(message()?.textContent, `${said}Undo`);
+    clickButton(message()!, "Undo");
+    await waitForDom(doc, "undone", () => !message() && doc.querySelector('#app[aria-busy="false"]'));
+    assert.deepEqual(read(), before);
+  };
+  const reopen = denyRead(at(".grok"));
+  try {
+    findRow("echo codex").querySelector<HTMLElement>('[role="switch"]')!.click();
+    await undone("Switched off echo codex for Codex");
+    for (const name of ["echo codex", "style"]) findRow(name).querySelector<HTMLElement>('[role="checkbox"]')!.click();
+    await waitForDom(doc, "batch toolbar", () => doc.querySelector(".batch-toolbar"));
+    clickButton(doc.querySelector(".batch-toolbar")!, "Turn off");
+    await undone("Switched off 2 hooks");
+  } finally {
+    reopen();
+  }
 });

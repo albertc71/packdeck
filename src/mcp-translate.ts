@@ -6,7 +6,7 @@ import { programKind, setsStartupEnv } from "./checks.ts";
 import { couldNotOpen, emptiedAgentFolders, insideClosed, refuseLeftOut } from "./closed-folders.ts";
 import { HARNESSES, reloadLine } from "./harness-registry.ts";
 import { geminiCliFound, isFolder } from "./harnesses.ts";
-import { assertUnambiguousMcpJson, insertMcpJson, loadStashedMcp, mcpArgsHideValues, redactMcpUrl, removeMcpJson, resolveSafeMcpFile } from "./mcp.ts";
+import { assertUnambiguousMcpJson, insertMcpJson, loadStashedMcp, mcpArgsHideValues, mcpReaders, redactMcpUrl, removeMcpJson, resolveSafeMcpFile } from "./mcp.ts";
 import { insideRoot, readPlain, resolveHarnessHomes, sameEntry } from "./paths.ts";
 import { checkWriteRoute, replacePluginPath, withPluginWrites } from "./plugin-writes.ts";
 import { reviewInstalledServerLaunch } from "./plugin-parts.ts";
@@ -386,18 +386,32 @@ function restoredText(text: string, item: Owned, target: Target, sha256: string)
   return withoutAdded(text, table.mainBlock.start, body.length);
 }
 
+const onlyReader = (readers: Set<string>, agent: string) => readers.size === 1 && readers.has(agent);
+
+export function translatedAgents(home: string, homes: ApplyOptions["homes"], readers?: ReturnType<typeof mcpReaders>) {
+  const known = targets(homes);
+  return loadJournal(home).entries.map((item) => {
+    const agent = known.find((entry) => entry.key === item.target)?.harness;
+    return agent && (!readers || onlyReader(readers(item.file), agent)) ? agent : undefined;
+  });
+}
+
 export function restoreMcpTranslations(options: Options, run?: RestoreRun): { notices: string[]; effects: string[] } {
+  const scopedAgent = run?.scope.kind === "agent" ? run.scope.agent : null;
   const notices: string[] = [];
   const effects = new Set<string>();
   const known = targets(options.homes);
   const initial = loadJournal(options.home);
+  const readers = scopedAgent && initial.entries.length ? mcpReaders(options.homes) : null;
   for (const item of initial.entries.toReversed()) {
+    const target = known.find((entry) => entry.key === item.target);
+    if (scopedAgent !== null && target?.harness !== scopedAgent) continue;
     const name = `tool server ${item.name}`;
     try {
       // An agent whose folder is left out reads as absent, so its settings location would seem to have changed.
       refuseLeftOut(item.file);
-      const target = known.find((entry) => entry.key === item.target);
       if (!target || safeTarget(target.file, options) !== item.file) throw new PackdeckError("the destination no longer matches the configured settings location");
+      if (readers && !onlyReader(readers(item.file), target.harness)) throw new PackdeckError("the settings file does not belong to just this agent");
       const before = read(item.file, SETTINGS_LIMIT);
       const held = run?.held(item.file);
       const text = run && !run.exists(item.file) ? null : (held ?? before.text);

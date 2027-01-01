@@ -7,10 +7,11 @@ import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { homesFromEnv } from "../src/paths.ts";
 import { replacePluginPath, withPluginWrites, writeDigest } from "../src/plugin-writes.ts";
-import { isRestoreLeftoverDetail, summarizeRestoreLeftovers, type RestoreLeftoverDetail, type RestoreLeftoverEntry, type RestoreLeftoverKind } from "../src/restore-leftovers.ts";
+import { appendRestoreOther, isRestoreLeftoverDetail, summarizeRestoreLeftovers, type RestoreLeftoverDetail, type RestoreLeftoverEntry, type RestoreLeftoverKind } from "../src/restore-leftovers.ts";
+import type { RestoreScope } from "../src/restore-groups.ts";
 import { fileOnlyEnv } from "./agent-env.ts";
 import { agentFolders, closed, passesThrough } from "./agent-folders.ts";
-import { readsEverything } from "./deny-read.ts";
+import { denyRead, readsEverything } from "./deny-read.ts";
 import { addExtraClaudePlugin, ensureClaudeSettings, restoreAgentRunner, writeRestoreToolkitPack, writeSkillFolder } from "./restore-leftovers-fixture.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
@@ -754,6 +755,101 @@ test("a closed agent folder alone keeps the Restore result available", { skip: r
     assert.deepEqual(leftovers.other, []);
     assert.ok(leftovers.details.some((line) => line.includes(homes.claude) && line.includes("run Restore again")));
   });
+});
+
+// Intent: Restore for one agent, or for what is switched off, says what it put back and names no folder it had no need of.
+test("a scoped Restore counts only the closed folders it needed, in its own words", { skip: readsEverything || passesThrough }, (t) => {
+  const { homes, engine } = agentFolders(t);
+  engine.toggleHook(engine.hooks().find((hook) => hook.command === "npm run lint")!.id, false);
+  const restore = (scope: RestoreScope) => createPanelRequests(engine)["packdeck.restore"]({ scope }).leftovers;
+  closed([homes.claude, homes.codex], () => {
+    for (const [scope, done, folder, unread, other] of [
+      [{ kind: "agent", agent: "codex" }, "Restored Codex", homes.codex, homes.claude, 0],
+      [{ kind: "agent", agent: "claude" }, "Restored Claude Code", homes.claude, homes.codex, 0],
+      [{ kind: "switched-off" }, "Returned switched-off items", homes.claude, homes.codex, 1],
+    ] as const) {
+      const left = restore(scope);
+      assert.ok(left, done);
+      assert.equal(left.headline, `${done}, with 1 leftover folder${other ? " and 1 other notice" : ""}.`, JSON.stringify(left));
+      assert.deepEqual(left.folders.map((item) => item.folder), [folder]);
+      assert.ok(left.details.some((line) => line.includes(folder) && line.includes("run Restore again")), left.details.join("\n"));
+      assert.ok(!left.details.some((line) => line.includes(unread)), left.details.join("\n"));
+      const more = appendRestoreOther(left, ["Packdeck could not save its receipt"]);
+      assert.equal(more.headline, `${done}, with 1 leftover folder and ${other ? "2 other notices" : "1 other notice"}.`);
+    }
+    assert.equal(restore({ kind: "agent", agent: "cursor" }), undefined);
+  });
+});
+
+// Intent: Restore for one agent leaves every yes in place (the approved scopes), so what it leaves behind is never said to
+// be without one.
+test("one-agent Restore names an old plugin copy without calling its approved parts unapproved", (t) => {
+  const { engine, homes, dailyCopy } = openLeftoverScratch(t, { blockedSkill: false });
+  const approvals = path.join(homes.packdeck, "approvals.json");
+  const before = fs.readFileSync(approvals, "utf8");
+  const { leftovers, effects } = createPanelRequests(engine)["packdeck.restore"]({ scope: { kind: "agent", agent: "claude" } });
+  assert.equal(fs.readFileSync(approvals, "utf8"), before);
+  assert.ok(leftovers);
+  assert.deepEqual(leftovers.folders.map(({ folder, summary }) => ({ folder, summary })), [{
+    folder: dailyCopy,
+    summary: "Claude Code kept this old plugin copy, still holding hooks or tool servers; you can remove this folder or delete the cache folder.",
+  }]);
+  const hook = `hook on PreToolUse is still in ${path.join(dailyCopy, "hooks", "hooks.json")}; remove that copy to take it out`;
+  assert.ok(leftovers.details.includes(hook), leftovers.details.join("\n"));
+  assert.doesNotMatch([...leftovers.details, ...effects].join("\n"), /current yes|no verified plugin/);
+});
+
+// Intent: as above. The command Restore gives for trying again keeps to the one agent, since packdeck restore alone restores
+// every agent, turns profiles off and takes back every yes.
+test("one-agent Restore that could not check its plugins names the command for that agent alone", { skip: readsEverything || passesThrough }, (t) => {
+  for (const [agent, place, spoil] of [
+    ["claude", "plugins", denyRead],
+    ["claude", "plugins/installed_plugins.json", (file: string) => { fs.writeFileSync(file, "["); }],
+    ["claude", "plugins/known_marketplaces.json", (file: string) => { fs.writeFileSync(file, "["); }],
+    ["codex", "plugins", denyRead],
+    ["codex", "plugins/cache/packdeck/pd-daily", (folder: string) => {
+      fs.renameSync(folder, `${folder}-moved`);
+      fs.symlinkSync(`${folder}-moved`, folder, "junction");
+    }],
+  ] as const) {
+    const { engine, homes } = openLeftoverScratch(t, { blockedSkill: false });
+    const approvals = path.join(homes.packdeck, "approvals.json");
+    const before = fs.readFileSync(approvals, "utf8");
+    const target = path.join(homes[agent], place);
+    const reopen = spoil(target);
+    let said: string;
+    try {
+      said = engine.restore(true, { scope: { kind: "agent", agent } }).join("\n");
+    } finally {
+      reopen?.();
+    }
+    assert.deepEqual([...new Set(said.match(/packdeck restore(?: --[a-z-]+ [a-z]+)?/g))], [`packdeck restore --agent ${agent}`], `${target}: ${said}`);
+    assert.ok(!said.includes(homes[agent === "claude" ? "codex" : "claude"]), said);
+    assert.equal(fs.readFileSync(approvals, "utf8"), before);
+  }
+});
+
+// Intent: as above, when a full disk stops the Restore partway.
+test("one-agent Restore that stops partway names what it left and takes back no yes", (t) => {
+  const { engine, homes, dailyCopy } = openLeftoverScratch(t, { blockedSkill: false });
+  writeSkillFolder(path.join(homes.claude, "skills"), "draft-notes");
+  engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: "draft-notes", harness: "claude", enabled: false });
+  const approvals = path.join(homes.packdeck, "approvals.json");
+  const before = fs.readFileSync(approvals, "utf8");
+  const rename = fs.renameSync;
+  t.mock.method(fs, "renameSync", (...args: Parameters<typeof rename>) => {
+    if (path.basename(String(args[1])) === "state.json") throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
+    return rename(...args);
+  });
+  assert.throws(() => engine.restore(true, { scope: { kind: "agent", agent: "claude" } }), (error: Error & { detail?: unknown }) => {
+    assert.match(error.message, /^no space left on device/);
+    assert.ok(isRestoreLeftoverDetail(error.detail));
+    assert.equal(error.detail.headline, "no space left on device");
+    assert.deepEqual(error.detail.folders.map((item) => item.folder), [dailyCopy]);
+    assert.doesNotMatch([error.message, ...error.detail.details].join("\n"), /every yes|current yes/);
+    return true;
+  });
+  assert.equal(fs.readFileSync(approvals, "utf8"), before);
 });
 
 test("a foreign Antigravity copy with no unexpected parts is named from its settings refusal", (t) => {

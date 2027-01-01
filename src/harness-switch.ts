@@ -268,6 +268,7 @@ export interface SwitchRecord {
   file: string;
   identity: string;
   agent: string;
+  agentId?: string;
   skill: string;
   // The state Packdeck wrote; the state before it was the other one.
   enabled: boolean;
@@ -286,16 +287,24 @@ export function readRecords(home: string): SwitchRecord[] {
 export const recordText = (switches: SwitchRecord[]) => JSON.stringify({ version: 1, switches }, null, 2) + "\n";
 
 export function switchRecord(binding: Binding, skill: string, enabled: boolean, before: string, after: string): SwitchRecord {
-  return { id: randomUUID(), template: binding.template, file: binding.file, identity: binding.identity, agent: binding.name, skill, enabled, after: sha(after), splice: spliceOf(before, after) };
+  return { id: randomUUID(), template: binding.template, file: binding.file, identity: binding.identity, agent: binding.name, agentId: binding.agent.slice("agent:".length), skill, enabled, after: sha(after), splice: spliceOf(before, after) };
 }
 
 function replaceSettings(file: string, text: string, confirm: () => void) {
   atomicWriteSettings(file, text, { confirm });
 }
 
-// Restore's part, under the write lock. It needs no plugin, grant or Agent record: newest first, each switch is put back
-// only where the entry still holds what Packdeck wrote, so later edits stay. Whatever is left is named and stays on record.
-export function restoreSwitches(home: string, switchedAgents: Set<string>, run?: RestoreRun): string[] {
+// A display name (all older records have) can belong to several Agents. Full Restore can still use those records
+// without a registered Agent, but a scoped write needs the same binding to the same settings directory.
+export function switchOwner(record: SwitchRecord, homes: Homes): string | undefined {
+  if (!record.agentId) return;
+  try {
+    const binding = bindHarness(homes, `agent:${record.agentId}`, record.template);
+    if (binding.file === record.file && binding.identity === record.identity) return record.agentId;
+  } catch { return undefined; }
+}
+
+export function restoreSwitches(home: string, switchedAgents: Set<string>, run?: RestoreRun, homes?: Homes): string[] {
   const notices: string[] = [];
   let records: SwitchRecord[];
   try { records = readRecords(home); }
@@ -304,8 +313,13 @@ export function restoreSwitches(home: string, switchedAgents: Set<string>, run?:
     return [`Packdeck could not read its record of harness skill switches, so it left those settings as they are: ${(error as Error).message}`];
   }
   if (records.length === 0) return notices;
+  const scopedAgent = run?.scope.kind === "agent" ? run.scope.agent : null;
   const left: SwitchRecord[] = [];
   for (const record of records.toReversed()) {
+    if (scopedAgent !== null && (!homes || switchOwner(record, homes) !== scopedAgent)) {
+      left.unshift(record);
+      continue;
+    }
     const what = `${record.skill} in ${record.file}`;
     const listed = `${record.agent} switch for ${record.skill}`;
     try {
@@ -332,7 +346,7 @@ export function restoreSwitches(home: string, switchedAgents: Set<string>, run?:
           if (readSettings(record.file).text !== text) throw refuse(`${record.file} changed while Restore ran`);
         });
       }
-      switchedAgents.add(record.agent);
+      switchedAgents.add(record.agentId ? `agent:${record.agentId}` : record.agent);
       run?.note("returned", listed, record.file);
     } catch (error) {
       left.unshift(record);
@@ -340,7 +354,7 @@ export function restoreSwitches(home: string, switchedAgents: Set<string>, run?:
       run?.note("kept", listed, record.file, (error as Error).message);
     }
   }
-  if (run?.dry) return notices;
+  if (run?.dry || (scopedAgent !== null && left.length === records.length)) return notices;
   try {
     atomicWrite(path.join(home, RECORD_FILE), recordText(left), undefined, undefined, 0o600);
   } catch (error) {

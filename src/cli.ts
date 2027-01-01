@@ -33,7 +33,7 @@ import { formatBlindSpotsText } from "./blind-spots.ts";
 import { formatLoadoutText } from "./loadout.ts";
 import { couldNotOpen, insideClosed, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { STAGED_LIMITS } from "./staged-sets.ts";
-import { RestoreChanged, restorePlanLines, RestoreRun, type RestorePlan } from "./restore-plan.ts";
+import { normalizeRestoreScope, RestoreChanged, restorePlanLines, restoreScopeCliArgs, RestoreRun, type RestorePlan, type RestoreScope } from "./restore-plan.ts";
 
 let args: string[] = [];
 let asJson = false;
@@ -171,7 +171,8 @@ async function main(): Promise<void> {
   }
   // Without a Packdeck folder there is nothing to restore, and opening the engine would create it.
   if (command === "restore" && rest.includes("--dry-run") && !fs.existsSync(homesFromEnv(process.env).packdeck)) {
-    showRestorePlan(new RestoreRun(true).plan());
+    const scope = normalizeRestoreScope(restoreScopeFromArgs(rest));
+    showRestorePlan(new RestoreRun(true, scope).plan({ agents: [] }));
     return;
   }
   const engine = cliWorkerDir ? engineFromEnv(process.env, undefined, packagedWorker(cliWorkerDir)) : engineFromEnv();
@@ -813,7 +814,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       const ids = positionalArgs(rest.slice(1));
       const id = required(ids[0], `hooks ${action} needs a hook id`);
       if (ids.length === 1) {
-        const result = engine.toggleHook(id, action === "on", harness, undefined, "named");
+        const { undoKeys, undoHarness, ...result } = engine.toggleHook(id, action === "on", harness, undefined, "named");
         nameUnread(readProfiles, readState);
         emit(result);
         printReport({ ...result, effects: [...result.effects, ...result.notices] });
@@ -992,7 +993,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       if (existing?.sourceKind === "library") {
         throw new PackdeckError(`cannot toggle library MCP server ${id} via mcp ${action}; use \`packdeck parts ${action === "on" ? "allow" : "deny"} ${id}\` instead`);
       }
-      const res = engine.toggleMcpServer(id, action === "on", flag(rest, "--harness") as HarnessId | undefined);
+      const { undoKeys, ...res } = engine.toggleMcpServer(id, action === "on", flag(rest, "--harness") as HarnessId | undefined);
       nameUnread(readProfiles, readState);
       emit(res);
       return;
@@ -1043,7 +1044,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     }
     if (action === "on" || action === "off") {
       const id = required(rest[1], `commands ${action} needs a command id`);
-      const result = engine.toggleCommand(id, action === "on");
+      const { undoKeys, ...result } = engine.toggleCommand(id, action === "on");
       nameUnread(readProfiles, readState);
       emit(result);
       printReport({ effects: result.effects, commands: result.commands });
@@ -1094,13 +1095,13 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       const ids = positionalArgs(rest.slice(1));
       const id = required(ids[0], `agents ${action} needs an agent id`);
       if (ids.length === 1) {
-        const result = engine.toggleAgent(id, action === "on", harness, "named");
+        const { undoKeys, undoHarness, ...result } = engine.toggleAgent(id, action === "on", harness, "named");
         nameUnread(readState);
         emit(result);
         printReport({ effects: [...result.effects, ...result.notices], commands: result.commands });
         return;
       }
-      const result = engine.toggleAgentsMany(ids.map((id) => ({ id, enabled: action === "on", harness })), "named");
+      const { undoKeys, ...result } = engine.toggleAgentsMany(ids.map((id) => ({ id, enabled: action === "on", harness })), "named");
       nameUnread(readState);
       emit(result);
       printReport({ effects: [...result.effects, ...result.notices], commands: result.commands });
@@ -1298,20 +1299,24 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     return;
   }
   if (command === "restore") {
+    const scope = restoreScopeFromArgs(rest);
     if (rest.includes("--dry-run")) {
-      showRestorePlan(engine.restorePlan());
+      showRestorePlan(engine.restorePlan(scope), engine.agentName);
       return;
     }
     const pinned = flag(rest, "--hash");
     if (pinned !== undefined && !/^[a-f0-9]{64}$/.test(pinned)) throw new PackdeckError("--hash needs the sha256 that packdeck restore --dry-run showed");
     let notices: string[];
     try {
-      notices = engine.restore(true, pinned === undefined ? {} : { expect: pinned });
+      notices = engine.restore(true, { scope, ...(pinned === undefined ? {} : { expect: pinned }) });
     } catch (error) {
-      if (error instanceof RestoreChanged) throw new PackdeckError(`${error.message} Run packdeck restore --dry-run to see it.`);
+      if (error instanceof RestoreChanged) {
+        const retry = ["restore", "--dry-run", ...restoreScopeCliArgs(scope)].join(" ");
+        throw new PackdeckError(`${error.message} Run packdeck ${retry} to see it.`);
+      }
       throw error;
     }
-    emit({ restored: true });
+    emit({ restored: true, scope });
     for (const line of notices) console.error(line);
     return;
   }
@@ -1481,7 +1486,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
   throw new PackdeckError(COMMANDS);
 }
 
-const COMMANDS = "commands: plugins, add, update, setting pack-updates, remove, stage import, stage folder, stage build, stage mix, inspect, check, doctor, trigger test, prompts, request, send, validate, confirm, cancel, routes, account connect, account list, account disconnect, list, scan, profile create, profile add, profile remove, profile export, profile import, bind, use, on, off, pack on, pack off, skill on, skill off, hooks, agents, mcp, commands, native-plugins, instructions, launch-cmd, read, status, setting single-skill-switch, setting withdraw-before-removal, setting package-runners, setting grok-dedupe, dedupe, blind-spots, fingerprint, parts, parts allow, parts deny, restore. restore takes --dry-run to list what it would do first. skill on and skill off take --pack when the name is shared; profile add and profile remove take --hook, --agent, --mcp or --command";
+const COMMANDS = "commands: plugins, add, update, setting pack-updates, remove, stage import, stage folder, stage build, stage mix, inspect, check, doctor, trigger test, prompts, request, send, validate, confirm, cancel, routes, account connect, account list, account disconnect, list, scan, profile create, profile add, profile remove, profile export, profile import, bind, use, on, off, pack on, pack off, skill on, skill off, hooks, agents, mcp, commands, native-plugins, instructions, launch-cmd, read, status, setting single-skill-switch, setting withdraw-before-removal, setting package-runners, setting grok-dedupe, dedupe, blind-spots, fingerprint, parts, parts allow, parts deny, restore. restore takes --dry-run to list what it would do first, --agent <id> to revert one agent, or --switched-off to return switched-off items. skill on and skill off take --pack when the name is shared; profile add and profile remove take --hook, --agent, --mcp or --command";
 
 function showMcpTranslation(preview: ReturnType<typeof previewMcpTranslation>, line: (text: string) => void): void {
   line(`MCP translation: ${preview.name}`);
@@ -1674,7 +1679,7 @@ function parseUseArgs(argv: string[]): { profile?: string; dir?: string; stack: 
 // stands alone. use, doctor, blind-spots and trigger check their own words.
 const FORMS = new Map(Object.entries({
   "scan, list, status, fingerprint, harnesses, native-plugins, instructions, routes": "",
-  "restore": "--dry-run --hash=",
+  "restore": "--dry-run --hash= --agent= --switched-off",
   "installed": "--harness= --status=",
   "dedupe": "--check --fix --verify-grok",
   "loadout": "--workspace= --agent=",
@@ -1849,7 +1854,7 @@ const ONE_OF: Record<string, string[][]> = {
   "read": [["--pack", "[pack:skill]"]],
   "stage import": [["--source", "--entry"]],
   "hooks test": [["--event", "--preset"]],
-  "restore": [["--dry-run", "--hash"]],
+  "restore": [["--dry-run", "--hash"], ["--agent", "--switched-off"]],
 };
 
 // The first of each two is read only beside the second.
@@ -2536,11 +2541,26 @@ function printProfileImportPreview(preview: ProfileImportPreview): void {
   }
 }
 
-function showRestorePlan(plan: RestorePlan): void {
+function restoreScopeFromArgs(rest: string[]): RestoreScope {
+  const switchedOff = rest.includes("--switched-off");
+  const agent = flag(rest, "--agent");
+  if (switchedOff && agent !== undefined) {
+    throw new PackdeckError("restore takes either --agent <id> or --switched-off, not both");
+  }
+  if (switchedOff) return { kind: "switched-off" };
+  if (agent !== undefined) return { kind: "agent", agent };
+  return normalizeRestoreScope();
+}
+
+function showRestorePlan(plan: RestorePlan, nameOf?: (id: string) => string): void {
   if (asJson) return emit(plan);
-  console.log(visible(restorePlanLines(plan).join("\n")));
-  console.log("Agent copies that still hold a hook or tool server are named after Restore runs.");
-  console.log(plan.changes.length ? `Nothing was changed. To restore only if this list still holds: packdeck restore --hash ${plan.sha256}` : "Nothing was changed.");
+  console.log(visible(restorePlanLines(plan, nameOf).join("\n")));
+  if (!plan.scope || plan.scope.kind !== "switched-off") {
+    console.log("Agent copies that still hold a hook or tool server are named after Restore runs.");
+  }
+  const scopeFlags = restoreScopeCliArgs(plan.scope);
+  const runCmd = ["packdeck", "restore", ...scopeFlags, "--hash", plan.sha256].join(" ");
+  console.log(plan.changes.length ? `Nothing was changed. To restore only if this list still holds: ${runCmd}` : "Nothing was changed.");
 }
 
 function emit(value: unknown): void {
