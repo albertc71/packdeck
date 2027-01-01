@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { unopenedInSkillsFolder, type ClosedFolder } from "./closed-folders.ts";
 import { HARNESSES, type HarnessSpec } from "./harness-registry.ts";
 import { insideSource, pathsOverlap, routeLeaf } from "./paths.ts";
 import { resolveLinks } from "./resolve-links.ts";
@@ -66,6 +67,22 @@ export function manifestParents(manifest: Manifest, homes: Homes): string[] {
   return [...manifest.skills, ...manifest.hooks, ...manifest.agents].flatMap((folder) => {
     try { return [path.dirname(folderPath(folder.path, home))]; } catch { return []; }
   });
+}
+
+// Access failure along one manifest skill folder's plain route below home, for a held root whose manifest failed to
+// resolve and whose library inventory is missing. Links, missing folders and Packdeck-library overlaps return undefined.
+export function manifestUnopenedRoot(manifest: Manifest, index: number, homes: Homes): ClosedFolder | undefined {
+  const entry = manifest.skills[index];
+  if (!entry) return undefined;
+  const home = path.resolve(homes.userHome ?? os.homedir());
+  const fold = process.platform === "win32" || process.platform === "darwin";
+  const norm = (value: string) => (fold ? path.resolve(value).toLowerCase() : path.resolve(value));
+  const packdeck = norm(homes.packdeck);
+  let dir: string;
+  try { dir = folderPath(entry.path, home); } catch { return undefined; }
+  const candidate = norm(dir);
+  if (insideSource(candidate, packdeck) || insideSource(packdeck, candidate)) return undefined;
+  return unopenedInSkillsFolder(dir, false, home);
 }
 
 // Validate on every use, not just on registration. A previously safe folder can become a link between launches.

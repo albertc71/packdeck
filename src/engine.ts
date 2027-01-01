@@ -10,7 +10,7 @@ import path from "node:path";
 import { setImmediate as yieldTurn } from "node:timers/promises";
 import { needsPreview, switchClashes } from "./profile-preview-rule.ts";
 import { forgetPreviewed, markPreviewed, previewedUnchanged, profileScope } from "./profile-previews.ts";
-import { GROK_EFFECT, publicationHome, publicationPacks, profileOmissions, savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, allProfileClashes, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, clashes, codexSkillAvailability, dedupeCopyChange, draftDedupeFix, switchOffCodexSkill, grokClosedRecorded, grokCopies, grokCustodyOf, grokRecordOf, grokUndoUnopened, isGrokSettingsFile, confirmUndoAntigravitySettings, discoverTakeovers, finishRestore, grokSkillsOff, keepStoppedWrite, settingsReloads, profileOutcome, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, refreshWithdrawnGrokCopies, restore, safeUndoAgentSettings, safeUndoGrokSettings, stillActive, undoNativeOwnership, watchAgentFolders, writeProfilePlugins, writtenSkillOffs, type ApplyOptions, type GrokPluginOverrides, type PluginWrites } from "./apply.ts";
+import { GROK_EFFECT, publicationHome, publicationPacks, profileOmissions, savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, allProfileClashes, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, clashes, codexSkillAvailability, dedupeCopyChange, draftDedupeFix, previewDedupeApply, switchOffCodexSkill, grokClosedRecorded, grokCopies, grokCustodyOf, grokRecordOf, grokUndoUnopened, isGrokSettingsFile, confirmUndoAntigravitySettings, discoverTakeovers, finishRestore, grokSkillsOff, keepStoppedWrite, settingsReloads, profileOutcome, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, refreshWithdrawnGrokCopies, restore, safeUndoAgentSettings, safeUndoGrokSettings, stillActive, undoNativeOwnership, watchAgentFolders, writeProfilePlugins, writtenSkillOffs, type ApplyOptions, type GrokPluginOverrides, type PluginWrites } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { jobLauncher, launcherEnv, POWERSHELL_LIMITED, powershellLimitedNote } from "./windows-job.ts";
 import { isSavedCopy } from "./copy-switches.ts";
@@ -69,7 +69,7 @@ import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./appr
 import { PACKDECK_WRITES, PACKDECK_WRITES_IN_TEXT } from "./compatibility.ts";
 import { MOD_LEFT_OUT, modsBesideParts, packMods, type ListedMod } from "./mods.ts";
 import { gateFrontMatter, packParts, shownEntries, SOURCE_LIMITS, unlistedFolder, unreadMayBe, unreadMayHold, unreadPackFileReason, type ExecPart, type Inventory, type PartKind, type UnreadPart } from "./plugin-parts.ts";
-import { fingerprint, frontmatter, linkedInsideDetail, linkedParentDetail, linksBefore, listSkillFiles, readSkillFile, readSkillText, skillTextFile, unopenedInsideDetail, unreadableDetail, type DiscoverOptions } from "./skills.ts";
+import { fingerprint, frontmatter, isGone, linkedInsideDetail, linkedParentDetail, linksBefore, listSkillFiles, readSkillFile, readSkillText, skillTextFile, unopenedInsideDetail, unreadableDetail, type DiscoverOptions } from "./skills.ts";
 import {
   parseSource,
   commandLimit,
@@ -87,8 +87,9 @@ import {
   availableMembers,
   ensureHome,
   fileStep,
-  goneHeldNames,
   goneSkills,
+  unopenedFolderForHeldName,
+  wholeFolderStatus,
   inventoryOf,
   loadHeldNames,
   isSkillMember,
@@ -331,6 +332,10 @@ export function openEngine(options: EngineOptions) {
   const baseHomes = initial.homes;
   options = { ...initial };
   const registry = (base = baseHomes, images = false) => configuredAgentRegistry(base, options.home, images);
+  const currentHomes = (): Homes => {
+    try { return registry().homes; }
+    catch { return options.homes; }
+  };
   const reservedRoots = () => registry().reserved;
   const effectiveHomes = () => {
     const { homes, all } = registry();
@@ -809,7 +814,7 @@ export function openEngine(options: EngineOptions) {
       if (!hasProfileMember(profile, resolved)) appendProfileMember(profile, resolved);
     }
     const packs = loadPacks(options.home);
-    assertCanAdd({ ...profile, members: held }, profile.members.slice(held.length), packs, loadHeldNames(options.home));
+    assertCanAdd({ ...profile, members: held }, profile.members.slice(held.length), packs, loadHeldNames(options.home), options.homes);
     let report: ApplyReport | null = null;
     if (profile.on) report = apply(options.home, options, { profiles, plugins: { base }, ...(checkedHomes ? { checkedHomes } : {}) });
     else {
@@ -860,10 +865,26 @@ export function openEngine(options: EngineOptions) {
     }
     // A skill gone from a folder the profile holds whole has no member of its own, only its kept name.
     if (index < 0 && skillName !== undefined && (member?.kind ?? "skill") === "skill" && keepsName(options.home, name, packId, skillName)) {
+      const held = loadHeldNames(options.home);
+      const packs = loadPacks(options.home);
+      const blocked = unopenedFolderForHeldName(profile, packs, held, skillName, options.homes);
+      if (blocked) {
+        throw new PackdeckError(`${couldNotOpen(blocked)}, so ${name} cannot give up the name ${skillName} until the folder opens`);
+      }
       // The folder's record may predate the skill's going, and only a name the folder no longer has can be let go.
-      const root = options.homes.skillRoots.find((item) => `installed:${item.id}` === packId);
-      if (root) scanRoot(options.home, root, new Set(profiles.flatMap((item) => item.members.map((held) => held.packId))), loadQuarantine(options.home));
-      const folder = releaseHeldName(options.home, profile, packId, skillName);
+      const key = skillNameKey(skillName);
+      const heldForProfile = held.filter((entry) => entry.profile === name && entry.names.some((item) => skillNameKey(item) === key));
+      const referenced = new Set(profiles.flatMap((item) => item.members.map((itemMember) => itemMember.packId)));
+      const quarantine = loadQuarantine(options.home);
+      let metUnopened: ClosedFolder | undefined;
+      for (const entry of heldForProfile) {
+        const root = options.homes.skillRoots.find((item) => `installed:${item.id}` === entry.packId);
+        if (root) scanRoot(options.home, root, referenced, quarantine, { unopened: (folder, error) => { if (!isGone(error)) metUnopened ??= { path: folder, error }; } });
+      }
+      if (metUnopened) {
+        throw new PackdeckError(`${couldNotOpen(metUnopened)}, so ${name} cannot give up the name ${skillName} until the folder opens`);
+      }
+      const folder = releaseHeldName(options.home, profile, packId, skillName, options.homes);
       if (folder !== null) {
         const effects = [`${name} no longer keeps the name ${skillName}. A skill of that name put back in ${folder} is part of the profile again`];
         return { profile, report: { clashes: [], effects, commands: [] } };
@@ -948,10 +969,10 @@ export function openEngine(options: EngineOptions) {
       return null;
     },
     // Undo has taken effect by now, so a folder that closed meanwhile is left out of these lines instead of failing it.
-    notices: (files) => leavingOut(foldersToLeaveOut(options.home, options.homes), () => [
+    notices: (files, coveredClosed) => leavingOut(foldersToLeaveOut(options.home, options.homes), () => [
       ...settingsReloads(options.homes, files),
       "Agent commands the set ran are not run backwards; reload or reinstall in an agent that still shows the change",
-      ...stillActive(options.home, undoneHomes(), loadApprovals(options.home)),
+      ...stillActive(options.home, undoneHomes(), loadApprovals(options.home), undefined, undefined, false, [], [], undefined, coveredClosed),
     ]),
   });
   const crewEnv = options.crewEnv ?? process.env;
@@ -1473,7 +1494,7 @@ export function openEngine(options: EngineOptions) {
       const { source: chosen, ignoredLinkPart } = sourceOptions
         ? sourceWithVersion(options.home, source, sourceOptions)
         : { source, ignoredLinkPart: undefined };
-      const pack = addPackAtomic(options.home, chosen, skillFolders, sourceOptions);
+      const pack = addPackAtomic(options.home, chosen, skillFolders, sourceOptions, options.homes);
       return ignoredLinkPart === undefined ? pack : { ...pack, ignoredLinkPart };
     },
     stageMix(name: string, profiles: string[]) {
@@ -1813,7 +1834,7 @@ export function openEngine(options: EngineOptions) {
     confirmDraft(id: string, confirmation: PersonConfirmation = {}) {
       const kind = draftKind(options.home, id);
       if (kind === "build") return confirmBuild(options.home, id, confirmation);
-      return kind === "import" ? confirmImport(options.home, id, reservedRoots) : confirmMix(options.home, options.homes.skillRoots, id);
+      return kind === "import" ? confirmImport(options.home, id, reservedRoots, currentHomes()) : confirmMix(options.home, options.homes.skillRoots, id);
     },
     // The reader's view of a staged draft: its files as staged, read as text. Only a listed file is read, so a name
     // cannot reach outside the draft; links are never listed or followed.
@@ -2527,10 +2548,10 @@ export function openEngine(options: EngineOptions) {
       });
     },
     previewProfileImport(input: string | unknown, opts?: { mode?: ImportMode }): ProfileImportPreview {
-      return previewPortableProfileImport(options.home, input, opts);
+      return previewPortableProfileImport(options.home, input, { ...opts, homes: currentHomes() });
     },
     importProfiles(input: string | unknown, opts?: { mode?: ImportMode; digest?: string; picks?: Record<string, string> }): ImportProfilesResult {
-      return applyPortableProfileImport(options.home, input, opts);
+      return applyPortableProfileImport(options.home, input, { ...opts, homes: options.homes });
     },
     addToProfile(
       name: string,
@@ -3243,11 +3264,15 @@ export function openEngine(options: EngineOptions) {
       const profiles = loadProfiles(options.home);
       const { switches, error: switchesError } = readSwitches(options.home);
       const held = loadHeldNames(options.home);
-      const packs = held.length > 0 ? loadPacks(options.home) : [];
+      const hasWhole = profiles.some((profile) => profile.members.some((member) => isWholePackMember(member) && member.packId.startsWith("installed:")));
+      const packs = held.length > 0 || hasWhole ? loadPacks(options.home) : [];
+      const { goneNames, unopenedWholeFolders } = hasWhole ? wholeFolderStatus(profiles, packs, held, currentHomes()) : { goneNames: [], unopenedWholeFolders: [] };
       return {
         profiles,
         // Skills gone from a folder a profile holds whole, whose names it still keeps.
-        goneNames: profiles.flatMap((profile) => goneHeldNames(profile, packs, held).map(({ packId, name }) => ({ profile: profile.name, packId, name }))),
+        goneNames,
+        // Whole installed folders held by a profile that Packdeck could not open, so their kept names stay taken.
+        unopenedWholeFolders,
         clashes: clashes(options.home, profiles, switches),
         switches,
         ...(switchesError ? { switchesError } : {}),
@@ -3286,11 +3311,12 @@ export function openEngine(options: EngineOptions) {
       });
     },
     dedupe(opts?: { fix?: boolean; verifyGrok?: boolean; grokBin?: string; unopened?: DiscoverOptions["unopened"]; unopenedPlugin?: UnopenedPlugin; forecastFix?: boolean }): DedupeReport & { applied?: ApplyReport; fixRefused?: boolean } {
+      const current = { ...options, ...effectiveHomes() };
       let fix: ReturnType<typeof draftDedupeFix> | undefined;
       if (opts?.forecastFix) {
         try {
           // The Library reads a file it cannot parse as an empty one, but the fix stops there.
-          fix = collectingSettingsErrors(undefined, () => leavingClosed(() => draftDedupeFix(options.home, { ...options, ...effectiveHomes() }), (drafted) => drafted));
+          fix = collectingSettingsErrors(undefined, () => leavingClosed(() => draftDedupeFix(options.home, current), (drafted) => drafted));
         } catch { /* Any refusal hides the button everywhere; a run of the fix is what names it. */ }
       }
       const copyChange = opts?.forecastFix ? dedupeCopyChange(fix) : undefined;
@@ -3300,6 +3326,7 @@ export function openEngine(options: EngineOptions) {
         unopened: opts?.unopened,
         unopenedPlugin: opts?.unopenedPlugin,
         copyChange,
+        previewFix: fix && (() => previewDedupeApply(options.home, current, fix)),
       });
       // The desktop snapshot already names unopened folders and shares its scan with the rest of the Library.
       // A standalone report needs its own warnings, not a clean bill of health for a partial scan; runDedupeCheck leaves
@@ -3375,7 +3402,7 @@ export function openEngine(options: EngineOptions) {
       return updatePack(options.home, id, locked, reservedRoots, (source, kind) => {
         if (kind === "link") assertLinkSourceOn(source);
         else assertOn(`link-source:${kind}`, "Links from this kind of source");
-      }, options.network);
+      }, options.network, () => options.homes);
     },
     setBatchLibrarySwitch(enabled: boolean): { batchLibrarySwitch: "on" | "off" } {
       const before = loadSettings(options.home);
@@ -3851,7 +3878,7 @@ export function openEngine(options: EngineOptions) {
       });
       // A copy can still hold a part whose pack or entry is gone, or one Packdeck cannot name; each is listed too, so
       // nothing an agent may run is missing from the list. A profile's list names only copies of that profile's plugin, and
-      // a closed plugins folder, which may hold one.
+      // a closed folder of copies, which may hold one.
       const slug = profileName === undefined ? null : pluginSlug(profileName);
       const unknown = unlistedParts(active.filter(({ id, where, copy, unopened, closed }) => !listed.has(id) && (slug === null || ((unopened || closed) && copy === undefined) || where.split(/[\\/]/).includes(slug))));
       // What is at a generated plugin's staging name is no copy agents load: it is listed as kept, with the

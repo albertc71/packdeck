@@ -5,7 +5,7 @@ import { HARNESSES, loadsSkillAt } from "./harness-registry.ts";
 import { blockedSettingsAgents } from "./harnesses.ts";
 import { jsonObjectEntries } from "./json-edit.ts";
 import { pluginSlug, readBoundedFile, skillLinkName, skillRootMeta } from "./paths.ts";
-import { resolveLinks } from "./resolve-links.ts";
+import { DISK, type FolderView } from "./returned-skills.ts";
 import { linkedInsideDetail, linkedParentDetail, unopenedInsideDetail, unreadableDetail } from "./skills.ts";
 import { loadQuarantine, PackdeckError, readingLibrary, readSwitches, settingsRead, settingsText, unreadInLibrary, unreadSetting } from "./store.ts";
 import { CodexSkillConfigError, readCodexOmitSkillDescriptions, skillsConfigValue, tomlStringArrayItems, tomlTableHeaders } from "./toml-edit.ts";
@@ -91,7 +91,7 @@ export function nestedSkillParents(skills: SkillRecord[]): Set<string> {
 
 // absent names agents whose folder Packdeck did not find: a skill lists, and can be switched for, only the agents found.
 // A switch supplies pending settings so inventory reflects the switch; the audits bound reads of the current Codex config.
-export function buildInstalledInventory(homes: Homes, home: string, skills: SkillRecord[], absent: ReadonlySet<HarnessId> = new Set(), read: SettingsReader = readIf): InstalledSkillView[] {
+export function buildInstalledInventory(homes: Homes, home: string, skills: SkillRecord[], absent: ReadonlySet<HarnessId> = new Set(), read: SettingsReader = readIf, folders: FolderView = DISK): InstalledSkillView[] {
   const blocked = blockedSettingsAgents(homes);
   const paused = new Set([...(homes.inactiveAgents ?? []), ...blocked]);
   const unavailable = new Set([...absent, ...blocked]);
@@ -140,6 +140,7 @@ export function buildInstalledInventory(homes: Homes, home: string, skills: Skil
         claudeOverrides,
         codexText,
         codexHasArrayTables,
+        folders,
         geminiExcludes,
         grokDisabled,
         piExcluded,
@@ -215,6 +216,7 @@ function evaluateHarnessState(ctx: {
   claudeOverrides: Record<string, unknown>;
   codexText: string;
   codexHasArrayTables: boolean;
+  folders: FolderView;
   geminiExcludes: string[];
   grokDisabled: { disabled: Set<string>; ignored: Set<string> };
   piExcluded: Set<string>;
@@ -279,7 +281,7 @@ function evaluateHarnessState(ctx: {
       // Resolving a real path costs a filesystem walk. Only an entry in an array table can name one.
       if (ctx.codexHasArrayTables) {
         try {
-          const real = resolveLinks(skillMd);
+          const real = ctx.folders.real(skillMd);
           if (real !== skillMd) candidates.push(real);
         } catch {
           // A link into a folder that is closed now is followed as it was last recorded.

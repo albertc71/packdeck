@@ -62,7 +62,7 @@ export function discoverSkills(
   const skillFolders = files.map((file) => folders.get(path.dirname(file))!);
   noteSkillsInside(skillFolders, "holds");
   noteSkillsInside(skillFolders, "reaches");
-  const above = options?.rootId ? linkAbove(root) : undefined;
+  const above = options?.rootId ? linkAbove(root, view) : undefined;
   for (const file of files) {
     check?.();
     const directory = path.dirname(file);
@@ -173,9 +173,10 @@ export function linkedParentDetail(skill: { name: string; linkedParent?: string 
 
 // The nearest link among a skills folder and the folders above it. The top folder of a disk is never one, and a refresh
 // must not read it.
-function linkAbove(root: string): string | undefined {
+function linkAbove(root: string, view: FolderView): string | undefined {
   for (let folder = path.resolve(root); folder !== path.dirname(folder); folder = path.dirname(folder)) {
-    if (isLink(folder)) return folder;
+    try { if (view.isLink(folder)) return folder; }
+    catch { continue; }
   }
   return undefined;
 }
@@ -368,9 +369,12 @@ export function frontmatter(text: string, key: string): string | null {
 let head = Buffer.alloc(0);
 
 // Reads at most maxBytes from the start of a file, so a huge SKILL.md costs no more than the front matter limit.
-export function readHead(file: string, maxBytes: number): string {
-  const handle = fs.openSync(file, "r");
+export function readHead(file: string | Buffer, maxBytes: number): string {
+  if (Buffer.isBuffer(file)) return file.subarray(0, maxBytes).toString("utf8");
+  const handle = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
   try {
+    const stat = fs.fstatSync(handle);
+    if (!stat.isFile()) throw Object.assign(new Error(`${file} is not a regular file`), { code: stat.isDirectory() ? "EISDIR" : "EINVAL" });
     if (head.length < maxBytes) head = Buffer.allocUnsafe(maxBytes);
     const buffer = head;
     let length = 0;
@@ -381,21 +385,41 @@ export function readHead(file: string, maxBytes: number): string {
   }
 }
 
+// Walks only folders under root with discoverSkills' skip, parked-name, cycle, link and ordering rules.
+export function walkSkillFolders(
+  root: string,
+  followLinks: boolean,
+  unopened: (directory: string, error: NodeJS.ErrnoException) => void,
+  options: { stop?: () => boolean; observeDirectory?: (directory: string) => void } = {},
+): void {
+  walk(root, followLinks, undefined, {
+    directoriesOnly: true,
+    stop: options.stop,
+    observeDirectory: options.observeDirectory,
+    unopened: (directory, error) => {
+      if (!isGone(error)) unopened(directory, error);
+    },
+  });
+}
+
 function walk(
   root: string,
   followLinks = false,
   check?: () => void,
-  { observeDirectory, keepUnreadable, unopened, view = DISK, passedOver, folders, excluded }: Pick<DiscoverOptions, "observeDirectory" | "keepUnreadable" | "unopened" | "view"> & {
+  { observeDirectory, keepUnreadable, unopened, view = DISK, passedOver, folders, excluded, directoriesOnly, stop }: Pick<DiscoverOptions, "observeDirectory" | "keepUnreadable" | "unopened" | "view"> & {
     excluded?: ReadonlySet<string>;
     passedOver?: (link: string) => void;
     // Filled with every folder walked, by path.dirname of the files listed in it: the root may be given another way.
     folders?: Map<string, MetFolder>;
+    directoriesOnly?: boolean;
+    stop?: () => boolean;
   } = {},
 ): string[] {
   const files: string[] = [];
   const visited = new Map<string, MetFolder>();
   const parked = parkedNames();
   const visit = (directory: string, outer?: MetFolder["outer"][number], knownReal?: string) => {
+    if (stop?.()) return;
     let real: string;
     try {
       real = knownReal ?? view.real(directory);
@@ -412,6 +436,7 @@ function walk(
     const met: MetFolder = { path: directory, outer: outer ? [outer] : [], holds: [], reaches: [] };
     visited.set(real, met);
     observeDirectory?.(directory);
+    if (stop?.()) return;
     let entries: ReturnType<FolderView["list"]>;
     try {
       // A folder that several names lead to is listed under the first one met, and each system gives names in its own order.
@@ -425,11 +450,12 @@ function walk(
     const prefix = path.join(directory, "_").slice(0, -1);
     folders?.set(path.dirname(`${prefix}_`), met);
     for (const entry of entries) {
+      if (stop?.()) return;
       check?.();
       if (SKIP.has(entry.name) || parked.has(entry.name)) continue;
       const full = prefix + entry.name;
       if (entry.isDirectory()) visit(full, { folder: met, byLink: false }, path.join(real, entry.name));
-      else if (entry.isFile()) files.push(full);
+      else if (!directoriesOnly && entry.isFile()) files.push(full);
       else if (followLinks && entry.isSymbolicLink()) {
         let stat: ReturnType<FolderView["stat"]>;
         try {
@@ -446,7 +472,7 @@ function walk(
           continue;
         }
         if (stat.isDirectory()) visit(full, { folder: met, byLink: true });
-        else if (stat.isFile()) files.push(full);
+        else if (!directoriesOnly && stat.isFile()) files.push(full);
       } else if (entry.isSymbolicLink()) passedOver?.(full);
     }
   };
