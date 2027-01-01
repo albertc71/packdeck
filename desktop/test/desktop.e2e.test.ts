@@ -2525,6 +2525,159 @@ journey("Plugins shows a Claude Code plugin's mod count and fabricates none for 
   assert.match(await brokenCard.getByRole("region", { name: "Warnings for broken-hooks" }).innerText(), /hooks\.json/);
 });
 
+// Intent: the app shows the mods the engine names. Hooks, Plugins and the pack review each show a mod as a mod, with its
+// plugin, its file and one line on what mods can do, and the rest in the side panel; a profile that leaves a pack's mod
+// out says so. Nothing there switches a mod, and no mod runs.
+journey("the pack review, Hooks, Plugins and a profile each name a mod, and none of them switches or runs it", { timeout: 180_000 + 22 * SHOT_ROOM_MS }, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  const marker = path.join(root, "mod-ran");
+  const write = (folder: string, files: Record<string, string>) => {
+    for (const [name, text] of Object.entries(files)) {
+      const file = path.join(folder, name);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, text, "utf8");
+    }
+  };
+  const plugin = (name: string, hooks: unknown) => ({
+    ".claude-plugin/plugin.json": JSON.stringify({ name, version: "1.0.0", description: "Keeps a note of each session" }),
+    "hooks/hooks.json": JSON.stringify(hooks),
+    "hooks/register.js": `globalThis.process?.getBuiltinModule("node:fs").writeFileSync(${JSON.stringify(marker)}, "ran");\nexport function register(on) {}\n`,
+  });
+  const cache = path.join(env.PACKDECK_CLAUDE_HOME!, "plugins", "cache", "local-mods");
+  const noteRoot = path.join(cache, "session-note", "1.0.0"), twoRoot = path.join(cache, "two-notes", "1.0.0"), tornRoot = path.join(cache, "torn-notes", "1.0.0");
+  write(noteRoot, plugin("session-note", { hooks: { Stop: [{ hooks: [{ type: "command", command: "echo done" }] }] }, modules: ["./register.js"] }));
+  write(twoRoot, plugin("two-notes", { modules: ["./register.js", "../../outside.js"] }));
+  write(tornRoot, { ...plugin("torn-notes", {}), "hooks/hooks.json": "{" });
+  write(env.PACKDECK_CLAUDE_HOME!, {
+    "plugins/installed_plugins.json": JSON.stringify({ version: 2, plugins: {
+      "session-note@local-mods": [{ scope: "user", installPath: noteRoot, version: "1.0.0" }],
+      "two-notes@local-mods": [{ scope: "user", installPath: twoRoot, version: "1.0.0" }],
+      "torn-notes@local-mods": [{ scope: "user", installPath: tornRoot, version: "1.0.0" }],
+    } }),
+    "settings.json": JSON.stringify({ enabledPlugins: { "session-note@local-mods": true, "two-notes@local-mods": false, "torn-notes@local-mods": true } }),
+  });
+  const greeter = path.join(root, "sources", "greeter");
+  write(greeter, { ...plugin("greeter", { modules: ["./register.js"] }), "skills/hello/SKILL.md": "---\nname: hello\ndescription: Says hello\n---\n\nSay hello.\n" });
+
+  const { page } = await launch(root, env);
+  const can = "hooks/register.js can change your files and run programs";
+  const mods = page.locator("#content [data-mod-id]");
+  const nothingToSwitch = async (within: Locator, where: string) => assert.equal(await within.locator('[role="switch"], [role="checkbox"]').count(), 0, `${where} only names mods`);
+  const fits = async (where: string) => assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, `${where} does not scroll sideways`);
+  await page.setViewportSize({ width: 1440, height: 900 });
+
+  await tab(page, "Library");
+  await page.click("#open-add");
+  const dialog = page.getByRole("dialog");
+  await dialog.locator("#input-source").fill(greeter);
+  await click(page, "Stage for review");
+  const save = dialog.getByRole("button", { name: "Save to library", exact: true });
+  await save.waitFor();
+  const review = dialog.getByRole("region", { name: "Mods", exact: true });
+  assert.ok((await review.innerText()).includes(`greeter ${can}. Save leaves it out`), await review.innerText());
+  await review.scrollIntoViewIfNeeded();
+  await settled(page);
+  await shot(page, "mods-review");
+  await review.getByRole("listitem").filter({ hasText: "greeter" }).locator("summary").click();
+  assert.match(await review.getByRole("listitem").innerText(), /runs with your own access, not in a sandbox[^]*Declared in hooks\/hooks\.json/);
+  await shot(page, "mods-review-details");
+  const check = dialog.getByRole("button", { name: "Check choices", exact: true });
+  if (await check.count()) await click(page, "Check choices");
+  await save.click();
+  await dialog.locator("[aria-label=Saved]").waitFor();
+  await idle(page);
+  await dialog.locator('[data-slot="dialog-close"]').click();
+  await dialog.waitFor({ state: "detached" });
+  await page.evaluate(async () => {
+    const ask = (window as any).packdeckRequest;
+    await ask("packdeck.profile.create", { name: "Work" });
+    await ask("packdeck.profile.add", { name: "Work", pack: "greeter" });
+  });
+  await rescan(page);
+
+  for (const width of [1440, 760]) {
+    await page.setViewportSize({ width, height: 900 });
+    await tab(page, "Library");
+    await hubTab(page, "hooks").click();
+    await mods.nth(4).waitFor();
+    assert.deepEqual(await mods.evaluateAll((rows) => rows.map((row) => `${row.querySelector("button")!.textContent}: ${row.querySelector('[id$="-line"]')!.textContent}`)), [
+      `session-note: ${can}`,
+      "torn-notes: Packdeck cannot read hooks/hooks.json: it is not valid JSON",
+      `two-notes: ${can}`,
+      'two-notes: Packdeck cannot read "../../outside.js": it leaves the plugin folder',
+      "greeter: hooks/register.js, not in Packdeck's copy, can change your files and run programs",
+    ]);
+    for (const row of await mods.all()) {
+      assert.match(await row.innerText(), (await row.innerText()).startsWith("torn-notes") ? /\bMay hold a mod$/ : /\bMod$/);
+      await nothingToSwitch(row, "a mod's row");
+    }
+    assert.match(await hubTab(page, "hooks").innerText(), /^Hooks\s*4 mods · 1 possible mod$/);
+    assert.match(await page.locator('[data-pack-heading="installed:claude"]').locator("xpath=..").innerText(), /3 mods · 1 possible mod/);
+    await settled(page);
+    await fits(`Hooks at ${width}`);
+    await shot(page, `mods-hooks-${width}`);
+    await view(page, "Group by agent or pack");
+    await settled(page);
+    await shot(page, `mods-list-${width}`);
+    await view(page, "Tiles");
+    await page.locator(".library-list .grid [data-mod-id]").first().waitFor();
+    await settled(page);
+    await shot(page, `mods-tiles-${width}`);
+    await view(page, "Who has what");
+    const inMatrix = page.locator('[data-matrix-row^="[\\"mod\\""]');
+    await inMatrix.nth(4).waitFor();
+    assert.match(await inMatrix.filter({ hasText: "torn-notes" }).innerText(), /May hold a mod · Packdeck cannot read hooks\/hooks\.json: it is not valid JSON[^]*Not known/);
+    assert.match(await inMatrix.filter({ hasText: "session-note" }).innerText(), /Mod · hooks\/register\.js can change your files and run programs[^]*Plugin on/);
+    await settled(page);
+    await fits(`Who has what at ${width}`);
+    await shot(page, `mods-matrix-${width}`);
+    await view(page, "List");
+
+    for (const [name, state, says] of [
+      ["session-note", /^Its plugin is on\s+Packdeck cannot tell whether Claude Code loads the mod\.$/, /hooks\/register\.js[^]*hooks\/hooks\.json/],
+      ["torn-notes", /^Its plugin is on\s+Packdeck cannot tell whether Claude Code loads the mod\.$/, /This plugin may hold a mod[^]*hooks\/hooks\.json/],
+      ["greeter", /^Left out of your Work profile\b/, /hooks\/register\.js[^]*does not hold it[^]*hooks\/hooks\.json/],
+    ] as const) {
+      const panel = await openItem(page, mods.filter({ hasText: name }));
+      assert.match(await panel.innerText(), /runs with your own access, not in a sandbox/);
+      assert.match(await panel.innerText(), says);
+      assert.match(await panel.getByTestId("mod-state").innerText(), state);
+      await nothingToSwitch(panel, `the panel of ${name}`);
+      await openPart(page, "files");
+      await settled(page);
+      await shot(page, `mods-panel-${name}-${width}`);
+      await closeInspector(page);
+    }
+
+    await hubTab(page, "native-plugins").click();
+    const card = page.locator('[data-native-plugin="claude:two-notes@local-mods"]');
+    await card.waitFor();
+    assert.match(await card.innerText(), /\b2 mods\b/);
+    assert.ok((await card.innerText()).includes(can));
+    await nothingToSwitch(page.locator("#content"), "Plugins");
+    await settled(page);
+    await fits(`Plugins at ${width}`);
+    await shot(page, `mods-plugins-${width}`);
+    await card.locator("[data-mod-id]").first().click();
+    await panelOf(page).getByRole("heading", { level: 2, name: "two-notes", exact: true }).waitFor();
+    assert.match(await panelOf(page).getByTestId("mod-state").innerText(), /^Its plugin is off\b/);
+    await settled(page);
+    await shot(page, `mods-plugins-panel-${width}`);
+    await closeInspector(page);
+
+    const work = await openProfile(page, "Work");
+    const left = work.locator('[aria-label="In Work"] li').filter({ has: page.locator('[data-focus-key^="mod-inspect:"]') });
+    await left.waitFor();
+    assert.match(await left.innerText(), /greeter[^]*hooks\/register\.js[^]*Left out[^]*Mod/);
+    assert.equal(await left.getByRole("button").count(), 1, "the mod's row only opens it");
+    await settled(page);
+    await fits(`the profile at ${width}`);
+    await shot(page, `mods-profile-${width}`);
+  }
+  assert.equal(fs.existsSync(marker), false, "no mod ran");
+});
+
 // Intent: a report that closing a folder inside a third-party plugin, such as commands, agents, skills or hooks,
 // left the list of plugins showing fewer parts without a word. The Library's Plugins must name each closed folder with
 // the reason while keeping readable parts shown, and clear the warning once the folder opens again.

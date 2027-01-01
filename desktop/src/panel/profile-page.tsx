@@ -9,11 +9,14 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSepara
 import { Input } from "@/components/ui/input"
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 
+import { MOD_LEFT_OUT } from "../../../src/mod-words"
 import { agentReach, hookNames, nameList, versionsText } from "./home-model"
 import { hookTitle, omissionFor, omissionReason } from "./hub-shared"
 import { AgentStack, Fold, MEDIUM, MENU, MENU_ITEM, PAGE, QUIET, Refusal, ScreenHeading, Sheet, SheetEnd, SMALL, useContents, useLoaded, useMenuFocus } from "./home-parts"
 import { agentList, count, isSkillMember, isWholePackMember, keptByLink, packSwitchState, packTitle, request, type CatalogSkill, type Member, type PartItem, type Profile, type SkillOmission } from "./model"
-import { acting, useDescription, usePanel } from "./panel-state"
+import { ModsUnread } from "./mod-inspector"
+import { modLabel, modLine, modsLeftOutOf } from "./mods-model"
+import { acting, useDescription, useMods, usePanel } from "./panel-state"
 import { PanelSwitch, StateWord, switchLabel } from "./parts"
 
 type RowMenu = Array<{ label: string; run: () => void; focusKey?: string }>
@@ -23,6 +26,7 @@ export function ProfilePage({ profile: p, onExport }: { profile: Profile; onExpo
   const { state, set, run, agents, profiles, packs, installed, parts, partsError, needs, enabled, packFor, getCatalog, wantMany, generation, actions } = usePanel()
   const [action, setAction] = React.useState<"rename" | "duplicate" | "delete" | null>(null)
   const all = useContents()(p)
+  const mods = useMods()
   const { reached } = agentReach(agents)
   const busy = state.busy
   const loaded = useLoaded(all.skills.map((skill) => skill.name))
@@ -111,6 +115,7 @@ export function ProfilePage({ profile: p, onExport }: { profile: Profile; onExpo
         <span className="flex pt-1.5"><PanelSwitch checked={p.on} label={`Turn ${p.on ? "off" : "on"} ${p.name}`} focusKey={`profile-switch:${p.name}`} disabled={busy} onChange={() => actions.toggleProfile(p.name, !p.on)} /></span>
       </div>
       {partsError ? <Refusal>{partsError}</Refusal> : null}
+      {empty ? null : <ModsUnread mods={mods} packsOnly className="mb-4" />}
       {empty ? (
         <div className="rounded-xl bg-muted px-5 py-9 text-center">
           <p className="font-medium">No skills in this profile yet</p>
@@ -139,6 +144,10 @@ export function ProfilePage({ profile: p, onExport }: { profile: Profile; onExpo
             return <CodeRow key={hook.id} off={!p.on} name={hookTitle(hook)} detail={`Hook, runs on ${hook.event}`} part={partFor(hook.id)} status={hook.approvalStatus} clash={clashIn("hook", ...hookNames(hook))}
               onOpen={() => actions.openHookInspector(hook.id)} menu={menuFor(hook.packId, "hook", named(hook.id, name))} />
           })}
+          {modsLeftOutOf(p, mods?.list ?? []).map(({ id, mod }) => (
+            <ItemRow key={id} name={mod.plugin} detail={mod.problem ? modLine(mod) : `${mod.file} stays out. ${MOD_LEFT_OUT}.`} focusKey={`mod-inspect:${id}`}
+              onOpen={() => actions.openModInspector(id)} menu={[]}><StateWord tone="warn">Left out</StateWord><Kind>{modLabel(mod)}</Kind></ItemRow>
+          ))}
           {all.servers.map((server) => (
             <CodeRow key={server.id} off={!p.on} name={server.name} detail="Tool server, starts a program your agents can call" part={partFor(server.id)} status={server.approvalStatus} clash={clashIn("mcp", server.name)}
               onOpen={() => actions.openMcpInspector(server.id)} menu={menuFor(server.packId, "mcp", named(server.id, server.name))} />

@@ -16,6 +16,7 @@ import { agentName, oldAgentNames } from "../../../src/harness-registry"
 import type { NativePluginAgent, NativePluginRecord, NativePluginReport, NativePluginState } from "../../../src/native-plugins"
 import { COLUMN } from "./home-parts"
 import { request } from "./model"
+import { modCounts, modLabel, modLine, modPlace, modRecords, shownMods } from "./mods-model"
 import { usePanel } from "./panel-state"
 
 const AGENT_FILTER_OPTIONS: Array<[NativePluginAgent | "all", string]> = [
@@ -72,13 +73,42 @@ function partsSummaryText(plugin: NativePluginRecord): Array<{ label: string; de
     })
   }
   for (const extra of plugin.parts.other) {
+    // The mods are counted from every installed copy, as they are listed.
+    if (extra.kind === "mod") continue
     out.push({
       label: `${extra.count} ${extra.kind}`,
       detail: `${extra.count} ${extra.kind}`,
       kind: "other",
     })
   }
+  const mods = shownMods(plugin)
+  if (mods.length) out.push({ label: modCounts(mods).join(" · "), detail: mods.map(modPlace).join(", "), kind: "other" })
   return out
+}
+
+const modsOf = (plugin: NativePluginRecord) => modRecords(shownMods(plugin).map((mod) => ({ ...mod, pluginId: plugin.pluginId, state: plugin.state })))
+
+function PluginMods({ plugin }: { plugin: NativePluginRecord }) {
+  const { state, actions } = usePanel()
+  const mods = modsOf(plugin)
+  if (!mods.length) return null
+  const copies = new Set(mods.map(({ folder }) => folder))
+  return (
+    <ul aria-label={`Mods in ${plugin.name}`} className="m-0 -mx-1.5 flex list-none flex-col p-0">
+      {mods.map(({ id, mod, folder }) => {
+        const open = state.reader?.kind === "mod" && state.reader.modId === id
+        return (
+          <li key={id}>
+            <button type="button" data-mod-id={id} data-focus-key={`mod-inspect:${id}`} aria-expanded={open} onClick={() => open ? actions.closeReader() : actions.openModInspector(id)}
+              className={`flex min-h-8 w-full cursor-pointer items-center gap-2 rounded-lg px-1.5 py-1 text-left text-[13px] transition-colors duration-120 hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring ${open ? "bg-muted" : ""}`}>
+              <Badge variant={mod.problem ? "warning" : "secondary"}>{modLabel(mod)}</Badge>
+              <span className="min-w-0 flex-1 text-muted-foreground [overflow-wrap:anywhere]">{modLine(mod)}{copies.size > 1 || folder !== plugin.installPath ? <span className="block font-mono text-xs">{folder}</span> : null}</span>
+            </button>
+          </li>
+        )
+      })}
+    </ul>
+  )
 }
 
 function PluginCard({ plugin }: { plugin: NativePluginRecord }) {
@@ -119,6 +149,8 @@ function PluginCard({ plugin }: { plugin: NativePluginRecord }) {
       {parts.length > 0 || (!plugin.unopenedFolders?.length && !plugin.installationUnknown) ? (
         <p className="text-xs text-muted-foreground">{parts.length ? parts.map((part) => part.kind === "mcp" ? `${part.label} (${part.detail})` : part.label).join(" · ") : "Packdeck found nothing inside it."}</p>
       ) : null}
+
+      <PluginMods plugin={plugin} />
 
       {plugin.overlaps.length > 0 ? (
         <div className="flex flex-wrap items-center gap-1.5 rounded-md border border-warning-border bg-warning-soft px-2.5 py-1.5 text-xs text-warning-foreground">
@@ -198,7 +230,7 @@ function PluginCard({ plugin }: { plugin: NativePluginRecord }) {
 }
 
 export function ThirdPartyPluginsView({ search, setSearch }: { search: string; setSearch: (value: string) => void }) {
-  const { state, generation } = usePanel()
+  const { state, set, generation } = usePanel()
   const [data, setData] = React.useState<NativePluginReport | null>(null)
   const [error, setError] = React.useState("")
   const [loading, setLoading] = React.useState(true)
@@ -226,6 +258,11 @@ export function ThirdPartyPluginsView({ search, setSearch }: { search: string; s
     return () => { live = false }
   }, [state.data, generation])
 
+  React.useEffect(() => {
+    set({ pluginMods: data?.plugins.flatMap(modsOf) ?? [] })
+    return () => set({ pluginMods: [] })
+  }, [data, set])
+
   const filtered = React.useMemo(() => {
     if (!data) return []
     const q = search.trim().toLowerCase()
@@ -248,6 +285,7 @@ export function ThirdPartyPluginsView({ search, setSearch }: { search: string; s
           ...p.parts.commands,
           ...p.parts.mcpServers,
           ...p.parts.hooks.events,
+          ...shownMods(p).map((mod) => `mod ${modPlace(mod)}`),
           ...p.overlaps.map((o) => `${o.profile} ${o.name}`),
           ...p.warnings,
           ...(p.unopenedFolders?.map((f) => `${f.folder} ${f.path}`) ?? []),

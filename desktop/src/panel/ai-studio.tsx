@@ -17,6 +17,7 @@ import { Textarea } from "@/components/ui/textarea"
 
 import { RouteChoicePanel, SourceChoicePanel, useCodePlugins, type RouteChoice, type SourceChoice } from "./code-choices"
 import { count, isWholePackMember, OPEN_DRAFT, request, timeLeft, type DraftSummary } from "./model"
+import { modLabel, modLine } from "./mods-model"
 import { usePanel, type Compose, viewOn } from "./panel-state"
 import { saveAllowed } from "./save-rule"
 import { routeLabel, type SendRoute } from "./send-rule"
@@ -30,6 +31,7 @@ import { Cap, ListPane, Note, Row, Rows } from "./parts"
 import { HARNESSES } from "../../../src/harness-registry"
 import { ignoredLinkPartNotice } from "../../../src/ignored-link-part"
 import type { ReachCard } from "../../../src/checks"
+import type { DraftMod } from "../../../src/import-draft"
 import { CapabilityReach } from "./reach-card"
 
 export const AGENT_CHOICES = HARNESSES.filter((agent) => agent.profile !== "none").map((agent) => [agent.id, agent.display] as const)
@@ -536,6 +538,28 @@ function ReviewCard({ id, kind, draft, checks: report, busy, compared = true, on
         <section className="flex flex-col gap-1.5">
           <Cap>Safety check</Cap>
           <div className="rounded-md border px-2.5 py-2 text-xs text-muted-foreground"><CapabilityReach reach={checks.reach} scope="This describes everything scanned in the draft, including items not chosen." /></div>
+        </section>
+      ) : null}
+
+      {preview?.mods?.length ? (
+        <section aria-label="Mods" className="flex flex-col gap-1.5 text-xs">
+          <Cap>Mods</Cap>
+          <ul className="m-0 flex list-none flex-col gap-1.5 p-0">
+            {(preview.mods as DraftMod[]).map((mod, i) => (
+              <li key={i} className="flex items-baseline gap-2">
+                <Badge variant={mod.problem ? "warning" : "secondary"}>{modLabel(mod)}</Badge>
+                <div className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+                  <b>{mod.plugin}</b> <span className="text-muted-foreground">{modLine(mod)}{mod.saved || mod.problem ? "" : ". Save leaves it out"}</span>
+                  <details className="mt-0.5 text-muted-foreground">
+                    <summary className="w-fit cursor-pointer">Details</summary>
+                    <p className="m-0 mt-1">{preview.modWarning}</p>
+                    {mod.note ? <p className="m-0 mt-1">{mod.note}.</p> : null}
+                    {mod.declaredIn === "." ? null : <p className="m-0 mt-1">Declared in <span className="font-mono text-[11px] break-all">{mod.root === "." ? mod.declaredIn : `${mod.root}/${mod.declaredIn}`}</span></p>}
+                  </details>
+                </div>
+              </li>
+            ))}
+          </ul>
         </section>
       ) : null}
 

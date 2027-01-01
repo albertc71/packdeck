@@ -13,6 +13,7 @@ import { MENU, MENU_ITEM, MEDIUM, Refusal, Sheet, SheetEnd, SMALL } from "./home
 import { isUpdatablePack } from "./hub-shared"
 import { TYPES, type LibraryKind } from "./library-model"
 import { count, grokOnly, installedPackInfo, isWholePackMember, packName, packSwitchState, packTitle, request, type Pack, type Profile } from "./model"
+import { modCounts, type ModRecord } from "./mods-model"
 import { usePanel, type State } from "./panel-state"
 import { PackBadge, PanelSwitch } from "./parts"
 
@@ -45,7 +46,7 @@ function PackSwitch({ pack }: { pack: Pack }) {
 
 const UPDATES_OFF = "Pack updates are off by default. Settings has the switch."
 
-export function PackHeading({ packId, size, kind }: { packId: string; size: number; kind: LibraryKind }) {
+export function PackHeading({ packId, size, mods, kind }: { packId: string; size: number; mods: ModRecord["mod"][]; kind: LibraryKind }) {
   const { profiles, packFor } = usePanel()
   const pack = packFor(packId)
   const care = usePackCare(pack)
@@ -59,7 +60,8 @@ export function PackHeading({ packId, size, kind }: { packId: string; size: numb
     info ? (skills ? info.compactPath : "") : pack?.author,
     pack?.commit ? `@${pack.commit.slice(0, 7)}` : "",
     pack?.libraryOnly ? "In the library only" : "",
-    count(size, noun.replace(/s$/, "")),
+    mods.length && size === mods.length ? "" : count(size - mods.length, noun.replace(/s$/, "")),
+    ...modCounts(mods),
     skills && care?.sw.total ? care.sw.statusText : "",
     skills && care?.sw.systemCount ? `${care.sw.systemCount} system kept on` : "",
   ].filter(Boolean).join(" · ")
@@ -146,6 +148,7 @@ export function RemovePack() {
     : reader.kind === "hook" ? hooks.find((h) => h.id === reader.hookId)?.packId
     : reader.kind === "agent" ? subagents.find((a) => a.id === reader.agentId)?.packId
     : reader.kind === "mcp" ? mcpServers.find((m) => m.id === reader.mcpId)?.packId
+    : reader.kind === "mod" ? state.mods?.list.find((mod) => mod.id === reader.modId)?.packId
     : commands.find((c) => c.id === reader.commandId)?.packId) === pack.id
   return (
     <Sheet title={`Remove ${title} from the library?`} description="Its source files stay." busy={state.busy} onClose={close}>
