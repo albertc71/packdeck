@@ -5051,7 +5051,10 @@ journey("a set your coding agent stages shows on Home and waits on the change ca
   assert.deepEqual(members(), ["grill-with-docs", "tdd"]);
   assert.notDeepEqual(reached(), before);
   assert.match(await card.innerText(), /Applied/);
-  assert.equal(await page.locator('[data-testid="plugin-history"]').getByText(daily.title).count(), 1);
+  // The card is there as soon as Plugins opens, and History is read after that.
+  const applied = page.locator('[data-testid="plugin-history"]').getByText(daily.title);
+  await applied.first().waitFor();
+  assert.equal(await applied.count(), 1);
   await page.locator('[aria-label="Change card and History"]').scrollIntoViewIfNeeded();
   await settled(page);
   await shot(page, "staged-applied");
