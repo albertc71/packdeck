@@ -46,12 +46,16 @@ function pluginAndSkillPack(dir: string, withSkillHook = true) {
   return { pack, skillText };
 }
 
-function makeSandbox(t: TestContext, registerWithCli = false) {
+function makeSandbox(t: TestContext, registerWithCli = false, linkedHome = false) {
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-home-dedupe-")));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = { ...defaultHomes(path.join(root, "home")), packdeck: path.join(root, "packdeck") };
   for (const dir of [homes.claude, homes.codex, homes.gemini, homes.grok, homes.pi!]) {
     fs.mkdirSync(dir, { recursive: true });
+  }
+  if (linkedHome) {
+    fs.mkdirSync(path.join(root, "library"));
+    fs.symlinkSync(path.join(root, "library"), homes.packdeck, "junction");
   }
   const sent: string[] = [];
   const refused: { agent?: string } = {};
@@ -746,10 +750,10 @@ test("bounded check: Home offers Deduplicate exactly when running it changes a l
     if (refusal) assert.ok(![...hooks, ...subagents].some(({ canDeduplicate }) => canDeduplicate), `${name}: an Inspector offers a refused fix`);
     return before;
   };
-  for (const item of cases) {
-    const box = makeSandbox(t);
+  for (const item of cases) for (const linkedHome of item.name.endsWith("plugin-plus-skill") ? [false, true] : [false]) {
+    const box = makeSandbox(t, false, linkedHome);
     if (item.setupCase(box, t) === false) continue;
-    const before = check(box, item.name, item.expected, item.refusal);
+    const before = check(box, `${item.name}${linkedHome ? "-linked-home" : ""}`, item.expected, item.refusal);
     if (item.name === "retained-plugin-plus-skill") {
       const approved = (report: HomeReport) => report.activeDuplicates.some((row) => row.harness === "claude" &&
         row.items.some((load) => load.declaredBySkill === "ship"));
@@ -911,8 +915,8 @@ test("bounded check: Home offers Deduplicate exactly when running it changes a l
     }
   }
 
-  for (const scenario of ["rebuild", "marketplace-extra-key", "current", "switch"] as const) {
-    const box = makeSandbox(t, true);
+  for (const linkedHome of [false, true]) for (const scenario of ["rebuild", "marketplace-extra-key", "current", "switch"] as const) {
+    const box = makeSandbox(t, true, linkedHome);
     const pack = box.engine.add(hookPack(box.root, "guard", "echo hi"));
     box.allowAllHooks();
     box.engine.createProfile("Work");
@@ -933,8 +937,9 @@ test("bounded check: Home offers Deduplicate exactly when running it changes a l
     write(path.join(box.homes.codex, "hooks.json"), personal);
     const expected = scenario === "rebuild" || scenario === "switch";
     box.sent.length = 0;
-    const before = check(box, `codex-${scenario}`, expected);
-    assert.deepEqual(before.activeDuplicates.map((row) => row.harness), ["codex"], scenario);
-    assert.deepEqual(box.sent.filter((line) => line.startsWith("codex add")), expected ? ["codex add pd-work@packdeck"] : [], scenario);
+    const name = `codex-${scenario}${linkedHome ? "-linked-home" : ""}`;
+    const before = check(box, name, expected);
+    assert.deepEqual(before.activeDuplicates.map((row) => row.harness), ["codex"], name);
+    assert.deepEqual(box.sent.filter((line) => line.startsWith("codex add")), expected ? ["codex add pd-work@packdeck"] : [], name);
   }
 });

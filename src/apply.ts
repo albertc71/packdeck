@@ -1776,7 +1776,7 @@ export function draftDedupeFix(configured: string, base: ApplyOptions) {
     undefined, [], undefined, grokMode, undefined, undefined, (place, id) => switched.add(`${place}\0${id}`));
   const antigravityPlugins: unknown = homes.inactiveAgents?.includes("antigravity") ? undefined
     : readAntigravitySettings(path.join(homes.gemini, "config.json"), read).plugins;
-  return { options, before, state, profiles, packs, switches, grokMode, singleSkillSwitch, marketplace, mayChange, read, switched, codexPlace, antigravityPlugins };
+  return { home, options, before, state, profiles, storedPacks, packs, switches, grokMode, singleSkillSwitch, marketplace, mayChange, read, switched, codexPlace, antigravityPlugins };
 }
 
 // A competing copy can sit inside a different member. Neither its text nor its helpers belong in that member's files.
@@ -5934,9 +5934,9 @@ function grokPreviewFiles(files: Map<string, Buffer>, skillFolders: Set<string>,
 }
 
 // What the drafted fix would do to one listed load. A refused fix changes none of them.
-export function dedupeCopyChange(home: string, fix: ReturnType<typeof draftDedupeFix> | undefined): DedupeCopyChange {
+export function dedupeCopyChange(fix: ReturnType<typeof draftDedupeFix> | undefined): DedupeCopyChange {
   if (!fix) return () => undefined;
-  const { options, before, state, profiles, packs, switches, grokMode, singleSkillSwitch, marketplace, mayChange, read, switched, codexPlace, antigravityPlugins } = fix;
+  const { home, options, before, state, profiles, storedPacks, packs, switches, grokMode, singleSkillSwitch, marketplace, mayChange, read, switched, codexPlace, antigravityPlugins } = fix;
   const { homes } = options;
   const approvals = loadApprovals(home);
   const grokReady = (slug?: string) => !homes.inactiveAgents?.includes("grok") && isFolder(homes.grok) &&
@@ -5945,7 +5945,7 @@ export function dedupeCopyChange(home: string, fix: ReturnType<typeof draftDedup
   let plan: ReturnType<typeof buildApplyDedupePlan> | undefined;
   const forSlug = (slug: string) => {
     plan ??= buildApplyDedupePlan(home, homes, profiles, packs, approvals, inventory, switches, grokMode,
-      settingsAfterSwitches(home, options, before, packs, switches, grokMode));
+      settingsAfterSwitches(home, options, before, storedPacks, switches, grokMode));
     return plan.bySlug.get(slug);
   };
   const previews = new Map<string, { files: Map<string, Buffer>; grok: Map<string, Buffer>; helpers: Map<string, RestoreHelper> }>();

@@ -3185,7 +3185,7 @@ export function openEngine(options: EngineOptions) {
           fix = collectingSettingsErrors(undefined, () => leavingClosed(() => draftDedupeFix(options.home, { ...options, ...effectiveHomes() }), (drafted) => drafted));
         } catch { /* Any refusal hides the button everywhere; a run of the fix is what names it. */ }
       }
-      const copyChange = opts?.forecastFix ? dedupeCopyChange(options.home, fix) : undefined;
+      const copyChange = opts?.forecastFix ? dedupeCopyChange(fix) : undefined;
       const check = (homes: Homes) => runDedupeCheck(options.home, homes, {
         verifyGrok: opts?.verifyGrok,
         grokBin: opts?.grokBin,
