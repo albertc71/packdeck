@@ -3430,8 +3430,8 @@ function probeAntigravityEntry(
 // three things must tie the copy to Packdeck. Its own list of parts is often the only one left: removing a pack takes the
 // generated plugin away, and a copy the person installed has no record. A closed copy hides that list, so dedupe warns on any
 // closed pd-* copy it cannot inspect, while a caller watching unopened folders hears of it only when that folder itself is
-// closed and one of the other two ties it to Packdeck. Only the duplicate check needs copies without hooks.json; the
-// hook readers, including Loadout, must not start opening their metadata.
+// closed and one of the other two ties it to Packdeck. The hook readers need only copies with hooks.json. Dedupe and
+// Loadout also need hookless copies, but Loadout must not follow links to establish a tie.
 export function formerAntigravityCopies(
   home: string,
   gemini: string,
@@ -3439,7 +3439,7 @@ export function formerAntigravityCopies(
   recorded: readonly string[],
   warnings?: DedupeWarning[],
   onClosed?: (slug: string, folder: string, error: NodeJS.ErrnoException) => void,
-  parts: "hooks" | "all" = "hooks",
+  parts: "hooks" | "all" | "plain" = "hooks",
 ): { slug: string; folder: string }[] {
   const root = path.join(gemini, "plugins");
   const generated = path.join(home, "generated", "marketplace", "plugins");
@@ -3459,8 +3459,28 @@ export function formerAntigravityCopies(
     const found: { slug: string; folder: string }[] = [];
     for (const slug of slugs) {
       const folder = path.join(root, slug);
+      if (parts === "plain") {
+        try {
+          if (fs.lstatSync(folder).isSymbolicLink()) {
+            const tiedOutside = known.has(normalizePath(path.join(place, slug)))
+              || probeAntigravityEntry(path.join(generated, slug), "dir", path.join(generated, slug), warnings);
+            if (tiedOutside) found.push({ slug, folder });
+            continue;
+          }
+        } catch (error) {
+          if (!isGone(error)) {
+            pushWarningOnce(warnings, {
+              code: "unreadable-path",
+              harness: "antigravity",
+              path: folder,
+              message: `${folder} could not be read (${(error as NodeJS.ErrnoException).code ?? "error"})`,
+            });
+          }
+          continue;
+        }
+      }
       if (!probeAntigravityEntry(folder, "dir", folder, warnings)) continue;
-      if (!probeAntigravityEntry(path.join(folder, "hooks.json"), "file", folder, warnings)) {
+      if (parts !== "plain" && !probeAntigravityEntry(path.join(folder, "hooks.json"), "file", folder, warnings)) {
         // Reuse the probe's warning above and report only when this folder itself is closed and tied outside it.
         const error = closedBy(folder);
         if (error && onClosed && !closedBy(root) && (known.has(normalizePath(path.join(place, slug))) || probeAntigravityEntry(path.join(generated, slug), "dir", path.join(generated, slug), warnings))) {
@@ -3468,9 +3488,36 @@ export function formerAntigravityCopies(
         }
         if (error || parts === "hooks") continue;
       }
+      const hasPlainPartsRecord = (marker: string): boolean => {
+        try {
+          const stat = fs.lstatSync(marker);
+          if (stat.isSymbolicLink()) {
+            pushWarningOnce(warnings, {
+              code: "unreadable-path",
+              harness: "antigravity",
+              path: marker,
+              message: `${marker} skipped because it is a symbolic link`,
+            });
+            return false;
+          }
+          return stat.isFile();
+        } catch (error) {
+          if (!isGone(error)) {
+            pushWarningOnce(warnings, {
+              code: "unreadable-path",
+              harness: "antigravity",
+              path: folder,
+              message: `${folder} could not be read (${(error as NodeJS.ErrnoException).code ?? "error"})`,
+            });
+          }
+          return false;
+        }
+      };
       const tied = known.has(normalizePath(path.join(place, slug)))
         || probeAntigravityEntry(path.join(generated, slug), "dir", path.join(generated, slug), warnings)
-        || probeAntigravityEntry(path.join(folder, PARTS_RECORD), "file", folder, warnings);
+        || (parts !== "plain"
+          ? probeAntigravityEntry(path.join(folder, PARTS_RECORD), "file", folder, warnings)
+          : hasPlainPartsRecord(path.join(folder, PARTS_RECORD)));
       if (tied) found.push({ slug, folder });
     }
     return found;
