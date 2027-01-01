@@ -622,7 +622,7 @@ test("copying back to the server's own agent is refused", (t) => {
 // Formal rule 3 (bounded round trip):
 // Copying an installed server via applyMcpCopy writes only the chosen target with the exact previewed bytes,
 // leaves all other agents byte-identical, records the write in translated-mcp.json, and Restore takes it back byte for byte,
-// for all agents or for the chosen agent alone.
+// for all agents or for the chosen agent alone. Restore for one agent leaves a copy in another agent, and its record, as they are.
 for (const dst of ["codex", "grok", "gemini-cli", "opencode", "antigravity"] as const) {
   for (const mode of ["existing", "new-file"] as const) for (const scope of [{ kind: "all" }, { kind: "agent", agent: dst }] as const) {
     test(`bounded round trip: claude -> ${dst} (${mode}) restores byte for byte with Restore for ${scope.kind === "all" ? "all agents" : `${dst} alone`}`, (t) => {
@@ -636,6 +636,12 @@ for (const dst of ["codex", "grok", "gemini-cli", "opencode", "antigravity"] as 
           },
         },
       }, null, 2) + "\n");
+
+      const other = dst === "codex" ? "grok" : "codex";
+      const otherBytes = fs.readFileSync(files[other]);
+      engine().applyMcpCopy("claude-json:mcp:linear", other, engine().previewMcpCopy("claude-json:mcp:linear", other).previewHash!);
+      const otherCopied = fs.readFileSync(files[other]);
+      assert.notDeepEqual(otherCopied, otherBytes);
 
       let targetFile = files[dst];
       if (mode === "new-file") {
@@ -660,16 +666,15 @@ for (const dst of ["codex", "grok", "gemini-cli", "opencode", "antigravity"] as 
         if (k !== dst) assert.equal(snapshotFiles(tracked)[k], hash, `${k} must stay byte-identical`);
       }
 
-      const journal = JSON.parse(fs.readFileSync(path.join(homes.packdeck, "translated-mcp.json"), "utf8"));
-      assert.equal(journal.entries.length, 1);
-      assert.equal(journal.entries[0].file, targetFile);
+      const recorded = () => JSON.parse(fs.readFileSync(path.join(homes.packdeck, "translated-mcp.json"), "utf8")).entries.map((entry: { file: string }) => entry.file);
+      assert.deepEqual(recorded(), [files[other], targetFile]);
 
       const notices = engine().restore(false, { scope });
       assert.ok(notices.every((line) => !line.includes("kept the ownership record")), notices.join("\n"));
       if (mode === "new-file") assert.equal(fs.existsSync(targetFile), false);
       else assert.deepEqual(fs.readFileSync(targetFile), preBytes);
-      const afterJournal = JSON.parse(fs.readFileSync(path.join(homes.packdeck, "translated-mcp.json"), "utf8"));
-      assert.equal(afterJournal.entries.length, 0);
+      assert.deepEqual(fs.readFileSync(files[other]), scope.kind === "all" ? otherBytes : otherCopied);
+      assert.deepEqual(recorded(), scope.kind === "all" ? [] : [files[other]]);
     });
   }
 }
