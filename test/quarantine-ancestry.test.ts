@@ -242,6 +242,11 @@ for (const [what, { apart, copying, saving, place, names, tidy }] of Object.entr
 const arrivals: Record<string, (folder: string) => void> = {
   "is edited": (folder) => fs.writeFileSync(path.join(folder, "notes.md"), "Ask support first.\n"),
   "is replaced by one that reads the same": (folder) => { fs.renameSync(folder, `${folder}-before`); fs.cpSync(`${folder}-before`, folder, { recursive: true }); },
+  "is reached through a link": (folder) => {
+    const parent = path.dirname(folder);
+    fs.renameSync(parent, `${parent}-before`);
+    fs.symlinkSync(`${parent}-before`, parent, linkType);
+  },
 };
 const moves: Record<string, { enabled: boolean; around?: boolean; undone?: boolean }> = {
   "off": { enabled: false }, "back on": { enabled: true }, "back on around a skill that is on": { enabled: true, around: true },
@@ -297,12 +302,49 @@ for (const [what, arrive] of Object.entries(arrivals)) for (const [way, { enable
     assert.equal(fs.existsSync(to), enabled);
     if (enabled) assert.equal(read(own), text("triage", "support"));
     if (around) assert.equal(read(path.join(own, "notes")), text("notes", "release"));
+    assert.deepEqual(fs.readdirSync(path.dirname(own)).filter((name) => name.startsWith(".")), []);
     assert.deepEqual(loadQuarantine(homes.packdeck).map(({ name }) => name), ["release"]);
   });
 }
 
+// Node refuses to read a file of more than 2 GiB at once, which a skill's own Git history can hold.
+test("a skill with a Git pack too large to read at once goes off and back on between disks", (t) => {
+  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-large-")));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const homes = defaultHomes(base), disabled = path.join(homes.packdeck, "disabled") + path.sep;
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [base], registerWithCli: false });
+  const own = path.join(homes.skillRoots.find((r) => r.id === "cursor")!.path, "triage"), pack = path.join(own, ".git", "objects", "pack", "pack-1.pack");
+  const bytes = Buffer.alloc(3 << 20, "delta");
+  skill(own, "triage", "support");
+  fs.mkdirSync(path.dirname(pack), { recursive: true });
+  fs.writeFileSync(pack, bytes);
+  const { renameSync: rename, readFileSync: whole, readSync: piece } = fs;
+  let largest = 0;
+  const mocks = [
+    t.mock.method(fs, "renameSync", (from: string, to: string) => {
+      if (from.startsWith(disabled) !== to.startsWith(disabled) && fs.lstatSync(from).isDirectory()) throw Object.assign(new Error("Cross-device rename"), { code: "EXDEV" });
+      rename(from, to);
+    }),
+    t.mock.method(fs, "readFileSync", ((...args: Parameters<typeof whole>) => {
+      if (String(args[0]).endsWith(".pack")) throw Object.assign(new RangeError("File size is greater than 2 GiB"), { code: "ERR_FS_FILE_TOO_LARGE" });
+      return whole(...args);
+    }) as never),
+    t.mock.method(fs, "readSync", ((...args: [number, Buffer, number, number, number | null]) => {
+      largest = Math.max(largest, args[1].byteLength);
+      return piece(...args);
+    }) as never),
+  ];
+  for (const enabled of [false, true]) {
+    engine.toggleInstalledSkill({ packId: "installed:cursor", relativePath: "triage", harness: "cursor", enabled });
+    assert.equal(fs.existsSync(pack), enabled);
+  }
+  for (const { mock } of mocks) mock.restore();
+  assert.ok(largest > 0 && largest < bytes.length, `read ${largest} bytes at once`);
+  assert.ok(fs.readFileSync(pack).equals(bytes));
+});
+
 // A person can give these folders access rules and dates that a folder made again would not have.
-test("a refused switch back on around a skill that is on leaves that skill in the very same folders", (t) => {
+for (const refused of ["its record cannot be saved", "what follows its record fails"]) test(`a switch back on around a skill that is on leaves that skill in the very same folders when ${refused}`, (t) => {
   const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-around-")));
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
   const homes = defaultHomes(base);
@@ -313,14 +355,22 @@ test("a refused switch back on around a skill that is on leaves that skill in th
   skill(path.join(group, "notes"), "notes", "release");
   skill(path.join(path.dirname(own), "release"), "release", "release");
   for (const [place, enabled] of [["release", false], ["triage/ops/notes", false], ["triage", false], ["triage/ops/notes", true]] as const) turn(place, enabled);
-  const same = () => [own, group].map((folder) => fs.lstatSync(folder, { bigint: true })).map(({ dev, ino, birthtimeNs }) => [dev, ino, birthtimeNs]);
+  for (const folder of [own, group]) fs.chmodSync(folder, 0o700);
+  // Git keeps no empty folder, so the one around the inner skill can be missing from the skill that is off.
+  fs.rmdirSync(path.join(loadQuarantine(homes.packdeck).find(({ name }) => name === "triage")!.quarantinePath, "ops"));
+  const same = () => [own, group].map((folder) => fs.lstatSync(folder, { bigint: true })).map(({ dev, ino, birthtimeNs, mode }) => [dev, ino, birthtimeNs, mode]);
   const before = same(), rename = fs.renameSync;
+  let saved = false;
   const mock = t.mock.method(fs, "renameSync", (from: string, to: string) => {
-    if (to === path.join(homes.packdeck, "disabled", "manifest.json")) throw new Error("no space left");
+    const record = to === path.join(homes.packdeck, "disabled", "manifest.json");
+    if (refused === "its record cannot be saved" ? record : saved) {
+      mock.mock.restore();
+      throw new Error("no space left");
+    }
     rename(from, to);
+    saved ||= record;
   });
   assert.throws(() => turn("triage", true), /no space left/);
-  mock.mock.restore();
   assert.deepEqual(same(), before);
   assert.deepEqual(fs.readdirSync(own), ["ops"]);
   assert.equal(read(path.join(group, "notes")), text("notes", "release"));

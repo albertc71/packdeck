@@ -24,8 +24,8 @@ const NAMES = ["style-guide", SHARED, INNER, "code-review", "release-notes", "sq
 // The skills each agent loads after the switch, the library's skills that are off and the folders that are moved away.
 type Outcome = { claude: string[]; codex: string[]; grok: string[]; cursor: string[]; libraryOff: string[]; away: string[] };
 const NOTHING = { claude: [], codex: [], grok: [], cursor: [] };
-// inner: another skill's folder lies in the shared skill's own. Each outcome is what the switch is asked to do, for a
-// library with every skill; one without settings has fewer, and no Grok Build terminal.
+// inner: another skill's folder lies two folders down in the shared skill's own. Each outcome is what the switch is
+// asked to do, for a library with every skill; one without settings has fewer, and no Grok Build terminal.
 const switches: Record<string, { run: (engine: Engine) => { effects: string[] }; first?: (engine: Engine) => unknown; bySettings: boolean; inner?: boolean; outcome: Outcome }> = {
   "every skill off": {
     run: (engine) => engine.allPacksOff(), bySettings: true,
@@ -71,7 +71,7 @@ function library(t: TestContext, bySettings: boolean, inner = false) {
   const cursor = path.join(homes.cursor!, "skills"), own = path.join(homes.claude, "skills"), source = path.join(root, "work", "team");
   skill(cursor, "style-guide", "Checks the wording of the user guide");
   for (const folder of [cursor, path.join(source, "skills")]) skill(folder, SHARED, "Summarizes a pull request for its reviewer");
-  if (inner) skill(path.join(cursor, SHARED), INNER, "Lists what changed in each file");
+  if (inner) skill(path.join(cursor, SHARED, "review"), INNER, "Lists what changed in each file");
   skill(path.join(source, "skills"), "sql-review", "Checks a migration for locks and lost data");
   if (bySettings) for (const name of ["code-review", "release-notes"]) skill(own, name, `Steps for ${name}`);
   const settings = path.join(homes.claude, "settings.json");
@@ -86,7 +86,7 @@ function library(t: TestContext, bySettings: boolean, inner = false) {
   engine.on("Daily");
   if (bySettings) engine.skillSwitch("release-notes", false, "installed:claude");
   const text = (file: string) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "");
-  const place = (name: string) => (name === INNER ? path.join(SHARED, INNER) : name);
+  const place = (name: string) => (name === INNER ? path.join(SHARED, "review", INNER) : name);
   // Claude Code and Codex take the profile's skills from Packdeck's own copy of its plugin, Grok Build terminal from one in
   // its own folder.
   const plugins: Record<string, string> = { claude: path.join(homes.packdeck, "generated", "marketplace", "plugins"), grok: path.join(homes.grok, "plugins") };
@@ -127,6 +127,12 @@ function library(t: TestContext, bySettings: boolean, inner = false) {
   const notes = /^\.packdeck[\\/](agent-installs\.json|generated[\\/]published[\\/])/;
   const files = ({ withNotes = false } = {}) => new Map((fs.readdirSync(root, { recursive: true }) as string[]).map((name) => [name, fs.lstatSync(path.join(root, name))] as const)
     .filter(([name, info]) => !info.isDirectory() && (withNotes || !notes.test(name))).map(([name, info]) => [name, info.isSymbolicLink() ? fs.readlinkSync(path.join(root, name)) : text(path.join(root, name))]));
+  // The agents' own skill folders with all in them, each with what makes it the same folder and its access bits.
+  const folders = bySettings ? [cursor, own] : [cursor];
+  const dirs = () => new Map(folders.flatMap((folder) => [folder, ...(fs.readdirSync(folder, { recursive: true }) as string[]).map((name) => path.join(folder, name))])
+    .map((name) => [name, fs.lstatSync(name)] as const).filter(([, info]) => info.isDirectory()).map(([name, { ino, mode }]) => [name, { ino, mode: mode & 0o777 }]));
+  // A person can close a folder to others, which a folder made anew would not be.
+  const shut = () => { for (const name of dirs().keys()) fs.chmodSync(name, 0o700); };
   const copy = (from: string, to: string) => {
     removeTree(to, true);
     fs.cpSync(from, to, { recursive: true, preserveTimestamps: true, verbatimSymlinks: true });
@@ -134,10 +140,12 @@ function library(t: TestContext, bySettings: boolean, inner = false) {
   const keep = () => {
     // Packdeck knows the copy it had Codex install by its inode, which a folder put back from a copy cannot have.
     fs.rmSync(path.join(homes.codex, "plugins"), { recursive: true, force: true });
+    shut();
     copy(root, kept);
   };
   const back = () => {
     copy(kept, root);
+    shut();
     // It knows its copy in Grok Build terminal's folder the same way, so its record is given the folder just put back.
     const { key, custody } = grokCustodyOf(homes.packdeck, path.join(plugins.grok, "pd-daily")), file = path.join(homes.packdeck, "state.json");
     const state = JSON.parse(text(file)) as { grokPlugins?: Record<string, unknown> };
@@ -160,7 +168,7 @@ function library(t: TestContext, bySettings: boolean, inner = false) {
       return Object.keys(before).filter((step) => !isDeepStrictEqual(before[step], after[step]));
     }))].sort();
   };
-  return { root, homes, cursor, folders: bySettings ? [cursor, own] : [cursor], settings, open, loads, outcome, reloads, lost, files, keep, back };
+  return { root, homes, cursor, folders, settings, open, loads, outcome, reloads, lost, files, dirs, keep, back };
 }
 
 // The skills an error says are not as they were, each in the words that say so.
@@ -228,7 +236,7 @@ for (const [what, { run, first, bySettings, inner, outcome }] of Object.entries(
     const lab = library(t, bySettings, inner);
     first?.(lab.open());
     lab.keep();
-    const before = lab.loads();
+    const before = lab.loads(), access = [...lab.dirs()];
     run(lab.open());
     const after = lab.loads();
     assert.deepEqual(lab.outcome(), outcome);
@@ -246,6 +254,7 @@ for (const [what, { run, first, bySettings, inner, outcome }] of Object.entries(
           // One failure is always undone, unless the settings already stand or only Packdeck's own leftovers stay. Between
           // disks a folder can also be left half removed, and a finished copy stays when its record cannot be saved.
           if (!("onward" in how) && !("apart" in how) && changed.length > 0) assert.match(error.message, /^The switch went through for | is switched on at .+, but removal of /, label);
+          if (changed.length === 0) for (const [folder, { mode }] of access) assert.equal(fs.lstatSync(folder).mode & 0o777, mode, `${folder}: ${label}`);
         } else assert.deepEqual(now, after, `${label}${effects.join(" | ")}`);
         assert.deepEqual(lab.lost(), [], label);
         for (const name of lab.folders.flatMap((folder) => fs.readdirSync(folder))) assert.ok(NAMES.includes(name) || error?.message.includes(name), `${name} left behind: ${label}`);
@@ -291,12 +300,13 @@ for (const [what, { run, first, inner, outcome }] of Object.entries(switches)) {
     const expected = { ...Object.fromEntries(Object.entries(outcome).map(([part, names]) => [part, names.filter((name) => !own.includes(name))])), grok: [] };
     for (const [reason, cause] of Object.entries(damage)) {
       lab.back();
-      const repair = cause(lab), engine = lab.open(), before = lab.files();
+      const repair = cause(lab), engine = lab.open(), before = lab.files(), dirs = lab.dirs();
       assert.throws(() => run(engine), (error: Error) => {
         assert.deepEqual(told(error.message), [], reason);
         return true;
       }, reason);
       assert.deepEqual(lab.files(), before, reason);
+      assert.deepEqual(lab.dirs(), dirs, reason);
       repair();
       const { effects } = run(engine);
       assert.deepEqual(lab.outcome(), expected, reason);
@@ -387,6 +397,21 @@ test("a refused switch names the skill that only Grok Build terminal's copy of a
   assert.deepEqual(NAMES.filter((name) => !isDeepStrictEqual(now[name], before[name])), ["sql-review"], refusal);
   assert.deepEqual([...new Set(told(refusal))], ["sql-review"], refusal);
   assert.deepEqual(steps(refusal), [reload("grok")], refusal);
+});
+
+// The plugin is written whole, before the settings refuse the switch and again after, so it then holds all its skills.
+test("a refused switch names the skill that the profile's plugin did not hold before", (t) => {
+  const lab = library(t, false), plugin = path.join(lab.homes.packdeck, "generated", "marketplace", "plugins", "pd-daily");
+  for (const folder of ["skills", "claude-skills", "codex-skills"]) fs.rmSync(path.join(plugin, folder, "sql-review"), { recursive: true, force: true });
+  fs.writeFileSync(lab.settings, "[]\n");
+  const before = lab.loads();
+  assert.deepEqual(before["sql-review"].plugin, { claude: false, codex: false, grok: false });
+  let refusal = "";
+  try { lab.open().skillSwitch(SHARED, false); } catch (error) { refusal = (error as Error).message; }
+  const now = lab.loads();
+  assert.deepEqual(NAMES.filter((name) => !isDeepStrictEqual(now[name], before[name])), ["sql-review"], refusal);
+  assert.deepEqual([...new Set(told(refusal))], ["sql-review"], refusal);
+  assert.deepEqual(steps(refusal), [reload("claude"), reload("codex")].sort(), refusal);
 });
 
 // Intent: the maintainer's ruling that a skill whose folder links to another is locked, and may be switched off after a

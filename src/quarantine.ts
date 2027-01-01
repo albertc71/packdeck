@@ -103,13 +103,21 @@ function unreadableEntries(file: string): { file: string; why: string }[] {
   }
 }
 
-// Called before a folder is copied to another disk. What it returns throws once that folder is another one or holds
-// anything else, .git included, since an edit made meanwhile may be in no other place.
-function asCopied(directory: string): () => void {
-  const folder = identity(directory), held = writeDigest(directory);
-  return () => {
-    if (identity(directory) !== folder || writeDigest(directory) !== held) throw new PackdeckError(`${directory} changed while Packdeck copied it, so Packdeck left it there`);
+// Called before a folder is copied to another disk. check throws once that folder or one above it is another one, or it
+// holds anything else, .git included, since an edit made meanwhile may be in no other place.
+function asCopied(directory: string): { check: () => void; remove: () => void } {
+  const route = () => {
+    const folders: Array<string | null> = [];
+    for (let file = path.resolve(directory); ; file = path.dirname(file)) {
+      folders.push(identity(file));
+      if (file === path.dirname(file)) return folders.join();
+    }
   };
+  const found = route(), held = writeDigest(directory);
+  const confirm = (same: boolean) => {
+    if (!same || route() !== found) throw new PackdeckError(`${directory} changed while Packdeck copied it, so Packdeck left it there`);
+  };
+  return { check: () => confirm(writeDigest(directory) === held), remove: () => removeTree(directory, true, () => confirm(true)) };
 }
 
 export function isStrictDescendant(child: string, parent: string): boolean {
@@ -285,7 +293,7 @@ export function quarantineSkill(
     const confirmCopy = () => copy?.confirm(quarantinePath, skill.name, "folder");
     let recorded = false;
     try {
-      const confirmSource = asCopied(skill.directory);
+      const source = asCopied(skill.directory);
       try {
         // The filter keeps Node from copying folders in C++, where on some versions, such as 22.18, a folder it cannot
         // create ends the whole process instead of throwing, so nothing would be undone.
@@ -301,7 +309,7 @@ export function quarantineSkill(
       recorded = true;
       confirmCopy();
       confirm();
-      confirmSource();
+      source.check();
     } catch (error) {
       undoOrReport(error, `Packdeck could not clean up the copy of ${skill.name}. Check ${quarantinePath}.`, () => {
         if (recorded) saveQuarantine(home, manifest);
@@ -364,6 +372,9 @@ function restoredHeldPaths(entry: QuarantineEntry, manifest: readonly Quarantine
 export interface MergeRestoreUndo {
   present: string[];
   createdDirs: string[];
+  // The folder the inner skills were in, which an undo gives back to them. clear removes it once nothing can be undone.
+  aside: string;
+  clear: () => void;
 }
 
 export function undoMergedRestore(
@@ -372,43 +383,43 @@ export function undoMergedRestore(
   undo: MergeRestoreUndo,
   routes: ReturnType<typeof switchRoutes>,
 ): void {
-  routes.confirm(entry.originalPath, entry.name, "folder");
-  checkWriteRoute(entry.originalPath);
-  checkWriteRoute(entry.quarantinePath);
-  if (fs.existsSync(entry.quarantinePath) || isLink(entry.quarantinePath)) {
-    throw new PackdeckError(`Cannot undo restore of ${entry.name}: ${entry.quarantinePath} already exists`, "CONFLICT");
-  }
-  const aside = path.join(path.dirname(entry.originalPath), `.packdeck-undo-${randomUUID()}`);
-  checkWriteRoute(aside);
-  fs.mkdirSync(aside);
+  const { aside } = undo;
   const moved: string[] = [];
+  const dropped: string[] = [];
   let movedOuter = false;
   try {
+    routes.confirm(entry.originalPath, entry.name, "folder");
+    checkWriteRoute(entry.originalPath);
+    checkWriteRoute(entry.quarantinePath);
+    if (fs.existsSync(entry.quarantinePath) || isLink(entry.quarantinePath)) {
+      throw new PackdeckError(`Cannot undo restore of ${entry.name}: ${entry.quarantinePath} already exists`, "CONFLICT");
+    }
     for (const rel of undo.present) {
       const parts = rel.split("/");
-      const dst = path.join(aside, ...parts);
-      fs.mkdirSync(path.dirname(dst), { recursive: true });
-      fs.renameSync(path.join(entry.originalPath, ...parts), dst);
+      fs.renameSync(path.join(entry.originalPath, ...parts), path.join(aside, ...parts));
       moved.push(rel);
     }
-    for (const dir of [...undo.createdDirs].reverse()) fs.rmdirSync(dir);
+    for (const dir of [...undo.createdDirs].reverse()) {
+      fs.rmdirSync(dir);
+      dropped.unshift(dir);
+    }
     fs.mkdirSync(path.dirname(entry.quarantinePath), { recursive: true });
     try {
       fs.renameSync(entry.originalPath, entry.quarantinePath);
       movedOuter = true;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EXDEV") throw error;
-      const confirmSource = asCopied(entry.originalPath);
+      const source = asCopied(entry.originalPath);
       // The filter is there for the reason quarantineSkill gives.
       fs.cpSync(entry.originalPath, entry.quarantinePath, { recursive: true, verbatimSymlinks: true, filter: () => true });
       try {
         if (entry.sha256 && hashSkill(entry.quarantinePath) !== entry.sha256) throw new PackdeckError(`Undo restore copy verification failed for ${entry.name}`);
-        confirmSource();
+        source.check();
       } catch (cause) {
         removeTree(entry.quarantinePath, true);
         throw cause;
       }
-      removeTree(entry.originalPath, true);
+      source.remove();
       movedOuter = true;
     }
     fs.renameSync(aside, entry.originalPath);
@@ -416,7 +427,7 @@ export function undoMergedRestore(
   } catch (error) {
     if (!movedOuter) {
       undoOrReport(error, `Packdeck could not put ${entry.originalPath} back as it was. Check ${aside}.`, () => {
-        for (const dir of undo.createdDirs) if (!fs.existsSync(dir)) fs.mkdirSync(dir);
+        for (const dir of dropped) fs.mkdirSync(dir);
         for (const rel of [...moved].reverse()) {
           const parts = rel.split("/");
           fs.renameSync(path.join(aside, ...parts), path.join(entry.originalPath, ...parts));
@@ -540,20 +551,21 @@ export function checkQuarantineRestore(
   return { destination, stamp, copy, merge: exists, present, ...(existingDigest !== undefined ? { existingDigest } : {}) };
 }
 
-function copiedSource(entry: QuarantineEntry): { place: string; remove: () => void } {
-  const confirm = asCopied(entry.quarantinePath);
+type Leftover = { place: string; remove: () => void };
+function copiedSource(entry: QuarantineEntry): Leftover {
+  const source = asCopied(entry.quarantinePath);
   return {
     place: entry.quarantinePath,
     remove: () => {
-      confirm();
-      removeTree(entry.quarantinePath, true);
+      source.check();
+      source.remove();
     },
   };
 }
 
 // Removes what a restore leaves over, only once its record is saved: until then an undo needs it, and the record would
 // name a folder that is gone. Nothing is undone from here on, so each folder that stays is named.
-function removeLeftovers(entry: QuarantineEntry, leftovers: Array<{ place: string; remove: () => void }>): void {
+function removeLeftovers(entry: QuarantineEntry, leftovers: Leftover[]): void {
   const failures = leftovers.flatMap(({ place, remove }) => {
     try {
       remove();
@@ -628,7 +640,7 @@ export function restoreQuarantinedSkill(home: string, entry: QuarantineEntry, al
     const aside = path.join(path.dirname(entry.originalPath), `.packdeck-merge-${randomUUID()}`);
     checkWriteRoute(aside);
     fs.renameSync(entry.originalPath, aside);
-    const leftovers = [{ place: aside, remove: () => removeEmptyTree(aside) }];
+    const leftovers: Leftover[] = [];
     let crossDevice = false;
     let outerInPlace = false;
     const movedInner: string[] = [];
@@ -676,14 +688,19 @@ export function restoreQuarantinedSkill(home: string, entry: QuarantineEntry, al
         fs.renameSync(aside, entry.originalPath);
       });
     }
-    removeLeftovers(entry, leftovers);
+    const clear = () => removeLeftovers(entry, [{ place: aside, remove: () => removeEmptyTree(aside) }]);
+    try {
+      removeLeftovers(entry, leftovers);
+    } catch (error) {
+      undoOrReport(error, `Check ${aside}.`, clear);
+    }
     pruneEmptyDirs(path.dirname(entry.quarantinePath), path.join(home, "disabled"));
-    return { present, createdDirs };
+    return { present, createdDirs, aside, clear };
   }
 
   // Unset for a finished copy from another disk, since no check could tell that nobody has changed it.
   let undo: (() => void) | undefined;
-  const leftovers: ReturnType<typeof copiedSource>[] = [];
+  const leftovers: Leftover[] = [];
   if (entry.isSymlink) {
     fs.symlinkSync(entry.symlinkTarget!, entry.originalPath, process.platform === "win32" ? "junction" : "dir");
     const made = switchRoutes(entry.originalPath);
@@ -751,7 +768,7 @@ export function restoreAllQuarantined(
       if (run?.dry && restored.some((earlier) => fills(earlier, entry.originalPath))) {
         throw new PackdeckError(`Cannot restore ${entry.name}: ${entry.originalPath} already exists`, "CONFLICT");
       }
-      restoreQuarantinedSkill(home, entry, allowRoots, undefined, run?.dry);
+      restoreQuarantinedSkill(home, entry, allowRoots, undefined, run?.dry)?.clear();
       restored.push(entry);
       run?.note("folder", entry.name, entry.originalPath);
     } catch (error) {

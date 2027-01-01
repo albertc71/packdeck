@@ -1113,7 +1113,7 @@ export function openEngine(options: EngineOptions) {
       if (held.length !== reviewed.length || held.some((entry, i) => checkQuarantineRestore(entry, options.allowRoots, true, all).stamp !== reviewed[i])) {
         throw new PackdeckError("the checked quarantine restores changed; review the set again", "CONFLICT");
       }
-      for (const [i, entry] of held.entries()) restoreQuarantinedSkill(options.home, entry, options.allowRoots, reviewed[i]);
+      for (const [i, entry] of held.entries()) restoreQuarantinedSkill(options.home, entry, options.allowRoots, reviewed[i])?.clear();
     },
     removePack: (packId) => engine.removePack(packId),
     confirmDraft: (draftId) => {
@@ -1587,9 +1587,9 @@ export function openEngine(options: EngineOptions) {
     if (reasons.length) throw new PackdeckError(refused, combineCliErrorCodes(codes));
     return lines;
   };
-  // The skills in the plugin of each profile that is on, by the agent that loads them from there: Claude Code and Codex
-  // take theirs from Packdeck's own copy, and Grok Build terminal has one in its own folder. A folder that cannot be read
-  // holds none, as a switch must not stop for it here.
+  // The skill folders in the plugin of each profile that is on, by the agent that loads them from there: Claude Code and
+  // Codex take theirs from Packdeck's own copy, and Grok Build terminal has one in its own folder. A folder that cannot be
+  // read holds none, as a switch must not stop for it here.
   const inPlugins = (missing: ReadonlySet<HarnessId>) => loadProfiles(options.home).filter(({ on }) => on).flatMap(({ name }) => {
     const slug = pluginSlug(name), own = path.join(options.home, "generated", "marketplace", "plugins", slug);
     const copies: Array<[HarnessId, string]> = [["claude", own], ["codex", own], ["grok", path.join(options.homes.grok, "plugins", slug)]];
@@ -1603,7 +1603,7 @@ export function openEngine(options: EngineOptions) {
   // looked for in its agent's folder and in each agent's settings without asking the record of a move: when an undo fails,
   // that record can say the opposite of where the folder is.
   const standing = (skills: SkillRecord[], missing: ReadonlySet<HarnessId>) => {
-    const { switches } = readSwitches(options.home), moved = loadQuarantine(options.home), plugins = inPlugins(missing);
+    const { switches } = readSwitches(options.home), moved = loadQuarantine(options.home);
     const placed = skills.map((skill) => {
       const root = skill.packId.startsWith("installed:") && options.homes.skillRoots.find(({ id }) => id === skillRootMeta(skill).rootId);
       return root ? { ...skill, directory: path.join(root.path, skill.relativePath ?? path.basename(skill.directory)) } : skill;
@@ -1614,7 +1614,6 @@ export function openEngine(options: EngineOptions) {
       return {
         name, quarantined: moved.some((entry) => entry.packId === packId && entry.relativePath === relativePath),
         saved: saved.map(({ harness, enabled }) => ({ harness, enabled })), readers: readers.map(({ harness }) => harness),
-        plugins: plugins.filter(({ folder }) => folder === skillLinkName(name)).map(({ slug, harness }) => ({ slug, harness })),
       };
     });
   };
@@ -3206,10 +3205,11 @@ export function openEngine(options: EngineOptions) {
       // A folder is put back around the skills already in it, so those move too and a failure can leave them elsewhere.
       const around = quarantineOps.flatMap((op) => (op.enabled && op.originalPath ? [op.originalPath] : []));
       for (const skill of allPackSkills) if (around.some((folder) => isStrictDescendant(skill.directory, folder))) asked.add(skill);
-      // A plugin is replaced whole, so a failure can take the other skills in it from an agent as well.
-      const published = new Set(inPlugins(missing).map(({ folder }) => folder));
-      for (const skill of allPackSkills) if (published.has(skillLinkName(skill.name))) asked.add(skill);
-      const before = standing([...asked], missing);
+      // A switch writes the settings of the library's other skills too, and a profile's plugin whole, so a failure can leave
+      // any of those switched, or a skill in a plugin that did not hold it before.
+      const watched = [...new Set([...asked, ...allPackSkills.filter(({ packId }) => !packId.startsWith("installed:"))])];
+      const standings = () => ({ skills: standing(watched, missing), plugins: inPlugins(missing) });
+      const before = standings();
       let rescanned = false;
       // Restore outer skills before skills inside them using their live originalPath (not quarantinePath or symlinkTarget)
       // so each folder moves back whole, and rollback re-quarantines inner skills first.
@@ -3221,6 +3221,7 @@ export function openEngine(options: EngineOptions) {
       const { base } = publicationHome(options.home);
       const changed = new Set<string>();
       let settled = false;
+      const clearing: Array<() => void> = [];
       try {
         for (const op of orderedQuarantineOps) {
           const rel = op.skill.relativePath ?? path.basename(op.skill.directory);
@@ -3244,8 +3245,10 @@ export function openEngine(options: EngineOptions) {
             const existing = loadQuarantine(options.home).find((e) => e.packId === op.skill.packId && e.relativePath === rel);
             if (existing) {
               const mergeUndo = restoreQuarantinedSkill(options.home, existing, options.allowRoots);
-              if (mergeUndo) routes.replaced(existing.originalPath);
-              else routes.observe(existing.originalPath);
+              if (mergeUndo) {
+                clearing.push(mergeUndo.clear);
+                routes.replaced(existing.originalPath);
+              } else routes.observe(existing.originalPath);
               appliedQuarantine.push({ entry: existing, action: "restore", ...(mergeUndo ? { mergeUndo } : {}) });
             }
           }
@@ -3297,6 +3300,8 @@ export function openEngine(options: EngineOptions) {
           report = after.report ?? report;
           if (after.unwritten) report.effects.push(after.unwritten);
         }
+        settled = true;
+        while (clearing.length > 0) clearing.shift()!();
       } catch (error) {
         const rollbackErrors: unknown[] = [];
         if (!settled) for (const done of [...appliedQuarantine].reverse()) {
@@ -3309,7 +3314,7 @@ export function openEngine(options: EngineOptions) {
                 const kept = isSymlink ? `The link at ${originalPath} still needs restoring to ${symlinkTarget}.` : `The folder is at ${quarantinePath}.`;
                 throw new PackdeckError(`${name} stays switched off because Packdeck could not verify its parent folders. ${kept}`, { cause });
               }
-              restoreQuarantinedSkill(base, done.entry, options.allowRoots);
+              restoreQuarantinedSkill(base, done.entry, options.allowRoots)?.clear();
             } else if (done.mergeUndo) {
               undoMergedRestore(base, done.entry, done.mergeUndo, routes);
             } else {
@@ -3330,6 +3335,13 @@ export function openEngine(options: EngineOptions) {
           }
         }
         const failures = [error, ...rollbackErrors];
+        while (settled && clearing.length > 0) {
+          try {
+            clearing.shift()!();
+          } catch (left) {
+            failures.push(left);
+          }
+        }
         if (rescanned && !settled) {
           const leftOut: string[] = [];
           try {
@@ -3347,16 +3359,21 @@ export function openEngine(options: EngineOptions) {
         // Read back from the files: a skill can stay switched in a folder or in an agent's settings, whichever undo failed.
         let now: typeof before | undefined;
         try {
-          now = standing([...asked], missing);
+          now = standings();
         } catch (readError) {
           failures.push(readError);
         }
-        const kept = before.map((was, index) => ({ was, is: now?.[index] })).filter(({ was, is }) => !isDeepStrictEqual(was, is));
-        const held = nameList.format(new Set(kept.map(({ was }) => was.name)));
+        const kept = before.skills.map((was, index) => ({ was, is: now?.skills[index] })).filter(({ was, is }, index) => now ? !isDeepStrictEqual(was, is) : index < asked.size);
+        const missingFrom = (some: typeof before.plugins, all: typeof before.plugins) => some.filter((one) => !all.some((other) => isDeepStrictEqual(one, other)));
+        const moved = now ? [...missingFrom(before.plugins, now.plugins), ...missingFrom(now.plugins, before.plugins)] : [];
+        const named = (folder: string) => {
+          const names = watched.filter(({ name }) => skillLinkName(name) === folder).map(({ name }) => name);
+          return names.length > 0 ? names : [folder];
+        };
+        const held = nameList.format(new Set([...kept.map(({ was }) => was.name), ...moved.flatMap(({ folder }) => named(folder))]));
         if (failures.length === 1 && !settled && !held) throw error;
-        const loadedBy = (id: HarnessId, { readers, plugins }: (typeof before)[number]) => [readers.includes(id), plugins.filter(({ harness }) => harness === id)];
-        const reloads = registry().specs.filter((spec) => !options.homes.inactiveAgents?.includes(spec.id) &&
-          kept.some(({ was, is }) => is && !isDeepStrictEqual(loadedBy(spec.id, is), loadedBy(spec.id, was)))).map(reloadLine);
+        const reloads = registry().specs.filter((spec) => !options.homes.inactiveAgents?.includes(spec.id) && (moved.some(({ harness }) => harness === spec.id) ||
+          kept.some(({ was, is }) => is && is.readers.includes(spec.id) !== was.readers.includes(spec.id)))).map(reloadLine);
         const details = `${rollbackErrors.length > 0 ? "Toggle failed and quarantine rollback had errors: " : ""}${failures.map((e) => (e instanceof Error ? e.message : String(e))).join("; ")}`;
         const lines = settled
           ? [`The switch went through${held && ` for ${held}`}, but Packdeck could not finish after it: ${details}`, ...leftOn]
