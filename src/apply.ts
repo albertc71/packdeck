@@ -1685,6 +1685,40 @@ export function profileSettingsChecker(home: string, base: ApplyOptions, switche
   };
 }
 
+// Throws where one of the duplicate fix's checks or agent settings edits would stop it, with nothing written. It does not
+// build the plugins apply() writes, so it misses a plugin folder that is read-only.
+export function checkDedupeFix(home: string, base: ApplyOptions): void {
+  const options = { ...base, homes: withPresentAgents(base.homes) };
+  const profiles = loadProfiles(home);
+  const packs = loadPacks(home);
+  const state = loadState(home);
+  assertCommandsStopped(home, { readOnly: true });
+  checkProfileOwnership(home, options, profiles, state);
+  assertPlainGeneratedMarketplace(home, profiles);
+  // Describing a profile looks up each pack it holds, which is where the plugin writer stops at a missing one.
+  for (const profile of profiles) {
+    const present = writable(profile, packs);
+    describe(present.profile, present.packs);
+  }
+  const { read, edit } = draftSettings(options);
+  const draft: EditAgentSettings = (file, mutate, confirm) => {
+    const place = edit(file, (text, at) => {
+      const next = mutate(text, at);
+      if (next === text) return next;
+      assertPlainWritableSettingsTarget(at, fs.lstatSync(at, { throwIfNoEntry: false }));
+      // The write stages a changed file in the folder it is in.
+      if (isFolder(path.dirname(at))) fs.accessSync(path.dirname(at), fs.constants.W_OK);
+      return next;
+    });
+    confirm?.(place);
+    return place;
+  };
+  state.takeovers = discoverTakeovers(options.homes, packs, read, settingsEdit);
+  const gemini = placeKey(options.homes.gemini);
+  writeAgentSettings(home, draft, options, state, profiles, packs, path.join(home, "generated", "marketplace"), state.takeovers, loadSwitches(home),
+    loadSettings(home).singleSkillSwitch === "on", (slug) => foreignAntigravityCopy(options.homes.gemini, gemini, state, slug) === null);
+}
+
 // A competing copy can sit inside a different member. Neither its text nor its helpers belong in that member's files.
 function pluginContents(profile: Profile, packs: PackRecord[]) {
   const ambiguousSkills: { name: string; packId: string; folders: string[] }[] = [];
@@ -7510,15 +7544,6 @@ function assertCodexCopiesOwned(options: ApplyOptions, state: StateFile, place: 
       );
     }
   }
-}
-
-// Without agent commands the generated plugin changes but Codex's cache does not. With them, one unverified
-// copy stops the whole switch, not just the install of that profile.
-export function codexPluginUpdates(home: string, options: ApplyOptions): "off" | "blocked" | "on" {
-  if (!options.registerWithCli || !options.runner) return "off";
-  const place = bookKey(path.join(options.homes.codex, "config.toml"));
-  const book = loadState(home).files[place];
-  return loadProfiles(home).some(({ name }) => foreignCodexCopy(book, path.dirname(place), `${pluginSlug(name)}@packdeck`)) ? "blocked" : "on";
 }
 
 // A copy is there and not the one Packdeck's install left, from one reading of the cache: a copy Packdeck cannot check
