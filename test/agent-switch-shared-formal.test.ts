@@ -58,7 +58,7 @@ interface Layout {
   links?: Record<string, string>;
   grokAbsent?: true;
   cursorCompatOff?: true;
-  // ~/.grok is emptied after Packdeck has written to it on record, so besideLost leaves it out during switches.
+  // An empty ~/.grok with writes on record may be a missing drive, so switches must leave it alone.
   grokEmptied?: true;
   // What comes only once every subagent is off, so no saved record knows of it: Grok Build and the links, or its settings.
   later?: "Grok Build" | "its settings";
@@ -361,9 +361,10 @@ for (const [title, layout] of Object.entries(LAYOUTS)) {
               assert.equal(stderr, `agent ${item.id} does not apply to harness ${harness}`, context);
               counts.notListed += 1;
             } else if (layout.grokEmptied && harness === "grok") {
+              const empty = `Packdeck found ${at(".grok")} empty`;
               const expected = ids.length > 1
-                ? `${[...new Set(ids)].map((id) => `${id} is not loaded by grok`).join("; ")}; nothing was switched`
-                : `agent ${item.id} does not apply to harness grok`;
+                ? `${[...new Set(ids)].map((id) => `${id} cannot be switched for grok: ${empty}`).join("; ")}; nothing was switched`
+                : `${empty}, so it cannot switch subagents for Grok Build terminal`;
               assert.equal(stderr, expected, context);
               counts.notListed += 1;
             } else if (state!.mode === "quarantine" && readers !== undefined && readers !== harness) {

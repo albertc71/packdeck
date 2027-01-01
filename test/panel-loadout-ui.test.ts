@@ -236,12 +236,13 @@ test("the notices of a closed agent folder and a closed subagent folder both say
     nav("skills");
     button("Refresh").click();
     await waitForDom(doc, "the closed agent folder", agents);
-    assert.match(agents(), /switches, All off and Restore still work for your other agents/);
+    const works = /Switches, profile changes, Undo and Restore still work for your other agents and change nothing in it/;
+    assert.match(agents(), works);
     reopen.push(denyRead(reviewer));
     button("Refresh").click();
     await waitForDom(doc, "the closed subagent folder", subagents);
-    assert.match(subagents(), /Skill and profile switches, All off and Restore still work for everything outside it and change nothing in it until you can open it again/);
-    assert.match(agents(), /switches, All off and Restore still work for your other agents/);
+    assert.match(subagents(), /Switches, profile changes, Undo and Restore still work for everything outside it and change nothing in it until you can open it again/);
+    assert.match(agents(), works);
   } finally {
     for (const open of reopen) open();
   }

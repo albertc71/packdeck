@@ -19,10 +19,14 @@ export function SharedHookSwitchDialog({ confirm }: { confirm: SharedHookConfirm
   const includesRequested = single ? single.readers.includes(confirm.requestedHarness) : true
 
   let singleOtherCount = 0
+  const leftOut = confirm.leftOut ?? []
   if (confirm.batch) {
-    const sharedKeys = new Set(confirm.items.map((item) => `${item.id}\0${item.requestedHarness}`))
+    const notOthers = new Set([
+      ...confirm.items.map((item) => `${item.id}\0${item.requestedHarness}`),
+      ...leftOut.map((item) => `${item.id}\0${item.harness ?? ""}`),
+    ])
     for (const target of confirm.batch.targets) {
-      if (sharedKeys.has(`${target.id}\0${target.harness ?? ""}`)) continue
+      if (notOthers.has(`${target.id}\0${target.harness ?? ""}`)) continue
       const hook = hooks.find((candidate) => candidate.id === target.id)
       if (!hook) {
         singleOtherCount += 1
@@ -35,6 +39,7 @@ export function SharedHookSwitchDialog({ confirm }: { confirm: SharedHookConfirm
     }
   }
   const totalSwitchingCount = confirm.items.length + singleOtherCount
+  const askedCount = totalSwitchingCount + leftOut.length
   const batchSharedPhrase = confirm.items.every((item) => item.readers.includes(confirm.requestedHarness))
     ? "read from a file shared with other agents"
     : "read by other agents"
@@ -46,8 +51,8 @@ export function SharedHookSwitchDialog({ confirm }: { confirm: SharedHookConfirm
       : `Switch hook ${verb} for all ${single!.readers.length} agents?`
 
   const description = isBatch
-    ? singleOtherCount > 0
-      ? `You asked to switch ${count(totalSwitchingCount, "hook")} ${verb} for ${requested} only. ${confirm.items.length === 1 ? "One of them is" : `${confirm.items.length} of them are`} ${batchSharedPhrase}, so nothing has changed yet.`
+    ? singleOtherCount > 0 || leftOut.length > 0
+      ? `You asked to switch ${count(askedCount, "hook")} ${verb} for ${requested} only. ${confirm.items.length === 1 ? "One of them is" : `${confirm.items.length} of them are`} ${batchSharedPhrase}, so nothing has changed yet.`
       : `You asked to switch ${count(confirm.items.length, "hook")} ${verb} for ${requested} only. ${confirm.items.length === 1 ? "It is" : "They are"} ${batchSharedPhrase}, so nothing has changed yet.`
     : includesRequested
       ? `This hook is read from one file by all of these agents, so switching it ${verb} for ${requested} switches it ${verb} for all of them.`
@@ -146,6 +151,11 @@ export function SharedHookSwitchDialog({ confirm }: { confirm: SharedHookConfirm
                   {`The other ${count(singleOtherCount, "selected hook")} will switch ${verb} for ${requested} only.`}
                 </p>
               ) : null}
+              {[...new Set(leftOut.map((item) => item.why))].map((why) => (
+                <p key={why} className="text-xs text-muted-foreground [overflow-wrap:anywhere]">
+                  {`${count(leftOut.filter((item) => item.why === why).length, "selected hook")} will not switch: ${why}.`}
+                </p>
+              ))}
             </>
           )}
         </div>

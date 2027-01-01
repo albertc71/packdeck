@@ -5,7 +5,7 @@ import { insideSource, resolveHarnessHomes } from "./paths.ts";
 import { lostFolderSteps, waitingPath, type LostFolderStep } from "./plugin-writes.ts";
 import { resolveLinks, spellOut, stepsBack } from "./resolve-links.ts";
 import { isGone, type DiscoverOptions } from "./skills.ts";
-import type { Homes } from "./types.ts";
+import type { HarnessId, Homes } from "./types.ts";
 
 export interface ClosedFolder {
   path: string;
@@ -159,6 +159,22 @@ export const leftOutAt = (target: string): ClosedFolder | undefined => leftOut.f
 export function refuseLeftOut(target: string): void {
   const folder = leftOutAt(target);
   if (folder) throw new Error(couldNotOpen(folder));
+}
+
+// The folder left out that holds an installed hook, subagent or slash command, which no scan lists while it is closed. An
+// id starts with the name of the agent folder its file is in, and a subagent's ends with the file's place there, since the
+// folder of subagents can be closed alone.
+export function leftOutItem(homes: Homes, id: string): ClosedFolder | undefined {
+  const [root, kind, ...place] = id.split(":");
+  const name = root.replace(/-(.)/g, (_, letter: string) => letter.toUpperCase());
+  const folder = Object.entries(resolveHarnessHomes(homes)).find(([key]) => key === name)?.[1];
+  return folder ? leftOutAt(path.join(folder, kind === "agent" || kind === "persona" ? place.join(":") : "")) : undefined;
+}
+
+// The folder left out that keeps an installed hook or subagent from being switched for an agent. The Grok Build terminal
+// loads those in ~/.claude and ~/.cursor too, and its own folder decides which.
+export function leftOutSwitch(homes: Homes, id: string, harness?: HarnessId): ClosedFolder | undefined {
+  return leftOutItem(homes, id) ?? (harness === "grok" && ["claude", "cursor"].includes(id.split(":")[0]) ? leftOutAt(homes.grok) : undefined);
 }
 
 // The folder found empty that keeps what is in folder out of sight, if one does.
