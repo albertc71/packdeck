@@ -9,6 +9,7 @@ import { entityAllowRoots } from "../src/paths.ts";
 import { saveSettings } from "../src/store.ts";
 import { linearUrl, translationSettings } from "./mcp-translate-fixture.ts";
 import { scratchFolder } from "./scratch-folder.ts";
+import { lateReader } from "./windows-files.ts";
 
 const sha256 = (data: string | Buffer) => createHash("sha256").update(data).digest("hex");
 
@@ -584,6 +585,31 @@ test("bounded stale-preview refusal: local server command, args, env, env_vars, 
     assert.deepEqual(snapshotFiles(files), before, item.label);
     assert.equal(fs.existsSync(path.join(homes.packdeck, "translated-mcp.json")), false, item.label);
   }
+});
+
+// Intent: a virus scanner reading settings Packdeck just wrote must not stop a copy of a server they hold on Windows.
+for (const step of ["preview", "confirm"] as const) test(`a server in settings Packdeck just wrote can be copied when a program closes them during the ${step}`, (t) => {
+  const { homes, files } = translationSettings(scratchFolder(t, "packdeck-mcp-copy-late-"));
+  fs.appendFileSync(files.codex, `\r\n[mcp_servers.linear]\r\nurl = "${linearUrl}"\r\n`);
+  const close = lateReader(t, (place) => path.dirname(place) === path.dirname(files.claude) && place.endsWith(".tmp"));
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: entityAllowRoots(homes) });
+  engine.applyMcpCopy("codex:mcp:linear", "claude", engine.previewMcpCopy("codex:mcp:linear", "claude").previewHash!);
+
+  const { fstatSync, lstatSync, readSync } = fs;
+  let armed = step === "preview";
+  t.mock.method(fs, "readSync", (...args: Parameters<typeof fs.readSync>) => {
+    if (armed && fstatSync(args[0]).ino === lstatSync(files.claude).ino) {
+      armed = false;
+      close(files.claude);
+    }
+    return readSync(...args);
+  });
+  const preview = engine.previewMcpCopy("claude-json:mcp:linear", "grok");
+  assert.equal(preview.canCopy, true);
+  if (step === "confirm") armed = true;
+  engine.applyMcpCopy("claude-json:mcp:linear", "grok", preview.previewHash!);
+  assert.equal(armed, false, "the program closed the settings while Packdeck read them");
+  assert.ok(fs.readFileSync(files.grok, "utf8").includes(preview.write!.added));
 });
 
 test("copying back to the server's own agent is refused", (t) => {
