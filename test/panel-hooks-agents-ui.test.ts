@@ -211,16 +211,11 @@ if (payload.includes("rm -rf")) {
   return { dir, packdeckHome, grokHome, claudeHome, doc, dom, service, requests, calls, idle, type, selectOption, nav };
 }
 
-test("Sidebar and Settings render offline SVG icons for Copilot, Kimi, OpenCode, live detection, plain-English switching explanations, .agents sharing, and Grok dedupe setting", async (t) => {
+test("Settings renders offline SVG icons for Copilot, Kimi, OpenCode, live detection, plain-English switching explanations, .agents sharing, and Grok dedupe setting", async (t) => {
   const { doc, nav, selectOption, idle, requests } = await setupHub(t);
 
-  // The sidebar's one agents button shows four offline icons and how many agents are ready; Settings has the full list
-  const ready = [...doc.querySelectorAll<HTMLButtonElement>("button")].find((node) => /agents ready$/.test(node.getAttribute("aria-label") ?? ""))!;
-  assert.ok(ready, "the sidebar says how many agents are ready");
-  assert.equal(ready.querySelectorAll("svg").length, 4);
-
   // Settings Agents panel shows Detected vs Not detected (the Grok Build desktop app absent), plain-English switching explanations, .agents shared, and hides Infinitary badges while crew plugin is off
-  ready.click();
+  nav("settings");
   await waitForDom(doc, "the agents in Settings", () => doc.querySelector('[data-testid="settings-agents-panel"]'));
   const agentsPanel = doc.querySelector('[data-testid="settings-agents-panel"]')!;
   assert.ok(agentsPanel);

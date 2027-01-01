@@ -7,7 +7,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSepara
 
 import { FirstDone, FirstRun, StayedAsItWas, Unread, UnreadProfiles } from "./first-run"
 import { agentReach } from "./home-model"
-import { AgentStack, MEDIUM, MENU, MENU_ITEM, ScreenHeading, useContents, useLoaded, useMenuFocus } from "./home-parts"
+import { AgentStack, MEDIUM, MENU, MENU_ITEM, PAGE, ScreenHeading, useContents, useLoaded, useMenuFocus } from "./home-parts"
 import { count, type Profile } from "./model"
 import { NeedsYou } from "./needs-you"
 import { usePanel, viewOn } from "./panel-state"
@@ -62,11 +62,11 @@ function Decks({ onImport }: { onImport: () => void }) {
     return `${count(all.skills.length, "skill")}${more ? `, ${more} more` : ""}`
   }
   return (
-    <div className="mx-auto w-full max-w-[900px] px-8 pt-[26px] pb-[84px] max-[700px]:px-4 max-[700px]:pt-5">
-      <div className="mb-[22px] flex flex-wrap items-start gap-3">
+    <div className={PAGE}>
+      <div className="mb-[22px] flex min-h-[50px] items-start gap-3">
         <div className="min-w-0 flex-1">
           <ScreenHeading className="text-2xl">{on.length ? `${count(on.length, "profile")} on` : "Nothing is on"}</ScreenHeading>
-          <p className="mt-[5px] text-muted-foreground">{!on.length ? "Flip a profile to use its skills" : !held.length ? "No skills in it yet" : !ready.length ? "No skills ready in your agents" : `${count(ready.length, "skill")} ready ${!everywhere ? "in your agents" : reached.length === 1 ? `in ${reached[0].display}` : `in all ${reached.length} agents`}`}</p>
+          <p className="mt-[3px] text-muted-foreground">{!on.length ? "Flip a profile to use its skills" : !held.length ? "No skills in it yet" : !ready.length ? "No skills ready in your agents" : `${count(ready.length, "skill")} ready ${!everywhere ? "in your agents" : reached.length === 1 ? `in ${reached[0].display}` : `in all ${reached.length} agents`}`}</p>
         </div>
         <DropdownMenu onOpenChange={menu.onOpenChange}>
           <DropdownMenuTrigger ref={menu.trigger} render={<Button variant="brand" className={MEDIUM} data-focus-key="home-new" />}><PlusIcon data-icon="inline-start" />New</DropdownMenuTrigger>
@@ -82,25 +82,25 @@ function Decks({ onImport }: { onImport: () => void }) {
       </div>
       <NeedsYou />
       {state.skipped.length ? <div className="-mt-3 mb-6"><StayedAsItWas /></div> : null}
-      <ul aria-label="Profiles" className="grid list-none grid-cols-[repeat(auto-fill,minmax(214px,1fr))] gap-x-5 gap-y-[30px] p-0 pt-3.5">
+      <ul aria-label="Profiles" className="grid list-none grid-cols-[repeat(auto-fill,minmax(204px,1fr))] gap-x-5 gap-y-[30px] p-0 pt-3.5">
         {profiles.map((profile, index) => (
           <li key={profile.name} className="deck" data-on={profile.on ? "" : undefined} style={{ "--deck": DECK_COLOURS[index % DECK_COLOURS.length] } as React.CSSProperties}>
-            <div className="deck-card flex flex-col p-4">
+            <div className="deck-card flex flex-col px-4 py-3.5">
               <button type="button" data-focus-key={`profile:${profile.name}`} onClick={() => actions.openProfile(profile.name)}
-                className="flex min-h-0 w-full flex-1 flex-col items-start rounded-lg text-left outline-none after:absolute after:inset-0 after:rounded-[14px] focus-visible:after:ring-3 focus-visible:after:ring-ring/50">
-                <span className="line-clamp-2 text-lg leading-tight font-[620] tracking-[-.01em] [overflow-wrap:anywhere]">{profile.name}</span>
-                <span className="mt-[3px] text-[13px] text-muted-foreground">{holds(profile)}</span>
+                className="flex min-h-0 w-full flex-1 cursor-pointer flex-col items-start justify-center text-left outline-none after:absolute after:inset-0 after:rounded-xl focus-visible:after:outline-2 focus-visible:after:outline-offset-2 focus-visible:after:outline-ring">
+                <span className="line-clamp-2 text-lg leading-[1.35] font-semibold [overflow-wrap:anywhere]">{profile.name}</span>
+                <span className="text-[13px] text-muted-foreground">{holds(profile)}</span>
               </button>
               <div className="flex items-center justify-between gap-3">
                 <AgentStack agents={reached} off={!profile.on} />
-                <span className="relative z-[2] flex"><PanelSwitch size="lg" checked={profile.on} label={`Turn ${profile.on ? "off" : "on"} ${profile.name}`} focusKey={`profile-switch:${profile.name}`} disabled={state.busy} onChange={() => actions.toggleProfile(profile.name, !profile.on)} /></span>
+                <span className="relative z-[2] flex"><PanelSwitch checked={profile.on} label={`Turn ${profile.on ? "off" : "on"} ${profile.name}`} focusKey={`profile-switch:${profile.name}`} disabled={state.busy} onChange={() => actions.toggleProfile(profile.name, !profile.on)} /></span>
               </div>
             </div>
           </li>
         ))}
         <li>
           <button type="button" data-focus-key="new-profile-tile" onClick={actions.startCreate}
-            className="grid h-[156px] w-full place-content-center place-items-center gap-2 rounded-[14px] border-[1.5px] border-dashed font-medium text-muted-foreground transition-colors outline-none hover:bg-surface hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/50">
+            className="grid h-[132px] w-full cursor-pointer place-content-center place-items-center gap-2 rounded-xl text-muted-foreground transition-colors duration-120 hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring">
             <PlusIcon className="size-[18px]" />New profile
           </button>
         </li>

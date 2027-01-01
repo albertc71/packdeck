@@ -9,16 +9,15 @@ import { Input } from "@/components/ui/input"
 
 import type { CurrentStateProfilePreview } from "../../../src/engine"
 import { agentReach, installedCoverage, loadedCoverage, nameList, type CoverageRow } from "./home-model"
-import { BIG, Fold, MEDIUM, QUIET, Refusal, ReloadSteps, ScreenHeading, Sheet, SheetEnd, SheetRow, SMALL } from "./home-parts"
+import { BIG, COLUMN, Fold, MEDIUM, PAGE, QUIET, Refusal, ReloadSteps, ScreenHeading, Sheet, SheetEnd, SheetRow, SMALL } from "./home-parts"
 import { count, request, type Snapshot } from "./model"
 import { NeedsYou } from "./needs-you"
 import { markProfileImpactSeen, usePanel, type ChangeSet } from "./panel-state"
 import { defaultCaptureName } from "./save-current-profile-dialog"
 import { useFreshCheck } from "./set-checks"
 
-const page = "flex min-h-full w-full px-8 py-7 max-[700px]:px-4"
-const column = "m-auto w-full max-w-[560px]"
-const sub = "mt-1.5 text-[15px] text-muted-foreground"
+const column = "max-w-[560px]"
+const sub = "mt-[3px] text-muted-foreground"
 const acts = "mt-[22px] flex flex-wrap items-center gap-[18px]"
 
 const DOT = {
@@ -33,11 +32,11 @@ function Coverage({ rows, agents, picked, onPick, gets }: { rows: CoverageRow[];
     <div className="mt-5 max-h-[min(48vh,436px)] overflow-auto">
       <table className="w-full table-fixed border-collapse text-sm" aria-label="Which agent has which skill">
         <thead className="sticky top-0 z-10 bg-background">
-          <tr className="border-b">
+          <tr>
             <th scope="col"><span className="sr-only">Skill</span></th>
             {agents.map((agent) => (
               <th key={agent.id} scope="col" className="w-[84px] pb-2 text-center align-top text-xs font-medium text-muted-foreground max-[520px]:w-12">
-                <HarnessIcon harness={agent.id} className="mx-auto mb-1 size-6" /><span className="max-[520px]:sr-only">{agent.display}</span>
+                <HarnessIcon harness={agent.id} className="mx-auto mb-1 size-5" /><span className="max-[520px]:sr-only">{agent.display}</span>
               </th>
             ))}
           </tr>
@@ -46,7 +45,7 @@ function Coverage({ rows, agents, picked, onPick, gets }: { rows: CoverageRow[];
           {rows.map((row) => {
             const on = !picked || picked.has(row.name)
             return (
-              <tr key={row.name} className="h-9 border-b last:border-b-0">
+              <tr key={row.name} className="h-9">
                 <th scope="row" className="truncate pr-2 text-left font-medium" title={row.name}>
                   {onPick ? <label className="flex items-center gap-2.5"><Checkbox checked={on} onCheckedChange={() => onPick(row.name)} /><span className="truncate">{row.name}</span></label> : row.name}
                 </th>
@@ -67,11 +66,11 @@ const unreachedNote = (agents: AgentIdentity[]) => agents.length
 export function Unread({ what = "skills and profiles", embedded = false }: { what?: string; embedded?: boolean }) {
   const { state, actions } = usePanel()
   return (
-    <div className={embedded ? "flex min-h-0 flex-1 overflow-auto px-8 py-10 max-[700px]:px-4" : page} data-testid="library-unread">
+    <div className={embedded ? `min-h-0 flex-1 overflow-auto pt-6 text-sm ${COLUMN}` : PAGE} data-testid="library-unread">
       <div className={column}>
         {embedded
-          ? <h2 className="leading-tight font-[650] tracking-[-.02em] text-[24px] [overflow-wrap:anywhere]">Packdeck could not read your library</h2>
-          : <ScreenHeading className="text-[28px]">Packdeck could not read your library</ScreenHeading>}
+          ? <h2 className="text-lg font-semibold [overflow-wrap:anywhere]">Packdeck could not read your library</h2>
+          : <ScreenHeading className="text-2xl">Packdeck could not read your library</ScreenHeading>}
         <p className={sub}>Your {what} show here once it can.</p>
         <div className={acts}><Button variant="brand" className={BIG} data-focus-key="read-again" disabled={state.busy} onClick={actions.refresh}>Try again</Button></div>
       </div>
@@ -82,9 +81,9 @@ export function Unread({ what = "skills and profiles", embedded = false }: { wha
 // In place of the first-run screen, which would say there are no profiles. The notice above the view names the file.
 export function UnreadProfiles() {
   return (
-    <div className={page} data-testid="profiles-unread">
+    <div className={PAGE} data-testid="profiles-unread">
       <div className={column}>
-        <ScreenHeading className="text-[28px]">Your profiles cannot be shown</ScreenHeading>
+        <ScreenHeading className="text-2xl">Your profiles cannot be shown</ScreenHeading>
         <p className={sub}>Packdeck could not read profiles.json and left it as it is. Your profiles show here again as soon as the file is fixed.</p>
         <div className="mt-7 empty:hidden"><NeedsYou /></div>
       </div>
@@ -105,11 +104,11 @@ export function FirstRun({ onImport }: { onImport: () => void }) {
   const captures = installed.length > 0 || hooks.length > 0 || subagents.length > 0 || mcpServers.length > 0 || commands.length > 0
   const otherWays = <Button variant="ghost" className={QUIET} data-focus-key="other-ways" onClick={() => setOther(true)}>Other ways to start</Button>
   return (
-    <div className={page} data-testid="first-open">
+    <div className={PAGE} data-testid="first-open">
       <div className={column}>
         {share ? (
           <>
-            <ScreenHeading className="text-[28px]">{`You already have ${count(rows.length, "skill")}`}</ScreenHeading>
+            <ScreenHeading className="text-2xl">{`You already have ${count(rows.length, "skill")}`}</ScreenHeading>
             <p className={sub}>{everywhere ? `${rows.length === 1 ? "It already works" : "They already work"} in ${reached.length === 1 ? reached[0].display : "all your agents"}.` : rows.length === 1 ? "It works in only some of your agents." : rows.every((row) => reached.some((agent) => !row.have.has(agent.id))) ? "Each works in only some of your agents." : "Some work in only some of your agents."}</p>
             <Coverage rows={rows} agents={reached} />
             <div className={acts}>
@@ -119,7 +118,7 @@ export function FirstRun({ onImport }: { onImport: () => void }) {
           </>
         ) : (
           <>
-            <ScreenHeading className="text-[28px]">{rows.length ? `You already have ${count(rows.length, "skill")}` : inLibrary ? `You have ${count(inLibrary, "skill")}, none on yet` : "No skills found yet"}</ScreenHeading>
+            <ScreenHeading className="text-2xl">{rows.length ? `You already have ${count(rows.length, "skill")}` : inLibrary ? `You have ${count(inLibrary, "skill")}, none on yet` : "No skills found yet"}</ScreenHeading>
             <p className={sub}>{rows.length ? "Packdeck found no agent that a profile can reach yet." : inLibrary ? "Put the ones you want in a profile, then turn it on for every agent." : "Bring in a pack someone shared, or start with an empty profile."}</p>
             <div className={acts}>
               <Button variant={inLibrary ? "outline" : "brand"} className={`${BIG} ${inLibrary ? "order-2" : ""}`} data-focus-key="first-add" onClick={actions.startAdd}>Add a link or folder</Button>
@@ -213,9 +212,9 @@ function CheckStep({ rows, reached, unreached, onBack }: { rows: CoverageRow[]; 
     return { ...result, effects: [...new Set([...said(result), ...said(more)])] }
   }, `Turning on ${settled}`)
   return (
-    <div className={page} data-testid="first-check">
+    <div className={PAGE} data-testid="first-check">
       <div className={column}>
-        <ScreenHeading className="text-[28px]">Here is what will change</ScreenHeading>
+        <ScreenHeading className="text-2xl">Here is what will change</ScreenHeading>
         <p className={sub}>Nothing is written until you turn it on.</p>
         {captureError ? <Refusal>{captureError}</Refusal> : null}
         {capture ? (
@@ -237,7 +236,7 @@ function CheckStep({ rows, reached, unreached, onBack }: { rows: CoverageRow[]; 
           </Alert>
         ) : null}
         <label className="mt-[18px] flex max-w-[290px] items-center gap-3 text-sm font-medium">Name
-          <Input aria-label="Profile name" className="h-[38px] rounded-[9px] px-3 font-normal" value={name} aria-invalid={!name.trim()} disabled={state.busy} onChange={(event) => setName(event.target.value)} />
+          <Input aria-label="Profile name" className="h-9 font-normal" value={name} aria-invalid={!name.trim()} disabled={state.busy} onChange={(event) => setName(event.target.value)} />
         </label>
         {checkError ? <Refusal>{checkError}</Refusal> : ready && fresh?.refusals.length ? <Refusal>{fresh.refusals.map((item) => item.text).join("\n")}</Refusal> : null}
         {refused ? <Refusal>{refused}</Refusal> : null}
@@ -265,9 +264,9 @@ export function FirstDone({ done }: { done: { name: string; skills: string[] } }
   const rows = React.useMemo(() => loadedCoverage([...done.skills].sort((a, b) => a.localeCompare(b)), skillsLoaded, installed), [done, skillsLoaded, installed])
   const all = rows.length > 0 && reached.length > 0 && rows.every((row) => reached.every((agent) => row.have.has(agent.id)))
   return (
-    <div className={page} data-testid="first-done">
+    <div className={PAGE} data-testid="first-done">
       <div className={column}>
-        <ScreenHeading className="text-[28px]">{all ? `${rows.length === 1 ? `${rows[0].name} now works` : `All ${rows.length} skills now work`} in ${reached.length === 1 ? reached[0].display : `all ${reached.length} agents`}` : reached.length ? "Your skills are shared" : `${done.name} is on`}</ScreenHeading>
+        <ScreenHeading className="text-2xl">{all ? `${rows.length === 1 ? `${rows[0].name} now works` : `All ${rows.length} skills now work`} in ${reached.length === 1 ? reached[0].display : `all ${reached.length} agents`}` : reached.length ? "Your skills are shared" : `${done.name} is on`}</ScreenHeading>
         <p className={sub}>{state.reload.length ? "One step left: tell your open agents." : reached.length ? "New agent sessions pick them up." : "Packdeck finds no agent that a profile can reach now."}</p>
         {reached.length ? <Coverage rows={rows} agents={reached} /> : null}
         {state.reload.length ? <div className="mt-5"><ReloadSteps steps={state.reload} /></div> : null}

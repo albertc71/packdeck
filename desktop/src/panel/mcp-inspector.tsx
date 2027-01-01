@@ -43,7 +43,7 @@ export function McpInspector({ mcpId }: { mcpId: string }) {
       {library ? <ServerApproval mcp={mcp}>{runs}</ServerApproval> : (
         <>
           <StateBox title={on ? "On" : "Off"} testId="mcp-state" detail={mcp.stashed ? "Packdeck keeps its settings and puts them back when you switch it on." : mcp.readOnlyReason ? `Read-only: ${mcp.readOnlyReason}` : undefined}>
-            <PanelSwitch size="md" checked={on} focusKey="panel-switch" label={`Switch tool server ${mcp.name}`} disabled={state.busy || !canToggle} onChange={() => actions.toggleMcp(mcp.id, !on)} />
+            <PanelSwitch checked={on} focusKey="panel-switch" label={`Switch tool server ${mcp.name}`} disabled={state.busy || !canToggle} onChange={() => actions.toggleMcp(mcp.id, !on)} />
           </StateBox>
           {runs}
         </>

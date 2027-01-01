@@ -507,9 +507,11 @@ test("Home leaves out an agent whose folder was emptied after a switch, the side
   requests["packdeck.profile.add"]({ name: "Daily", pack: "matt", skill: "tdd" });
   requests["packdeck.profile.switch"]({ name: "Daily", enabled: true });
   const sidebar = () => doc.querySelector('[role="complementary"] button[aria-label*="agents ready"]');
-  const reads = (label: string) => waitForDom(doc, label, () => doc.querySelector('#app[aria-busy=false] .deck[data-on]') && sidebar()?.getAttribute("aria-label") === label);
+  // The sidebar mentions agents only while one is left out.
+  const allReady = "no agents row";
+  const reads = (label: string) => waitForDom(doc, label, () => doc.querySelector('#app[aria-busy=false] .deck[data-on]') && (sidebar()?.getAttribute("aria-label") ?? allReady) === label);
   refresh();
-  await reads("4 agents ready");
+  await reads(allReady);
   assert.equal(await underHeading(doc), "1 skill ready in all 4 agents");
 
   const grok = path.join(dir, "home", ".grok");
@@ -518,13 +520,14 @@ test("Home leaves out an agent whose folder was emptied after a switch, the side
   refresh();
   await reads("3 agents ready, 1 folder empty: Grok Build terminal");
   assert.equal(await underHeading(doc), "1 skill ready in all 3 agents");
-  assert.equal(sidebar()!.textContent, "3 ready,1 folder empty");
+  assert.equal(sidebar()!.textContent, "1 folder empty");
 
   if (!readsEverything && !passesThrough) {
     const reopen = denyRead(path.join(dir, "home", ".codex"));
     try {
       refresh();
       await reads("2 agents ready, 1 can't open: Codex, 1 folder empty: Grok Build terminal");
+      assert.deepEqual([...sidebar()!.querySelectorAll('[data-slot="sidebar-menu-name"]')].map((name) => name.textContent), ["1 can't open", "1 folder empty"]);
       assert.equal(await underHeading(doc), "1 skill ready in all 2 agents");
     } finally {
       reopen();
@@ -534,7 +537,7 @@ test("Home leaves out an agent whose folder was emptied after a switch, the side
   fs.rmdirSync(grok);
   fs.renameSync(`${grok}.away`, grok);
   refresh();
-  await reads("4 agents ready");
+  await reads(allReady);
   assert.equal(await underHeading(doc), "1 skill ready in all 4 agents");
 
   // Antigravity's folder is inside Gemini CLI's, so one empty folder can leave out both.
@@ -543,7 +546,7 @@ test("Home leaves out an agent whose folder was emptied after a switch, the side
   fs.mkdirSync(gemini);
   refresh();
   await reads("3 agents ready, 1 folder empty: Antigravity and Gemini CLI");
-  assert.equal(sidebar()!.textContent, "3 ready,1 folder empty");
+  assert.equal(sidebar()!.textContent, "1 folder empty");
 });
 
 test("Undo of Use only this profile turns the others back on together", async (t) => {
@@ -1072,7 +1075,7 @@ async function clashing(t: TestContext, daily: string, review: string, kits: str
   return panel;
 }
 const clashRows = (doc: Document) => [...doc.querySelectorAll('[data-need="clash"] p')].map((node) => [node.firstChild!.textContent, node.querySelector("span")!.textContent]);
-const badges = (doc: Document) => [...doc.querySelectorAll('[data-testid="profile-page"] [data-slot="badge"]')].map((node) => node.textContent);
+const badges = (doc: Document) => [...doc.querySelectorAll('[data-testid="profile-page"] [data-slot="state-word"]')].map((node) => node.textContent);
 
 test("one skill in two profiles asks which keeps it, and names the whole pack the choice takes apart", async (t) => {
   const { doc, button, requests } = await clashing(t, "pstack", "pstack");
@@ -1140,7 +1143,7 @@ test("a hook that two profiles share is said to run in each, and the other kinds
   ]);
   await openProfile(doc, "Daily");
   const row = [...doc.querySelectorAll('[data-testid="profile-page"] li')].find((item) => item.textContent!.includes("Hook, runs on PreToolUse"))!;
-  assert.deepEqual([...row.querySelectorAll('[data-slot="badge"]')].map((badge) => badge.textContent), ["Also in Review", "Allowed"]);
+  assert.deepEqual([...row.querySelectorAll('[data-slot="state-word"]')].map((badge) => badge.textContent), ["Also in Review", "Allowed"]);
 });
 
 test("a whole pack that brings nothing still has a row that can remove it", async (t) => {
@@ -1153,7 +1156,9 @@ test("a whole pack that brings nothing still has a row that can remove it", asyn
   requests["packdeck.profile.add"]({ name: "Daily", pack: "bare-kit" });
   await refresh();
   await openProfile(doc, "Daily");
-  assert.deepEqual([...doc.querySelectorAll('[aria-label="In Daily"] > li')].map((row) => row.querySelector(".font-semibold")!.textContent), ["bare-kit"]);
+  const members = [...doc.querySelectorAll('[aria-label="In Daily"] > li')].map((row) => row.textContent!);
+  assert.equal(members.length, 1);
+  assert.match(members[0], /^bare-kit/);
   await chooseMenu(doc, "More for bare-kit", "Remove bare-kit from Daily");
   await waitForDom(doc, "the pack leaves", () => doc.querySelector("#app[aria-busy=false]") && !doc.querySelector('[aria-label="In Daily"]'));
   assert.deepEqual(requests["packdeck.snapshot"]().profiles[0].members, []);

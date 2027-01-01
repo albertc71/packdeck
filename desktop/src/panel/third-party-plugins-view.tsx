@@ -14,6 +14,7 @@ import { Spinner } from "@/components/ui/spinner"
 
 import { agentName, oldAgentNames } from "../../../src/harness-registry"
 import type { NativePluginAgent, NativePluginRecord, NativePluginReport, NativePluginState } from "../../../src/native-plugins"
+import { COLUMN } from "./home-parts"
 import { request } from "./model"
 import { usePanel } from "./panel-state"
 
@@ -267,7 +268,7 @@ export function ThirdPartyPluginsView({ search, setSearch }: { search: string; s
 
   return (
     <div className="min-h-0 flex-1 overflow-auto [scrollbar-gutter:stable]">
-      <div className="mx-auto flex min-h-full w-full max-w-[900px] flex-col gap-3 px-8 pb-12 max-[700px]:pr-4">
+      <div className={`flex min-h-full flex-col gap-3 pb-12 ${COLUMN}`}>
       <p className="text-[13px] text-muted-foreground">These came with your agents. Packdeck only reads them: it changes none, and it never shows a secret value.</p>
 
       {error ? (

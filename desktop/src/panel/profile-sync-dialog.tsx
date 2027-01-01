@@ -172,7 +172,7 @@ function ExportPane({ onClose, first }: { onClose: () => void; first?: string })
           </p>
         </div>
       </div>
-      <DialogFooter className="m-0 shrink-0 rounded-b-xl border-t bg-muted/50 px-5 py-3">
+      <DialogFooter className="m-0 shrink-0 rounded-b-xl border-t bg-muted px-5 py-3">
         <Button type="button" variant="outline" onClick={onClose}>Close</Button>
         <Button type="button" variant="brand" disabled={!result || loading} onClick={() => void copyJson()}>
           {copied ? <CheckIcon data-icon="inline-start" /> : <CopyIcon data-icon="inline-start" />}
@@ -523,7 +523,7 @@ function ImportPane({ onClose }: { onClose: () => void }) {
           </div>
         ) : null}
       </div>
-      <DialogFooter className="m-0 shrink-0 rounded-b-xl border-t bg-muted/50 px-5 py-3">
+      <DialogFooter className="m-0 shrink-0 rounded-b-xl border-t bg-muted px-5 py-3">
         <Button type="button" variant="outline" onClick={onClose}>Cancel</Button>
         <Button
           type="button"

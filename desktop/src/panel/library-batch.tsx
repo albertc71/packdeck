@@ -8,7 +8,7 @@ import { Button } from "@/components/ui/button"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { Input } from "@/components/ui/input"
 
-import { MENU, MENU_ITEM, SMALL, useMenuFocus } from "./home-parts"
+import { COLUMN, MENU, MENU_ITEM, SMALL, useMenuFocus } from "./home-parts"
 import { canAddAgentToProfile, canAddCommandToProfile, canAddHookToProfile, canAddMcpToProfile, firstToggleableAgentHarness, selectBatchHookTargets, switchesSharedFolder } from "./hub-shared"
 import type { LibraryEntry, LibraryKind } from "./library-model"
 import { agentList, count, grokOnly, keptInPlace, restorable, type HarnessId, type Profile, type ProfileMemberKind } from "./model"
@@ -173,8 +173,8 @@ export function SelectionBar({ kind, entries, shown }: { kind: LibraryKind; entr
     document.querySelector<HTMLElement>("#library-view")?.focus()
   }
   return (
-    <section ref={bar} aria-label="Batch actions" className="batch-toolbar max-h-[33%] shrink-0 overflow-y-auto border-t bg-background [scrollbar-gutter:stable]">
-      <div className="mx-auto w-full max-w-[900px] px-8 py-3 max-[700px]:pr-4">
+    <section ref={bar} aria-label="Batch actions" className="batch-toolbar max-h-[33%] shrink-0 overflow-y-auto bg-muted [scrollbar-gutter:stable]">
+      <div className={`${COLUMN} py-3`}>
         {batch.notes.length ? (
           <ul className="mb-2.5 grid list-none gap-1 p-0 text-[13px]">
             {batch.notes.map((note) => (
@@ -226,7 +226,7 @@ function TagPicked({ disabled, onAdd }: { disabled: boolean; onAdd: (tags: strin
       <Popover.Trigger render={<Button variant="outline" className={SMALL} disabled={disabled} />}><TagIcon data-icon="inline-start" />Tag</Popover.Trigger>
       <Popover.Portal>
         <Popover.Positioner sideOffset={6} side="top" align="end" className="z-50">
-          <Popover.Popup aria-label="Tag what is selected" className="w-64 max-w-[calc(100vw-2rem)] rounded-xl border bg-popover p-3 text-popover-foreground shadow-md">
+          <Popover.Popup aria-label="Tag what is selected" className="w-64 max-w-[calc(100vw-2rem)] rounded-xl bg-popover p-3 text-popover-foreground shadow-md ring-1 ring-foreground/10">
             <form className="flex gap-2" onSubmit={(event) => {
               event.preventDefault()
               if (disabled || !tags.length) return
@@ -234,7 +234,7 @@ function TagPicked({ disabled, onAdd }: { disabled: boolean; onAdd: (tags: strin
               setText("")
               setOpen(false)
             }}>
-              <Input aria-label="Batch tag" placeholder="Tags, with commas between" className="h-8 min-w-0 flex-1 text-[13px]" value={text} onChange={(event) => setText(event.target.value)} />
+              <Input aria-label="Batch tag" placeholder="Tags, with commas between" className="h-[30px] min-w-0 flex-1 text-[13px]" value={text} onChange={(event) => setText(event.target.value)} />
               <Button type="submit" variant="outline" className={SMALL} disabled={disabled || !tags.length}>Add tag</Button>
             </form>
           </Popover.Popup>

@@ -4,6 +4,7 @@ import * as React from "react"
 import { InfoIcon, TriangleAlertIcon, XIcon } from "@/components/icons"
 import { Alert, AlertAction, AlertDescription } from "@/components/ui/alert"
 
+import { COLUMN } from "./home-parts"
 import { usePanel } from "./panel-state"
 import { IconButton } from "./parts"
 
@@ -31,7 +32,7 @@ export function Notices() {
   // A dialog that shows its own refusal keeps it; the same words behind the dialog would say it twice.
   const inDialog = state.addOpen || state.captureProfileOpen || state.refusalsShown.includes(state.error)
   return (
-    <div id="messages" aria-live="polite" className="flex max-h-[35vh] shrink-0 flex-col gap-1.5 overflow-auto px-5 pt-3 pb-1 empty:p-0">
+    <div id="messages" aria-live="polite" className={`flex max-h-[35vh] shrink-0 flex-col gap-1.5 overflow-auto pt-3 pb-1 empty:p-0 ${COLUMN}`}>
       {state.error && !inDialog ? (
         <Alert key="error" role={undefined} variant="destructive" className={`${notice} error border-destructive/30 bg-destructive/10`}>
           <TriangleAlertIcon />

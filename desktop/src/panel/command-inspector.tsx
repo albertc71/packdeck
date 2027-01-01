@@ -42,7 +42,7 @@ export function CommandInspector({ commandId }: { commandId: string }) {
       ) : (
         <StateBox testId="command-state" title={on ? "On" : "Off"} tone={cmd.quarantined && active.length ? "warn" : "plain"}
           detail={cmd.quarantined ? active.length ? `Packdeck moved this file aside, but a copy is still on in your ${names}.${verified}` : "Packdeck moved its file aside. Its switch puts it back." : active.length ? `Also on in your ${names}.${verified}` : canToggle ? undefined : "Packdeck cannot switch this command."}>
-          <PanelSwitch size="md" checked={on} focusKey="panel-switch" label={`Switch command ${cmd.slashName}`} disabled={state.busy || !canToggle} onChange={() => actions.toggleCommand(cmd.id, !on)} />
+          <PanelSwitch checked={on} focusKey="panel-switch" label={`Switch command ${cmd.slashName}`} disabled={state.busy || !canToggle} onChange={() => actions.toggleCommand(cmd.id, !on)} />
         </StateBox>
       )}
       {warningsOf(cmd).map((text) => <StateBox key={text} tone={text.startsWith("Conflict:") ? "bad" : "warn"} title={text.startsWith("Conflict:") ? "Conflict" : "Check this"} detail={text.replace(/^Conflict:\s*/, "")} />)}

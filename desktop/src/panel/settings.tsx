@@ -10,6 +10,7 @@ import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table"
 
 import { CREW_ID, CREW_LABEL, CREW_LIMITS, CREW_UNKNOWN } from "../../../src/crew-reader-contract"
+import { EDGE } from "./home-parts"
 import { harnessCapabilities, isUpdatablePack } from "./hub-shared"
 import { agentName } from "../../../src/harness-registry"
 import { request, type CliShimStatus, type TrayKeep } from "./model"
@@ -323,7 +324,7 @@ export function Settings() {
     keep({ focusAgents: false })
   }, [state.focusAgents, keep])
   return (
-    <div key="settings" className="settings min-h-0 flex-1 overflow-auto px-[18px] pt-1 pb-5">
+    <div key="settings" className={`settings min-h-0 flex-1 overflow-auto pt-1 pb-5 ${EDGE}`}>
       <div className="flex max-w-[720px] flex-col gap-[18px] pt-3.5">
         <h2 className="text-sm font-semibold">Basic</h2>
         <section className="flex flex-col gap-2">

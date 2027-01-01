@@ -13,7 +13,7 @@ import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/in
 import { CoverageMatrixView } from "./coverage-matrix-view"
 import { Unread } from "./first-run"
 import { contentsOf } from "./home-model"
-import { MEDIUM, MENU, MENU_ITEM, ScreenHeading, useMenuFocus } from "./home-parts"
+import { COLUMN, MEDIUM, MENU, MENU_ITEM, ScreenHeading, useMenuFocus } from "./home-parts"
 import { agentTagKey, commandTagKey, hookTagKey, mcpForAgent, mcpTagKey, unreadPackFilesForTab, unreadPackTitle } from "./hub-shared"
 import { InstructionsView } from "./instructions-view"
 import { SelectionBar } from "./library-batch"
@@ -142,8 +142,8 @@ export function Library() {
     <div className="skills-hub flex min-h-0 min-w-0 flex-1 flex-col">
       {/* The filters and unread notices can fill a short window. Keep room for the results or their Refresh action. */}
       <div className="max-h-[calc(100%-var(--bottom-bar,0px)-10rem)] shrink-0 overflow-y-auto [scrollbar-gutter:stable]">
-        <div className="mx-auto w-full max-w-[900px] px-8 pt-[26px] pb-3 max-[700px]:pr-4">
-          <div className="flex items-center gap-2">
+        <div className={`${COLUMN} pt-[26px] pb-2.5 max-[900px]:pt-5`}>
+          <div className="flex min-h-9 items-start gap-2">
             <ScreenHeading className="mr-auto text-2xl">Library</ScreenHeading>
             <Button id="open-add" variant={unreadLibrary ? "outline" : "brand"} className={MEDIUM} aria-label="Add link or folder" title="Review a link or local folder" onClick={actions.startAdd}><PlusIcon data-icon="inline-start" />Add</Button>
           </div>
@@ -151,15 +151,15 @@ export function Library() {
             {unreadLibrary ? null : <SearchBox kind={hubTab} pending={query !== deferred} />}
             <ViewMenu kind={kind} ready={ready} anyPackOn={() => packs.some((pack) => packSwitchState(pack, installed, enabled).onCount > 0)} />
           </div>
-          <div className="mt-3 flex min-h-8 flex-wrap items-center gap-x-3 gap-y-1.5">
-            <div role="group" aria-label="Types" className="flex flex-wrap gap-1.5">
+          <div className="mt-3 flex min-h-7 flex-wrap items-center gap-x-3 gap-y-1.5">
+            <div role="group" aria-label="Types" className="-ml-0.5 flex flex-wrap gap-1">
               {types.map(({ id, label, count, waits, unread }) => {
                 const dot = waits ? `${waits} ${waits === 1 ? "needs" : "need"} your yes` : unread
                 return (
                   <button key={id} type="button" aria-pressed={id === hubTab} data-focus-key={`hub-tab:${id}`} onClick={() => actions.setHubTab(id)}
-                    className="flex h-8 items-center gap-1.5 rounded-full px-3 text-[13px] font-medium text-muted-foreground outline-none hover:bg-secondary hover:text-foreground focus-visible:outline-2 focus-visible:outline-brand aria-pressed:bg-foreground aria-pressed:text-background">
+                    className="flex h-7 cursor-pointer items-center gap-[7px] rounded-lg px-[11px] text-[13px] text-muted-foreground transition-colors duration-120 hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring aria-pressed:bg-accent aria-pressed:font-semibold aria-pressed:text-foreground">
                     {label}
-                    {count !== null && (id === hubTab || state.showDetails) ? <span className="tabular-nums opacity-70">{count}</span> : null}
+                    {count !== null && (id === hubTab || state.showDetails) ? <span className="font-normal text-muted-foreground tabular-nums">{count}</span> : null}
                     {dot ? <span role="img" aria-label={dot} title={dot} className="size-[7px] rounded-full bg-warning" /> : null}
                   </button>
                 )
@@ -178,7 +178,7 @@ export function Library() {
         {kind === "skills" ? <UnreadNotices /> : null}
         <UnreadPackNotices tab={hubTab} />
         {rejection ? (
-          <div className="mx-auto w-full max-w-[900px] px-8 pb-3 max-[700px]:pr-4">
+          <div className={`${COLUMN} pb-3`}>
             <Alert variant="warning">
               <HarnessIcon harness="antigravity" className="size-4" />
               <AlertTitle>Antigravity did not load any hooks from this file</AlertTitle>
@@ -190,7 +190,7 @@ export function Library() {
           </div>
         ) : null}
         {kind === "mcp" && state.data?.mcpStashError ? (
-          <div className="mx-auto w-full max-w-[900px] px-8 pb-3 max-[700px]:pr-4">
+          <div className={`${COLUMN} pb-3`}>
             <Alert variant="destructive"><AlertDescription className="[overflow-wrap:anywhere]">{`Packdeck cannot read its record of the tool servers it switched off: ${state.data.mcpStashError}. Switches for installed tool servers stay locked until this is repaired.`}</AlertDescription></Alert>
           </div>
         ) : null}
@@ -213,7 +213,7 @@ function SearchBox({ kind, pending }: { kind: HubTab; pending: boolean }) {
   const query = React.useSyncExternalStore(librarySearch.subscribe, librarySearch.get)
   const label = `Search ${typeLabel(kind).toLowerCase()}`
   return (
-    <InputGroup className="h-9 min-w-0 flex-1 rounded-[9px]">
+    <InputGroup className="h-9 min-w-0 flex-1">
       <InputGroupAddon><SearchIcon /></InputGroupAddon>
       <InputGroupInput id="skills-search" type="search" className="text-sm" placeholder={label} aria-label={label} value={query} aria-busy={pending} onChange={(event) => librarySearch.set(event.target.value)} />
     </InputGroup>
@@ -232,7 +232,7 @@ function ViewMenu({ kind, ready, anyPackOn }: { kind: LibraryKind | null; ready:
   )
   return (
     <DropdownMenu onOpenChange={menu.onOpenChange}>
-      <DropdownMenuTrigger ref={menu.trigger} render={<Button id="library-view" variant="outline" className={MEDIUM} data-focus-key="library-view" />}><SlidersHorizontalIcon data-icon="inline-start" />View</DropdownMenuTrigger>
+      <DropdownMenuTrigger ref={menu.trigger} render={<Button id="library-view" variant="ghost" className="h-9" data-focus-key="library-view" />}><SlidersHorizontalIcon data-icon="inline-start" />View</DropdownMenuTrigger>
       <DropdownMenuContent align="end" className={MENU} finalFocus={() => {
         if (!toFilters.current) return menu.finalFocus()
         toFilters.current = false
@@ -273,7 +273,7 @@ function FilterStrip({ kind, entries }: { kind: LibraryKind; entries: LibraryEnt
           <FilterSelect key={id} label={label} focusKey={`library-filter:${id}`} value={filters[id]} options={options[id]} onChange={(value) => set({ filters: { ...filters, [id]: value } })} />
         ))}
       </div>
-      <Button variant="ghost" size="icon" className="size-8 rounded-lg text-muted-foreground" aria-label="Close filters" title="Close filters" onClick={() => { set({ filters: NO_FILTERS, filtersOpen: false }); focusSoon("#library-view") }}><XIcon /></Button>
+      <Button variant="ghost" size="icon" className="text-muted-foreground" aria-label="Close filters" title="Close filters" onClick={() => { set({ filters: NO_FILTERS, filtersOpen: false }); focusSoon("#library-view") }}><XIcon /></Button>
     </div>
   )
 }
@@ -305,7 +305,7 @@ function Nothing({ kind, query, narrowed, rejection, onClear }: { kind: LibraryK
     )
   }
   return (
-    <div className="flex min-h-0 flex-1 flex-col items-center gap-3 overflow-auto px-8 py-14 text-center text-muted-foreground">
+    <div className="flex min-h-0 flex-1 flex-col items-center gap-3 overflow-auto px-8 py-14 text-center text-sm text-muted-foreground">
       <LibraryIcon aria-hidden="true" className="size-6" />
       {unreadPack ? (
         <>
