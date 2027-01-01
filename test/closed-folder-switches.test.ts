@@ -1192,6 +1192,7 @@ test("in the app, a hook switch for one agent still asks about Grok Build while 
     assert.deepEqual(filesOf(home, [".cursor"]), before);
     const said = app["packdeck.hooks.toggleMany"]({ items: [format, { ...lint, confirmedReaders: ["claude", "grok"] }], singleAgent: true });
     assert.ok(said.changed);
+    assert.deepEqual(said.changedTargets.map(({ id }) => id), [lint.id], "Undo covers the hook that was switched, not the one left out before it");
     assert.ok(said.effects.some((line) => line.startsWith(`Packdeck could not open ${at} (EACCES), so it changed nothing there`)), said.effects.join("\n"));
     assert.doesNotMatch(fs.readFileSync(path.join(home, ".claude/settings.json"), "utf8"), /npm run lint/);
   });
