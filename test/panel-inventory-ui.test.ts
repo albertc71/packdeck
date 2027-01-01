@@ -112,7 +112,8 @@ test("Plugins and Instructions show read-only data and which files differ, and t
 
 // Each hidden character is an element of its own, so files full of them are read a page at a time when compared.
 test("Compared files full of hidden characters are shown whole, each side a page at a time", async (t) => {
-  const full = `# Rules\r\n${"\u200b".repeat(12_001)}\n`;
+  // A lone carriage return ends a line of a comparison, and the last line here has no break.
+  const full = `# Rules\rAlways test.\r\n${"\u200b".repeat(10_000)}\r\nlast`;
   const { doc, nav } = await setup(
     t,
     (_name, result) => result,
@@ -130,26 +131,25 @@ test("Compared files full of hidden characters are shown whole, each side a page
   doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:instructions"]')!.click();
   const drift = () => doc.querySelector('[data-drift-panel="global:claude:CLAUDE.md::global:codex:AGENTS.md"]');
   await waitForDom(doc, "the two files side by side", () => drift()?.querySelector("pre.code-box"));
-  const boxes = [...drift()!.querySelectorAll("pre.code-box")];
-  assert.equal(boxes.length, 2);
-  assert.ok(boxes.every((box) => box.querySelectorAll("[data-cp]").length <= 5_000));
   assert.ok(!drift()!.querySelector('[role="table"]'));
-  assert.ok(drift()!.querySelector('[aria-label="Next lines"]'));
-  const copied = () => {
+  // Each page of the left side, read with its line numbers and copied.
+  let read = "";
+  const numbers: string[][] = [];
+  for (let page = 1; ; page++) {
+    await waitForDom(doc, `page ${page}`, () => drift()!.querySelector('[data-page="left"]')!.textContent!.startsWith(`Page ${page} of`));
     const box = drift()!.querySelector("pre.code-box")!;
-    let text = "";
+    assert.ok(box.querySelectorAll("[data-cp], [data-ending]").length <= 5_000, "a page draws a bounded number of marks");
+    numbers.push([...box.querySelectorAll(".code-line")].map((row) => row.getAttribute("data-n")!));
     const copy = new doc.defaultView!.Event("copy", { bubbles: true, cancelable: true });
-    Object.defineProperty(copy, "clipboardData", { value: { setData: (_type: string, value: string) => { text = value; } } });
+    Object.defineProperty(copy, "clipboardData", { value: { setData: (_type: string, value: string) => { read += value; } } });
     doc.defaultView!.getSelection()!.selectAllChildren(box);
     box.dispatchEvent(copy);
-    return text;
-  };
-  const first = copied();
-  assert.ok(first === "# Rules\r\n", `${first.length} characters copied`);
-  drift()!.querySelector<HTMLButtonElement>('[aria-label="Next lines"]')!.click();
-  await waitForDom(doc, "the next page", () => drift()!.textContent!.includes("Page 2 of"));
-  const second = copied();
-  assert.ok(second === "\u200b".repeat(5_000), `${second.length} characters copied`);
+    const next = drift()!.querySelector<HTMLButtonElement>('[aria-label^="Next lines"]')!;
+    if (next.disabled) break;
+    next.click();
+  }
+  assert.deepEqual(numbers, [["1", "2"], ["3"], [""], ["", "4"]]);
+  assert.ok(read === full, `${read.length} of ${full.length} characters read back`);
 });
 
 test("Plugins says so when the only ones there were made by Packdeck", async (t) => {

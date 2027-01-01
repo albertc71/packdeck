@@ -7,7 +7,8 @@ import { Button } from "@/components/ui/button"
 
 import type { LineFlag } from "../../../../src/checks.ts"
 import { request } from "../model"
-import { blocksOf, codeLines, colorable, crowded, hiddenPieces, languageOf, pagesOf, PAGE_LINES, type Lang, type Piece } from "./text"
+import { HIDDEN } from "./hidden"
+import { blocksOf, codeLines, colorable, crowded, HIDDEN_OR_RETURN, hiddenPieces, languageOf, pagesOf, PAGE_LINES, type Lang, type Piece } from "./text"
 
 export function Pieces({ pieces }: { pieces: Piece[] }) {
   return <>{pieces.map((piece, at) => piece.hidden !== undefined
@@ -155,8 +156,11 @@ export type CodeViewProps = {
 
 export function CodeView({ text, file, lang, checkAs = file ?? null, checked = text, startLine = 1, testId, label, tall, height = "max-h-80", boxRef, onScroll, followEnd, onTurnPage, showReturns, flags: given }: CodeViewProps) {
   const language = React.useMemo(() => lang === undefined ? languageOf(file, checked) : lang, [lang, file, checked])
-  const colors = React.useMemo(() => colorable(text, language), [text, language])
-  const pages = React.useMemo(() => pagesOf(text), [text])
+  const marks = showReturns ? HIDDEN_OR_RETURN : HIDDEN
+  // A crowded text is cut into pages inside its lines, which the colored whole is not.
+  const full = React.useMemo(() => crowded(text, marks), [text, marks])
+  const colors = React.useMemo(() => !full && colorable(text, language), [full, text, language])
+  const pages = React.useMemo(() => pagesOf(text, { marks }), [text, marks])
   const all = React.useMemo(() => colors ? codeLines(text, language, showReturns) : null, [text, language, colors, showReturns])
   const [turned, setTurned] = React.useState({ text, page: 0 })
   const last = Math.max(0, pages.length - 1)
@@ -185,7 +189,7 @@ export function CodeView({ text, file, lang, checkAs = file ?? null, checked = t
           <span aria-live="polite">{`Page ${at + 1} of ${pages.length}`}</span>
         </div>
       ) : null}
-      {!colors && language ? <p className="text-xs text-muted-foreground">{crowded(text) ? "So much here is hidden characters that it is shown as plain text." : "Too long to color, so it is shown as plain text."}</p> : null}
+      {!colors && language ? <p className="text-xs text-muted-foreground">{full ? "So much here is hidden characters that it is shown as plain text." : "Too long to color, so it is shown as plain text."}</p> : null}
       <pre key={at} ref={boxRef} data-testid={testId} aria-label={label} tabIndex={0} className={`code-box ${tall ? "" : `${height} overflow-auto`}`}
         onScroll={onScroll ? (event) => onScroll(event.currentTarget, at === last) : undefined}
         style={{ "--code-gutter": `${digits}ch` } as React.CSSProperties} onCopy={(event) => copySource(event)} onKeyDown={selectAllWithin}>

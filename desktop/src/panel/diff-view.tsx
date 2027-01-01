@@ -5,8 +5,8 @@ import * as React from "react"
 import { Button } from "@/components/ui/button"
 
 import { splitLines, type DiffRow } from "../../../src/line-diff.ts"
-import { codeLines, crowded, hiddenPieces, languageOf, type Piece } from "./code/text"
-import { CodeView, copySource, FlagNotes, Pieces, selectAllWithin, useFlags } from "./code/view"
+import { codeLines, crowded, HIDDEN_OR_RETURN, hiddenPieces, languageOf, pagesOf, type Piece } from "./code/text"
+import { copySource, FlagNotes, Pieces, selectAllWithin, useFlags } from "./code/view"
 
 // The tint alone: the text keeps its syntax colors.
 const SIDE_CLASS = {
@@ -21,28 +21,14 @@ export const EndingMark = ({ end }: { end: string }) => (
   <span data-ending={end} className="ml-1 rounded border px-1 text-muted-foreground">{end}</span>
 )
 
-// A long text is drawn this many lines at a time: a file within its size limit can hold tens of thousands of
-// lines, and drawing them all at once stalls the window.
+// A long text is drawn this many lines at a time, and fewer where they are long or full of hidden characters: a file
+// within its size limit can hold tens of thousands of lines, and drawing them all at once stalls the window.
 const PAGE = 500
 
 const ENDINGS = { LF: "\n", CRLF: "\r\n", CR: "\r", "no line break": "" }
 
-// Each hidden character is drawn as an element, so sides full of them are read in the viewer, which draws a page at a time.
-function CrowdedSides({ sides }: { sides: { label: string; text: string; file?: string; checkAs?: string | null }[] }) {
-  return (
-    <div className="px-2.5 py-1.5 text-muted-foreground">
-      <div>So much here is hidden characters that both sides are shown whole, a page at a time.</div>
-      <div className="grid grid-cols-2 gap-2 text-foreground">
-        {sides.map(({ label, text, file, checkAs = null }, side) => (
-          <div key={side} className="min-w-0">
-            <div className="py-1 font-sans text-xs">{label}</div>
-            <CodeView text={text} file={file} checkAs={checkAs} label={`Whole ${label}`} height="max-h-72" showReturns />
-          </div>
-        ))}
-      </div>
-    </div>
-  )
-}
+// A comparison ends a line at a lone carriage return too, and boxes every return.
+const wholePages = (text: string) => pagesOf(text, { lines: PAGE, lineEnds: /\r\n|\r|\n/g, marks: HIDDEN_OR_RETURN })
 
 export function SideBySideWhole({
   leftLabel,
@@ -53,6 +39,8 @@ export function SideBySideWhole({
   rightKey = "right",
   leftAriaLabel,
   rightAriaLabel,
+  why = "Too long to compare line by line",
+  checkFile,
 }: {
   leftLabel: string
   rightLabel: string
@@ -62,22 +50,30 @@ export function SideBySideWhole({
   rightKey?: string
   leftAriaLabel?: string
   rightAriaLabel?: string
+  why?: string
+  // The right side is a text the checks read under this name, so its flagged lines are marked.
+  checkFile?: string
 }) {
   // Each side keeps its own page: after an inserted or removed line, matching lines can sit on different pages.
   const [at, setAt] = React.useState({ left: 0, right: 0 })
+  const paged = React.useMemo(() => ({ left: wholePages(leftText), right: wholePages(rightText) }), [leftText, rightText])
+  // Asked under the comparison's own line numbers, which a lone carriage return also moves.
+  const asked = React.useMemo(() => checkFile ? splitLines(rightText).map((line) => line.replace(/[\r\n]+$/, "")).join("\n") : "", [checkFile, rightText])
+  const { flags, failed } = useFlags(checkFile, asked)
+  const flagged = new Set(flags.map((flag) => flag.line))
   const sides = ([["left", leftKey, leftLabel, leftText, leftAriaLabel], ["right", rightKey, rightLabel, rightText, rightAriaLabel]] as const).map(
-    ([side, key, label, text, ariaLabel]) => ({ side, key, label, text, ariaLabel, lines: splitLines(text) }),
+    ([side, key, label, text, ariaLabel]) => ({ side, key, label, text, ariaLabel, all: paged[side] }),
   )
-  const full = React.useMemo(() => crowded(leftText) || crowded(rightText), [leftText, rightText])
-  if (full) return <CrowdedSides sides={[{ label: leftLabel, text: leftText }, { label: rightLabel, text: rightText }]} />
   return (
     <div className="px-2.5 py-1.5 text-muted-foreground">
-      <div>{`Too long to compare line by line, so both sides are shown whole, each ${PAGE} lines at a time. A boxed CRLF is a Windows line ending and a boxed CR a lone carriage return; typed characters are never boxed.`}</div>
+      <div>{`${why}, so both sides are shown whole, a page at a time. A boxed CRLF is a Windows line ending and a boxed CR a lone carriage return; typed characters are never boxed.`}</div>
       <div className="grid grid-cols-2 gap-2 text-foreground">
-        {sides.map(({ side, key, label, text, ariaLabel, lines }) => {
+        {sides.map(({ side, key, label, text, ariaLabel, all }) => {
           const page = at[side]
-          const pages = Math.max(1, Math.ceil(lines.length / PAGE))
+          const pages = Math.max(1, all.length)
           const turn = (by: number) => setAt((now) => ({ ...now, [side]: now[side] + by }))
+          const shown = all[page]
+          const lines = shown ? splitLines(text.slice(shown.from, shown.to)) : []
           return (
             <div key={side} className="min-w-0">
               <div className="flex flex-wrap items-center gap-1 py-1 font-sans text-xs">
@@ -87,11 +83,12 @@ export function SideBySideWhole({
               </div>
               <div>{`The ${label} ${text.endsWith("\n") || text.endsWith("\r") ? "ends with a" : "has no"} final line break.`}</div>
               <pre key={page} aria-label={ariaLabel ?? `Whole ${label}`} tabIndex={0} className="code-box max-h-72 overflow-auto"
-                style={{ "--code-gutter": `${String(lines.length).length}ch` } as React.CSSProperties} onCopy={(event) => copySource(event)} onKeyDown={selectAllWithin}>
-                {lines.slice(page * PAGE, (page + 1) * PAGE).map((line, i) => {
+                style={{ "--code-gutter": `${String((all.at(-1)?.line ?? 1) + lines.length).length}ch` } as React.CSSProperties} onCopy={(event) => copySource(event)} onKeyDown={selectAllWithin}>
+                {lines.map((line, i) => {
                   const end = line.endsWith("\r\n") ? "CRLF" : line.endsWith("\r") ? "CR" : undefined
+                  const number = (shown?.line ?? 1) + i
                   return (
-                    <span key={i} className="code-line" data-n={page * PAGE + i + 1}>
+                    <span key={i} className="code-line" data-n={i === 0 && shown?.continued ? "" : number} data-flagged={side === "right" && flagged.has(number) ? "" : undefined}>
                       {end ? <><Pieces pieces={hiddenPieces(line.slice(0, end === "CRLF" ? -2 : -1))} /><EndingMark end={end} />{"\n"}</> : <Pieces pieces={hiddenPieces(line)} />}
                     </span>
                   )
@@ -101,20 +98,15 @@ export function SideBySideWhole({
           )
         })}
       </div>
+      <FlagNotes flags={flags} failed={failed} />
     </div>
   )
 }
 
-export function SideBySideTable({
-  rows,
-  ariaLabel,
-  leftHeader,
-  rightHeader,
-  maxHeightClass = "max-h-72",
-  leftFile,
-  rightFile,
-  checked,
-}: {
+// One side's own text, its endings included.
+const sourceOf = (rows: DiffRow[], side: "left" | "right") => rows.flatMap((row) => row[side] ? [row[side].text + ENDINGS[row[side].end ?? "LF"]] : []).join("")
+
+type TableProps = {
   rows: DiffRow[]
   ariaLabel: string
   leftHeader?: string
@@ -125,18 +117,33 @@ export function SideBySideTable({
   rightFile: string
   // The right side is a text the checks read, so its flagged lines are marked.
   checked?: boolean
-}) {
+}
+
+// The table draws every line at once, so sides full of hidden characters are shown a page at a time instead. That is
+// decided from the text, before any of the table is made.
+export function SideBySideTable(props: TableProps) {
+  const { rows, leftHeader, rightHeader, leftFile, rightFile, checked } = props
+  const texts = React.useMemo(() => ({ left: sourceOf(rows, "left"), right: sourceOf(rows, "right") }), [rows])
+  const full = React.useMemo(() => crowded(texts.left, HIDDEN_OR_RETURN) || crowded(texts.right, HIDDEN_OR_RETURN), [texts])
+  return full ? (
+    <SideBySideWhole why="So much here is hidden characters" leftLabel={leftHeader ?? `original ${leftFile}`} rightLabel={rightHeader ?? `copy ${rightFile}`}
+      leftText={texts.left} rightText={texts.right} checkFile={checked ? rightFile : undefined} />
+  ) : <AlignedTable {...props} />
+}
+
+function AlignedTable({
+  rows,
+  ariaLabel,
+  leftHeader,
+  rightHeader,
+  maxHeightClass = "max-h-72",
+  leftFile,
+  rightFile,
+  checked,
+}: TableProps) {
   const sides = React.useMemo(() => ({ left: sideOf(rows, "left", leftFile), right: sideOf(rows, "right", rightFile) }), [rows, leftFile, rightFile])
   const { flags, failed } = useFlags(checked ? rightFile : null, sides.right.text)
   const flagged = new Set(flags.map((flag) => flag.line))
-  const full = React.useMemo(() => crowded(sides.left.text) || crowded(sides.right.text), [sides])
-  if (full) {
-    const whole = (side: "left" | "right") => rows.flatMap((row) => row[side] ? [row[side].text + ENDINGS[row[side].end ?? "LF"]] : []).join("")
-    return <CrowdedSides sides={[
-      { label: leftHeader ?? leftFile, text: whole("left"), file: leftFile },
-      { label: rightHeader ?? rightFile, text: whole("right"), file: rightFile, checkAs: checked ? rightFile : null },
-    ]} />
-  }
   return (
     <>
     <div role="table" aria-label={ariaLabel} tabIndex={0} className={`${maxHeightClass} overflow-auto bg-surface`} onCopy={(event) => copySource(event, "[role=cell], [role=columnheader]")} onKeyDown={selectAllWithin}>

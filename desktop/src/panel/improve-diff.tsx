@@ -25,6 +25,7 @@ function FileDiff({ file, only }: { file: DiffFile; only: boolean }) {
         <SideBySideTable rows={file.rows} ariaLabel={`Side by side: ${file.path}`} leftFile={file.path} rightFile={file.path} checked />
       ) : (
         <SideBySideWhole
+          checkFile={file.path}
           leftKey="original"
           rightKey="copy"
           leftLabel={`original ${file.path}`}

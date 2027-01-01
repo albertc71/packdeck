@@ -4,7 +4,7 @@ import Prism from "./grammars.ts"
 import { HIDDEN, hiddenName } from "./hidden.ts"
 import type { PrismToken } from "prismjs/components/prism-core.js"
 
-const HIDDEN_OR_RETURN = new RegExp(`\\r|${HIDDEN.source}`, HIDDEN.flags)
+export const HIDDEN_OR_RETURN = new RegExp(`\\r|${HIDDEN.source}`, HIDDEN.flags)
 
 // mixed is prose that holds fenced blocks and JSON, as a request, a reply or a program's output does.
 export type Lang = "bash" | "javascript" | "typescript" | "json" | "yaml" | "toml" | "python" | "powershell" | "ruby" | "perl" | "markdown" | "markup" | "diff" | "mixed"
@@ -20,18 +20,26 @@ const BY_EXTENSION: Record<string, Lang> = {
   diff: "diff", patch: "diff",
 }
 const BY_SHEBANG: Record<string, Lang> = { sh: "bash", bash: "bash", zsh: "bash", dash: "bash", ksh: "bash", fish: "bash", node: "javascript", deno: "typescript", python: "python", ruby: "ruby", perl: "perl", pwsh: "powershell" }
+// env's options that take the next word as their value, and those that take none.
+const ENV_VALUE = /^(-[uCa]|--unset|--chdir|--argv0)$/
+const ENV_FLAG = /^(-[i0vS]*|--ignore-environment|--null|--debug|--list-signal-handling|--(default|ignore|block)-signal(=.*)?)$/
+
 // The program a shebang line runs, by its own name without a version: the first word, or the one env is given after
-// its options and settings. A later word is an argument, whatever it is called.
+// its options and settings. A later word is an argument, whatever it is called. Where env's words cannot be told
+// apart, as with an escape or an option not named above, there is no program.
 function programOf(text: string): string {
-  const words = /^#!(.*)/.exec(text)?.[1].trim().split(/\s+/) ?? []
+  const line = /^#!(.*)/.exec(text)?.[1] ?? ""
+  // A quoted stretch stays in its word, as env -S reads it.
+  const words = Array.from(line.matchAll(/(?:[^\s"']|"[^"]*"?|'[^']*'?)+/g), ([word]) => word.replace(/["']/g, ""))
   let program = words[0] ?? ""
   if (/(^|\/)env$/.test(program)) {
     program = ""
-    for (let at = 1; at < words.length; at++) {
-      const word = words[at].replace(/^(-S|--split-string=)/, "").replace(/["']/g, "")
-      if (/^(-[uC]|--unset|--chdir)$/.test(word)) at++
-      else if (word && !/^-|=/.test(word)) {
-        program = word
+    for (let at = 1; at < words.length && !line.includes("\\"); at++) {
+      const word = words[at].replace(/^(-S|--split-string=?)/, "")
+      if (ENV_VALUE.test(word)) at++
+      else if (!word || ENV_FLAG.test(word) || (!word.startsWith("-") && word.includes("="))) continue
+      else {
+        program = word.startsWith("-") ? "" : word
         break
       }
     }
@@ -77,9 +85,9 @@ export const COLOR_LINE_CHARS = 2_000
 // Each hidden character is drawn as an element, so a page, or a view that draws a whole text at once, takes only this
 // many of them.
 export const PAGE_MARKS = 5_000
-export function crowded(text: string): boolean {
+export function crowded(text: string, marks = HIDDEN): boolean {
   let found = 0
-  for (const _ of text.matchAll(HIDDEN)) if (++found > PAGE_MARKS) return true
+  for (const _ of text.matchAll(marks)) if (++found > PAGE_MARKS) return true
   return false
 }
 
@@ -91,8 +99,7 @@ export const previewStart = (text: string) => text.slice(0, /[\uD800-\uDBFF][\uD
 // Only the size bounds JSON, whose patterns stay quick on a long line, as a reply that is one line needs, and prose,
 // whose fenced blocks are each bounded by their own language.
 export function colorable(text: string, lang: Lang | null): boolean {
-  // A crowded text is cut into pages inside its lines, which the colored whole is not.
-  if (text.length > COLOR_CHARS || crowded(text)) return false
+  if (text.length > COLOR_CHARS) return false
   if (lang === "json" || lang === "mixed") return true
   for (let at = 0; at < text.length; ) {
     const end = text.indexOf("\n", at)
@@ -314,30 +321,51 @@ export const PAGE_CHARS = 100_000
 export type Page = { from: number; to: number; line: number; continued: boolean }
 
 // A text is drawn a page at a time, broken between lines where it can be: a file within its size limit can hold tens
-// of thousands of lines, or one line of megabytes, and drawing it all at once stalls the window.
-export function pagesOf(text: string): Page[] {
+// of thousands of lines, or one line of megabytes, and drawing it all at once stalls the window. marks finds what the
+// caller draws as a mark and lineEnds what it numbers lines by. The text is read through once.
+export function pagesOf(text: string, { marks = HIDDEN, lineEnds = /\n/g, lines = PAGE_LINES } = {}): Page[] {
   const pages: Page[] = []
-  const marks = Array.from(text.matchAll(HIDDEN), (found) => found.index)
-  let mark = 0
+  const found = text.matchAll(marks)
+  // Where the next marks are, from index first on, read only as far as a page can reach.
+  let ahead: number[] = []
+  let first = 0
+  const ends = text.matchAll(lineEnds)
+  // Where the line being read ends.
+  let end = 0
   let line = 1
+  let continued = false
   for (let from = 0; from < text.length; ) {
-    // A page ends before the first hidden character past its share.
-    while (marks[mark] < from) mark++
-    const limit = Math.min(from + PAGE_CHARS, marks[mark + PAGE_MARKS] ?? text.length)
-    let to = from
-    for (let lines = 0; to < text.length && lines < PAGE_LINES; lines++) {
-      const end = text.indexOf("\n", to)
-      const next = end < 0 ? text.length : end + 1
-      if (next > limit) break
-      to = next
+    while (ahead[first] < from) first++
+    if (first > PAGE_MARKS) {
+      ahead = ahead.slice(first)
+      first = 0
     }
-    if (to === from) {
+    while (ahead.length - first <= PAGE_MARKS) {
+      const mark = found.next()
+      if (mark.done) break
+      if (mark.value.index >= from) ahead.push(mark.value.index)
+    }
+    // A page ends before the first mark past its share.
+    const limit = Math.min(from + PAGE_CHARS, ahead[first + PAGE_MARKS] ?? text.length)
+    const start = line
+    let to = from
+    for (let count = 0; to < text.length && count < lines; count++) {
+      while (end <= to) {
+        const next = ends.next()
+        end = next.done ? text.length : next.value.index + next.value[0].length
+      }
+      if (end > limit) break
+      to = end
+      line++
+    }
+    const whole = to > from
+    if (!whole) {
       to = limit
       // Never between the two halves of one character, or between a carriage return and its line feed.
       if (/[\uD800-\uDBFF\r]/.test(text[to - 1])) to--
     }
-    pages.push({ from, to, line, continued: from > 0 && text[from - 1] !== "\n" })
-    for (let at = text.indexOf("\n", from); at >= 0 && at < to; at = text.indexOf("\n", at + 1)) line++
+    pages.push({ from, to, line: start, continued })
+    continued = !whole
     from = to
   }
   return pages

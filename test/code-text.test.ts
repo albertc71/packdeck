@@ -2,7 +2,7 @@
 // shown, not dropped."
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { codeLines, fenceLanguage, languageOf, PAGE_MARKS, pagesOf, previewStart, type Lang, type Piece } from '../desktop/src/panel/code/text.ts';
+import { codeLines, fenceLanguage, HIDDEN_OR_RETURN, languageOf, PAGE_MARKS, pagesOf, previewStart, type Lang, type Piece } from '../desktop/src/panel/code/text.ts';
 import { hookTitle } from '../desktop/src/panel/hub-shared.ts';
 
 const LANGS: (Lang | null)[] = [null, 'bash', 'javascript', 'typescript', 'json', 'yaml', 'toml', 'python', 'powershell', 'ruby', 'perl', 'markdown', 'markup', 'diff', 'mixed'];
@@ -70,6 +70,9 @@ test('a page ends before it holds too many hidden characters, inside a line if i
   assert.equal(pages.map((page) => text.slice(page.from, page.to)).join(''), text);
   assert.deepEqual(pages.map((page) => [page.line, page.continued]), [[1, false], [2, false], [2, true], [2, true]]);
   for (const page of pages) assert.ok(text.slice(page.from, page.to).split('\u200b').length - 1 <= PAGE_MARKS);
+  // A view that draws every carriage return counts the one before a line feed too.
+  const ended = `${'\u200b'.repeat(PAGE_MARKS)}\r\n`;
+  assert.deepEqual(pagesOf(ended, { marks: HIDDEN_OR_RETURN }).map((page) => ended.slice(page.from, page.to).length), [PAGE_MARKS, 2]);
 });
 
 test('a preview cuts no character in half, and a short text loses nothing', () => {

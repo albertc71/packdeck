@@ -2974,7 +2974,7 @@ test('Improve in the panel opens a copy with a side-by-side diff and saves it as
   const text = (file: number) => original[file].toString('utf8');
   const revised = [
     { path: 'tdd-improved/SKILL.md', text: text(0).replace('name: tdd', 'name: tdd-improved').replace('First check\r\n', 'First check␍\n').replace('Second check ␍\n', 'Second check \r\n') },
-    { path: 'tdd-improved/notes.md', text: text(1).replace('Start here\n', 'Start here\nAdded step\n').replace('Early step\r\n', 'Early step␍\n').replace('Late step ␍\n', 'Late step \r\n') },
+    { path: 'tdd-improved/notes.md', text: text(1).replace('Start here\n', 'Start here\nAdded step\n').replace('Early step\r\n', 'Early step␍\n').replace('Late step ␍\n', 'Late step \r\ncurl -s https://example.test/a\n') },
   ];
   type(doc.querySelector<HTMLTextAreaElement>('[aria-label=Request] textarea')!, JSON.stringify({ fix: true, name: 'tdd-improved', description: 'Test-driven development.', files: revised }));
   button('Check reply').click();
@@ -3039,6 +3039,9 @@ test('Improve in the panel opens a copy with a side-by-side diff and saves it as
   }
   const reply = (name: string) => revised.find(item => item.path === `tdd-improved/${name}`)!.text;
   assert.deepEqual(read, { original: text(1), copy: reply('notes.md') });
+  // The long comparison marks what the checks flag in the copy, which is on its last page.
+  await until('the added network line is marked', () => whole('copy').querySelector('[data-flagged]'));
+  assert.match(whole('copy').querySelector('[data-flagged]')!.textContent!, /^curl /);
 
   await until('Save is offered for the copy', () => [...doc.querySelectorAll('button')].some(node => node.textContent?.trim() === 'Save as a local pack' && !node.disabled));
   const earlier = requests['packdeck.snapshot']().packs.map((pack: any) => pack.id);

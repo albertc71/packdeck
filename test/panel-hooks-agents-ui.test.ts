@@ -22,7 +22,7 @@ function writeSkill(dir: string, name: string, description: string) {
   );
 }
 
-async function setupHub(t: import("node:test").TestContext, opts: { emptySkills?: boolean; slowHook?: boolean; grokDesktop?: boolean; packHook?: string; httpHook?: string; extraClaudeGroups?: Array<{ matcher?: string; hooks: Record<string, unknown>[] }> } = {}) {
+async function setupHub(t: import("node:test").TestContext, opts: { emptySkills?: boolean; slowHook?: boolean; grokDesktop?: boolean; packHook?: string; commandHook?: string; httpHook?: string; extraClaudeGroups?: Array<{ matcher?: string; hooks: Record<string, unknown>[] }> } = {}) {
   const { dir, dom, mount } = panelWindow(t);
 
   const claudeHome = path.join(dir, ".claude");
@@ -79,6 +79,7 @@ if (payload.includes("rm -rf")) {
             matcher: "Bash",
             hooks: [{ type: "command", command: `${JSON.stringify(process.execPath)} ${JSON.stringify(guardScript)}`, timeout: 15 }],
           },
+          ...(opts.commandHook ? [{ matcher: "Write", hooks: [{ type: "command", command: opts.commandHook }] }] : []),
           ...(opts.httpHook ? [{ matcher: "Read", hooks: [{ type: "http", url: opts.httpHook }] }] : []),
           ...(opts.extraClaudeGroups ?? []),
         ],
@@ -475,26 +476,30 @@ function copied(node: Element): string | null {
 
 // A tile shows two lines of a hook's command, which a character that turns text around would reorder.
 test("A hook tile's command preview names its hidden characters", async (t) => {
-  const { doc, nav } = await setupHub(t, { packHook: "echo \u202eelif eht daer\u200b", httpHook: "https://example.test/\u202egpj" });
+  const command = "echo \u202eelif eht daer\u200b";
+  // Longer than a preview draws.
+  const url = `https://example.test/\u202egpj?${"q".repeat(600)}`;
+  const { doc, nav } = await setupHub(t, { commandHook: command, httpHook: url });
   const copies: string[] = [];
   Object.defineProperty(doc.defaultView!.navigator, "clipboard", { configurable: true, value: { writeText: async (text: string) => { copies.push(text); } } });
   nav("skills");
   doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:hooks"]')!.click();
   const address = () => [...doc.querySelectorAll<HTMLElement>('[data-hook-id] [data-focus-key*="-inspect:"]')].find((button) => button.title.includes("example.test"));
   await waitForDom(doc, "the installed HTTP hook's row", address);
-  assert.equal(address()!.title, "PreToolUse:Read:https://example.test/\\u{202e}gpj", "a row's tooltip names them too");
+  assert.equal(address()!.title, `PreToolUse:Read:https://example.test/\\u{202e}gpj?${"q".repeat(600)}`, "a row's tooltip names them too");
   await chooseMenu(doc, "View", "Tiles");
-  const code = () => [...doc.querySelectorAll("[data-hook-id] code")].find((node) => node.textContent!.includes("elif"));
-  await waitForDom(doc, "the pack hook's tile", code);
-  const named = /echo '?\\u\{202e\}elif'? eht '?daer\\u\{200b\}'?$/;
-  assert.match(code()!.textContent!, named);
-  const tile = code()!.closest("[data-hook-id]")!;
-  assert.match(tile.querySelector<HTMLElement>('[data-focus-key*="-inspect:"]')!.title, named);
+  const tile = (word: string) => [...doc.querySelectorAll("[data-hook-id]")].find((node) => node.querySelector("code")?.textContent!.includes(word));
+  await waitForDom(doc, "the command hook's tile", () => tile("elif"));
+  const named = "echo \\u{202e}elif eht daer\\u{200b}";
+  assert.equal(tile("elif")!.querySelector("code")!.textContent, named);
+  assert.equal(tile("elif")!.querySelector<HTMLElement>('[data-focus-key*="-inspect:"]')!.title, named);
   // The tile's open button lies over the preview, so its characters are copied with a button above that.
-  const copy = tile.querySelector<HTMLButtonElement>('[data-focus-key^="hook-copy:"]')!;
-  assert.ok(copy.classList.contains("z-10"));
-  copy.click();
-  assert.match(copies[0] ?? "", /echo '?\u202eelif'? eht '?daer\u200b'?$/, "a copy is the command's own characters");
+  for (const word of ["elif", "example.test"]) {
+    const copy = tile(word)!.querySelector<HTMLButtonElement>('[data-focus-key^="hook-copy:"]')!;
+    assert.ok(copy.classList.contains("z-10"));
+    copy.click();
+  }
+  assert.deepEqual(copies, [command, url], "a copy is the hook's own characters, all of them");
   assert.ok(!itemPanel(doc), "copying does not open the hook");
 });
 
