@@ -350,8 +350,9 @@ test("where Packdeck cannot look for a mod, hooks list says so instead of findin
 // Rule: a plugin's card says once that Packdeck cannot read a hooks file, or a manifest that may name one: in a warning that
 // names that file or its folder, or in a row of its own.
 // Bounded: every fault below at every place a plugin can declare a mod, in one copy and in two that share it, alone and
-// beside each other trouble that looks like it. Warnings speak for the first copy. Alone, any warning is about that file,
-// and no other trouble may change whether the file has a row.
+// beside each other trouble that looks like it. Each fixture states the one warning about its file, or none, and then the
+// file has a row; the other trouble states its own. The card's warnings and rows must be exactly those. Warnings speak for
+// the first copy alone.
 test("bounded check: a card says once that Packdeck cannot read a hooks file, whatever else is wrong in the plugin", { skip: process.platform === "win32" && "Links to files need a right that Windows accounts lack by default." }, (t: TestContext) => {
   const root = fs.realpathSync(scratchFolder(t, "packdeck-mod-said-"));
   const homes = defaultHomes(root);
@@ -360,48 +361,86 @@ test("bounded check: a card says once that Packdeck cannot read a hooks file, wh
   const reopen: Array<() => void> = [];
   const close = (at: string) => { reopen.push(denyRead(at)); };
   const link = (to: string, at: string) => { fs.rmSync(at, { recursive: true }); fs.symlinkSync(to, at); };
-  const inside: Record<string, (at: string) => void> = {
-    "is not JSON": (at) => fs.writeFileSync(at, "{"),
-    "is too large": (at) => fs.writeFileSync(at, " ".repeat(300 * 1024)),
-  };
-  const faults: typeof inside = {
-    ...inside,
-    "is a link that leads outside": (at) => link(path.join(outside, path.basename(at)), at),
-    "has a folder that leads outside": (at) => link(outside, path.dirname(at)),
-    ...readsEverything ? {} : { "is closed": close, "has a closed folder": (at: string) => close(path.dirname(at)) },
-  };
+  const unopened = (folder: string, why: string) => `Could not open ${folder === "." ? "plugin folder" : `${folder}/`} (${why}); anything inside it is missing here`;
+
+  // Packdeck reads the manifest, hooks/hooks.json and the one file a manifest names in place of a list, and its warning has
+  // the manifest's spelling. It looks in the hooks and skills folders whatever a manifest names there.
+  type Place = { file: string; hooks?: unknown; read?: string; fixed?: true };
   const manifest = ".claude-plugin/plugin.json";
-  // What the manifest says of its hooks for each place. The card's own reader follows one name, not a list of them.
-  const places: Record<string, unknown> = { [manifest]: undefined, "hooks/hooks.json": undefined, "./more.json": "./more.json", "./config/more.json": "./config/more.json", "more.json": ["./more.json"], "hooks/more.json": ["./hooks/more.json"] };
-  const beside: Record<string, { says?: (file: string) => object; adds?: (folder: string, file: string) => void; only?: object }> = {
-    nothing: {},
-    "a tool server file whose name ends the same": { says: (file) => ({ mcpServers: `./mcp ${file}` }), adds: (folder, file) => writeTree(folder, { [`mcp ${file}`]: "{" }) },
-    "a skill link with the same name": { adds: (folder, file) => { fs.mkdirSync(path.join(folder, "skills")); fs.symlinkSync(outside, path.join(folder, "skills", path.basename(file))); } },
-    ...readsEverything ? {} : { "a hooks folder that cannot be listed": { adds: (folder: string) => { writeTree(folder, { "hooks/note.txt": "" }); reopen.push(denyList(path.join(folder, "hooks"))); }, only: inside } },
+  const named = (read: string, file: string): Place => ({ file, hooks: read, read });
+  const listed = (file: string): Place => ({ file, hooks: [`./${file}`] });
+  const places: Place[] = [
+    { file: manifest, read: manifest, fixed: true }, { file: "hooks/hooks.json", read: "hooks/hooks.json", fixed: true },
+    named("./more.json", "more.json"), named("./config/more.json", "config/more.json"), named("./config/./more.json", "config/more.json"),
+    named("./other/..//config/more.json/", "config/more.json"), listed("more.json"), listed("hooks/more.json"), listed("skills/more.json"),
+  ];
+  const looksIn = ({ file, fixed }: Place) => fixed || /^(?:hooks|skills)\//.test(file);
+  // "also" is a warning the same fault gives about something else: a skill of that name, never the hooks file.
+  type Fault = { to: (at: string) => void; warns: (place: Place) => string | false | undefined; also?: (place: Place) => string | false };
+  const inside: Record<string, Fault> = {
+    "is not JSON": { to: (at) => fs.writeFileSync(at, "{"), warns: ({ read }) => read && `Invalid JSON in ${read}` },
+    "is too large": { to: (at) => fs.writeFileSync(at, " ".repeat(300 * 1024)), warns: ({ read }) => read && `Skipped oversized file (${300 * 1024} bytes): ${read}` },
   };
-  const cases = Object.keys(beside).flatMap((other) => Object.keys(beside[other].only ?? faults).flatMap((fault) => Object.keys(places).flatMap((place) => [["user"], ["user", "project"]].map((scopes) => ({ other, fault, place, file: path.posix.normalize(place), scopes })))))
-    // Claude Code loads no plugin whose manifest is not JSON, and a file at the top has the plugin's own folder.
-    .filter(({ fault, file }) => !(file === manifest && fault === "is not JSON") && !(path.dirname(file) === "." && fault.startsWith("has ")));
-  const copies = cases.map(({ other, fault, place, file, scopes }, index) => scopes.map((scope) => {
+  const faults: Record<string, Fault> = {
+    ...inside,
+    "is a link that leads outside": {
+      to: (at) => link(path.join(outside, path.basename(at)), at),
+      warns: ({ file, fixed }) => fixed && `Skipped symlink outside boundary: ${file}`,
+      also: ({ file }) => file.startsWith("skills/") && `Skipped skill symlink outside plugin root: ${path.basename(file)}`,
+    },
+    "is a link to a name that is too long": {
+      to: (at) => link("x".repeat(300), at),
+      warns: ({ file, read }) => file === "hooks/hooks.json" ? `Could not read ${file} (ENAMETOOLONG)` : (read || file.startsWith("skills/")) && unopened(path.dirname(file), "ENAMETOOLONG"),
+    },
+    "has a folder that leads outside": {
+      to: (at) => link(outside, path.dirname(at)),
+      warns: (place) => looksIn(place) && (place.file.startsWith("skills/") ? "Skipped symlinked skills folder outside plugin root" : `Skipped ${path.dirname(place.file)}/ symlink outside plugin root`),
+    },
+    ...readsEverything ? {} : {
+      "is closed": { to: close, warns: ({ read }: Place) => read && `Could not read ${read}` },
+      "has a closed folder": { to: (at: string) => close(path.dirname(at)), warns: (place: Place) => (place.read || looksIn(place)) && unopened(path.dirname(place.file), "permission denied, EACCES") },
+    },
+  };
+  type Other = { says?: (file: string) => object; adds?: (folder: string, file: string) => void; warns?: (file: string) => string | false; only?: object };
+  const beside: Record<string, Other> = {
+    nothing: {},
+    "a tool server file whose name ends the same": {
+      says: (file) => ({ mcpServers: `./mcp ${file}` }), adds: (folder, file) => writeTree(folder, { [`mcp ${file}`]: "{" }),
+      // A manifest Packdeck cannot read names no tool server file.
+      warns: (file) => file !== manifest && `Invalid JSON in ./mcp ${file}`,
+    },
+    "a skill link with the same name": {
+      adds: (folder, file) => { fs.mkdirSync(path.join(folder, "skills")); fs.symlinkSync(outside, path.join(folder, "skills", path.basename(file))); },
+      warns: (file) => `Skipped skill symlink outside plugin root: ${path.basename(file)}`,
+    },
+    ...readsEverything ? {} : { "a hooks folder that cannot be listed": {
+      adds: (folder: string) => { writeTree(folder, { "hooks/note.txt": "" }); reopen.push(denyList(path.join(folder, "hooks"))); },
+      warns: () => unopened("hooks", "permission denied, EACCES"), only: inside,
+    } },
+  };
+  const cases = Object.keys(beside).flatMap((other) => Object.keys(beside[other].only ?? faults).flatMap((fault) => places.flatMap((place) => [["user"], ["user", "project"]].map((scopes) => ({ other, fault, place, scopes })))))
+    // Claude Code loads no plugin whose manifest is not JSON, a file at the top has the plugin's own folder, and no skill
+    // link fits beside a file of its name.
+    .filter(({ other, fault, place: { file } }) => !(file === manifest && fault === "is not JSON") && !(path.dirname(file) === "." && fault.startsWith("has ")) && !(file.startsWith("skills/") && other.startsWith("a skill link")));
+  const copies = cases.map(({ other, fault, place: { file, hooks }, scopes }, index) => scopes.map((scope) => {
     const folder = path.join(homes.claude, "plugins", "cache", "said", String(index), scope);
-    writeTree(folder, { [file]: "{}", [manifest]: JSON.stringify({ name: "said", hooks: places[place], ...beside[other].says?.(file) }) });
+    writeTree(folder, { [file]: "{}", [manifest]: JSON.stringify({ name: "said", hooks, ...beside[other].says?.(file) }) });
     beside[other].adds?.(folder, file);
-    faults[fault](path.join(folder, file));
+    faults[fault].to(path.join(folder, file));
     return { scope, installPath: folder };
   }));
   writeTree(homes.claude, { "plugins/installed_plugins.json": JSON.stringify({ version: 2, plugins: Object.fromEntries(copies.map((scopes, index) => [`said-${index}@said`, scopes])) }) });
   try {
     const cards = new Map(scanNativePlugins(homes).plugins.map((card) => [card.pluginId, card]));
-    const warned = new Map<string, number>();
-    for (const [index, { other, fault, place, file, scopes }] of cases.entries()) {
-      const card = cards.get(`said-${index}@said`)!, alone = `${place} ${fault}`;
-      if (other === "nothing") warned.set(alone, card.warnings.length);
-      for (const [at, { installPath }] of copies[index].entries()) {
-        const rows = shownMods(card).filter((mod) => mod.unknown && mod.declaredIn === file && mod.installPath === installPath);
-        assert.equal(rows.length + (at ? 0 : warned.get(alone)!), 1, `${alone}, beside ${other}, in copy ${at + 1} of ${scopes.length}: ${JSON.stringify(card)}`);
-      }
+    for (const [index, { other, fault, place, scopes }] of cases.entries()) {
+      const card = cards.get(`said-${index}@said`)!, warning = faults[fault].warns(place);
+      const what = `${place.file}, named as ${JSON.stringify(place.hooks)}, ${fault}, beside ${other}, in ${scopes.length} copies`;
+      assert.deepEqual([...card.warnings].sort(), [warning, faults[fault].also?.(place), beside[other].warns?.(place.file)].filter(Boolean).sort(), what);
+      // Packdeck always looks for hooks/hooks.json, so a hooks folder it cannot open leaves that file unread too.
+      const unread = fault.startsWith("has ") && place.file === "hooks/more.json" ? ["hooks/hooks.json", place.file] : [place.file];
+      assert.deepEqual(shownMods(card).map((mod) => [mod.installPath, mod.declaredIn, mod.unknown]), copies[index].slice(warning ? 1 : 0).flatMap(({ installPath }) => unread.map((file) => [installPath, file, true])), what);
     }
-    for (const other of Object.keys(beside).slice(1)) assert.ok(cases.some((item, index) => item.other === other && cards.get(`said-${index}@said`)!.warnings.length > warned.get(`${item.place} ${item.fault}`)!), other);
+    t.diagnostic(`${cases.length} plugins, ${copies.flat().length} installed copies`);
   } finally {
     for (const open of reopen) open();
   }
