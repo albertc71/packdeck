@@ -13,6 +13,7 @@ import type { ActiveSendSummary } from "../src/panel-requests.ts";
 import { defaultHomes, withCustomSkillRoots } from "../src/paths.ts";
 import { rebuildReads } from "../src/rebuild-reads.ts";
 
+// Intent source: the goal that tests stop waiting fixed times, which made the login-shell wait a setting.
 test("the login shell has five seconds unless its deadline is set to 1 through 60000 milliseconds", () => {
   assert.equal(shellLimit({}), 5000);
   for (const ms of [1, 2000, 60_000]) {
@@ -59,6 +60,8 @@ function setup() {
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
+// Intent source: the goal that the app is usable sooner after launch: the first screens are read while the
+// login shell still runs, and nothing that can start a program runs before PATH is known.
 test("launch forks once, only the initial reads pass the PATH wait, and a restart inherits the resolved environment", async () => {
   const { requests, resolveEnv, engines, forks } = setup();
   requests.launch();
@@ -102,6 +105,8 @@ test("launch forks once, only the initial reads pass the PATH wait, and a restar
   await routes;
 });
 
+// Intent source: the goal that the app is usable sooner after launch: an engine starts before anything is asked
+// of it, and must not hold up a quit.
 test("quitting with an unused launch worker waits for nothing and still kills it", async () => {
   const { requests, engines, resolveEnv } = setup();
   resolveEnv({ PATH: "/ready" });
@@ -113,6 +118,8 @@ test("quitting with an unused launch worker waits for nothing and still kills it
   assert.equal(engines[0].killed, true);
 });
 
+// Intent source: the goal that the app is usable sooner after launch: an engine can stop while requests still
+// wait for the login shell, and a settings change among them is still made.
 test("an early exit fails only sent requests, and quit still waits for settings but refuses AI starts", async () => {
   const { requests, engines, resolveEnv, quits, shown } = setup();
   requests.launch();
@@ -246,13 +253,19 @@ test("an item added as soon as a list has read its folder is reported, for the f
   await arrives(later);
 });
 
-test("createWorker starts, reconciles on scan/customRoot, and disposes its watcher cleanly", () => {
+// Intent source: the goal that outside edits show in the open window without Refresh: the worker follows Packdeck's
+// folder, follows an agent's folder that appears once a list is read again, and reports nothing after it stops watching.
+test("createWorker starts, reconciles on scan/customRoot, and disposes its watcher cleanly", async () => {
+  // The stand-in disk knows these folders only by this spelling, and the worker asks for them as path.join spells them,
+  // which on Windows is with backslashes.
+  const packdeckHome = path.join(os.tmpdir(), "pd-watch-test");
+  const claudeHome = path.join(os.tmpdir(), "pd-claude-test");
   const seen: FsChangeEvent[] = [];
-  let handleRef: (() => void) | null = null;
+  let changeSwitches: (() => void) | null = null;
   let closes = 0;
   let claudePresent = false;
   const handle = createWorker(
-    { PACKDECK_HOME: "/tmp/pd-watch-test", PACKDECK_CLAUDE_HOME: "/tmp/pd-claude-test" },
+    { PACKDECK_HOME: packdeckHome, PACKDECK_CLAUDE_HOME: claudeHome },
     true,
     () => ({ "packdeck.scan": () => ({ ok: true }) }),
     {
@@ -260,13 +273,13 @@ test("createWorker starts, reconciles on scan/customRoot, and disposes its watch
       watcherOptions: {
         debounceMs: 0,
         lstat: (target) => ({
-          isDirectory: () => target === "/tmp/pd-watch-test" || (claudePresent && target === "/tmp/pd-claude-test"),
+          isDirectory: () => target === packdeckHome || (claudePresent && target === claudeHome),
           isFile: () => false,
           isSymbolicLink: () => false,
         }),
         realpath: (target) => target,
-        watchDir: (_dir, listener) => {
-          handleRef = () => listener("change", "switches.json");
+        watchDir: (dir, listener) => {
+          if (dir === packdeckHome) changeSwitches = () => listener("change", "switches.json");
           return { close: () => { closes++; }, unref: () => undefined };
         },
       },
@@ -277,14 +290,18 @@ test("createWorker starts, reconciles on scan/customRoot, and disposes its watch
   claudePresent = true;
   handle.afterRequest("packdeck.scan");
   assert.equal(handle.watcherCount(), 2);
-  handleRef!();
+  changeSwitches!();
   handle({ watch: false });
   assert.equal(handle.watcherCount(), 0);
   assert.equal(closes, 2);
   handle.dispose();
+  // Timers of one length fire in the order they were set, so a report still waiting would arrive before this ends.
+  await delay(0);
   assert.deepEqual(seen, []);
 });
 
+// Intent source: the goal that the app is usable sooner after launch, without running a program under the PATH
+// the app was started with.
 test("the worker refuses commands before PATH and rebuilds handlers that captured the inherited PATH", () => {
   const env = { PATH: "/inherited" };
   const ran: string[] = [];
@@ -369,6 +386,7 @@ test("quitting with a running engine and nothing pending asks it to stop AI work
   assert.equal(engine.killed, true);
 });
 
+// Intent source: the goal that quitting waits for the engine to stop its AI work, and only when there is an engine.
 test("quitting before any engine started waits for nothing", () => {
   const { requests, engines } = setup();
   assert.equal(requests.beginQuit(), false);
@@ -459,6 +477,7 @@ test("the idle engine is kept until the last of the main process's own work ends
   assert.equal(engine.killed, true);
 });
 
+// Intent source: the goal that quitting waits for the engine to stop its AI work; an engine that is gone never answers.
 test("an engine that exits answers every waiting request and lets the quit go ahead", async () => {
   const { requests, resolveEnv, engines, quits } = setup();
   resolveEnv({});
