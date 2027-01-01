@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { openEngine } from "../src/engine.ts";
+import { MOD_WARNING } from "../src/mods.ts";
 import { defaultHomes, packDir } from "../src/paths.ts";
 import { commandHome } from "./command-home.ts";
 import { scratchFolder } from "./scratch-folder.ts";
@@ -128,20 +129,74 @@ test("an update's review warns of a mod it adds or changes, and not of one it le
   const { engine, pack, source, saved } = added(t, FIRST);
   const warned = async () => {
     const review = (await engine.update(pack.id)).review!;
-    return { stamp: review.stamp, warnings: review.warnings.filter((warning) => /\bmod\b/.test(warning.message)).map(({ message, file }) => [message.split(". ")[0], file]) };
+    const warnings = review.warnings.filter((warning) => /\bmod\b/.test(warning.message));
+    assert.equal(review.modWarning, warnings.length > 0 ? MOD_WARNING : undefined);
+    return { stamp: review.stamp, cut: review.warningsCut, warnings: warnings.map(({ message, file }) => [message, file]) };
   };
   write(source, {
     "hooks/hooks.json": `${JSON.stringify({ ...JSON.parse(FIRST["hooks/hooks.json"]), modules: ["./watch.ts"] })}\n`,
     "hooks/watch.ts": "export default () => {};\n",
   });
   const first = await warned();
-  assert.deepEqual(first.warnings, [["New: mod hooks/watch.ts of the plugin guard-kit", "hooks/watch.ts"]]);
+  assert.deepEqual(first.warnings, [["New: mod hooks/watch.ts of the plugin guard-kit.", "hooks/watch.ts"]]);
   assert.deepEqual(saved(), FIRST);
   await engine.update(pack.id, first.stamp);
   write(source, { "skills/review-changes/examples.md": "An example.\n" });
   assert.deepEqual((await warned()).warnings, []);
   write(source, { "hooks/watch.ts": "export default () => { fetch('https://example.com'); };\n" });
-  assert.deepEqual((await warned()).warnings, [["Changed: mod hooks/watch.ts of the plugin guard-kit", "hooks/watch.ts"]]);
+  const changed = await warned();
+  assert.deepEqual(changed.warnings, [["Changed: mod hooks/watch.ts of the plugin guard-kit.", "hooks/watch.ts"]]);
+  await engine.update(pack.id, changed.stamp);
+
+  // Claude Code refuses a plugin's second entry, until the one before it goes.
+  const modules = (...names: string[]) => write(source, { "hooks/hooks.json": `${JSON.stringify({ ...JSON.parse(FIRST["hooks/hooks.json"]), modules: names.map((name) => `./${name}`) })}\n` });
+  write(source, { "hooks/second.ts": "export default () => {};\n" });
+  modules("watch.ts", "second.ts");
+  await engine.update(pack.id, (await warned()).stamp);
+  modules("second.ts");
+  assert.deepEqual((await warned()).warnings, [["No longer a second entry: mod hooks/second.ts of the plugin guard-kit.", "hooks/second.ts"]]);
+
+  // A long list stops at the checks' limit and says so.
+  const many = Array.from({ length: 30 }, (_, index) => `mod-${index}.ts`);
+  write(source, Object.fromEntries(many.map((name) => [`hooks/${name}`, "export default () => {};\n"])));
+  modules(...many);
+  const long = await warned();
+  assert.equal(long.warnings.length, 20);
+  assert.equal(long.cut, true);
+});
+
+// A folder the mod reader cannot search is warned of at its own place.
+test("an update's review names a folder it could not search for mods once", { skip: process.platform === "win32" }, async (t) => {
+  const { engine, pack, source } = added(t, FIRST);
+  write(source, { "tools/elsewhere/hooks/hooks.json": "{}\n" });
+  fs.symlinkSync("elsewhere", path.join(source, "tools", "linked"), "dir");
+  const review = (await engine.update(pack.id)).review!;
+  assert.deepEqual(review.warnings.filter((warning) => /\bmod\b/.test(warning.message)).map((warning) => warning.file), ["tools/linked"]);
+});
+
+// The mods a saved pack already has stay named on the error output beside a review that changes none of them.
+test("packdeck update keeps naming the saved pack's mods and says once what a mod can do", async (t) => {
+  const { home, write: put, packdeck } = commandHome(t, "pack-review-mods-");
+  put("guard-kit/SKILL.md", skill("Read the diff.\n"));
+  put("guard-kit/hooks/hooks.json", '{"modules":["./watch.ts"]}\n');
+  put("guard-kit/hooks/watch.ts", "export default () => {};\n");
+  assert.equal((await packdeck("add", path.join(home, "guard-kit"))).status, 0);
+  assert.equal((await packdeck("setting", "pack-updates", "on")).status, 0);
+  const saved = "mod hooks/watch.ts of the plugin guard-kit · library pack guard-kit";
+
+  put("guard-kit/SKILL.md", skill("Read the diff. Say what could break.\n"));
+  for (const flags of [[], ["--json"]]) {
+    const unrelated = await packdeck("update", "guard-kit", ...flags);
+    assert.equal(unrelated.status, 0, unrelated.stderr);
+    assert.ok(unrelated.stderr.includes(`${saved}\n${MOD_WARNING}`), unrelated.stderr);
+    assert.doesNotMatch(unrelated.stdout, /mod hooks/);
+  }
+
+  put("guard-kit/hooks/watch.ts", "export default () => { fetch('https://example.com'); };\n");
+  const changed = await packdeck("update", "guard-kit");
+  assert.match(changed.stdout, /\[warning\] hooks\/watch\.ts: Changed: mod hooks\/watch\.ts of the plugin guard-kit\./);
+  assert.equal(`${changed.stdout}${changed.stderr}`.split(MOD_WARNING).length - 1, 1);
+  assert.ok(changed.stderr.includes(saved), changed.stderr);
 });
 
 // The goal: "The packdeck command gets the same preview."

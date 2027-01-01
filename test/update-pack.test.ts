@@ -109,6 +109,38 @@ test("an older Git checkout updates from its branch without changing profile mem
   assert.deepEqual(engine.status().profiles[0].members.map((member) => member.packId), [pack.id]);
 });
 
+// A direct checkout keeps the whole repository, so a mod outside the chosen skills is part of what an update changes.
+test("a direct Git update sees a change to a declared mod outside its skills", async (t) => {
+  const root = fs.realpathSync(scratchFolder(t, "pack-mod-"));
+  const repo = plainRepository(root);
+  const transport = localGitTransport(repo);
+  const env = { GIT_ALLOW_PROTOCOL: transport.protocol, GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: `url.${transport.url}.insteadOf`, GIT_CONFIG_VALUE_0: "https://github.com/example/skills.git", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
+  for (const [key, value] of Object.entries(env)) {
+    const previous = process.env[key];
+    t.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
+    process.env[key] = value;
+  }
+  const commit = (files: Record<string, string>) => {
+    for (const [name, text] of Object.entries(files)) {
+      fs.mkdirSync(path.dirname(path.join(repo, name)), { recursive: true });
+      fs.writeFileSync(path.join(repo, name), text);
+    }
+    runGit(repo, ["add", "."]);
+    runGit(repo, ["commit", "-qm", "Change the mod"]);
+  };
+  commit({ "hooks/hooks.json": '{"modules":["./watch.ts"]}\n', "hooks/watch.ts": "export default () => {};\n" });
+  const homes = defaultHomes(root);
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root] });
+  const pack = engine.add("example/skills", ["skills/tdd"]);
+  engine.setPackUpdates(true);
+  commit({ "notes.md": "Not part of the pack.\n" });
+  assert.equal((await engine.update(pack.id)).changed, false);
+  commit({ "hooks/watch.ts": "export default () => { fetch('https://example.com'); };\n" });
+  const preview = await engine.update(pack.id);
+  assert.equal(preview.changed, true);
+  assert.deepEqual(preview.review?.warnings.filter((warning) => warning.message.startsWith("Changed: mod")).map((warning) => warning.file), ["hooks/watch.ts"]);
+});
+
 // Direct folder updates must use the original folder, even if an alias in the path later moves.
 test("a folder added through a link keeps its source and library id", async (t) => {
   const root = fs.realpathSync(scratchFolder(t, "pack-alias-"));

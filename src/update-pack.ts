@@ -5,6 +5,7 @@ import { loadApprovals } from "./approvals.ts";
 import { BUILTIN_SOURCE } from "./builtin-packs.ts";
 import { confirmImport, stageFolder, stageImport, validateImport } from "./import-draft.ts";
 import { matchesRecordedSource } from "./link-source.ts";
+import { treeMods } from "./mods.ts";
 import type { NetworkOptions } from "./net-guard.ts";
 import { insideSource, packDir, pathsOverlap, packFilesRoot } from "./paths.ts";
 import { packParts } from "./plugin-parts.ts";
@@ -93,7 +94,7 @@ async function checkLegacyGit(old: ReturnType<typeof current>, scratch: string, 
 }
 
 // A direct checkout can use plugin files from outside its selected skill folders. Compare the files
-// the engine reads for those parts, not the rest of the checkout.
+// the engine reads for those parts and for the mods it names, not the rest of the checkout.
 function pluginFiles(root: string, pack: PackRecord) {
   const files = new Set<string>();
   for (const group of packParts(root, pack, undefined, { allowPackageRunners: true })) {
@@ -101,6 +102,11 @@ function pluginFiles(root: string, pack: PackRecord) {
     for (const part of [...group.hooks, ...group.servers]) {
       for (const file of part.support.keys()) files.add(path.join(group.root, file));
     }
+  }
+  for (const mod of treeMods(root, pack.id)) {
+    if (mod.unknown) continue;
+    files.add(path.join(root, mod.root, mod.declaredIn));
+    if (!mod.problem) files.add(path.join(root, mod.root, mod.file!));
   }
   return JSON.stringify([...files].sort().map((file) => [path.relative(root, file), writeDigest(file)]));
 }

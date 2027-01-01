@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
+import { MOD_WARNING } from "../src/mods.ts";
 import { itemPanel, openItem, openPart, setup, skillRow, waitForDom } from "./panel-setup.ts";
 
 // The goal: "Before a pack update replaces anything, a person sees what changed ... with Update and Not now", "by pointer
@@ -14,6 +15,9 @@ test("Update pack opens the review; Escape and Not now replace nothing, and Upda
   const saved = path.join(dir, "packdeck", "library", "matt", "files", "skills", "tdd", "SKILL.md");
   const first = fs.readFileSync(saved, "utf8");
   fs.appendFileSync(source, "\nRun the failing test first.\u202e\n");
+  fs.mkdirSync(path.join(dir, "matt", "hooks"));
+  fs.writeFileSync(path.join(dir, "matt", "hooks", "hooks.json"), '{"modules":["./watch.ts"]}\n');
+  fs.writeFileSync(path.join(dir, "matt", "hooks", "watch.ts"), "export default () => {};\n");
 
   await nav("library");
   await openItem(doc, skillRow(doc, "matt:skills/tdd"));
@@ -35,6 +39,9 @@ test("Update pack opens the review; Escape and Not now replace nothing, and Upda
   await open();
   assert.equal(review()!.querySelector("h1")!.textContent, "Update matt?");
   assert.equal(doc.activeElement, review()!.querySelector("h1"));
+  // A mod's name, file and what it can do are read without opening anything.
+  assert.match(review()!.textContent!, /hooks\/watch\.tsNew: mod hooks\/watch\.ts of the plugin matt\./);
+  assert.equal(review()!.textContent!.split(MOD_WARNING).length - 1, 1);
   review()!.querySelector("h1")!.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
   await closed("Escape closes the review");
 

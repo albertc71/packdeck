@@ -371,6 +371,7 @@ function printUpdateReview(id: string, review: UpdateReview): void {
   }
   if (review.warnings.length > 0) line(`\n${warningsLine(review.warnings)}`);
   for (const warning of review.warnings) line(`  [${warning.severity}] ${warningPlace(warning) ? `${warningPlace(warning)}: ` : ""}${warning.message}`);
+  if (review.modWarning) line(review.modWarning);
   if (review.warningsCut) line(CUT_WARNINGS);
   line(`\n${filesLine(review)}`);
   for (const file of review.files) {
@@ -394,10 +395,10 @@ function printUnreadPackFiles(items: readonly UnreadPackFile[], kind: "hook" | "
 }
 
 // For commands whose own output has no place for the words: each mod and the warning go to the error output.
-function printModWarnings(lines: readonly string[]): void {
+function printModWarnings(lines: readonly string[], explain = true): void {
   if (lines.length === 0) return;
   for (const line of lines) console.error(visible(line));
-  console.error(MOD_WARNING);
+  if (explain) console.error(MOD_WARNING);
 }
 
 function mergeClosedFolders(
@@ -669,7 +670,8 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     // An error leaves stdout empty under --json, so a stale review is printed only for a person to read.
     if (!asJson && result.review) printUpdateReview(id, result.review);
     else if (!result.stale) emit(result);
-    if (!result.review) printModWarnings(engine.mods({ packId: id }).mods.map(listedModWords));
+    // The saved pack's mods, also beside a review; its words on what a mod can do are not said twice.
+    printModWarnings(engine.mods({ packId: id }).mods.map(listedModWords), asJson || !result.review?.modWarning);
     if (result.stale) {
       const next = asJson ? `Run packdeck update ${id} for the new review` : "Read the changes above, then apply the new review";
       throw new PackdeckError(`the pack or its source changed since that review; nothing was replaced. ${next}`, "CONFLICT");

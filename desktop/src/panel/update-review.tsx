@@ -184,6 +184,7 @@ export function UpdateReviewPage({ pending }: { pending: PendingUpdate }) {
               {review.access.map((access) => <Row key={access.kind} icon={ACCESS_ICONS[access.kind]} {...accessLine(access)} />)}
               {review.warnings.length || review.warningsCut ? (
                 <Row icon={TriangleAlertIcon} title={review.warnings.length ? warningsLine(review.warnings) : "Warnings"} note={review.warningsCut ? CUT_WARNINGS : undefined}>
+                  {review.modWarning ? <p className="mt-2 pl-11 text-[13px]">{review.modWarning}</p> : null}
                   <ul className="mt-2 flex flex-col gap-1.5 pl-11 text-[13px] [overflow-wrap:anywhere]">
                     {review.warnings.map((warning, index) => (
                       <li key={index}>

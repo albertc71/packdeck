@@ -2,7 +2,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { REACH_KINDS, scanTree, type EmbeddedDeclaration, type Finding, type ReachKind, type ScanResult } from "./checks.ts";
+import { LIMITS, REACH_KINDS, scanTree, type EmbeddedDeclaration, type Finding, type ReachKind, type ScanResult } from "./checks.ts";
 import { embeddedDeclaration, findManifests } from "./import-draft.ts";
 import { lineDiff, type DiffRow } from "./line-diff.ts";
 import { MOD_WARNING, modWords, treeMods, type PackMod } from "./mods.ts";
@@ -56,6 +56,8 @@ export interface UpdateReview {
   parts: ReviewPart[];
   access: ReviewAccess[];
   warnings: ReviewWarning[];
+  // What a mod can do, said once for every mod the warnings name.
+  modWarning?: string;
   // A check reached its limit on findings, so the warnings listed here may not be all of the new ones.
   warningsCut: boolean;
 }
@@ -262,20 +264,46 @@ export function diffWarnings(before: Examined, after: Examined): ReviewWarning[]
   });
 }
 
+// Claude Code loads a plugin's first module and refuses a second one. The same module listed twice keeps its first place.
+function modPlaces(mods: PackMod[]): Map<string, { mod: PackMod; second: boolean }> {
+  const places = new Map<string, { mod: PackMod; second: boolean }>();
+  const plugins = new Set<string>();
+  for (const mod of mods) {
+    const key = JSON.stringify([mod.root, mod.declaredIn, mod.file ?? mod.declared ?? mod.problem]);
+    if (!places.has(key)) places.set(key, { mod, second: !mod.unknown && plugins.has(mod.root) });
+    if (!mod.unknown) plugins.add(mod.root);
+  }
+  return places;
+}
+
 // A mod is code Claude Code runs unsandboxed, and no check or part names it. It is new to the review when its
-// declaration is, and changed when its module's own file differs.
-export function diffMods(before: Examined, after: Examined): ReviewWarning[] {
-  const key = (mod: PackMod) => JSON.stringify([mod.root, mod.declaredIn, mod.file ?? mod.declared ?? mod.problem]);
-  const had = new Set(before.mods.map(key));
-  return after.mods.flatMap((mod): ReviewWarning[] => {
-    const file = path.posix.join(mod.root, mod.file ?? mod.declaredIn);
-    const change = !had.has(key(mod)) ? "New" : mod.file && before.files.get(file)?.digest !== after.files.get(file)?.digest ? "Changed" : null;
-    return change ? [{ severity: "warning", message: `${change}: ${modWords(mod)}. ${MOD_WARNING}`, file, line: null, skill: null }] : [];
-  });
+// declaration is, and changed when its module's own file differs or it is no longer the refused second one. The
+// warnings share the checks' limits, counted for each declaring file.
+export function diffMods(before: Examined, after: Examined): { warnings: ReviewWarning[]; cut: boolean } {
+  const had = modPlaces(before.mods);
+  const warnings: ReviewWarning[] = [];
+  const counts = new Map<string, number>();
+  let cut = false;
+  for (const [key, { mod, second }] of modPlaces(after.mods)) {
+    // A folder that could not be searched is its own declaring place.
+    const file = mod.declaredIn === mod.root ? mod.root : path.posix.join(mod.root, mod.file ?? mod.declaredIn);
+    const old = had.get(key);
+    const change = !old ? "New"
+      : old.second && !second ? "No longer a second entry"
+      : mod.file && before.files.get(file)?.digest !== after.files.get(file)?.digest ? "Changed" : null;
+    if (!change) continue;
+    const place = JSON.stringify([mod.root, mod.declaredIn]);
+    const count = (counts.get(place) ?? 0) + 1;
+    counts.set(place, count);
+    if (count > LIMITS.perRuleAndFile || warnings.length >= LIMITS.findings) cut = true;
+    else warnings.push({ severity: "warning", message: `${change}: ${modWords(mod)}.`, file, line: null, skill: null });
+  }
+  return { warnings, cut };
 }
 
 export function reviewUpdate(before: Examined, after: Examined, stamp: string, commits: { from?: string | null; to?: string | null }): UpdateReview {
   const files = diffFiles(before.files, after.files);
+  const mods = diffMods(before, after);
   return {
     stamp,
     version: before.version && after.version && before.version !== after.version ? { from: before.version, to: after.version } : null,
@@ -283,7 +311,8 @@ export function reviewUpdate(before: Examined, after: Examined, stamp: string, c
     files,
     parts: diffParts(before.parts, after.parts, new Set(files.map((file) => file.path))),
     access: diffAccess(before.scan.reachWhats, after.scan.reachWhats),
-    warnings: [...diffMods(before, after), ...diffWarnings(before, after)],
-    warningsCut: before.scan.truncated > 0 || after.scan.truncated > 0,
+    warnings: [...mods.warnings, ...diffWarnings(before, after)],
+    ...(mods.warnings.length > 0 ? { modWarning: MOD_WARNING } : {}),
+    warningsCut: mods.cut || before.scan.truncated > 0 || after.scan.truncated > 0,
   };
 }
