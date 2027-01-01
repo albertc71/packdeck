@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { HARNESSES, loadsSkillAt } from "./harness-registry.ts";
 import { blockedSettingsAgents } from "./harnesses.ts";
-import { jsonObjectEntries } from "./json-edit.ts";
+import { isBlankJson, jsonObjectEntries, stripLeadingBom } from "./json-edit.ts";
 import { pluginSlug, readBoundedFile, skillLinkName, skillRootMeta } from "./paths.ts";
 import { DISK, type FolderView } from "./returned-skills.ts";
 import { linkedInsideDetail, linkedParentDetail, unopenedInsideDetail, unreadableDetail } from "./skills.ts";
@@ -544,7 +544,7 @@ interface AntigravityRepeatedKeys {
 
 // agy 1.6.6 accepts one leading UTF-8 byte order mark in config.json, but not comments or trailing commas.
 export function parseAntigravityConfig(raw: string): { settings: Record<string, unknown>; repeated?: AntigravityRepeatedKeys } | null {
-  const text = raw.startsWith("\uFEFF") ? raw.slice(1) : raw;
+  const { body: text } = stripLeadingBom(raw, true);
   const settings = JSON.parse(text);
   if (!settings || typeof settings !== "object" || Array.isArray(settings)) return null;
   return { settings, repeated: antigravityRepeatedKeys(text) };
@@ -591,7 +591,7 @@ function antigravityRepeatedKeys(text: string): AntigravityRepeatedKeys | undefi
 // The duplicate and hook scans need only the effective settings, not the invalid entries the plugin list explains.
 export function readAntigravitySettings(file: string, read: SettingsReader = readIf): Record<string, unknown> {
   const text = read(file);
-  if (!text.trim()) return {};
+  if (isBlankJson(text, true)) return {};
   try {
     const parsed = parseAntigravityConfig(text);
     if (!parsed) throw new Error("expected a JSON object");
@@ -628,12 +628,13 @@ export function antigravityRefusedEntries(plugins: unknown): string[] {
 // The entries and keys to correct before agy uses the plugin settings in config.json again. JSON.parse keeps only the
 // last of repeated plugins sections, but Packdeck writes to the first, so check every section for refused entries.
 export function antigravityConfigFaults(text: string): { refused: string[]; repeated?: AntigravityRepeatedKeys } {
+  const { body: source } = stripLeadingBom(text, true);
   const refused = new Set<string>();
-  for (const { key, span } of jsonObjectEntries(text)) {
+  for (const { key, span } of jsonObjectEntries(source)) {
     if (key !== "plugins") continue;
-    for (const id of antigravityRefusedEntries(JSON.parse(text.slice(span.valueStart, span.valueEnd)))) refused.add(id);
+    for (const id of antigravityRefusedEntries(JSON.parse(source.slice(span.valueStart, span.valueEnd)))) refused.add(id);
   }
-  return { refused: [...refused], repeated: antigravityRepeatedKeys(text) };
+  return { refused: [...refused], repeated: antigravityRepeatedKeys(source) };
 }
 
 // The file can hold any text as a plugin ID, so each caller escapes and shortens it for where it is shown.

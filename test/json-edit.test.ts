@@ -52,3 +52,46 @@ for (const { action, before, value, after } of crlfCases) {
     assert.deepEqual(JSON.parse(edited), { theme: "dark", skillOverrides: after });
   });
 }
+
+test("setJsonKey preserves one leading UTF-8 BOM only when allowBom is enabled", () => {
+  const bom = "\uFEFF";
+  const inserted = setJsonKey(`${bom}{}`, [], "plugins", { "pd-work": { enabled: true } }, { allowBom: true });
+  assert.ok(inserted.startsWith(bom));
+  assert.deepEqual(JSON.parse(inserted.slice(1)), { plugins: { "pd-work": { enabled: true } } });
+
+  const updated = setJsonKey(
+    `${bom}{\r\n  "theme": "dark",\r\n  "plugins": {\r\n    "pd-work": {"enabled":true}\r\n  }\r\n}\r\n`,
+    ["plugins"],
+    "pd-work",
+    { enabled: false },
+    { allowBom: true },
+  );
+  assert.ok(updated.startsWith(bom));
+  assert.doesNotMatch(updated.replaceAll("\r\n", ""), /[\r\n]/);
+  assert.deepEqual(JSON.parse(updated.slice(1)), { theme: "dark", plugins: { "pd-work": { enabled: false } } });
+
+  const deleted = setJsonKey(updated, ["plugins"], "pd-work", undefined, { allowBom: true });
+  assert.ok(deleted.startsWith(bom));
+  assert.deepEqual(JSON.parse(deleted.slice(1)), { theme: "dark", plugins: {} });
+
+  const missingDelete = setJsonKey(deleted, ["plugins"], "absent", undefined, { allowBom: true });
+  assert.equal(missingDelete, deleted);
+
+  for (const blank of [bom, `${bom}  \r\n`]) {
+    const initialized = setJsonKey(blank, [], "plugins", {}, { allowBom: true });
+    assert.ok(initialized.startsWith(bom));
+    assert.deepEqual(JSON.parse(initialized.slice(1)), { plugins: {} });
+  }
+
+  const plain = setJsonKey("{}", [], "plugins", {}, { allowBom: true });
+  assert.ok(!plain.startsWith(bom));
+  assert.deepEqual(JSON.parse(plain), { plugins: {} });
+
+  for (const malformed of [`${bom}${bom}`, `${bom}${bom}{}`, ` ${bom}{}`, `\n${bom}{}`, "\u00A0{}"]) {
+    assert.throws(() => setJsonKey(malformed, [], "plugins", {}, { allowBom: true }), SyntaxError, JSON.stringify(malformed));
+  }
+
+  for (const strict of [bom, `${bom}{}`, `${bom}{"theme":"dark"}`]) {
+    assert.throws(() => setJsonKey(strict, [], "theme", "light"), SyntaxError, JSON.stringify(strict));
+  }
+});

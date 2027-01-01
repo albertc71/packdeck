@@ -5,6 +5,22 @@
 
 export type JsonEdit = unknown;
 
+export interface JsonEditOptions {
+  allowBom?: boolean;
+}
+
+// JSON whitespace is only ASCII space, tab, LF and CR; String.trim() also strips U+FEFF and U+00A0.
+const JSON_BLANK = /^[ \t\r\n]*$/;
+
+export function stripLeadingBom(text: string, allowBom = false): { prefix: string; body: string } {
+  if (allowBom && text.startsWith("\uFEFF")) return { prefix: "\uFEFF", body: text.slice(1) };
+  return { prefix: "", body: text };
+}
+
+export function isBlankJson(text: string, allowBom = false): boolean {
+  return JSON_BLANK.test(stripLeadingBom(text, allowBom).body);
+}
+
 interface Span {
   open: number;
   close: number;
@@ -16,30 +32,37 @@ interface KeySpan {
   valueEnd: number;
 }
 
-export function setJsonKey(text: string, path: string[], key: string, value: JsonEdit | undefined): string {
-  if (text.trim() === "") {
+export function setJsonKey(
+  text: string,
+  path: string[],
+  key: string,
+  value: JsonEdit | undefined,
+  options?: JsonEditOptions,
+): string {
+  const { prefix, body } = stripLeadingBom(text, options?.allowBom);
+  if (JSON_BLANK.test(body)) {
     if (path.length > 0) throw new Error(`missing ${path.join(".")} in empty JSON`);
-    if (value === undefined) return "{}\n";
-    return `${JSON.stringify({ [key]: value }, null, 2)}\n`;
+    if (value === undefined) return `${prefix}{}\n`;
+    return `${prefix}${JSON.stringify({ [key]: value }, null, 2)}\n`;
   }
-  JSON.parse(text);
-  let object = rootObject(text);
+  JSON.parse(body);
+  let object = rootObject(body);
   for (const segment of path) {
-    const found = findKey(text, object, segment);
+    const found = findKey(body, object, segment);
     if (!found) throw new Error(`missing ${[...path, key].join(".")}`);
-    if (text[found.valueStart] !== "{") throw new Error(`${segment} is not an object`);
-    object = { open: found.valueStart, close: matchingBracket(text, found.valueStart, "{", "}") };
+    if (body[found.valueStart] !== "{") throw new Error(`${segment} is not an object`);
+    object = { open: found.valueStart, close: matchingBracket(body, found.valueStart, "{", "}") };
   }
-  const existing = findKey(text, object, key);
+  const existing = findKey(body, object, key);
   if (value === undefined) {
     if (!existing) return text;
-    return deleteProperty(text, existing);
+    return prefix + deleteProperty(body, existing);
   }
   const rendered = JSON.stringify(value);
   if (existing) {
-    return text.slice(0, existing.valueStart) + rendered + text.slice(existing.valueEnd);
+    return prefix + body.slice(0, existing.valueStart) + rendered + body.slice(existing.valueEnd);
   }
-  return insertProperty(text, object, key, rendered);
+  return prefix + insertProperty(body, object, key, rendered);
 }
 
 export function editJsonStringArray(
