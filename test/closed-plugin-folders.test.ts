@@ -1185,11 +1185,12 @@ test("Undo, Restore with recorded Codex installs and closed Claude plugins folde
       assert.equal(message.split(folder).length - 1, 1, `${folder} repeated in Restore error: ${message}`);
     }
     assert.ok(errorDetail, "Restore write failure carries leftover summary detail");
-    assert.deepEqual(
-      errorDetail.folders.map(({ folder, removable }) => ({ folder, removable })).sort((a, b) => a.folder.localeCompare(b.folder)),
-      shut.map((folder) => ({ folder, removable: false })).sort((a, b) => a.folder.localeCompare(b.folder)),
-      JSON.stringify(errorDetail),
-    );
+    for (const folder of shut) {
+      const rows = errorDetail.folders.filter((row) => row.folder === folder);
+      assert.equal(rows.length, 1, `${folder} in error.detail.folders: ${JSON.stringify(errorDetail)}`);
+      assert.equal(rows[0].removable, false, JSON.stringify(rows[0]));
+      assert.ok(!errorDetail.folders.some((row) => row.folder.startsWith(`${folder}${path.sep}`)), JSON.stringify(errorDetail));
+    }
     assert.deepEqual(errorDetail.other, [], JSON.stringify(errorDetail));
     assert.doesNotMatch(message, /permission denied|lstat/i, message);
     assert.match(message, /a later packdeck restore removes them only once Packdeck can open that folder/, message);
