@@ -20,7 +20,7 @@ import { normalizePath } from "./harness-state.ts";
 import { isStrictDescendant } from "./quarantine.ts";
 import { capture, digest, isSettingsTarget, putBack, putBackSettings, savedCopy, type Saved, type Target } from "./snapshot.ts";
 import { assertCanAdd, checkImportSlot, checkPackSlot, isSkillMember, loadSwitches, PackdeckError, publicationHome, retireInventory, loadQuarantine, profileSkills, recordedName, rootSkills, samePackSlot, scanRoot, skillRealFolder, withoutGoneSkills, type HeldNames, type SlotCheck } from "./store.ts";
-import { atomicWrite } from "./transaction.ts";
+import { atomicWrite, lockedWriteHome } from "./transaction.ts";
 import type { ProfileOutcome, undoNativeOwnership } from "./apply.ts";
 import { boundDigest, type Bound, type ShownChecks } from "./shown-checks.ts";
 import { CREW_ID, CREW_LABEL, CREW_DETAIL } from "./crew-reader-contract.ts";
@@ -999,7 +999,7 @@ function assertPlainHistoryFile(file: string): void {
 // compared as well as the pending record because a commit can take effect and still report a failure. What cannot be read
 // is not known to be nothing.
 export function nothingLeftSince(configuredHome: string): () => boolean {
-  const home = resolvedPlace(configuredHome) ?? configuredHome;
+  const home = lockedWriteHome() ?? resolvedPlace(configuredHome) ?? configuredHome;
   const history = path.join(home, HISTORY_FILE);
   const before = readText(history);
   const waiting = waitingRecord(home);
@@ -1024,9 +1024,11 @@ export interface Applied {
 }
 
 // Check again under the caller's write lock: the library can change after the person sees the preview.
-export function applyChangeSet(configuredHome: string, host: Host, set: ChangeSet, library: Library, expected?: string, shown?: ShownChecks, now = new Date(), destination = publicationHome(configuredHome)): Applied {
+export function applyChangeSet(configuredHome: string, host: Host, set: ChangeSet, library: Library, expected?: string, shown?: ShownChecks, now = new Date(), destination = publicationHome(configuredHome, lockedWriteHome())): Applied {
+  destination.check();
   const home = destination.base;
   const mapHome = (file: string) => underResolved(configuredHome, home, file) ?? file;
+  const spellHome = (file: string) => underResolved(home, configuredHome, file) ?? file;
   const historyPath = path.join(home, HISTORY_FILE);
   assertPlainHistoryFile(historyPath);
   const loaded = loadPlugins(home);
@@ -1201,10 +1203,13 @@ export function applyChangeSet(configuredHome: string, host: Host, set: ChangeSe
       summary: checked.steps.map((step) => step.text),
       targets: saved.map((item, index) => {
         const after = pluginExpectedDigest(item.path);
-        if (!item.journal) return { ...item, after };
+        // Keep library-owned targets in configured-home spelling on disk so copying a linked library and repointing
+        // the home link keeps Undo inside the owning library, while external agent paths stay as written.
+        const stored = { ...item, path: spellHome(item.path), after };
+        if (!item.journal) return stored;
         const beforeJournal = journalView(savedCopy(path.join(folder, "before"), item, index));
         const afterJournal = journalView(item.path);
-        return { ...item, after, journalValues: true, ...(beforeJournal?.digest === item.before ? { beforeJournal: beforeJournal.reversible } : {}),
+        return { ...stored, journalValues: true, ...(beforeJournal?.digest === item.before ? { beforeJournal: beforeJournal.reversible } : {}),
           ...(afterJournal?.digest === after ? { afterJournal: afterJournal.reversible } : {}) };
       }),
       ...(checked.note ? { note: checked.note } : {}),
@@ -1294,28 +1299,20 @@ function pruneSaves(home: string, sets: HistoryEntry[], id: string): void {
 
 // A set that writes plain files of its own, such as one harness skill switch, kept in History like a change set so it has
 // the same Undo, conflict refusal and interrupted-write recovery. The caller holds the library write lock.
-export function applyFileSet(configuredHome: string, summary: string, files: Array<string | Target>, write: () => void, now = new Date()): string {
-  const destination = publicationHome(configuredHome);
-  const home = destination.base;
-  const mapHome = (file: string) => underResolved(configuredHome, home, file) ?? file;
-  const historyPath = path.join(home, HISTORY_FILE);
-  assertPlainHistoryFile(historyPath);
+export function applyFileSet(home: string, summary: string, files: Array<string | Target>, write: () => void, now = new Date()): string {
   const history = readHistory(home);
+  const historyPath = path.join(home, HISTORY_FILE);
   const historyText = readText(historyPath);
   const id = newId();
   const folder = saves(home, id);
   try {
-    destination.check();
-    const saved = capture(files.map((file) => (typeof file === "string" ? { path: mapHome(file) } : { ...file, path: mapHome(file.path) })), path.join(folder, "before"));
+    const saved = capture(files.map((file) => (typeof file === "string" ? { path: file } : file)), path.join(folder, "before"));
     if (historyText !== null) fs.writeFileSync(path.join(folder, "history.json"), historyText);
-    destination.check();
     withPluginWrites(home, () => {
       write();
       const entry: HistoryEntry = { id, at: now.toISOString(), summary: [summary], touchesSettings: false,
         targets: saved.map((item) => ({ ...item, after: pluginExpectedDigest(item.path) })) };
       atomicWrite(historyPath, JSON.stringify({ ...history, sets: [...history.sets, entry].slice(-history.keep) }, null, 2) + "\n", () => {
-        destination.check();
-        assertPlainHistoryFile(historyPath);
         if (readText(historyPath) !== historyText) throw new PackdeckError("History changed while this set ran", "CONFLICT");
       });
     }, saved.map((item) => [item.path, item.before] as const));
@@ -1664,7 +1661,8 @@ function restoreJournal(copy: string | null, native: ReturnType<Host["undoOwners
   return JSON.stringify(state) === before ? undefined : JSON.stringify(state, null, 2) + "\n";
 }
 
-export function undoNewest(configuredHome: string, host: Host, expected?: string, destination = publicationHome(configuredHome)): { id: string; steps: string[]; effects: string[]; commands: ApplyReport["commands"] } {
+export function undoNewest(configuredHome: string, host: Host, expected?: string, destination = publicationHome(configuredHome, lockedWriteHome())): { id: string; steps: string[]; effects: string[]; commands: ApplyReport["commands"] } {
+  destination.check();
   const home = destination.base;
   const mapHome = (file: string) => underResolved(configuredHome, home, file) ?? file;
   assertCommandsStopped(home);
@@ -1674,7 +1672,12 @@ export function undoNewest(configuredHome: string, host: Host, expected?: string
   const newest = history.sets.at(-1);
   if (!newest) throw new PackdeckError("there is no set to undo", "NOT_FOUND");
   const entry = structuredClone(newest);
-  for (const item of entry.targets) item.path = mapHome(item.path);
+  for (const item of entry.targets) {
+    item.path = mapHome(item.path);
+    if ((item.journal || item.backups || item.consent || item.pack !== undefined) && underResolved(home, home, item.path) === null) {
+      throw new PackdeckError(`Undo is refused and nothing changed: ${item.path} does not belong to this Packdeck library`, "REFUSED");
+    }
+  }
   if (expected !== undefined && expected !== entry.id) throw new PackdeckError("a newer set was applied since this History was read, so nothing changed; look at it again", "CONFLICT");
   const closedGrok = new Map<string, { key: string; closed: ClosedFolder }>();
   const trouble = undoTrouble(home, host, entry, closedGrok);

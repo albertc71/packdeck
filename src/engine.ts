@@ -155,7 +155,7 @@ import {
   type SwitchReceiptKind,
 } from "./store.ts";
 import type { AgentId, AgentKind, AgentRecord, AntigravityHookFileRejection, ApplyReport, AskPerson, Clash, GrokDedupeMode, OnText, HarnessId, HarnessSkillState, Homes, HookRecord, KeptByPlugin, McpServerRecord, PackRecord, Profile, ProfileMember, ProfileMemberKind, EntityQuarantineEntry, QuarantineEntry, SavedCopy, SkillRecord, SkillRoot, SkillSwitch, SlashCommandRecord, UnreadPackFile } from "./types.ts";
-import { atomicWrite, LOCK_WARNING, withWriteLock, withWriteLockYielding } from "./transaction.ts";
+import { atomicWrite, LOCK_WARNING, lockedWriteHome, withWriteLock, withWriteLockYielding } from "./transaction.ts";
 import { assertMixCurrent, cancelMix, checkMix, confirmMix, inspectMix, stageMix, validateMix } from "./mix-draft.ts";
 import { cancelImport, checkImport, confirmImport, inspectImport, listTree, previewImport, reviewFilesOfImport, stageFolder, stageImport, validateImport } from "./import-draft.ts";
 import { buildRequest, cancelBuild, checkBuild, confirmBuild, fixRequest, improveDiff, inspectBuild, reviewFilesOfBuild, reviseRequest, stageBuild, stageImprove, validateBuild, type DraftMaker, type PersonConfirmation } from "./build-draft.ts";
@@ -350,34 +350,35 @@ export function openEngine(options: EngineOptions) {
   const initial = options;
   const baseHomes = initial.homes;
   options = { ...initial };
-  const registry = (base = baseHomes, images = false) => configuredAgentRegistry(base, options.home, images);
-  const currentHomes = (): Homes => {
-    try { return registry().homes; }
+  const registry = (base = baseHomes, images = false, home = options.home) => configuredAgentRegistry(base, home, images);
+  const currentHomes = (home = options.home): Homes => {
+    try { return registry(baseHomes, false, home).homes; }
     catch { return options.homes; }
   };
-  const reservedRoots = () => registry().reserved;
-  const effectiveHomes = () => {
-    const { homes, all } = registry();
+  const reservedRoots = (home = options.home) => registry(baseHomes, false, home).reserved;
+  const effectiveHomes = (home = options.home) => {
+    const { homes, all } = registry(baseHomes, false, home);
     return {
       homes,
       allowRoots: [...initial.allowRoots, ...all.filter((root) => root.manifest || root.custom).map((root) => root.path)],
     };
   };
-  const refreshAgents = () => {
-    const current = effectiveHomes();
+  const refreshAgents = (home = options.home) => {
+    const current = effectiveHomes(home);
     options.homes = current.homes;
     options.allowRoots = current.allowRoots;
   };
   refreshAgents();
   const nameOf = (id: HarnessId): string => registry().specs.find((spec) => spec.id === id)?.display ?? agentName(id);
   // An agent's own closed folder already covers the subagents, skills folders and Gemini CLI marker files in it, so it alone is named.
-  const closedFolders = (homes: Homes = registry().homes, restoring = false) => {
-    const agents = foldersToLeaveOut(options.home, homes, restoring);
+  const closedFolders = (homes?: Homes, restoring = false, home = options.home) => {
+    const effective = homes ?? registry(baseHomes, false, home).homes;
+    const agents = foldersToLeaveOut(home, effective, restoring);
     return {
       agents,
-      subagents: closedSubagentFolders(homes).filter((folder) => !insideClosed(agents, folder.path)),
-      skills: closedSkillFolders(homes, agents),
-      geminiCliFiles: unreadableGeminiCliFiles(homes).filter((file) => !insideClosed(agents, file.path)),
+      subagents: closedSubagentFolders(effective).filter((folder) => !insideClosed(agents, folder.path)),
+      skills: closedSkillFolders(effective, agents),
+      geminiCliFiles: unreadableGeminiCliFiles(effective).filter((file) => !insideClosed(agents, file.path)),
     };
   };
   const restoredWhat = (scope: RestoreScope): string => scope.kind === "switched-off"
@@ -871,7 +872,7 @@ export function openEngine(options: EngineOptions) {
   }, (result) => result)).started;
   const takeLock = lockedFor(options.home, () => { lockWarningPending = true; });
   const locked = <T>(run: () => T, onTrouble?: (error: unknown) => void, beforeRecovery?: () => void) => takeLock(() => {
-    refreshAgents();
+    refreshAgents(lockedWriteHome() ?? options.home);
     return run();
   }, onTrouble, beforeRecovery);
   // A caller with an old hook reference can still set or batch-edit its tags. The panel sends the key of the
@@ -1162,7 +1163,7 @@ export function openEngine(options: EngineOptions) {
   };
   // Undo asks only after it has put the plugin list back, so its plugins suit the agents that list names and, as in a switch,
   // only those found on this computer.
-  const undoneHomes = () => withPresentAgents(effectiveHomes().homes);
+  const undoneHomes = (home = options.home) => withPresentAgents(effectiveHomes(home).homes);
   const pluginHost = (destination: ReturnType<typeof publicationHome>): Host => {
     const { base } = destination;
     return {
@@ -1197,18 +1198,18 @@ export function openEngine(options: EngineOptions) {
       },
       removePack: (packId) => removePackAt(base, packId),
       confirmDraft: (draftId) => {
-        const saved = confirmImport(base, draftId, reservedRoots, currentHomes(), options.home) as { cleanupWarning?: string };
+        const saved = confirmImport(base, draftId, () => reservedRoots(base), currentHomes(base), options.home) as { cleanupWarning?: string };
         return saved.cleanupWarning ? [saved.cleanupWarning] : [];
       },
-      refreshUndoPlugins: (output, grokHooks) => refreshUndoPlugins(base, output, false, undefined, undoneHomes(), undefined, grokHooks, undefined, options.home),
-      grokCopies: () => grokCopies(base, undoneHomes(), options.home),
+      refreshUndoPlugins: (output, grokHooks) => refreshUndoPlugins(base, output, false, undefined, undoneHomes(base), undefined, grokHooks, undefined, options.home),
+      grokCopies: () => grokCopies(base, undoneHomes(base), options.home),
       grokCustody: (dest) => grokCustodyOf(base, dest),
       grokRecord: (dest) => grokRecordOf(base, dest),
       grokUndoUnopened: (dest, afterAbsent) => grokUndoUnopened(base, dest, afterAbsent),
       grokClosedRecorded: () => grokClosedRecorded(base),
-      isGrokSettings: (file) => isGrokSettingsFile(base, undoneHomes(), file),
-      undoOwnership: (reverting, heldGrok) => undoNativeOwnership(base, reverting, undoneHomes, heldGrok),
-      safeUndoAgentSettings: (agent, file, text) => safeUndoAgentSettings(base, undoneHomes(), agent, file, text),
+      isGrokSettings: (file) => isGrokSettingsFile(base, undoneHomes(base), file),
+      undoOwnership: (reverting, heldGrok) => undoNativeOwnership(base, reverting, () => undoneHomes(base), heldGrok),
+      safeUndoAgentSettings: (agent, file, text) => safeUndoAgentSettings(base, undoneHomes(base), agent, file, text),
       safeUndoGrokSettings: (file, text, heldGrokPaths) => safeUndoGrokSettings(base, file, text, heldGrokPaths),
       confirmUndoAntigravitySettings: (file, text) => confirmUndoAntigravitySettings(base, file, text),
       undoTrouble: (removed, restored, profiles, existingQuarantine, existingSwitches) => {
@@ -1216,7 +1217,7 @@ export function openEngine(options: EngineOptions) {
         // inventory metadata, so check the encoded name against today's reservations.
         for (const [packId, target] of restored) {
           if (path.resolve(target) === path.resolve(packDir(base, packId))) {
-            checkImportSlot(base, path.basename(target), reservedRoots, "locked");
+            checkImportSlot(base, path.basename(target), () => reservedRoots(base), "locked");
           }
         }
         for (const packId of removed) {
@@ -1240,7 +1241,7 @@ export function openEngine(options: EngineOptions) {
         return leavingOut([...agents, ...closedSkillFolders(options.homes, agents)], () => [
           ...settingsReloads(options.homes, files),
           "Agent commands the set ran are not run backwards; reload or reinstall in an agent that still shows the change",
-          ...stillActive(base, undoneHomes(), loadApprovals(base), undefined, undefined, false, [], [], undefined, coveredClosed),
+          ...stillActive(base, undoneHomes(base), loadApprovals(base), undefined, undefined, false, [], [], undefined, coveredClosed),
         ]);
       },
     };
@@ -1454,8 +1455,8 @@ export function openEngine(options: EngineOptions) {
     leavingClosed(run, (result, lines) => (result.report ? { ...result, report: named(result.report, lines) } : result), outcome);
   // Only a pure profile switch may skip an unreadable Gemini CLI marker. A set that edits the library still
   // needs to check the file, even while it leaves out an unrelated agent's closed folder.
-  const foldersForSet = (set: ChangeSet) => {
-    const closed = closedFolders();
+  const foldersForSet = (set: ChangeSet, home = options.home) => {
+    const closed = closedFolders(undefined, false, home);
     const onlySwitches = set.operations.every((op) => op.op === "switch" && op.id.startsWith("profile:"));
     return onlySwitches ? closed : { ...closed, geminiCliFiles: [] };
   };
@@ -1468,16 +1469,20 @@ export function openEngine(options: EngineOptions) {
       undefined, foldersForSet(set),
       "this changes nothing for Gemini CLI.");
   };
-  const applySet = (set: ChangeSet, digest?: string, watch = (run: () => Applied) => run()): Applied => {
-    const destination = publicationHome(options.home);
-    const apply = () => applyChangeSet(options.home, pluginHost(destination), set, pluginLibrary(undefined, undefined, destination), digest, shownChecks, undefined, destination);
-    try { return watch(() => leavingClosed(apply, named, undefined, undefined, foldersForSet(set))); }
-    finally { refreshAgents(); }
+  // Bind locked writes to the physical library that holds .write-lock and refuse any redirect before the callback runs.
+  const lockedDestination = () => {
+    const destination = publicationHome(options.home, lockedWriteHome());
+    destination.check();
+    return destination;
   };
-  const undoSet = (id?: string) => {
-    const destination = publicationHome(options.home);
+  const applySet = (set: ChangeSet, digest?: string, watch = (run: () => Applied) => run(), destination = lockedDestination()): Applied => {
+    const apply = () => applyChangeSet(options.home, pluginHost(destination), set, pluginLibrary(undefined, undefined, destination), digest, shownChecks, undefined, destination);
+    try { return watch(() => leavingClosed(apply, named, undefined, undefined, foldersForSet(set, destination.base))); }
+    finally { refreshAgents(destination.base); }
+  };
+  const undoSet = (id?: string, destination = lockedDestination()) => {
     try { return switching(() => undoNewest(options.home, pluginHost(destination), id, destination), nextSwitch); }
-    finally { refreshAgents(); }
+    finally { refreshAgents(destination.base); }
   };
   // A switch asked for only inside a folder left out has nothing else to go on with.
   const closedRoot = (packId: string) => {
@@ -4429,9 +4434,15 @@ export function openEngine(options: EngineOptions) {
       decide(input: { id: string; decision: "apply" | "discard"; digest?: string; person?: boolean }) {
         assertPersonApply(input);
         if (input.decision === "apply" && (typeof input.digest !== "string" || !/^[0-9a-f]{64}$/.test(input.digest))) throw new PackdeckError("Apply needs the digest of the check that was shown");
-        return locked(() => decideStaged(options.home, input, (set) => applySet(set, input.digest)));
+        return locked(() => {
+          const destination = lockedDestination();
+          return decideStaged(destination.base, input, (set) => applySet(set, input.digest, undefined, destination));
+        });
       },
-      undo: (input: { id: string }) => locked(() => undoStaged(options.home, input, undoSet)),
+      undo: (input: { id: string }) => locked(() => {
+        const destination = lockedDestination();
+        return undoStaged(destination.base, input, (history) => undoSet(history, destination));
+      }),
       close: (input: { id: string }) => closeStaged(options.home, input),
     },
     // The CLI and desktop drain plugin recovery notes and lock-release warnings even for results without an effects list.
@@ -5058,13 +5069,17 @@ const recoveryLine = (note: string) => (kept(note) ? note : `Packdeck finished a
 function lockedFor(home: string, warnOnRelease: () => void) {
   return <T>(run: () => T, onRecoveryTrouble?: (error: unknown) => void, beforeRecovery?: () => void): T => {
     let result: T;
+    let lockedHome = home;
     try {
       result = withWriteLock(home, run, (finished) => {
         warnOnRelease();
         return finished;
-      }, onRecoveryTrouble, beforeRecovery);
+      }, onRecoveryTrouble, (lockHome) => {
+        lockedHome = lockHome;
+        beforeRecovery?.();
+      });
     } catch (error) {
-      const said = takeRecoveryNotes(home);
+      const said = takeRecoveryNotes(lockedHome);
       if (said.length > 0 && error instanceof Error) {
         const extra = said.map((note) => (kept(note) ? note : `After finishing an interrupted plugin write: ${note}`));
         error.message = `${error.message}. ${extra.join(". ")}`;
@@ -5073,13 +5088,13 @@ function lockedFor(home: string, warnOnRelease: () => void) {
       }
       throw error;
     }
-    const lines = peekRecoveryNotes(home).map(recoveryLine);
+    const lines = peekRecoveryNotes(lockedHome).map(recoveryLine);
     // Notices ride only on a result made of lines, never on records such as a scan or an installed list; any other result
     // leaves them for recoveryNotices, which each command reports itself.
     const carry = (result as { effects?: unknown })?.effects;
     const lineList = (value: unknown): value is string[] => Array.isArray(value) && value.length > 0 && value.every((item) => typeof item === "string");
     if (lines.length === 0 || !(lineList(result) || Array.isArray(carry))) return result;
-    takeRecoveryNotes(home);
+    takeRecoveryNotes(lockedHome);
     return lineList(result) ? ([...(result as string[]), ...lines] as T) : ({ ...result, effects: [...(carry as string[]), ...lines] } as T);
   };
 }
