@@ -291,7 +291,7 @@ test("bare local github.com checkouts never collide with saved remote packs or b
       fs.writeFileSync(record, JSON.stringify(prior));
       const latest = advance(`Advance remote past ${commits.head.slice(0, 7)} (${legacy ? "legacy" : "refresh"}).`);
       engine.setPackUpdates(true);
-      const updated = await engine.update(packId);
+      const updated = await updateAndApply(engine, packId);
       assert.equal(updated.after, latest);
       assert.equal(saved().source, bare);
       assert.equal(saved().commit, latest);
