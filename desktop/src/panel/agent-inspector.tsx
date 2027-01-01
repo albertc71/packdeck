@@ -7,14 +7,14 @@ import { Button } from "@/components/ui/button"
 import { MEDIUM } from "./home-parts"
 import { agentCanDirectToggle, agentIsOn, agentStatusLabel, agentTagKey, canAddAgentToProfile, entityStateLabel } from "./hub-shared"
 import { wordList, type Profile } from "./model"
-import { AgentsPart, Code, CopyButton, Doings, DuplicateBox, Facts, holdsMember, howToTurnOn, Missing, PanelShell, Part, Path, ProfilesPart, ReadText, Said, SourcePart, StateBox, TagsPart } from "./panel-parts"
+import { AgentsPart, Code, CopyButton, Doings, DuplicateBox, Facts, holdsMember, howToTurnOn, Missing, PanelShell, Part, Path, PROFILES_UNREAD, ProfilesPart, ReadText, Said, SourcePart, StateBox, TagsPart } from "./panel-parts"
 import { usePanel } from "./panel-state"
 import { PanelSwitch } from "./parts"
 
 const setting = (value: unknown) => Array.isArray(value) ? value.map(String).join(", ") : value !== null && typeof value === "object" ? JSON.stringify(value) : String(value)
 
 export function AgentInspector({ agentId }: { agentId: string }) {
-  const { state, subagents, profiles, labels, actions } = usePanel()
+  const { state, subagents, profiles, profilesError, labels, actions } = usePanel()
   const agent = state.data ? (subagents.find((item) => item.id === agentId) ?? null) : (state.agentRead?.agent ?? null)
   if (!agent) return <Missing name="Subagent not found" what="subagent" />
 
@@ -28,7 +28,7 @@ export function AgentInspector({ agentId }: { agentId: string }) {
   return (
     <PanelShell name={agent.name}>
       {agent.description ? <Said>{agent.description}</Said> : null}
-      {library ? (
+      {library && profilesError ? <StateBox testId="agent-state" {...PROFILES_UNREAD} /> : library ? (
         <StateBox testId="agent-state" title={from.length ? "On" : "Off"} detail={from.length ? `From your ${wordList(from)} ${from.length === 1 ? "profile" : "profiles"}` : howToTurnOn(holders)} />
       ) : (
         <StateBox testId="agent-state" title={on ? "On" : agentStatusLabel(agent) === "Read-only" ? "Read-only" : "Off"} detail={agent.quarantined ? "Packdeck moved its file aside. Its switch puts it back." : agentCanDirectToggle(agent) ? undefined : agent.states.find((s) => s.detail)?.detail ?? "Packdeck cannot switch this subagent."}>

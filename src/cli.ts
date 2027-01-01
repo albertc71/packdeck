@@ -6,7 +6,7 @@ import { homesFromEnv, withCustomSkillRoots } from "./paths.ts";
 import { readMcpSpec, type previewMcpTranslation } from "./mcp-translate.ts";
 import { unreadableDetail, type DiscoverOptions } from "./skills.ts";
 import { ignoredLinkPartNotice } from "./ignored-link-part.ts";
-import { LinkedSkillKept, PackdeckError, loadProfiles, loadSettings, readSwitches } from "./store.ts";
+import { LinkedSkillKept, PackdeckError, loadProfiles, loadSettings, readProfiles, readState, readSwitches } from "./store.ts";
 import { listBindingViews, resolveBindingReadOnly } from "./bindings.ts";
 import { formatDoctorText, runDoctor } from "./doctor.ts";
 import { atomicWrite } from "./transaction.ts";
@@ -182,11 +182,15 @@ async function main(): Promise<void> {
   }
 }
 
-// Without the saved switches these lists cannot tell what Packdeck switched off from what someone else did, and their
-// JSON has no place for the reason, so it goes to the error output.
-function nameUnreadSwitches(): void {
-  const { error } = readSwitches(homesFromEnv(process.env).packdeck);
-  if (error !== undefined) console.error(visible(error));
+// Each command that prints a list, or one item's record, names the saved files it depends on that could not be read:
+// without the switches or state.json it cannot tell what Packdeck switched off from what someone else did, and without the
+// profiles it leaves out what they hold. The JSON has no place for the reason, so it goes to the error output.
+function nameUnread(...reads: Array<(home: string) => { error?: string }>): void {
+  const home = homesFromEnv(process.env).packdeck;
+  for (const read of reads) {
+    const { error } = read(home);
+    if (error !== undefined) console.error(visible(error));
+  }
 }
 
 function printUnreadPackFiles(items: readonly UnreadPackFile[], kind: "hook" | "server" | "command" | "agent"): void {
@@ -769,6 +773,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       }));
       // Which events a mod handles is written in its code, which Packdeck does not read, so an event filter cannot drop one.
       const unfiltered = event && mods.length > 0 ? "Mods are listed whatever --event asks: which events one handles is in its code, which Packdeck does not read." : null;
+      nameUnread(readProfiles, readState);
       if (asJson) {
         emit(list);
       } else if (list.length === 0) {
@@ -809,11 +814,13 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       const id = required(ids[0], `hooks ${action} needs a hook id`);
       if (ids.length === 1) {
         const result = engine.toggleHook(id, action === "on", harness, undefined, "named");
+        nameUnread(readProfiles, readState);
         emit(result);
         printReport({ ...result, effects: [...result.effects, ...result.notices] });
         return;
       }
       const result = engine.switchNamedHooks(ids, action === "on", harness);
+      nameUnread(readProfiles, readState);
       emit(result);
       printReport({ ...result, effects: [...result.effects, ...result.notices] });
       return;
@@ -822,6 +829,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       const id = required(positionalArgs(rest.slice(1))[0], "hooks read needs a hook id");
       const result = withClosedNotices(engine, (unopened) => engine.readHook(id, unopened));
       if (asJson) {
+        nameUnread(readProfiles, readState);
         emit(result);
       } else {
         process.stdout.write(result.content.endsWith("\n") ? result.content : `${result.content}\n`);
@@ -933,6 +941,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
           ...(sourceKind ? { sourceKind } : {}),
         }),
       }));
+      nameUnread(readProfiles, readState);
       if (asJson) {
         emit(list);
       } else if (list.length === 0) {
@@ -971,7 +980,9 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       return;
     }
     if (action === "read") {
-      emit(engine.readMcpServer(required(rest[1], "mcp read needs an MCP server id")));
+      const result = engine.readMcpServer(required(rest[1], "mcp read needs an MCP server id"));
+      nameUnread(readProfiles, readState);
+      emit(result);
       return;
     }
     if (action === "on" || action === "off") {
@@ -982,6 +993,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
         throw new PackdeckError(`cannot toggle library MCP server ${id} via mcp ${action}; use \`packdeck parts ${action === "on" ? "allow" : "deny"} ${id}\` instead`);
       }
       const res = engine.toggleMcpServer(id, action === "on", flag(rest, "--harness") as HarnessId | undefined);
+      nameUnread(readProfiles, readState);
       emit(res);
       return;
     }
@@ -1002,6 +1014,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
           ...(sourceKind ? { sourceKind } : {}),
         }),
       }));
+      nameUnread(readProfiles, readState);
       if (asJson) {
         emit(list);
       } else if (list.length === 0) {
@@ -1023,12 +1036,15 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       return;
     }
     if (action === "read") {
-      emit(engine.readCommand(required(rest[1], "commands read needs a command id")));
+      const result = engine.readCommand(required(rest[1], "commands read needs a command id"));
+      nameUnread(readProfiles, readState);
+      emit(result);
       return;
     }
     if (action === "on" || action === "off") {
       const id = required(rest[1], `commands ${action} needs a command id`);
       const result = engine.toggleCommand(id, action === "on");
+      nameUnread(readProfiles, readState);
       emit(result);
       printReport({ effects: result.effects, commands: result.commands });
       return;
@@ -1053,6 +1069,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
           ...(agentKind ? { agentKind } : {}),
         }),
       }));
+      nameUnread(readState);
       if (asJson) {
         emit(list);
       } else if (list.length === 0) {
@@ -1078,11 +1095,13 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       const id = required(ids[0], `agents ${action} needs an agent id`);
       if (ids.length === 1) {
         const result = engine.toggleAgent(id, action === "on", harness, "named");
+        nameUnread(readState);
         emit(result);
         printReport({ effects: [...result.effects, ...result.notices], commands: result.commands });
         return;
       }
       const result = engine.toggleAgentsMany(ids.map((id) => ({ id, enabled: action === "on", harness })), "named");
+      nameUnread(readState);
       emit(result);
       printReport({ effects: [...result.effects, ...result.notices], commands: result.commands });
       return;
@@ -1091,6 +1110,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       const id = required(positionalArgs(rest.slice(1))[0], "agents read needs an agent id");
       const result = withClosedNotices(engine, (unopened) => engine.readAgent(id, unopened));
       if (asJson) {
+        nameUnread(readState);
         emit(result);
       } else {
         process.stdout.write(result.content.endsWith("\n") ? result.content : `${result.content}\n`);
@@ -1105,7 +1125,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       { harness: flag(rest, "--harness"), status: flag(rest, "--status") },
       (folder, error) => extra.push({ path: folder, error }),
     ));
-    nameUnreadSwitches();
+    nameUnread(readSwitches);
     printClosedFolders(mergeClosedFolders(engine, extra));
     return;
   }
@@ -1272,6 +1292,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
   if (command === "parts") {
     const { result: rows, leftOut } = showingClosed(engine, () => engine.parts(rest[0]));
     emit(rows);
+    nameUnread(readProfiles, readState);
     if (rows.some((row) => row.kind === "mod")) console.error(MOD_WARNING);
     printClosedFolders(leftOut);
     return;
@@ -1312,7 +1333,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
         if (kind === undefined || kind === "view") views.push({ kind: "view", name: "Local code plugins", enabled: false, locked: true, error: (error as Error).message });
       }
       emit([...records, ...views]);
-      nameUnreadSwitches();
+      nameUnread(readSwitches, readProfiles);
       for (const line of local.notices()) console.error(visible(line));
       return;
     }
@@ -1409,7 +1430,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       if (hasMods) console.error(MOD_WARNING);
       return;
     }
-    console.log(`Read-only third-party agent plugins (${report.summary.thirdParty} third-party, ${report.summary.packdeckGenerated} Packdeck-generated)`);
+    console.log(`Read-only third-party agent plugins (${report.summary.thirdParty} third-party, ${report.summary.packdeckGenerated} Packdeck-generated${report.summary.unknownOrigin ? `, ${report.summary.unknownOrigin} origin unknown` : ""})`);
     if (report.incomplete) console.log("The plugin list may be incomplete.");
     if (report.plugins.length === 0 && !report.incomplete) {
       console.log("No installed native agent plugins found.");
@@ -1423,7 +1444,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
           p.parts.mcpServers.length ? `${p.parts.mcpServers.length} MCP (${p.parts.mcpServers.join(", ")})` : "",
         ].filter(Boolean).join(", ");
         const overlap = p.overlaps.length ? ` · overlaps: ${[...new Set(p.overlaps.map((o) => o.profile))].join(", ")}` : "";
-        const origin = p.origin === "packdeck-generated" ? " [Packdeck]" : "";
+        const origin = p.origin === "packdeck-generated" ? " [Packdeck]" : p.origin === "unknown" ? " [origin unknown]" : "";
         console.log(`${p.agentLabel} · ${p.pluginId}${origin} · ${p.state}${parts ? ` · ${parts}` : ""}${overlap}`);
         const copies = new Set(p.mods?.map((mod) => mod.installPath));
         for (const mod of p.mods ?? []) console.log(visible(`  ${modWords(mod)}${copies.size > 1 || mod.installPath !== p.installPath ? `, in ${mod.installPath}` : ""}`));

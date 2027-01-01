@@ -75,7 +75,7 @@ function EntryControl({ entry, tile, latestActions }: { entry: LibraryEntry; til
   const busy = React.useContext(Busy)
   const { control } = entry
   if (control.type === "switch") {
-    const toggle = <PanelSwitch checked={control.on} allowedOnly={control.idle} focusKey={`${PREFIX[entry.kind]}-switch:${entry.key}`} label={entrySwitchLabel(entry)} disabled={busy || (control.locked && !control.asks)} onChange={() => switchEntry(latestActions.current, entry)} />
+    const toggle = <PanelSwitch checked={control.on} allowedOnly={control.idle} profilesUnread={control.profilesUnread} focusKey={`${PREFIX[entry.kind]}-switch:${entry.key}`} label={entrySwitchLabel(entry)} disabled={busy || (control.locked && !control.asks)} onChange={() => switchEntry(latestActions.current, entry)} />
     return <span title={control.locked ? control.why : undefined} className={`${above} flex shrink-0 items-center gap-1.5`}>{control.locked ? <LockIcon aria-hidden="true" className="size-3.5 text-muted-foreground" /> : null}{toggle}</span>
   }
   if (control.type === "waits") {

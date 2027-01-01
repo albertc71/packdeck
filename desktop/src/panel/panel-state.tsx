@@ -509,6 +509,10 @@ function usePanelState() {
     // The action's notice and reload steps are kept even when the snapshot after it fails, as the action already ran.
     const done: Partial<State> = { busy: false, activity: "" }
     let restored: ActiveSend[] = []
+    const failed = (reason: string) => {
+      done.error = [done.error, reason].filter(Boolean).join("\n")
+      if (reader) done.refusedChange = { reader, reason: done.error }
+    }
     try {
       const value = await action()
       const result = report(value, state.data?.agents)
@@ -516,8 +520,11 @@ function usePanelState() {
       done.notice = hasLeftovers ? "" : result.notice
       done.reload = result.reload
       done.skipped = result.skipped
+      // Set by an action of two requests whose second was refused: the first stands, so its report counts too.
+      const refusal = (value as { refusal?: string } | undefined)?.refusal
+      if (refusal) failed(refusal)
       // A message with no Undo says only that all went well, so it stays away when the result names something that did not.
-      if (undo && (undo.back || (!result.notice && !hasLeftovers))) done.undo = { ...undo }
+      if (undo && (undo.back || (!result.notice && !hasLeftovers && !refusal))) done.undo = { ...undo }
       // The snapshot asked for next is read after every change heard of so far, so it covers them.
       const heard = watchPending.current
       watchPending.current = false
@@ -556,8 +563,7 @@ function usePanelState() {
       Object.assign(done, await readOpenInspectorPatch(done.data, () => true))
       if (after) Object.assign(done, after({ value }) ?? {})
     } catch (error) {
-      done.error = (error as Error)?.message || String(error)
-      if (reader) done.refusedChange = { reader, reason: done.error }
+      failed((error as Error)?.message || String(error))
       if (after) Object.assign(done, after({ error }) ?? {})
     } finally {
       // Show plugin recovery notes and lock-release warnings beside the action's own notice.
@@ -1024,6 +1030,7 @@ function usePanelState() {
     ...(state.plan.current?.messages ?? []).flatMap((m) => m.route ? [{ at: m.at, route: m.route }] : [])]
     .sort((a, b) => b.at - a.at).map(({ route }) => route))]
   const profiles = state.data?.profiles ?? []
+  const profilesError = state.data?.profilesError ?? ""
   const bindings = React.useMemo(() => state.data?.bindings ?? [], [state.data?.bindings])
   const bindingsError = state.data?.bindingsError ?? ""
   const agents = React.useMemo<AgentIdentity[]>(() => (state.data?.agents ?? HARNESSES.filter((agent) => agent.id !== "custom")).map((agent) => ({ ...agent, paused: state.data?.pluginsOff?.includes(`agent:${agent.id}`) })), [state.data?.agents, state.data?.pluginsOff])
@@ -1053,21 +1060,23 @@ function usePanelState() {
   const commands = React.useMemo(() => state.data?.commands ?? [], [state.data?.commands])
   const parts = state.parts
   const partsError = state.partsError
-  // The Library's notices name each file and folder it could not read, and the notice above every screen names a damaged
-  // switches.json, so the duplicate check's warning is not a second one. A closed folder's name covers what is in it.
+  // The Library's notices name each file and folder it could not read, and the notice above every screen names each damaged
+  // saved file, so the duplicate check's warning is not a second one. A closed folder's name covers what is in it.
   const unopened = state.data?.unopenedFolders
   const switchesError = state.data?.switchesError
+  const stateError = state.data?.stateError
   const dedupe = React.useMemo(() => {
     const found = state.data?.dedupe
     const unread = [...installed.filter((skill) => skill.unreadable).map(skillFile), ...(unopened ?? []).map((folder) => folder.path)]
-    return found && (unread.length || switchesError)
-      ? { ...found, warnings: found.warnings.filter(({ path, message }) => !(path && unread.some((name) => covers(name, path))) && !(switchesError && message === switchesError)) }
+    const said = new Set([switchesError, profilesError, stateError].filter(Boolean))
+    return found && (unread.length || said.size)
+      ? { ...found, warnings: found.warnings.filter(({ path, message }) => !(path && unread.some((name) => covers(name, path))) && !said.has(message)) }
       : found
-  }, [state.data?.dedupe, installed, unopened, switchesError])
+  }, [state.data?.dedupe, installed, unopened, switchesError, profilesError, stateError])
   const getCatalog = React.useMemo(() => {
     let catalog: CatalogSkill[] | undefined
-    return () => catalog ??= buildCatalogSkills(packs, installed, enabled, tags, labels, crew, profiles)
-  }, [packs, installed, enabled, tags, labels, crew, profiles])
+    return () => catalog ??= buildCatalogSkills(packs, installed, enabled, tags, labels, crew, profilesError ? null : profiles)
+  }, [packs, installed, enabled, tags, labels, crew, profiles, profilesError])
   const getSkillDuplicates = React.useMemo(() => {
     let map: Map<string, SkillDuplicateStatus> | undefined
     return () => {
@@ -1449,12 +1458,14 @@ function usePanelState() {
       )
     },
     toggleSkillsBatch: (
-      installedItems: Array<{ packId: string; relativePath: string; harness?: HarnessId | "all" }>,
+      switchedItems: Array<{ packId: string; relativePath: string; name: string; harness?: HarnessId }>,
+      leftOutItems: Array<{ packId: string; relativePath: string; harness?: HarnessId }>,
       libraryItems: Array<{ name: string; packId: string; harness?: HarnessId }>,
       nextEnabled: boolean,
     ) => void run(async () => {
       const effects: string[] = []
       const commands: Array<{ code: number; command: string; stderr?: string; stdout?: string }> = []
+      const switched = new Set<string>()
       const collect = (res: any) => {
         const value = res?.report ?? res
         for (const e of (value?.effects ?? []) as string[]) {
@@ -1463,17 +1474,29 @@ function usePanelState() {
         for (const c of (value?.commands ?? []) as Array<{ code: number; command: string; stderr?: string; stdout?: string }>) {
           commands.push(c)
         }
+        for (const id of (value?.switched ?? []) as string[]) switched.add(id)
       }
+      const installedItems = [...switchedItems.map(({ name: _name, ...item }) => item), ...leftOutItems]
       if (installedItems.length) {
         collect(await request("packdeck.installed.toggleMany", { items: installedItems, enabled: nextEnabled }))
       }
       if (libraryItems.length) {
-        collect(await request("packdeck.skill.switchMany", {
-          items: libraryItems.map((item) => ({ ...item, enabled: nextEnabled })),
-        }))
+        try {
+          collect(await request("packdeck.skill.switchMany", {
+            items: libraryItems.map((item) => ({ ...item, enabled: nextEnabled })),
+          }))
+        } catch (error) {
+          if (!installedItems.length) throw error
+          const names = [...new Set(switchedItems.filter((item) => switched.has(`${item.packId}:${item.relativePath}`)).map((item) => item.name))]
+          const agent = switchedItems[0]?.harness
+          const already = names.length
+            ? `${names.join(", ")} ${names.length === 1 ? "is" : "are"} now ${nextEnabled ? "on" : "off"}${agent ? ` for ${labels[agent] ?? agent}` : ""}, but the selected library skills did not switch: `
+            : ""
+          return { effects, commands, refusal: `${already}${(error as Error)?.message || String(error)}` }
+        }
       }
       return { effects, commands }
-    }, `${nextEnabled ? "Enabling" : "Disabling"} ${count(installedItems.length + libraryItems.length, "skill")}`),
+    }, `${nextEnabled ? "Enabling" : "Disabling"} ${count(switchedItems.length + leftOutItems.length + libraryItems.length, "skill")}`),
     readDraftFile: (file: string) => {
       const r = state.reader
       if (!r || (r.kind && r.kind !== "skill") || !r.draft) return
@@ -1918,7 +1941,7 @@ function usePanelState() {
   const descriptionStore = React.useMemo(() => ({ descriptions: descriptions.current, subscribeDescriptions }), [subscribeDescriptions])
   return {
     state, set, keep, run, showLastLibrary, actions, latestActions, librarySearch, getCatalog, wantMany, forgetDescriptions, generation, descriptionStore,
-    agents, labels, profiles, bindings, bindingsError, packs, installed, hooks, subagents, mcpServers, commands, parts, partsError, dedupe, skillsLoaded: state.data?.skillsLoaded, getSkillDuplicates, tags, packFor, profileFor, target, memberSkills, enabled, clashes, allClashes, needs, needsProfilePreview, undoOf, recentRoutes,
+    agents, labels, profiles, profilesError, bindings, bindingsError, packs, installed, hooks, subagents, mcpServers, commands, parts, partsError, dedupe, skillsLoaded: state.data?.skillsLoaded, getSkillDuplicates, tags, packFor, profileFor, target, memberSkills, enabled, clashes, allClashes, needs, needsProfilePreview, undoOf, recentRoutes,
   }
 }
 

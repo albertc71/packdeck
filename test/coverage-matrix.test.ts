@@ -56,7 +56,7 @@ test("bounded check: every combination of raw state, safety flags, duplicate sta
     "read-only",
     "custom-external",
   ] as const;
-  const dupStatuses: DuplicateStatus["status"][] = ["unique", "active-duplicate", "standby-duplicate", "shadowed", "symlink-alias", "check-incomplete"];
+  const dupStatuses: DuplicateStatus["status"][] = ["unique", "active-duplicate", "standby-duplicate", "possible-duplicate", "shadowed", "symlink-alias", "check-incomplete"];
   const sharedNotice = "Listed for Claude Code and Grok Build terminal from one file";
   let cases = 0;
 
@@ -98,6 +98,7 @@ test("bounded check: every combination of raw state, safety flags, duplicate sta
                   dupStatus === "active-duplicate" ||
                   dupStatus === "standby-duplicate" ||
                   dupStatus === "check-incomplete" ||
+                  dupStatus === "possible-duplicate" ||
                   dupStatus === "shadowed";
                 if (mustNotBePlainOn) {
                   assert.notEqual(

@@ -22,6 +22,7 @@ import { programKind } from "./checks.ts";
 import { publicHookRecord } from "./hook-env.ts";
 import { closedBy, couldNotOpen, folderEntries, isLeftOut, isShowing, leftOutAt, leftOutItem, leftOutSwitch, outermostClosed, refuseLeftOut, reportClosedEntry, type ClosedFolder } from "./closed-folders.ts";
 import { parseHookBackground, parseHookOnFailure } from "./hook-blocking.ts";
+import { COPY_HARNESSES } from "./copy-switches.ts";
 import {
   antigravityPluginEnabled,
   antigravityRuns,
@@ -54,6 +55,7 @@ import {
   writtenHookIdentity,
   type CanonicalIdentity,
   type DedupeWarning,
+  type CopyHarness,
   type HarnessDedupeSelection,
 } from "./dedupe.ts";
 import { agentName, HARNESSES, reloadLine } from "./harness-registry.ts";
@@ -68,7 +70,7 @@ import { checkedMove, runAllOrNone, type QuarantineEntityInput, type SwitchStep 
 import { resolveLinks } from "./resolve-links.ts";
 import { scriptWordIndex } from "./script-word.ts";
 import { isGone, type DiscoverOptions } from "./skills.ts";
-import { isWholePackMember, loadEntityQuarantine, loadPacks, loadProfiles, loadState, nothingSwitched, packageRunnersAllowed, PackdeckError, readingLibrary, settingsRead, unreadInLibrary, unreadSetting, visible } from "./store.ts";
+import { isWholePackMember, loadEntityQuarantine, loadPacks, nothingSwitched, packageRunnersAllowed, PackdeckError, readingLibrary, readProfiles, readState, settingsRead, unreadInLibrary, unreadSetting, visible } from "./store.ts";
 import { extractTomlHookDeclaration, parseTomlHookLayout, parseTomlHooks, readTomlTopLevel, reinsertStashedTomlHook, removeParsedTomlHook, stashedTomlHookText, tomlStatements, type ParsedTomlHook, type RemovedTomlHook } from "./toml-edit.ts";
 import { assertPlainWritableSettingsTarget } from "./settings-access.ts";
 import { atomicWrite, atomicWriteSettings } from "./transaction.ts";
@@ -3453,6 +3455,7 @@ function scanStandardJsonHookFile(
     getGrokReaderStates?: () => GrokReaderStates;
     homes?: Homes;
     state: StateFile;
+    stateError?: string;
     allowManagedOnly?: boolean | null;
     relativeBase: string;
     seenIds: Map<string, number>;
@@ -3536,6 +3539,16 @@ function scanStandardJsonHookFile(
             }
             const disabledByExact = Boolean(grokHookName && opts.grokDisabledState?.names.has(grokHookName));
             if (disabledByExact && grokHookName) {
+              if (opts.stateError) {
+                return {
+                  harness,
+                  status: "read-only",
+                  knownOff: true,
+                  detail: `Disabled by ${grokHookName} in ~/.grok/disabled-hooks; Packdeck cannot tell whether it switched this hook off: ${opts.stateError}`,
+                  canToggle: false,
+                  mode: "read-only",
+                };
+              }
               const byPackdeck = opts.grokDisabledFile
                 ? journalHasPointer(opts.state, opts.grokDisabledFile, `line:${encodeURIComponent(grokHookName)}`, "present")
                 : false;
@@ -3690,6 +3703,7 @@ function scanAntigravityHooksJson(
   reservedIds: ReadonlySet<string>,
   records: HookRecord[] | FoundCommands,
   reject?: AntigravityRejectionReader,
+  stateError?: string,
 ): void {
   noteReaders(records, filePath, ["antigravity"]);
   const text = safeReadText(filePath);
@@ -3734,8 +3748,9 @@ function scanAntigravityHooksJson(
   for (const [groupName, groupVal] of Object.entries(doc)) {
     if (!isRecord(groupVal)) continue;
     const enabled = groupVal.enabled !== false;
-    const byPackdeck = !enabled && journalHasPointer(state, filePath, `jsonu:${encodeURIComponent(groupName)}/enabled`, "false");
-    const status: EntityStateStatus = enabled ? "on" : byPackdeck ? "off-packdeck" : "off-external";
+    const unknownOwner = !enabled && stateError !== undefined;
+    const byPackdeck = !enabled && !unknownOwner && journalHasPointer(state, filePath, `jsonu:${encodeURIComponent(groupName)}/enabled`, "false");
+    const status: EntityStateStatus = enabled ? "on" : unknownOwner ? "read-only" : byPackdeck ? "off-packdeck" : "off-external";
     for (const { rawEvent, normEvent, matcher, groupIndex, hookIndex, flatEntry, details } of antigravityGroupHooks(groupVal)) {
       if (!Array.isArray(records)) {
         records.inSettings.push({ ...details, sourceFile: filePath });
@@ -3774,9 +3789,11 @@ function scanAntigravityHooksJson(
           {
             harness: "antigravity",
             status,
-            ...(parsed.hasComments
-              ? { detail: "JSONC file has comments; edit by hand to preserve them", canToggle: false, mode: "read-only" as const }
-              : { canToggle: true, mode: "config" as const }),
+            ...(unknownOwner
+              ? { knownOff: true as const, detail: `Disabled in hooks.json; Packdeck cannot tell whether it switched this hook off: ${stateError}`, canToggle: false, mode: "read-only" as const }
+              : parsed.hasComments
+                ? { detail: "JSONC file has comments; edit by hand to preserve them", canToggle: false, mode: "read-only" as const }
+                : { canToggle: true, mode: "config" as const }),
           },
         ],
         sha256: identity.sha256,
@@ -3800,6 +3817,7 @@ function scanTomlHookFile(
     suppressedByManagedOnly?: boolean;
     readOnlyReason?: string;
     state: StateFile;
+    stateError?: string;
     enforced?: boolean;
     policyReason?: string;
     allowManagedOnly?: boolean | null;
@@ -3928,25 +3946,36 @@ function scanTomlHookFile(
         mode: "read-only",
       };
     } else if (grokHookName && opts.grokDisabledState?.names.has(grokHookName)) {
-      const byPackdeck = opts.grokDisabledFile
-        ? journalHasPointer(opts.state, opts.grokDisabledFile, `line:${encodeURIComponent(grokHookName)}`, "present")
-        : false;
-      const status: EntityStateStatus = byPackdeck ? "off-packdeck" : "off-external";
-      if ((grokNameCounts.get(grokHookName) ?? 0) > 1) {
+      if (opts.stateError) {
         state = {
           harness: opts.harness,
-          status,
-          detail: `Disabled by ${grokHookName} in ~/.grok/disabled-hooks, which also matches another hook in ${filePath}; edit ~/.grok/disabled-hooks by hand to avoid changing both`,
+          status: "read-only",
+          knownOff: true,
+          detail: `Disabled by ${grokHookName} in ~/.grok/disabled-hooks; Packdeck cannot tell whether it switched this hook off: ${opts.stateError}`,
           canToggle: false,
           mode: "read-only",
         };
       } else {
-        state = {
-          harness: opts.harness,
-          status,
-          canToggle: true,
-          mode: "disabled-hooks",
-        };
+        const byPackdeck = opts.grokDisabledFile
+          ? journalHasPointer(opts.state, opts.grokDisabledFile, `line:${encodeURIComponent(grokHookName)}`, "present")
+          : false;
+        const status: EntityStateStatus = byPackdeck ? "off-packdeck" : "off-external";
+        if ((grokNameCounts.get(grokHookName) ?? 0) > 1) {
+          state = {
+            harness: opts.harness,
+            status,
+            detail: `Disabled by ${grokHookName} in ~/.grok/disabled-hooks, which also matches another hook in ${filePath}; edit ~/.grok/disabled-hooks by hand to avoid changing both`,
+            canToggle: false,
+            mode: "read-only",
+          };
+        } else {
+          state = {
+            harness: opts.harness,
+            status,
+            canToggle: true,
+            mode: "disabled-hooks",
+          };
+        }
       }
     } else {
       state = {
@@ -4020,6 +4049,7 @@ function scanStandaloneHookDirectory(
     getGrokReaderStates?: () => GrokReaderStates;
     homes?: Homes;
     state: StateFile;
+    stateError?: string;
     allowManagedOnly?: boolean | null;
     seenIds: Map<string, number>;
     reservedIds?: ReadonlySet<string>;
@@ -4059,6 +4089,7 @@ function scanStandaloneHookDirectory(
             }
           : {}),
         state: opts.state,
+        stateError: opts.stateError,
         relativeBase: opts.relativeBase,
         seenIds: opts.seenIds,
         reservedIds: opts.reservedIds,
@@ -4107,7 +4138,7 @@ function scanStandaloneHookDirectory(
   }
 }
 
-function scanPiExtensions(piHome: string, state: StateFile, records: HookRecord[] | FoundCommands, unopened: DiscoverOptions["unopened"]): void {
+function scanPiExtensions(piHome: string, state: StateFile, records: HookRecord[] | FoundCommands, unopened: DiscoverOptions["unopened"], stateError?: string): void {
   const extDir = path.join(piHome, "extensions");
   noteReaders(records, extDir, ["pi"], true);
   const entries = folderEntries(extDir, unopened);
@@ -4127,8 +4158,9 @@ function scanPiExtensions(piHome: string, state: StateFile, records: HookRecord[
     const relPath = path.relative(extDir, targetPath).split(path.sep).join("/");
     const matchedExcl = exclusions.find((entry) => piExtensionMatches(entry, targetPath, piHome));
     const disabled = matchedExcl !== undefined;
-    const byPackdeck = disabled && journalHasPointer(state, piSettingsFile, `jarrayu:extensions/${encodeURIComponent(matchedExcl)}`, "present", true);
-    const status: EntityStateStatus = disabled ? (byPackdeck ? "off-packdeck" : "off-external") : "on";
+    const unknownOwner = disabled && stateError !== undefined;
+    const byPackdeck = disabled && !unknownOwner && journalHasPointer(state, piSettingsFile, `jarrayu:extensions/${encodeURIComponent(matchedExcl)}`, "present", true);
+    const status: EntityStateStatus = disabled ? (unknownOwner ? "read-only" : byPackdeck ? "off-packdeck" : "off-external") : "on";
     records.push({
       id: `pi:ext:${relPath}`,
       name: displayName,
@@ -4144,7 +4176,9 @@ function scanPiExtensions(piHome: string, state: StateFile, records: HookRecord[
       harnesses: ["pi"],
       states: [unreadInLibrary(piSettingsFile)
         ? { harness: "pi", status: "read-only", canToggle: false, mode: "config", detail: "Packdeck could not read this agent’s settings." }
-        : { harness: "pi", status, canToggle: true, mode: "config" }],
+        : unknownOwner
+          ? { harness: "pi", status: "read-only", knownOff: true, canToggle: false, mode: "config", detail: `Disabled in settings.json; Packdeck cannot tell whether it switched this extension off: ${stateError}` }
+          : { harness: "pi", status, canToggle: true, mode: "config" }],
       sha256: sha256Buffer(bytes),
       duplicateStatus: { status: "unique" },
     });
@@ -4279,6 +4313,8 @@ interface LoadedPackHooks {
   loaded: Map<string, { harness: HarnessId; slug: string; standsBy?: string }[]>;
   // A missing hook is only known to be left out once the profile's hook file has been inspected.
   inspected: Map<HarnessId, Set<string>>;
+  // Only loads that depend on profiles are uncertain. A withdrawn hook also needs a matching retained copy.
+  unread: Map<string, HarnessId[]>;
   // Hooks that run unconditionally in a loaded plugin copy, even if their pack has since changed or gone.
   held: Map<HarnessId, { slug: string; folder: string; profile?: Profile; skillFolder?: string; identity: CanonicalIdentity; stale?: boolean; canReplace: (plan: HookDedupePlan) => boolean }[]>;
 }
@@ -4305,6 +4341,7 @@ function loadedPackHooks(
   homes: Homes,
   hooks: ReadonlyMap<string, { part: ExecPart; skill?: string }>,
   declared: ReadonlyMap<string, { part: ExecPart; record: HookRecord; skill?: string }>,
+  audited: ReturnType<typeof activeCopies>,
   unopenedPlugins: DiscoverOptions["unopened"],
 ): LoadedPackHooks {
   const loaded: LoadedPackHooks["loaded"] = new Map();
@@ -4313,6 +4350,19 @@ function loadedPackHooks(
   const closedSkills: LoadedPackHooks["closedSkills"] = new Map();
   const uncheckedSkills = new Set<string>();
   let unknownSkillHook = false;
+  const unread: LoadedPackHooks["unread"] = new Map();
+  const { profiles, error } = readProfiles(home);
+  const retained = new Map<string, CopyHarness>();
+  if (error) {
+    const agents = COPY_HARNESSES.filter((harness) => harness !== "antigravity" && !homes.inactiveAgents?.includes(harness));
+    for (const id of hooks.keys()) unread.set(id, agents);
+    // The audit gives us folders, not proof of a load. Claude Code ignores its cache, and Antigravity's own switches decide independently.
+    for (const { id, reader, where, claude } of audited) {
+      if (claude || !reader || reader === "antigravity" || hooks.has(id) || !declared.has(id)) continue;
+      const harness = agents.find((agent) => agent === reader);
+      if (harness) retained.set(where, harness);
+    }
+  }
   const antigravityEvents = new Set([...ANTIGRAVITY_EVENTS].map(normalizeHookEvent));
   const readPlainJson = (file: string): { state: "missing" } | { state: "invalid" } | { state: "ok"; value: Record<string, unknown> } => {
     try {
@@ -4347,8 +4397,21 @@ function loadedPackHooks(
     if (!isRecord(declared.value.hooks)) return undefined;
     return { file: hooksFile, config: declared.value };
   };
-  // Antigravity can load an installed copy even when every profile is off or deleted.
-  for (const { harness, folder, slug, profile, installedInCodex } of loadedPlugins(home, homes, loadProfiles(home), undefined, unopenedPlugins, unopenedPlugins, "hooks").plugins) {
+  // Antigravity can load an installed copy even when every profile is off or deleted, or when profiles.json cannot be read.
+  const antigravity = error
+    ? loadedPlugins(home, homes, [], undefined, unopenedPlugins, unopenedPlugins, "hooks").plugins.filter((plugin) => plugin.harness === "antigravity")
+    : [];
+  const plugins = error
+    ? [
+      ...[...retained].map(([folder, harness]) => ({
+        folder, harness, installedInCodex: harness === "codex", profile: undefined,
+        // A Codex cache entry is a version folder under the plugin name.
+        slug: path.basename(harness === "codex" ? path.dirname(folder) : folder),
+      })),
+      ...antigravity,
+    ]
+    : loadedPlugins(home, homes, profiles, undefined, unopenedPlugins, unopenedPlugins, "hooks").plugins;
+  for (const { harness, folder, slug, profile, installedInCodex } of plugins) {
     // Checking ownership can read the whole plugin. Do it once per folder, only for a possible fix.
     let owned: boolean | undefined;
     const canReplace = (plan: HookDedupePlan) => {
@@ -4390,12 +4453,15 @@ function loadedPackHooks(
     if (inSkills) {
       // A caller that neither only shows nor hears of closed folders may be about to write, so it stops there by name.
       if (manifestClosed && !isShowing() && !unopenedPlugins) throw cannotCheckPlugins(harness, manifestClosed);
-      pluginItems.push(...pluginSkillHooks(folder, slug, true, manifestClosed ? null : undefined, (closed) => {
+      // The audit can still identify a retained hook when the manifest directory cannot be opened.
+      const skillManifest = manifestClosed ? null : pluginJson(path.join(folder, ".claude-plugin", "plugin.json"));
+      pluginItems.push(...pluginSkillHooks(folder, slug, true, skillManifest, (closed) => {
         closedSkills.set(closed.path, closed.error);
         hidden.push(closed.path);
       }));
     }
-    if (pluginItems.length) {
+    const loadKnown = !error || harness === "antigravity";
+    if (loadKnown && pluginItems.length) {
       // Only call a copy old when both selected routes are known and the replacement no longer runs this hook unconditionally.
       const next = path.join(home, "generated", "marketplace", "plugins", slug);
       const offered = installed && codexHooks(next, slug);
@@ -4465,7 +4531,7 @@ function loadedPackHooks(
       const program = askedProgram(hook.part);
       const plain = holds();
       if (plain || (program && holds(true))) {
-        loaded.set(hook.part.id, [...(loaded.get(hook.part.id) ?? []), { harness, slug, ...(plain ? {} : { standsBy: program! }) }]);
+        if (loadKnown) loaded.set(hook.part.id, [...(loaded.get(hook.part.id) ?? []), { harness, slug, ...(plain ? {} : { standsBy: program! }) }]);
         if (plain && form !== "antigravity") {
           const entry = declared.get(hook.part.id);
           const expected = entry ? libraryHookIdentity(entry.record, entry.part, harness) : null;
@@ -4477,9 +4543,9 @@ function loadedPackHooks(
         uncheckedSkills.add(hook.part.id);
       }
     }
-    // Count a still-active row as running the pack's current hook only when an unconsumed entry in the copy still matches it.
+    // A still-active row can run the pack's current hook only if an unconsumed entry in the copy still matches it.
     for (const id of stillActive) {
-      if (loaded.get(id)?.some((copy) => copy.harness === harness && copy.slug === slug && !copy.standsBy)) continue;
+      if (unread.get(id)?.includes(harness) || loaded.get(id)?.some((copy) => copy.harness === harness && copy.slug === slug && !copy.standsBy)) continue;
       const entry = declared.get(id)!;
       const expected = libraryHookIdentity(entry.record, entry.part, harness);
       if (!expected) continue;
@@ -4492,11 +4558,12 @@ function loadedPackHooks(
       const at = remaining.findIndex(({ identity }) => sameContent(identity, expected));
       if (at >= 0) {
         remaining.splice(at, 1);
-        loaded.set(id, [...(loaded.get(id) ?? []), { harness, slug }]);
+        if (error) unread.set(id, [...(unread.get(id) ?? []), harness]);
+        else loaded.set(id, [...(loaded.get(id) ?? []), { harness, slug }]);
       }
     }
   }
-  return { loaded, inspected, held, closedSkills, uncheckedSkills, unknownSkillHook };
+  return { loaded, inspected, held, unread, closedSkills, uncheckedSkills, unknownSkillHook };
 }
 
 export const LIBRARY_HOOK_HARNESSES: readonly HarnessId[] = ["claude", "codex", "antigravity", "grok"];
@@ -4608,7 +4675,7 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[], rea
       }
     }
   }
-  const copies = loadedPackHooks(home, homes, approved, declaredEntries, unopenedPlugins);
+  const copies = loadedPackHooks(home, homes, approved, declaredEntries, audited, unopenedPlugins);
   const { loaded } = copies;
   // The audit can find an older hash or a profile's former name. Check the switches and script at that copy, not at the current name.
   const files = new Map<string, Record<string, unknown>>();
@@ -4764,7 +4831,7 @@ function appendQuarantinedAndStashedHooks(home: string, records: HookRecord[]): 
   }
 }
 
-function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held, uncheckedSkills, unknownSkillHook }: ReturnType<typeof scanLibraryHooks>, homes: Homes, plan?: HookDedupePlan): void {
+function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held, unread, uncheckedSkills, unknownSkillHook }: ReturnType<typeof scanLibraryHooks>, homes: Homes, plan?: HookDedupePlan): void {
   const isActiveStatus = (status: EntityStateStatus) =>
     status === "on" || status === "allowed" || status === "enforced" || status === "still-active";
   const isActive = (hook: HookRecord) => hook.states.some((s) => isActiveStatus(s.status));
@@ -4784,6 +4851,8 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held, un
       if (s.status === "allowed" || s.status === "still-active") return copiesIn(hook, s.harness).some((copy) => !copy.standsBy);
       return isActiveStatus(s.status);
     }).map((s) => s.harness);
+  const mayRunIn = (hook: HookRecord) => hook.states.filter((s) =>
+    (s.status === "allowed" || s.status === "still-active") && unread.get(hook.id)?.includes(s.harness)).map((s) => s.harness);
   const active = records.filter(isActive);
   const oldCodexCopies = (held.get("codex") ?? []).filter((copy) => copy.stale);
   // Many loaded entries can share one plugin folder. Reuse the digest across both comparisons in this scan only.
@@ -4888,6 +4957,8 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held, un
       return [reading, beside.filter((other) => other.id !== hook.id && sameContent(read(hook, reading), read(other, reading)))];
     }));
     const hookIds = [...new Set([...same.values()].flat().map((other) => other.id))];
+    const matching = (harness: HarnessId, agents: typeof runsIn) =>
+      same.get(readingOf(harness))!.filter((other) => agents(other).includes(harness)).map((other) => other.rootId);
     const matchingCopies = (harness: HarnessId) => {
       const copies = held.get(harness);
       if (!copies) return [];
@@ -4897,16 +4968,16 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held, un
       return copies.filter((copy) => sameContent(own, copy.identity) || matchesEmitted(hook, copy));
     };
     const loadedFrom = (harness: HarnessId): string[] => {
-      const from = same.get(readingOf(harness))!.filter((other) => runsIn(other).includes(harness)).map((other) => other.rootId);
+      const from = matching(harness, runsIn);
       // Only name plugin copies as a fallback for personal hooks. A pack row already represents its own copies.
       if (from.length > 0 || hook.sourceKind === "library") return from;
       return matchingCopies(harness).map(({ slug }) => `${agentName(harness)}'s copy of ${slug}`);
     };
-    const alsoIn = (mine: HarnessId[]) => {
-      const found = mine.map((harness) => ({ harness, from: loadedFrom(harness) })).filter(({ from }) => from.length > 0);
+    const alsoIn = (mine: HarnessId[], possible?: typeof runsIn) => {
+      const found = mine.map((harness) => ({ harness, from: possible ? matching(harness, possible) : loadedFrom(harness) })).filter(({ from }) => from.length > 0);
       return { harnesses: found.map(({ harness }) => harness), from: [...new Set(found.flatMap(({ from }) => from))].join(", ") };
     };
-    const running = runsIn(hook);
+    const running = runsIn(hook), may = mayRunIn(hook);
     const twice = alsoIn(running);
     // hookIds combines matches across agents. Only a copy that contributes to this agent's warning can clear a load.
     if (plan && twice.harnesses.some((harness) => {
@@ -4961,11 +5032,13 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held, un
     const idle = hook.states.filter((s) => s.status === "allowed" && !running.includes(s.harness)).map((s) => s.harness);
     const program = idle.flatMap((harness) => copiesIn(hook, harness)).find((copy) => copy.standsBy)?.standsBy;
     const standby = alsoIn(idle.filter((harness) => copiesIn(hook, harness).length > 0));
+    const perhaps = may.length > 0 ? alsoIn(may, (other) => [...runsIn(other), ...mayRunIn(other)]) : alsoIn(running, mayRunIn);
     const elsewhere = alsoIn(idle.filter((harness) => copiesIn(hook, harness).length === 0));
     const unchecked = running.includes("claude")
       ? same.get("claude")?.some((other) => uncheckedSkills.has(other.id)) || (unknownSkillHook && hook.sourceKind !== "library" && !isHookFile(hook))
       : uncheckedSkills.has(hook.id);
-    if (unchecked && !twice.harnesses.length) {
+    // Unread profiles already leave a second run open, and opening the skill's folder alone would not settle that.
+    if (unchecked && !twice.harnesses.length && !perhaps.harnesses.length) {
       hook.duplicateStatus = {
         status: "check-incomplete", harnesses: ["claude"], hookIds,
         detail: "Packdeck could not check whether Claude Code loads this hook from a skill in a profile plugin.",
@@ -4976,9 +5049,11 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held, un
       ? { status: "active-duplicate", harnesses: twice.harnesses, hookIds, detail: `Also active from ${twice.from} in ${twice.harnesses.join(", ")}` }
       : standby.harnesses.length > 0
         ? { status: "standby-duplicate", harnesses: standby.harnesses, hookIds, detail: `Stands by in ${standby.harnesses.join(", ")}, where the same hook is already active from ${standby.from}: runs only if the agent cannot find ${program}` }
-        : elsewhere.harnesses.length > 0
-          ? { status: "inactive-duplicate", harnesses: elsewhere.harnesses, hookIds, detail: `Not loaded in ${elsewhere.harnesses.join(", ")}, where the same hook is already active from ${elsewhere.from}` }
-          : { status: "unique" };
+        : perhaps.harnesses.length > 0
+          ? { status: "possible-duplicate", harnesses: perhaps.harnesses, hookIds, detail: `Packdeck could not read your profiles to tell whether both this hook and the same one from ${perhaps.from} run in ${perhaps.harnesses.join(", ")}` }
+          : elsewhere.harnesses.length > 0
+            ? { status: "inactive-duplicate", harnesses: elsewhere.harnesses, hookIds, detail: `Not loaded in ${elsewhere.harnesses.join(", ")}, where the same hook is already active from ${elsewhere.from}` }
+            : { status: "unique" };
     if (oldCodexCopies.length && twice.harnesses.includes("codex")) {
       const identity = comparedBy(hook, parts.get(hook.id), hookHome(hook).everywhere, hook.matcher);
       const oldSlugs = [...new Set(oldCodexCopies.filter((copy) => sameContent(copy.identity, identity)).map((copy) => copy.slug))];
@@ -5292,7 +5367,7 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
   const seenIds = new Map<string, number>();
   const reservedIds = new Set(loadStashedHooks(home).map((item) => item.id));
   const resolved = resolveHarnessHomes(homes);
-  const state: StateFile = Array.isArray(records) ? loadState(home) : { version: 1, files: {}, takeovers: [] };
+  const { state, error: stateError } = Array.isArray(records) ? readState(home) : { state: { version: 1, files: {}, takeovers: [] } as StateFile, error: undefined };
   const grokDisabledFile = path.join(homes.grok, "disabled-hooks");
   const homeScope = homes.userHome ?? "";
   const grokDisabledState = readGrokDisabledHooksState(homes.grok, homeScope);
@@ -5367,6 +5442,7 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
       relativeBase: homes.grok,
       ...(signed === false ? { grokDisabledPrefix: "requirements/user" as const, grokDisabledState, grokDisabledFile } : {}),
       state,
+      stateError,
       enforced: signed === true,
       ...(signed === null ? { allowManagedOnly: null } : {}),
       ...(signed ? { policyReason: "Enforced by signed requirements.toml; cannot be disabled" } : {}),
@@ -5403,6 +5479,7 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
     grokDisabledFile,
     suppressedByManagedOnly: true,
     state,
+    stateError,
     allowManagedOnly,
     seenIds,
     reservedIds,
@@ -5421,6 +5498,7 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
     getGrokReaderStates,
     homes,
     state,
+    stateError,
     allowManagedOnly,
     seenIds,
     reservedIds,
@@ -5462,9 +5540,9 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
   });
 
   // Antigravity does not discover hooks in the sibling hooks/ directory.
-  scanAntigravityHooksJson(path.join(homes.gemini, "hooks.json"), homes.gemini, state, seenIds, reservedIds, records, reject);
+  scanAntigravityHooksJson(path.join(homes.gemini, "hooks.json"), homes.gemini, state, seenIds, reservedIds, records, reject, stateError);
 
-  if (wantsReaders) scanPiExtensions(resolved.pi, state, records, unopened);
+  if (wantsReaders) scanPiExtensions(resolved.pi, state, records, unopened, stateError);
 
   scanStandardJsonHookFile(path.join(resolved.copilot, "hooks.json"), {
     rootId: "copilot",

@@ -350,7 +350,7 @@ test("Undo refreshes an unchanged Grok Build folder and rebases unchanged journa
     }
     const grokPlugin = path.join(homes.grok, "plugins/pd-work");
     const grokSettings = path.join(homes.grok, "hooks/mine.json");
-    return { root, bin, engine, first, second, third, ownA, ownB, grokPlugin, grokSettings, stateFile, write };
+    return { root, bin, engine, first, second, third, ownA, ownB, grokPlugin, grokSettings, stateFile, guardId: guard.id, write };
   };
 
   const flow = setupCodexJournal(t);
@@ -388,7 +388,7 @@ test("Undo refreshes an unchanged Grok Build folder and rebases unchanged journa
   tampered.write(tampered.grokSettings, JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: `"${tampered.ownA}"` }] }] } }));
   const codexKey = (state: Journal) => Object.values(state.files).flatMap(({ entries }) => entries).find((entry) => entry.pointer.startsWith('toml-key:[plugins."'))!;
   for (const outside of [
-    (state: Journal) => { state.takeovers.push({ harness: "grok", path: "outside-edit" }); },
+    (state: Journal) => { state.takeovers.push({ agent: "claude", pluginId: "guard@team", packId: tampered.guardId }); },
     (state: Journal) => { codexKey(state).wrote = "false"; },
     (state: Journal) => { delete codexKey(state).wrote; },
   ]) {

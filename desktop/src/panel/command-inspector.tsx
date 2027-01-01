@@ -3,7 +3,7 @@ import * as React from "react"
 
 import { canAddCommandToProfile, commandCanDirectToggle, commandDuplicateState, commandIsOn, commandTagKey, entityStateLabel, verifiedCommandAgents } from "./hub-shared"
 import { wordList, type Profile, type SlashCommandRecord } from "./model"
-import { AgentsPart, Code, CopyButton, DuplicateBox, Facts, holdsMember, howToTurnOn, Missing, PanelShell, Part, Path, ProfilesPart, ReadText, Said, SourcePart, StateBox, TagsPart } from "./panel-parts"
+import { AgentsPart, Code, CopyButton, DuplicateBox, Facts, holdsMember, howToTurnOn, Missing, PanelShell, Part, Path, PROFILES_UNREAD, ProfilesPart, ReadText, Said, SourcePart, StateBox, TagsPart } from "./panel-parts"
 import { usePanel } from "./panel-state"
 import { PanelSwitch } from "./parts"
 
@@ -21,7 +21,7 @@ function warningsOf(cmd: SlashCommandRecord): string[] {
 }
 
 export function CommandInspector({ commandId }: { commandId: string }) {
-  const { state, commands, profiles, labels, actions } = usePanel()
+  const { state, commands, profiles, profilesError, labels, actions } = usePanel()
   const cmd = state.data ? (commands.find((item) => item.id === commandId) ?? null) : (state.commandRead?.command ?? null)
   if (!cmd) return <Missing name="Command not found" what="command" />
 
@@ -37,7 +37,7 @@ export function CommandInspector({ commandId }: { commandId: string }) {
   return (
     <PanelShell name={cmd.slashName}>
       {cmd.description ? <Said>{cmd.description}</Said> : null}
-      {library ? (
+      {library && !on && profilesError ? <StateBox testId="command-state" {...PROFILES_UNREAD} /> : library ? (
         <StateBox testId="command-state" title={on ? "On" : "Off"} detail={on ? `From your ${names}.${verified}` : howToTurnOn(profiles.filter(holds))} />
       ) : (
         <StateBox testId="command-state" title={on ? "On" : "Off"} tone={cmd.quarantined && active.length ? "warn" : "plain"}

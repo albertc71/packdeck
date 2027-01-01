@@ -11,7 +11,7 @@ import type {
   SlashCommandRecord,
   SnapshotDrift,
 } from "../../../src/types.ts"
-import { hookTitle } from "./hub-shared.ts"
+import { ACTIVE_UNKNOWN, hookTitle } from "./hub-shared.ts"
 import type { CatalogSkill, HarnessSkillState } from "./model.ts"
 import { nameList, omissionLabel, sharedHookAgents } from "./hub-shared.ts"
 
@@ -312,12 +312,12 @@ export function classifyMatrixCell(input: MatrixCellInput): MatrixCell {
       duplicateKind: dupKind,
     }
   }
-  if (dupKind === "active-duplicate" || dupKind === "standby-duplicate" || dupKind === "inactive-duplicate" || dupKind === "shadowed") {
-    const label = dupKind === "active-duplicate" ? "Loads twice" : dupKind === "standby-duplicate" ? "On standby" : dupKind === "inactive-duplicate" ? "Not loaded" : MATRIX_STATE_META.shadowed.short
+  if (dupKind === "active-duplicate" || dupKind === "standby-duplicate" || dupKind === "inactive-duplicate" || dupKind === "possible-duplicate" || dupKind === "shadowed") {
+    const label = dupKind === "active-duplicate" ? "Loads twice" : dupKind === "standby-duplicate" ? "On standby" : dupKind === "inactive-duplicate" ? "Not loaded" : dupKind === "possible-duplicate" ? "Duplicate?" : MATRIX_STATE_META.shadowed.short
     return {
       state: "shadowed",
       label,
-      detail: sortedDetail || (dupKind === "active-duplicate" ? "This agent loads it twice" : dupKind === "standby-duplicate" ? "Duplicate that runs only where this agent cannot find its program" : dupKind === "inactive-duplicate" ? "This agent runs another copy of it" : "This agent uses another copy with the same name"),
+      detail: sortedDetail || (dupKind === "active-duplicate" ? "This agent loads it twice" : dupKind === "standby-duplicate" ? "Duplicate that runs only where this agent cannot find its program" : dupKind === "inactive-duplicate" ? "This agent runs another copy of it" : dupKind === "possible-duplicate" ? "This agent may load it twice" : "This agent uses another copy with the same name"),
       canToggle: input.canToggle,
       nextEnabled: false,
       sharedFolder,
@@ -331,10 +331,10 @@ export function classifyMatrixCell(input: MatrixCellInput): MatrixCell {
     : input.rawStatus === "allowed"
       ? "Allowed"
       : input.inLibrary && !input.activeInProfile
-        ? "Not in use"
+        ? input.activeInProfile === undefined ? "Unknown" : "Not in use"
         : MATRIX_STATE_META.on.short
   const fallback = input.inLibrary && !input.activeInProfile
-    ? "In your library. No profile that is on uses it"
+    ? input.activeInProfile === undefined ? `In your library. ${ACTIVE_UNKNOWN}` : "In your library. No profile that is on uses it"
     : input.inLibrary && input.activeInProfile
       ? "A profile that is on uses it"
       : input.rawStatus === "allowed"

@@ -102,6 +102,8 @@ function PluginCard({ plugin }: { plugin: NativePluginRecord }) {
             <Badge variant="brand" title={plugin.packdeckPackId}>Packdeck runs its skills</Badge>
           ) : plugin.origin === "packdeck-generated" ? (
             <Badge variant="outline">Made by Packdeck</Badge>
+          ) : plugin.origin === "unknown" ? (
+            <Badge variant="outline" title="Packdeck could not read state.json to check whether it made this plugin">Origin unknown</Badge>
           ) : null}
           <Badge variant={badge.variant} title={plugin.stateDetail}>
             {badge.label}

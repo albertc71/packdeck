@@ -22,7 +22,7 @@ import { profileOwnFile } from "./quarantine.ts";
 import { resolveLinks } from "./resolve-links.ts";
 import { DISK, type FolderView } from "./returned-skills.ts";
 import { discoverSkills, isGone, linksBefore, type DiscoverOptions } from "./skills.ts";
-import { collectingSettingsErrors, type inventorySkills, entrySettingsText, isWholePackMember, loadEntityQuarantine, loadPacks, loadProfiles, loadSettings, loadState, packageRunnersAllowed, PackdeckError, pluginSkills, readableQuarantine, readingLibrary, readSwitches, settingsRead, unreadInLibrary, unreadSetting, SWITCHES_FILE } from "./store.ts";
+import { collectingSettingsErrors, type inventorySkills, entrySettingsText, isWholePackMember, loadEntityQuarantine, loadPacks, loadProfiles, loadSettings, loadState, packageRunnersAllowed, PackdeckError, pluginSkills, readableQuarantine, readingLibrary, readSwitches, settingsRead, unreadInLibrary, unreadSetting, SWITCHES_FILE, PROFILES_FILE, readProfiles, readState, STATE_FILE } from "./store.ts";
 import { assignmentValue, hasDottedTableConflict, parseTomlHookLayout, readTomlTableBooleans, tomlStringArrayItems, type TomlHookLayout } from "./toml-edit.ts";
 import type { EntityQuarantineEntry, GrokDedupeMode, HarnessId, Homes, InstalledCopy, PackRecord, Profile, QuarantineEntry, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
 
@@ -3049,10 +3049,11 @@ export function buildApplyDedupePlan(
   grokMode: GrokDedupeMode,
   readSettings?: SettingsReader,
   skillsOf: typeof inventorySkills = pluginSkills,
+  state = loadState(home),
   trackCovered = false,
 ): ApplyDedupePlan {
   const closed = agentsLeftOut(homes);
-  const recorded = copiesOutOfSight(home, homes, loadState(home).installedCopies);
+  const recorded = copiesOutOfSight(home, homes, state.installedCopies);
   const { items: scanned, warnings, grokCompat } = scanRootItems(homes, home, grokMode, readSettings, recorded);
   const loadedThen = new Map(recorded.map((copy) => [`${copy.kind}\0${copy.path}`, copy.loadedBy]));
   // The settings of an agent whose own folder is left out cannot say what it switched off, so only what it loaded by the
@@ -3721,10 +3722,14 @@ export function loadedPlugins(
   formerParts: "hooks" | "all" = "all",
 ): { plugins: LoadedPlugin[]; grokFallbacks: GrokFallbackStatus[] } {
   const grokPluginsDir = resolveGrokPluginsDir(homes.grok);
-  const state = loadState(home);
-  const recordedGrokSlugs = Object.keys(state.grokPlugins ?? {})
-    .filter((dest) => normalizePath(path.dirname(dest)) === normalizePath(grokPluginsDir))
-    .map((dest) => path.basename(dest));
+  const { state, error: stateError } = readState(home);
+  // Only state.json tells Packdeck's folders from someone else's. While it cannot be read, each folder there by a profile's
+  // name counts, since Grok Build loads it whoever put it there.
+  const recordedGrokSlugs = stateError
+    ? profiles.map((profile) => pluginSlug(profile.name)).filter((slug) => fs.existsSync(path.join(grokPluginsDir, slug)))
+    : Object.keys(state.grokPlugins ?? {})
+      .filter((dest) => normalizePath(path.dirname(dest)) === normalizePath(grokPluginsDir))
+      .map((dest) => path.basename(dest));
   const grokFallbacks = evaluateGrokFallbacks(homes, profiles, recordedGrokSlugs, warnings, unopened);
   const inGrok = new Set(grokFallbacks.filter((item) => !item.inGrokDisabled && (item.inGrokEnabled || item.sources.includes("recorded"))).map((item) => item.slug));
   const config = path.join(homes.gemini, "config.json");
@@ -4260,21 +4265,27 @@ export function runDedupeCheck(
   const homes = whileShowing(() => withPresentAgents(registered));
   const settings = loadSettings(home);
   const grokMode: GrokDedupeMode = settings.grokDedupeMode ?? "smart-omission";
-  const profiles = loadProfiles(home);
+  const { profiles, error: profilesError } = readProfiles(home);
   const packs = loadPacks(home);
   const approvals = loadApprovals(home);
   const { switches, error: switchesError } = readSwitches(home);
-  const state = loadState(home);
+  const { state, error: stateError } = readState(home);
   const inventory: Inventory = new Map();
 
   // The scan takes every agent, as the panel's hook and server checks do: they share one scan only while they ask for it
   // with the same homes, and an absent agent has no settings that could change what it finds.
   const { items: rootItems, warnings, grokCompat } = scanRootItems(registered, home, grokMode);
-  if (switchesError) warnings.push({ code: "unreadable-path", path: path.join(home, SWITCHES_FILE), message: switchesError });
+  for (const [file, error] of [[PROFILES_FILE, profilesError], [SWITCHES_FILE, switchesError], [STATE_FILE, stateError]] as const) {
+    if (error) warnings.push({ code: "unreadable-path", path: path.join(home, file), message: error });
+  }
   const skillHooks: DedupeItem[] = [];
   const profileItems = buildProfileItems(home, profiles, packs, approvals, switches, inventory, warnings, false, homes, pluginSkills, skillHooks);
 
-  const { plugins, grokFallbacks } = loadedPlugins(home, homes, profiles, warnings, isShowing() ? options?.unopened : stopAt("grok"), isShowing() ? options?.unopenedPlugin : undefined);
+  const loaded = loadedPlugins(home, homes, profiles, warnings, isShowing() ? options?.unopened : stopAt("grok"), isShowing() ? options?.unopenedPlugin : undefined);
+  const { plugins } = loaded;
+  // The profiles say which Grok Build folders should be on and state.json which are Packdeck's. Without either, a folder of
+  // Packdeck's would be called someone else's, or one that should be on a leak.
+  const grokFallbacks = profilesError || stateError ? [] : loaded.grokFallbacks;
   const copyChange = options?.copyChange;
   const changeCache = new Map<string, CopyChange>();
   const changeFor: DedupeCopyChange = (target) => {
@@ -4521,7 +4532,7 @@ export function runDedupeCheck(
 
   // Surface un-applied disable-compat drift in Grok config.toml while respecting deliberate user hand-edits.
   const grokConfig = path.join(homes.grok, "config.toml");
-  if (grokMode === "disable-compat" && isOpenFolder(homes.grok) && !homes.inactiveAgents?.includes("grok") && !grokCompat.dottedConflict && !unreadInLibrary(grokConfig)) {
+  if (!stateError && grokMode === "disable-compat" && isOpenFolder(homes.grok) && !homes.inactiveAgents?.includes("grok") && !grokCompat.dottedConflict && !unreadInLibrary(grokConfig)) {
     const configText = readGrokConfigText(grokConfig);
     // The journal names a file by its folder's real path, which still leads to it after the file itself is deleted.
     const journalPlace = (target: string): string => {
