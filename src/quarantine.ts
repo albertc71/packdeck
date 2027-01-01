@@ -585,7 +585,7 @@ export function restoreQuarantinedSkill(home: string, entry: QuarantineEntry, al
 
   if (pluginWriteActive()) {
     const stagedHolds = entry.isSymlink
-      ? [heldLink(entry.symlinkTarget!)]
+      ? linkTexts(entry).map((text) => heldLink(text))
       : merge
         ? [...new Set([...heldIn(entry.quarantinePath), ...heldIn(entry.originalPath)])]
         : heldIn(entry.quarantinePath);
@@ -844,6 +844,11 @@ function putLinkBack({ symlinkTarget, relativeTarget }: LinkText, place: string,
     }
   }
   fs.symlinkSync(symlinkTarget!, place, "junction");
+}
+
+// What putLinkBack can leave as the text of a skill's link. Windows ends the text of a junction with a separator.
+function linkTexts({ symlinkTarget, relativeTarget }: LinkText): string[] {
+  return [relativeTarget ?? symlinkTarget!, ...(process.platform === "win32" ? [path.join(path.resolve(symlinkTarget!), path.sep)] : [])];
 }
 
 function hashSkill(directory: string): string {
@@ -1204,7 +1209,7 @@ export function checkedMove(home: string, input: QuarantineEntityInput, { enable
       const file = held.originalPath;
       // Windows gives a folder link back with a separator added to its target, so compare where the links lead.
       const leads = (target = "") => path.resolve(path.dirname(file), target);
-      if (held.isSymlink ? leads(fs.readlinkSync(file)) !== leads(held.symlinkTarget) : writeDigest(file) !== digest) {
+      if (held.isSymlink ? leads(fs.readlinkSync(file)) !== leads(held.relativeTarget ?? held.symlinkTarget) : writeDigest(file) !== digest) {
         throw new PackdeckError(`${file} changed after restore`, "CONFLICT");
       }
       quarantineEntity(home, { ...held, targetPath: file }, allowRoots);

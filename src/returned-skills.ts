@@ -40,7 +40,7 @@ export function returnPlace(entry: QuarantineEntry, root: string): string {
 export function withSkillsBack(back: readonly QuarantineEntry[], root: string): FolderView {
   // A link leads by the spelling it was made with, so each place counts under both.
   const returning = back.flatMap((entry) => [...new Set([returnPlace(entry, root), path.resolve(entry.originalPath)])]
-    .map((place) => ({ place, link: entry.isSymlink ? entry.symlinkTarget! : undefined, from: path.resolve(entry.quarantinePath) })));
+    .map((place) => ({ place, link: entry.isSymlink ? entry.relativeTarget ?? entry.symlinkTarget! : undefined, from: path.resolve(entry.quarantinePath) })));
   const moved = returning.filter(({ link }) => link === undefined);
   // Every folder that holds a part of what will be at that place, whose parents are no links.
   const parts = (place: string): string[] => [

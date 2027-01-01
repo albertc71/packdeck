@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import test from "node:test";
+import test, { mock } from "node:test";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { canLinkFiles, contents } from "./link-swap.ts";
@@ -18,6 +18,7 @@ const write = (file: string, text: string) => {
   fs.writeFileSync(file, text);
 };
 const lint = "---\nname: lint\ndescription: Runs the linter alone\n---\n\nStop at the first failure.\n";
+const diskFull = () => { throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" }); };
 const release = "---\nname: release\ndescription: Drafts the release notes\n---\n\nList every merged pull request.\n";
 
 // What a link can hold. What it leads to lies in the folder team, beside the agents' folders, or in node_modules in the
@@ -46,6 +47,23 @@ const skillWays = (rel: string): Record<string, (engine: Engine, base: string, g
       gone();
       engine.plugins.apply({ operations: [{ op: "remove", id: "agent:cursor" }] });
     },
+    "removing its Agent once more, after the disk failed with its link half made": (engine, _, gone) => {
+      const remove = () => engine.plugins.apply({ operations: [{ op: "remove", id: "agent:cursor" }] });
+      engine.toggleInstalledSkill({ ...item, enabled: false });
+      gone();
+      let copy: unknown;
+      const symlink = fs.symlinkSync;
+      const failing = [
+        mock.method(fs, "symlinkSync", (...args: Parameters<typeof symlink>) => { symlink(...args); copy = args[1]; diskFull(); }),
+        ...(["rmSync", "unlinkSync", "rmdirSync"] as const).map((name) => {
+          const real = fs[name] as (...args: unknown[]) => void;
+          return mock.method(fs, name, (...args: unknown[]) => args[0] === copy ? diskFull() : real(...args));
+        }),
+      ];
+      try { assert.throws(remove, /ENOSPC/); } finally { for (const method of failing) method.mock.restore(); }
+      assert.ok(fs.lstatSync(String(copy)).isSymbolicLink());
+      remove();
+    },
     "removing its Agent, Undo and its switch": (engine, _, gone) => {
       engine.toggleInstalledSkill({ ...item, enabled: false });
       engine.plugins.undo(engine.plugins.apply({ operations: [{ op: "remove", id: "agent:cursor" }] }).id);
@@ -71,6 +89,18 @@ const partWays = (kind: "Agent" | "Hook", id: string): ReturnType<typeof skillWa
   "its switch": (engine, _, gone) => { engine[`toggle${kind}`](id, false); gone(); engine[`toggle${kind}`](id, true); },
   "Disable and Enable for several": (engine, _, gone) => { engine[`toggle${kind}sMany`]([{ id, enabled: false }]); gone(); engine[`toggle${kind}sMany`]([{ id, enabled: true }]); },
   "off and Restore": (engine, _, gone) => { engine[`toggle${kind}`](id, false); gone(); engine.restore(); },
+  "a switch on that fails on the next one": (engine, base, gone) => {
+    const [next, file] = { Agent: ["claude:agent:agents/release.md", ".claude/agents/release.md"], Hook: ["codex:file:hooks/release.sh", ".codex/hooks/release.sh"] }[kind];
+    const both = (enabled: boolean) => kind === "Agent" ? engine.toggleAgentsMany([id, next].map((id) => ({ id, enabled })), "named") : engine.switchNamedHooks([id, next], enabled);
+    both(false);
+    const place = path.join(base, file), symlink = fs.symlinkSync;
+    // The next one's place is taken only after every check passed.
+    const taken = mock.method(fs, "symlinkSync", (...args: Parameters<typeof symlink>) => { symlink(...args); fs.mkdirSync(place); });
+    try { assert.throws(() => both(true), (error: Error) => error.message.includes(`Cannot restore release`) && !error.message.includes("could not be put back")); } finally { taken.mock.restore(); }
+    gone();
+    fs.rmdirSync(place);
+    both(true);
+  },
 });
 // Every kind of link that Packdeck switches by taking it away: where it lies, and the file it leads to.
 const links: Array<{ what: string; at: string; file: string; text: string; folder: boolean; ways: ReturnType<typeof skillWays> }> = [
@@ -92,6 +122,8 @@ for (const link of links) test(`${link.what} that is a link comes back with the 
     const store = beside ? path.join(from, "node_modules") : path.join(base, "team");
     write(path.join(store, link.file), link.text);
     write(path.join(base, ".cursor", "skills", "notes", "release", "SKILL.md"), release);
+    write(path.join(base, ".claude", "agents", "release.md"), release);
+    write(path.join(base, ".codex", "hooks", "release.sh"), "#!/bin/sh\necho release\n");
     for (const folder of ["deep/down", ".claude", ".codex", ".gemini/config"]) fs.mkdirSync(path.join(base, folder), { recursive: true });
     fs.symlinkSync(path.join(base, "deep", "down"), path.join(base, "shortcut"), "junction");
     fs.mkdirSync(from, { recursive: true });
@@ -160,7 +192,7 @@ for (const allowed of [true, false]) test(`on Windows a relative link to a folde
   if (!canLinkFiles(t, scratch)) return;
   const symlink = fs.symlinkSync, platform = Object.getOwnPropertyDescriptor(process, "platform")!;
   let cases = 0;
-  for (const link of links.filter(({ folder }) => folder)) for (const way of ["its switch", "removing its Agent"]) {
+  for (const link of links.filter(({ folder }) => folder)) for (const way of ["its switch", "removing its Agent", "removing its Agent once more, after the disk failed with its link half made"]) {
     const run = link.ways[way];
     if (!run) continue;
     const base = path.join(scratch, String(cases++));
@@ -176,7 +208,8 @@ for (const allowed of [true, false]) test(`on Windows a relative link to a folde
       run(engine, base, () => {
         Object.defineProperty(process, "platform", { ...platform, value: "win32" });
         t.mock.method(fs, "symlinkSync", (text: string, at: string, type: fs.symlink.Type) => {
-          if (type === "junction") return symlink(path.resolve(path.dirname(at), text), at, type);
+          // Windows ends the text of a junction with a separator.
+          if (type === "junction") return symlink(path.resolve(path.dirname(at), text) + path.sep, at, type);
           if (!allowed) throw Object.assign(new Error("operation not permitted"), { code: "EPERM" });
           symlink(text, at, type);
         });
@@ -185,10 +218,9 @@ for (const allowed of [true, false]) test(`on Windows a relative link to a folde
       Object.defineProperty(process, "platform", platform);
       t.mock.restoreAll();
     }
-    // Windows ends the text of a junction with a separator.
     const back = fs.readlinkSync(place), label = `${link.what}, ${way}`;
     assert.equal(allowed ? back : path.resolve(back), allowed ? held : target, label);
     assert.equal(fs.readFileSync(path.join(place, path.basename(link.file)), "utf8"), link.text, label);
   }
-  assert.equal(cases, 5);
+  assert.equal(cases, 7);
 });

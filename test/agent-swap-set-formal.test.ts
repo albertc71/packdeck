@@ -487,6 +487,23 @@ test("a swap reads a link whose target steps back through another link or a file
   }
 });
 
+// Intent: a link goes back with the text it was written with, so the review must follow that text, not the folder it led to
+// when its skill was switched off. Windows drops team unread, so there the two never differ.
+test("a swap reads a link it puts back by its own text when the folder that text steps through leads elsewhere since", { skip: process.platform === "win32" }, (t) => {
+  const { root, skills, switchOff, checkSwap } = setup(t, FOLDERS["Claude Code's"]);
+  for (const place of ["former", "other"]) {
+    fs.mkdirSync(path.join(root, place, "team"), { recursive: true });
+    write(path.join(root, place, "lint"), `${place}-lint`);
+  }
+  const team = path.join(skills, "team"), lint = path.join(skills, "lint");
+  linkTo(path.join(root, "former", "team"), team);
+  fs.symlinkSync("team/../lint", lint, "dir");
+  switchOff("lint", "kimi");
+  fs.unlinkSync(team);
+  linkTo(path.join(root, "other", "team"), team);
+  checkSwap([{ name: "other-lint", folder: lint }], "team leads elsewhere");
+});
+
 // Intent: a review found that a folder in parts was read with its names in another order than the disk gives them, so an
 // unnamed skill that two names lead to took a different one than after Apply. Windows and Linux each order one pair so.
 test("a swap lists an unnamed skill under the same one of two names whatever order the disk gives them in", (t) => {
