@@ -293,6 +293,10 @@ export function legacyHookRefOf(hook: HookRecord): LegacyHookRef | undefined {
   return legacyHookRefs.get(hook);
 }
 
+export function isRefusedCodexHook(hook: HookRecord): boolean {
+  return refusedCodexHooks.has(hook);
+}
+
 function missingHookMessage(hooks: readonly HookRecord[], id: string): string {
   const displaced = hooks.filter((item) => legacyHookRefs.get(item)?.legacyId === id);
   if (displaced.length === 1) {
@@ -5567,39 +5571,23 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
   });
 
   const codexHooksFile = path.join(homes.codex, "hooks.json");
-  if (Array.isArray(records)) {
-    const codexHooksBytes = safeReadBytes(codexHooksFile);
-    const codexParsed = codexHooksBytes ? parseJsonOrJsonc(codexHooksBytes.toString("utf8")) : null;
-    if (codexParsed) {
-      const before = records.length;
-      scanStandardJsonHookFile(codexHooksFile, {
-        rootId: "codex",
-        packId: "installed:codex",
-        harnesses: ["codex"],
-        storage: "inline-json",
-        state,
-        relativeBase: homes.codex,
-        seenIds,
-        reservedIds,
-        records,
-        parsed: codexParsed,
-      });
-      if (!codexAcceptsHooksJson(codexHooksBytes!)) {
-        for (let i = before; i < records.length; i += 1) refusedCodexHooks.add(records[i]);
-      }
-    }
-  } else {
-    scanStandardJsonHookFile(codexHooksFile, {
-      rootId: "codex",
-      packId: "installed:codex",
-      harnesses: ["codex"],
-      storage: "inline-json",
-      state,
-      relativeBase: homes.codex,
-      seenIds,
-      reservedIds,
-      records,
-    });
+  const codexHooksBytes = Array.isArray(records) ? safeReadBytes(codexHooksFile) : null;
+  const codexParsed = codexHooksBytes ? parseJsonOrJsonc(codexHooksBytes.toString("utf8")) : null;
+  const codexBefore = Array.isArray(records) ? records.length : 0;
+  scanStandardJsonHookFile(codexHooksFile, {
+    rootId: "codex",
+    packId: "installed:codex",
+    harnesses: ["codex"],
+    storage: "inline-json",
+    state,
+    relativeBase: homes.codex,
+    seenIds,
+    reservedIds,
+    records,
+    ...(codexParsed ? { parsed: codexParsed } : {}),
+  });
+  if (Array.isArray(records) && records.length > codexBefore && (!codexHooksBytes || !codexAcceptsHooksJson(codexHooksBytes))) {
+    for (let i = codexBefore; i < records.length; i += 1) refusedCodexHooks.add(records[i]);
   }
   scanTomlHookFile(homes, path.join(homes.codex, "config.toml"), {
     rootId: "codex",

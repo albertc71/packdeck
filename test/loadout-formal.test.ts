@@ -2520,6 +2520,88 @@ test("bounded check: Loadout disables unloaded Antigravity copies with Third-par
   }
 });
 
+// Intent: when Codex cannot read ~/.codex/hooks.json as a whole, Loadout must mark none of its hooks loaded or
+// duplicate, must name the refused file rather than an event as the reason, and must keep matching profile hooks
+// active while preserving Active/Duplicate counts for valid Codex hooks.json files.
+test("bounded check: Loadout marks hooks from a refused Codex hooks.json disabled with the file reason and zero loaded/duplicate counts across all 14 events", (t) => {
+  const root = scratchFolder(t, "packdeck-loadout-codex-refused-");
+  const home = path.join(root, "home");
+  const bin = path.join(root, "bin");
+  for (const name of ["node", "echo"]) writeExecutableStandIn(bin, name);
+  restoreLoadoutPath();
+  const restore = scopeExecutableSearch(bin);
+  restoreLoadoutPath = () => {
+    restore();
+    restoreLoadoutPath = () => {};
+  };
+  t.after(() => restoreLoadoutPath());
+
+  const homes = defaultHomes(home);
+  for (const dir of [homes.claude, homes.codex, homes.gemini, homes.grok]) fs.mkdirSync(dir, { recursive: true });
+  const codexFile = path.join(homes.codex, "hooks.json");
+  const events = [
+    "PreModelRequest", "PostModelRequest", "PreToolUse", "PermissionRequest", "PostToolUse", "PreCompact", "PostCompact",
+    "SessionStart", "SessionEnd", "UserPromptSubmit", "SubagentStart", "SubagentStop", "Stop", "Interrupt",
+  ];
+  assert.equal(events.length, 14);
+  const group = (command: string) => ({ hooks: [{ type: "command", command }] });
+  const all14Pairs = () => Object.fromEntries(events.map((ev, i) => [ev, [group(`echo ld-${i}.`), group(`echo ld-${i}.`)]]));
+
+  const refusedFiles: Array<{ name: string; content: string | Buffer; rows: number }> = [
+    { name: "top-level $schema", content: JSON.stringify({ $schema: "https://example.com/hooks.json", hooks: all14Pairs() }), rows: 28 },
+    { name: "sibling group hooks null", content: JSON.stringify({ hooks: { ...all14Pairs(), PreToolUse: [...all14Pairs().PreToolUse, { hooks: null }] } }), rows: 28 },
+    { name: "sibling http handler", content: JSON.stringify({ hooks: { ...all14Pairs(), Stop: [...all14Pairs().Stop, { hooks: [{ type: "http", url: "https://example.com" }] }] } }), rows: 29 },
+    { name: "jsonc comment", content: `// comment\n${JSON.stringify({ hooks: all14Pairs() })}`, rows: 28 },
+    { name: "invalid UTF-8", content: Buffer.concat([Buffer.from(`${JSON.stringify({ hooks: all14Pairs() }).slice(0, -2)},"Other":"`), Buffer.from([0xff]), Buffer.from('"}}')]), rows: 28 },
+  ];
+
+  for (const { name, content, rows } of refusedFiles) {
+    fs.writeFileSync(codexFile, content);
+    const codex = computeLoadout(homes, homes.packdeck).agents.find((a) => a.harness === "codex")!;
+    assert.equal(codex.totals.loaded, 0, `loaded 0 for refused file (${name})`);
+    assert.equal(codex.totals.duplicate, 0, `duplicate 0 for refused file (${name})`);
+    assert.equal(codex.totals.disabled, rows, `all ${rows} rows disabled (${name})`);
+    assert.equal(codex.entries.length, rows, `all ${rows} entries listed (${name})`);
+    for (const entry of codex.entries) {
+      assert.equal(entry.resolution, "disabled", `entry disabled (${name})`);
+      assert.equal(entry.statusDetail, `Codex could not read ${codexFile}`, `reason names refused file (${name})`);
+      assert.doesNotMatch(entry.statusDetail ?? "", /ignores .* in settings/, `reason must not blame event (${name})`);
+    }
+  }
+
+  // Valid file control keeps Active and Duplicate counts across all 14 events.
+  fs.writeFileSync(codexFile, JSON.stringify({ description: "valid", hooks: all14Pairs() }));
+  const validCodex = computeLoadout(homes, homes.packdeck).agents.find((a) => a.harness === "codex")!;
+  assert.equal(validCodex.totals.loaded, 28, "valid control loads all 28 hooks");
+  assert.equal(validCodex.totals.active, 14, "valid control has 14 active");
+  assert.equal(validCodex.totals.duplicate, 14, "valid control has 14 duplicate");
+  assert.equal(validCodex.totals.disabled, 0, "valid control has 0 disabled");
+
+  // Profile hook beside a refused hooks.json stays Active (not duplicate) while settings rows stay Disabled.
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: entityAllowRoots(homes), registerWithCli: false });
+  const pack = path.join(root, "guard");
+  fs.mkdirSync(path.join(pack, ".claude-plugin"), { recursive: true });
+  fs.mkdirSync(path.join(pack, "hooks"), { recursive: true });
+  fs.writeFileSync(path.join(pack, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "guard", version: "1.0.0" }));
+  fs.writeFileSync(path.join(pack, "hooks", "hooks.json"), JSON.stringify({ hooks: { PreToolUse: [group("echo guard-ok")] } }));
+  fs.writeFileSync(codexFile, JSON.stringify({ hooks: { PreToolUse: [group("echo guard-ok"), { hooks: null }] } }));
+  engine.add(pack);
+  for (const h of engine.hooks({ sourceKind: "library" })) engine.allowPart(h.id, h.approvalHash!);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", "guard");
+  engine.on("Work");
+
+  const withProfile = computeLoadout(homes, homes.packdeck).agents.find((a) => a.harness === "codex")!;
+  const installed = withProfile.entries.find((e) => e.scope === "installed")!;
+  const profile = withProfile.entries.find((e) => e.scope === "profile")!;
+  assert.equal(installed.resolution, "disabled");
+  assert.equal(installed.statusDetail, `Codex could not read ${codexFile}`);
+  assert.equal(profile.resolution, "active");
+  assert.equal(withProfile.totals.loaded, 1);
+  assert.equal(withProfile.totals.duplicate, 0);
+  assert.equal(withProfile.totals.disabled, 1);
+});
+
 // Rule: across 2 profile states, 2 personal-overlap states and 11 bundled Antigravity copy fixtures, plus dedicated
 // checks for route anchoring, copy budget, command redaction, native manifest/winner rules, former copies, malformed
 // state.json, subagent front matter and server eligibility, Antigravity Loadout counts zero undelivered profile skills,

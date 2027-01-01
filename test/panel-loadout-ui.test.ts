@@ -725,6 +725,77 @@ test("Loadout view marks an Antigravity copy without a manifest Disabled and cou
   assert.match(copyRow().textContent!, /Both hooks may run/);
 });
 
+// Intent: when Codex refuses ~/.codex/hooks.json as a whole, the Loadout page must show its hooks as Disabled
+// with the file-level reason and zero loaded/duplicate counts, while keeping Active and Duplicate for a valid file.
+test("Loadout view marks hooks from a refused Codex hooks.json Disabled with the file reason and zero loaded/duplicate counts while keeping valid file duplicates", async (t) => {
+  const { dir, doc, nav } = await setup(t, undefined, (root) => {
+    const homes = defaultHomes(root);
+    fs.mkdirSync(homes.codex, { recursive: true });
+    return { homes };
+  });
+  const bin = path.join(dir, "stand-in-bin");
+  writeExecutableStandIn(bin, "echo");
+  const restorePath = scopeExecutableSearch(bin);
+  t.after(restorePath);
+
+  const codexHooksFile = path.join(dir, ".codex", "hooks.json");
+  fs.writeFileSync(
+    codexHooksFile,
+    JSON.stringify({
+      $schema: "https://example.com/hooks.json",
+      hooks: {
+        PreToolUse: [
+          { matcher: "Bash", hooks: [{ type: "command", command: "echo refused-guard" }] },
+          { matcher: "Bash", hooks: [{ type: "command", command: "echo refused-guard" }] },
+          { hooks: null },
+        ],
+      },
+    }, null, 2),
+    "utf8",
+  );
+
+  nav("settings");
+  await waitForDom(doc, "Loadout view switch renders", () => doc.querySelector('[aria-label="Loadout view"]'));
+  doc.querySelector<HTMLElement>('[aria-label="Loadout view"]')!.click();
+  await waitForDom(doc, "Loadout nav appears", () => Boolean(doc.querySelector('[data-focus-key="nav:loadout"]')));
+  nav("loadout");
+  await waitForDom(doc, "Codex tab appears", () => doc.querySelector('[data-testid="loadout-agent-tab:codex"]'));
+  doc.querySelector<HTMLButtonElement>('[data-testid="loadout-agent-tab:codex"]')!.click();
+  await waitForDom(doc, "Codex panel renders 2 refused hook rows", () =>
+    Boolean(doc.querySelector('[data-testid="loadout-agent-panel:codex"]')) &&
+    doc.querySelectorAll('[data-testid^="loadout-entry:hook:"]').length === 2,
+  );
+
+  const hookRows = () => [...doc.querySelectorAll('[data-testid^="loadout-entry:hook:"]')];
+  assert.equal(doc.querySelector('[data-testid="loadout-summary-loaded"]')!.textContent?.trim(), "00 shadowed");
+  assert.ok(!doc.querySelector('[data-testid="loadout-summary-loaded"]')!.textContent?.includes("dup"));
+  for (const row of hookRows()) {
+    assert.equal(row.getAttribute("data-resolution"), "disabled");
+    assert.ok(row.textContent!.includes(`Codex could not read ${codexHooksFile}`), `row names refused file: ${row.textContent}`);
+    assert.doesNotMatch(row.textContent!, /Duplicate|Active|ignores PreToolUse/);
+  }
+
+  // Control: fix the file and reload Loadout preview -> Active and Duplicate return.
+  fs.writeFileSync(
+    codexHooksFile,
+    JSON.stringify({
+      hooks: {
+        PreToolUse: [
+          { matcher: "Bash", hooks: [{ type: "command", command: "echo refused-guard" }] },
+          { matcher: "Bash", hooks: [{ type: "command", command: "echo refused-guard" }] },
+        ],
+      },
+    }, null, 2),
+    "utf8",
+  );
+  doc.querySelector<HTMLButtonElement>('[aria-label="Reload loadout preview"]')!.click();
+  await waitForDom(doc, "Codex panel reloads with active and duplicate rows", () =>
+    hookRows().length === 2 && hookRows().some((r) => r.getAttribute("data-resolution") === "duplicate"),
+  );
+  assert.ok(doc.querySelector('[data-testid="loadout-summary-loaded"]')!.textContent?.includes("1 dup"));
+  assert.deepEqual(hookRows().map((r) => r.getAttribute("data-resolution")).sort(), ["active", "duplicate"]);
+});
+
 test("Loadout view Antigravity tab excludes undelivered profile parts and shows installed copy parts and verified switch delta", async (t) => {
   const { dir, doc, nav, requests } = await setup(t);
   const packDir = path.join(dir, "team");

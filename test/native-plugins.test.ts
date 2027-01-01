@@ -2042,7 +2042,9 @@ test("Codex rejects too-deep manifests without losing siblings and falls back on
   add("max-timeout", inline(`{${command},"timeout":18446744073709551615}`), [mcp]);
   add("input-max", inline(`{${tool},"input":{"id":9223372036854775807,"timeout":9223372036854775807}}`), [mcp]);
   add("input-over", inline(`{${tool},"input":{"id":9223372036854775808}}`), [mcp, hooks]);
-  add("input-float", inline(`{${tool},"input":{"nested":[1e30,9223372036854775808.0]}}`), [mcp]);
+  add("input-float", inline(`{${tool},"input":{"nested":[1e30,9223372036854775808.0,1e999]}}`), [mcp]);
+  add("unit-map-failure-policy", inline(`{${command},"onFailure":{"block":{}}}`), [mcp]);
+  add("empty-tuple-group", '{"hooks":{"hooks":{"PreToolUse":[[]]}}}', [mcp]);
   add("exponent-timeout", inline(`{${tool},"timeout":1e3}`), [mcp, hooks]);
   const report = scanNativePlugins(homes, homes.packdeck);
   assert.equal(report.plugins.length, expected.size);

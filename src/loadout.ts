@@ -15,7 +15,7 @@ import { readHookHome, type HomeReading, type HookHome } from "./hook-home.ts";
 import { installedCommandFiles } from "./commands.ts";
 import { closedAgentFolders, closedBy, emptiedAgentFolders, insideClosed, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { harnessReports } from "./harnesses.ts";
-import { antigravityGroupHooks, isCodexConfigTomlHook, parseJsonOrJsonc, scanLoadoutHooks } from "./hooks.ts";
+import { antigravityGroupHooks, isCodexConfigTomlHook, isRefusedCodexHook, parseJsonOrJsonc, scanLoadoutHooks } from "./hooks.ts";
 import { antigravityPluginStates, parseAntigravityJsonText } from "./native-plugins.ts";
 import { insideSource, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, resolveHarnessHomes, routeLeaf } from "./paths.ts";
 import { antigravityHookGrouped, antigravityMatcher, askedProgram, folderSource, gateFrontMatter, isPackInterpreter, packParts, targetEntry, type ExecPart, type Inventory, type PayloadSource, type PluginParts, type Target } from "./plugin-parts.ts";
@@ -2453,29 +2453,35 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions,
       const state = hook.states.find((s) => s.harness === harness);
       if (!state && !hook.harnesses.includes(harness)) continue;
       const rank = hook.enforced ? 0 : 20 + (hookOrder.get(hook.rootId) ?? 5);
-      // Antigravity and Codex ignore a settings hook whose event name they do not take; Antigravity can still run
-      // UserPromptSubmit from an Agent Plugins copy, handled in antigravityCopies below.
+      // Antigravity and Codex ignore a settings hook whose event name they do not take; Codex also refuses its entire
+      // hooks.json when any part fails to parse. Antigravity can still run UserPromptSubmit from an Agent Plugins copy,
+      // handled in antigravityCopies below.
       const writtenEvent = hook.rawEvent ?? hook.event;
+      const refusedCodex = !hook.enforced && harness === "codex" && isRefusedCodexHook(hook);
       const ignored =
         !hook.enforced &&
+        !refusedCodex &&
         ((harness === "antigravity" && hook.storage === "inline-json" && !antigravityRuns(writtenEvent)) ||
           (harness === "codex" &&
             (hook.storage === "inline-json" || isCodexConfigTomlHook(hook)) &&
             !codexRuns(writtenEvent)));
-      const eligible = hook.enforced ? true : (!ignored && !hook.quarantined && !hook.stashed && (state?.status === "on" || (isCodexConfigTomlHook(hook) && state?.status === "read-only")));
+      const eligible = hook.enforced ? true : (!refusedCodex && !ignored && !hook.quarantined && !hook.stashed && (state?.status === "on" || (isCodexConfigTomlHook(hook) && state?.status === "read-only")));
       const statusDetail = hook.enforced
         ? (hook.policyReason ?? "Enforced by policy")
         : (state?.detail ?? (!eligible ? (hook.quarantined ? "Quarantined" : hook.stashed ? "Stashed" : "Off") : undefined));
-      const ignoredDetail = ignored && (harness === "antigravity" || (!hook.quarantined && !hook.stashed))
-        ? harness === "codex"
-          ? `Codex ignores ${formatIgnoredEvent(writtenEvent)} in settings`
-          : `Antigravity ignores ${writtenEvent} in settings`
-        : undefined;
+      const ignoredDetail =
+        refusedCodex && !hook.quarantined && !hook.stashed
+          ? `Codex could not read ${hook.sourceFile}`
+          : ignored && (harness === "antigravity" || (!hook.quarantined && !hook.stashed))
+            ? harness === "codex"
+              ? `Codex ignores ${formatIgnoredEvent(writtenEvent)} in settings`
+              : `Antigravity ignores ${writtenEvent} in settings`
+            : undefined;
       const { claude, everywhere } = hookHome(hook);
       const reading = harness === "claude" && hook.rootId === "claude" ? claude : everywhere;
       baseRaw.push({
         ...installedHookFields(
-          ignored ? { ...hook, event: writtenEvent } : hook,
+          ignored || (refusedCodex && !codexRuns(writtenEvent)) ? { ...hook, event: writtenEvent } : hook,
           hook.sourceFile,
           hook.storage === "standalone-file" ? undefined : reading,
         ),

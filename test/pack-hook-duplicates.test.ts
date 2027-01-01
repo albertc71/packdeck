@@ -2647,7 +2647,7 @@ test("bounded check: the Codex plugin leaves out a pack's hook only when Codex's
 // Rule: Packdeck counts hooks in Codex's hooks.json as loaded in Codex only when Codex 0.180.0 accepts the whole
 // file; any whole-file refusal drops duplicate marks for every hook in that file while accepted Codex files,
 // ~/.codex/hooks/*.json, and other agents keep their duplicate marks.
-test("bounded check: dedupe and the Hooks list count hooks in Codex's hooks.json only when Codex accepts the whole file (14 events, 31 refused shapes, 11 accepted shapes, and other-file/agent controls)", (t) => {
+test("bounded check: dedupe and the Hooks list count hooks in Codex's hooks.json only when Codex accepts the whole file (14 events, 31 refused shapes, 12 accepted shapes, and other-file/agent controls)", (t) => {
   const { homes, panel, list } = open(t);
   const events = [...codexSupported];
   assert.equal(events.length, 14);
@@ -2729,11 +2729,12 @@ test("bounded check: dedupe and the Hooks list count hooks in Codex's hooks.json
     { name: "empty hooks array and empty tuple", content: JSON.stringify({ hooks: { ...all14Pairs(), PreToolUse: [...all14Pairs().PreToolUse, { matcher: null, hooks: [] }, []] } }) },
     { name: "prompt and agent siblings", content: JSON.stringify({ hooks: { ...all14Pairs(), PreToolUse: [...all14Pairs().PreToolUse, { hooks: [{ type: "prompt", prompt: 123 }, { type: "agent" }] }] } }) },
     { name: "valid mcp_tool sibling", content: JSON.stringify({ hooks: { ...all14Pairs(), PreToolUse: [...all14Pairs().PreToolUse, { hooks: [{ type: "mcp_tool", server: "s", tool: "t", input: { a: 1, b: true, c: "I64MAX" }, timeout: 15, onFailure: "continue" }] }] } }).replace('"I64MAX"', "9223372036854775807") },
+    { name: "mcp_tool input overflow float (serde_json arbitrary_precision)", content: JSON.stringify({ hooks: { ...all14Pairs(), PreToolUse: [...all14Pairs().PreToolUse, { hooks: [{ type: "mcp_tool", server: "s", tool: "t", input: { n: "INF" } }] }] } }).replace('"INF"', "1e999") },
     { name: "valid command optional fields and unit-map onFailure", content: JSON.stringify({ hooks: { ...all14Pairs(), PreToolUse: [...all14Pairs().PreToolUse, group("echo opt", { command_windows: "echo win", timeout: 10, additionalContextLimit: 500, async: false, includeWorkspaceRoots: true, statusMessage: "Checking", onFailure: { block: {} } })] } }) },
     { name: "handler nesting depth 127", content: JSON.stringify({ hooks: { ...all14Pairs(), PreToolUse: [...all14Pairs().PreToolUse, group("echo d", { extra: "DEEP" })] } }).replace('"DEEP"', `${"[".repeat(121)}true${"]".repeat(121)}`) },
   ];
 
-  assert.equal(acceptedCases.length, 11);
+  assert.equal(acceptedCases.length, 12);
   for (const { name, content } of acceptedCases) {
     writeRaw(codex, content);
     const dedupeDups = panel["packdeck.dedupe"]({}).activeDuplicates.filter(({ kind }) => kind === "hook");
@@ -2791,7 +2792,7 @@ test("bounded check: an approved pack hook reaches the Codex plugin plainly besi
     { name: "sibling known event null", content: JSON.stringify({ hooks: { ...all14, Stop: null } }), keptInPlugin: true },
     { name: "sibling http handler", content: JSON.stringify({ hooks: { ...all14, Stop: [...all14.Stop, { hooks: [{ type: "http", url: "https://example.com" }] }] } }), keptInPlugin: true },
     { name: "sibling bad timeout", content: JSON.stringify({ hooks: { ...all14, PreToolUse: [...all14.PreToolUse, group("echo bad", { timeout: "10" })] } }), keptInPlugin: true },
-    { name: "duplicate known event key", content: `{"hooks":{"PreModelRequest":${JSON.stringify(all14.PreModelRequest)},"PreModelRequest":[],${Object.entries(all14).slice(1).map(([k, v]) => `${JSON.stringify(k)}:${JSON.stringify(v)}`).join(",")}}}`, keptInPlugin: true },
+    { name: "duplicate known event key", content: `{"hooks":{"PreModelRequest":[],"PreModelRequest":${JSON.stringify(all14.PreModelRequest)},${Object.entries(all14).slice(1).map(([k, v]) => `${JSON.stringify(k)}:${JSON.stringify(v)}`).join(",")}}}`, keptInPlugin: true },
     { name: "jsonc comment", content: `// comment\n${JSON.stringify({ hooks: all14 })}`, keptInPlugin: true },
     { name: "invalid UTF-8 byte", content: Buffer.concat([Buffer.from(`${JSON.stringify({ hooks: all14 }).slice(0, -2)},"Other":"`), Buffer.from([0xff]), Buffer.from('"}}')]), keptInPlugin: true },
     { name: "accepted valid control", content: JSON.stringify({ description: "valid", hooks: all14 }), keptInPlugin: false },
