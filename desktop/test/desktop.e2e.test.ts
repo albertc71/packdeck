@@ -2181,7 +2181,7 @@ journey("the closed folder of one profile's plugin is named in the Library, ever
     const before = agentFiles();
     reopen = denyRead(plugin);
     // Home drops the button once it reads the closed folder, which can happen before a click lands. The command palette
-    // offers Deduplicate whatever Home found, so it can still be run here.
+    // still offers Deduplicate for a closed folder, so it can be run here.
     await rescan(page);
     const details = await openHomeDuplicates(page);
     await details.getByText("deploy-checks", { exact: true }).waitFor();

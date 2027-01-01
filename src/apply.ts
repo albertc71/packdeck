@@ -6843,9 +6843,8 @@ function grokPreviewFiles(files: Map<string, Buffer>, skillFolders: Set<string>,
 // What the drafted fix would do to one listed load. A refused fix changes none of them.
 export function dedupeCopyChange(fix: ReturnType<typeof draftDedupeFix> | undefined): DedupeCopyChange {
   if (!fix) return () => undefined;
-  const { home, options, before, state, profiles, storedPacks, packs, switches, grokMode, singleSkillSwitch, marketplace, mayChange, read, switched, codexPlace, antigravityPlugins } = fix;
+  const { home, options, before, state, profiles, storedPacks, packs, switches, approvals, grokMode, singleSkillSwitch, marketplace, mayChange, read, switched, codexPlace, antigravityPlugins } = fix;
   const { homes } = options;
-  const approvals = loadApprovals(home);
   const grokReady = (slug?: string) => !homes.inactiveAgents?.includes("grok") && isFolder(homes.grok) &&
     (slug === undefined || foreignGrokFolder(options, state, slug) === null);
   const inventory: Inventory = new Map();

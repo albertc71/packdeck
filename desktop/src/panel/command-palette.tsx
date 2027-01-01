@@ -285,16 +285,17 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
       icon: <Table2Icon className="size-4 text-muted-foreground" />,
       run: () => { close(); latestActions.current.go("skills", "all", "skills"); set({ skillsLayout: "matrix", ...NOT_PICKING }) },
     },
-    {
+    // It stops at each of these files, which the notice above every screen names.
+    ...(data && (data.approvalsError || data.profilesError || data.switchesError || data.stateError) ? [] : [{
       id: "action:dedupe",
-      kind: "action",
+      kind: "action" as const,
       title: "Deduplicate skills, hooks and agents",
       subtitle: "Apply deduplication to clear duplicate loads across your agents",
       badge: "Action",
       icon: <GitCompareIcon className="size-4 text-muted-foreground" />,
       writes: true,
       run: () => { close(); latestActions.current.runDeduplicate() },
-    },
+    }]),
   ]
 
   for (const p of profiles) {

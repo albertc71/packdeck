@@ -6,7 +6,7 @@ import fs from "node:fs";
 import test from "node:test";
 import { hookTitle } from "../desktop/src/panel/hub-shared.ts";
 import { ADVICE, hookedLibrary } from "./hooked-library.ts";
-import { chooseFilter, closePanel, confirmButton, openItem, openPart, openProfile, panelWindow, profileSwitch, waitForDom } from "./panel-setup.ts";
+import { chooseFilter, closePanel, confirmButton, openItem, openPart, openProfile, panelWindow, profileSwitch, waitForDom, waitForResults } from "./panel-setup.ts";
 
 for (const [name, notice, what] of [["approvals.json", "approvals-error", "a list of approvals"], ["disabled-hooks.json", "disabled-hooks-error", "a list of switched-off hooks"]] as const) {
   test(`a ${name} of the wrong kind is named above every screen, at start and while open, and all shows again once it is back`, async (t) => {
@@ -128,3 +128,32 @@ for (const [name, notice, what] of [["approvals.json", "approvals-error", "a lis
     }
   });
 }
+
+// Home and the panels withhold the fix while it would only stop at a damaged file, so search does too.
+test("search offers Deduplicate except while a damaged file stops it, also when it is already open", async (t) => {
+  const { dom, mount } = panelWindow(t);
+  const doc = dom.window.document;
+  let tell = (_event: { paths: string[]; at: number }) => {};
+  Object.assign(dom.window, { packdeckWatch: { onChange: (listener: typeof tell) => { tell = listener; return () => {}; } } });
+  const { engine, requests, at } = hookedLibrary(t);
+  engine.toggleHook(engine.hooks().find((item) => item.command === "npm run lint")!.id, false);
+  mount(async (request, input) => requests[request](input));
+  await waitForDom(doc, "the first screen", () => doc.querySelector("#app[aria-busy=false] #content button"));
+  doc.querySelector<HTMLElement>('button[aria-label="Search or ask"]')!.click();
+  const search = () => doc.querySelector<HTMLInputElement>('[aria-label="Command palette search"]');
+  await waitForDom(doc, "the search", search);
+  Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value")!.set!.call(search(), "Deduplicate");
+  search()!.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+  await waitForResults(doc);
+  const offered = () => [...doc.querySelectorAll('.command-palette [role="option"]')].some((row) => row.textContent!.startsWith("Deduplicate skills, hooks and agents"));
+  await waitForDom(doc, "Deduplicate in search", offered);
+  for (const [name, stops] of [["approvals", true], ["profiles", true], ["switches", true], ["state", true], ["disabled-hooks", false]] as const) {
+    const file = at(`${name}.json`), saved = fs.readFileSync(file, "utf8");
+    const write = (text: string) => { fs.writeFileSync(file, text); tell({ paths: [file], at: Date.now() }); };
+    const named = () => doc.querySelector(`[data-testid="${name}-error"]`);
+    write("3\n");
+    await waitForDom(doc, `${name}.json is named`, () => named() && offered() === !stops);
+    write(saved);
+    await waitForDom(doc, `Deduplicate once ${name}.json is back`, () => !named() && offered());
+  }
+});

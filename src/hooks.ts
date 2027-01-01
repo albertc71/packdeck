@@ -6080,7 +6080,7 @@ export function toggleHooksMany(
   // the items before it already switched.
   if (readApprovals(home).error !== undefined || readStashedHooks(home).error !== undefined) {
     const found = new Map(scanHooks(options.homes, home).map((hook) => [hook.id, hook]));
-    for (const { id, harness, enabled } of items) {
+    for (const { id, harness, enabled } of open) {
       const hook = found.get(id);
       if (!hook) throw noSuchHook(home, id, [...found.values()]);
       if (hook.sourceKind === "library") loadApprovals(home);

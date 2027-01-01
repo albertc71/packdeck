@@ -26,6 +26,8 @@ import { openEngine } from "../src/engine.ts";
 import { formatLoadoutText } from "../src/loadout.ts";
 import { claudeJsonPath } from "../src/mcp.ts";
 import type { StashedHookEntry } from "../src/types.ts";
+import { closed, passesThrough } from "./agent-folders.ts";
+import { readsEverything } from "./deny-read.ts";
 import { ADVICE, damageCases, hookedLibrary, whole } from "./hooked-library.ts";
 
 const digest = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
@@ -162,6 +164,30 @@ for (const { name, field, damaged, readable } of both) {
     fs.rmSync(file);
     fs.mkdirSync(file);
     assert.match(read()[field]!, new RegExp(`^${name.replace(".", "\\.")} could not be read \\(E[A-Z]+\\); ${ADVICE}$`));
+  });
+
+  // Another program may save the file at any moment, so it is damaged after each read a drawing makes of it.
+  test(`bounded check: the window still draws when ${name} is damaged between two reads of it`, (t) => {
+    const { requests, at } = library(t);
+    const file = at(name), saved = fs.readFileSync(file, "utf8"), text = damaged.find(whole)![1];
+    const read = fs.readFileSync;
+    let reads = 0, damageAfter = Infinity;
+    const draw = () => {
+      reads = 0;
+      const found = requests["packdeck.snapshot"]();
+      return found.packs.length;
+    };
+    t.mock.method(fs, "readFileSync", ((...args: Parameters<typeof read>) => {
+      const found = read(...args);
+      if (args[0] === file && ++reads === damageAfter) fs.writeFileSync(file, text);
+      return found;
+    }) as typeof read);
+    const packs = draw(), all = reads;
+    assert.ok(all > 1, `${all} reads`);
+    for (damageAfter = 1; damageAfter <= all; damageAfter += 1) {
+      assert.equal(draw(), packs, `damaged after read ${damageAfter} of ${all}`);
+      fs.writeFileSync(file, saved);
+    }
   });
 
   test(`bounded check: no change replaces a damaged ${name}, each that needs it names it, and every other goes through`, (t) => {
@@ -432,6 +458,31 @@ test("a selection in the window goes through beside a damaged disabled-hooks.jso
   assert.deepEqual([off.length, off[1].id], [2, remind]);
   assert.throws(() => requests["packdeck.hooks.toggleMany"]({ items: off }), { message: error });
   assert.deepEqual([on(), inSettings("npm run remind"), fs.readFileSync(at(STASH), "utf8")], [true, true, text], "one hook that needs the file stops the selection before its first switch");
+});
+
+// A closed folder's hooks are in no list, so only the others are checked against the damaged file.
+test("beside a closed agent folder a selection still switches the other hooks while a file that none of them needs is damaged", { skip: readsEverything || passesThrough }, (t) => {
+  const { engine, requests, homes, at, remind } = library(t);
+  const own = path.join(homes.gemini, "hooks.json"), on = () => (JSON.parse(fs.readFileSync(own, "utf8")) as { guard: { enabled: boolean } }).guard.enabled;
+  fs.mkdirSync(homes.gemini, { recursive: true });
+  fs.writeFileSync(own, JSON.stringify({ guard: { enabled: true, PreToolUse: [{ matcher: "run_command", hooks: [{ type: "command", command: "npm run guard" }] }] } }));
+  const guard = engine.hooks().find((hook) => hook.command === "npm run guard")!.id;
+  const shut = `Packdeck could not open ${homes.claude} (EACCES)`;
+  for (const { name, damaged } of both) {
+    const file = at(name), saved = fs.readFileSync(file, "utf8");
+    for (const [what, text] of damaged.filter(whole)) {
+      fs.writeFileSync(file, text);
+      closed([homes.claude], () => {
+        for (const enabled of [false, true]) {
+          const { effects } = requests["packdeck.hooks.toggleMany"]({ items: [remind, guard].map((id) => ({ id, enabled })) });
+          assert.deepEqual([on(), effects.filter((line) => line.startsWith(shut)).length], [enabled, 1], `${name}, ${what}: ${effects.join("\n")}`);
+        }
+        assert.throws(() => requests["packdeck.hooks.toggleMany"]({ items: [{ id: remind, enabled: false }] }), { message: `${shut}, so it cannot switch the hooks in it` }, `${name}, ${what}`);
+      });
+      assert.equal(fs.readFileSync(file, "utf8"), text, `${name}, ${what}`);
+    }
+    fs.writeFileSync(file, saved);
+  }
 });
 
 // VISION.md: "Failures are named, never guessed". What the agents load is told by the plugins Packdeck wrote, which hold no
