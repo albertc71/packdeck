@@ -1903,7 +1903,9 @@ export function draftDedupeFix(configured: string, base: ApplyOptions) {
     return place;
   };
   const switched = new Set<string>();
-  state.takeovers = discoverTakeovers(homes, packs, read, settingsEdit);
+  const previousTakeovers = state.takeovers;
+  state.takeovers = keepLeftOutTakeovers(previousTakeovers, discoverTakeovers(homes, packs, read, settingsEdit), homes);
+  releasePlugins(edit, homes, state, profiles, state.takeovers, previousTakeovers, singleSkillSwitch, mayChange);
   const { codexPlace } = writeAgentSettings(home, edit, options, state, profiles, storedPacks, marketplace, state.takeovers, switches, singleSkillSwitch, mayChange,
     undefined, [], undefined, grokMode, undefined, undefined, (place, id) => switched.add(`${place}\0${id}`));
   const antigravityPlugins: unknown = homes.inactiveAgents?.includes("antigravity") ? undefined

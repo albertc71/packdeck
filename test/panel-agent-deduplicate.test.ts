@@ -117,7 +117,7 @@ function refusalBox(t: TestContext) {
   fs.writeFileSync(path.join(homes.grok, "agents/left.md"), "Compare notes");
   fs.writeFileSync(path.join(homes.cursor!, "agents/right.md"), "Compare notes");
   saveSettings(homes.packdeck, { ...loadSettings(homes.packdeck), grokDedupeMode: "disable-compat" });
-  return { root, homes, open, settings, pack: packDir(homes.packdeck, id), generated: path.join(homes.packdeck, "generated/marketplace") };
+  return { root, homes, open, settings, id, pack: packDir(homes.packdeck, id), generated: path.join(homes.packdeck, "generated/marketplace") };
 }
 type RefusalBox = ReturnType<typeof refusalBox>;
 
@@ -167,6 +167,8 @@ test("bounded check: neither Home nor an Inspector offers Deduplicate where a ch
       { name: "agent command records closed", arrange: ({ homes }: RefusalBox) => fs.mkdirSync(path.join(homes.packdeck, "commands"), { recursive: true }), shut: ({ homes }: RefusalBox) => path.join(homes.packdeck, "commands"), refusal: /one may still be running/ },
       { name: "Grok Build's folder read-only", shut: ({ homes }: RefusalBox) => homes.grok, deny: readOnly, refusal: /EACCES|EPERM/ },
       { name: "Grok Build's config read-only", shut: ({ homes }: RefusalBox) => path.join(homes.grok, "config.toml"), deny: readOnly, refusal: /EACCES|EPERM/ },
+      { name: "an installed plugin Claude Code's folder missed the release of while closed, and that folder now read-only",
+        arrange: missedRelease, shut: ({ homes }: RefusalBox) => homes.claude, deny: readOnly, refusal: /EACCES|EPERM/ },
       { name: "Codex's folder read-only, with nothing to write there", shut: ({ homes }: RefusalBox) => homes.codex, deny: readOnly },
       { name: "Antigravity's folder closed, which the fix leaves out", shut: ({ homes }: RefusalBox) => homes.gemini },
     ]),
@@ -193,6 +195,18 @@ test("bounded check: neither Home nor an Inspector offers Deduplicate where a ch
 
 function unverifiedCopy({ homes, generated }: RefusalBox): void {
   fs.cpSync(path.join(generated, "plugins/pd-work"), path.join(homes.codex, "plugins/cache/packdeck/pd-work/0.0.0"), { recursive: true });
+}
+
+// Work switched the plugin off, and its pack left the profile while the folder was closed. So the next write gives the plugin back.
+function missedRelease({ homes, open, settings, id }: RefusalBox): void {
+  const engine = open();
+  // Grok Build's setting is left waiting, as the other cases have it.
+  saveSettings(homes.packdeck, { ...loadSettings(homes.packdeck), grokDedupeMode: "smart-omission" });
+  writeJson(settings, { ...readJson(settings), enabledPlugins: { ...readJson(settings).enabledPlugins, "guard@market": true } });
+  engine.off("Work");
+  assert.equal(readJson(settings).enabledPlugins["guard@market"], false);
+  closed([homes.claude], () => void engine.removeFromProfile("Work", id));
+  saveSettings(homes.packdeck, { ...loadSettings(homes.packdeck), grokDedupeMode: "disable-compat" });
 }
 
 function readOnly(folder: string): () => void {
