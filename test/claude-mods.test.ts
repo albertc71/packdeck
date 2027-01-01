@@ -365,7 +365,8 @@ test("bounded check: a card says once that Packdeck cannot read a hooks file, wh
 
   // Packdeck reads the manifest, hooks/hooks.json, hooks.json, each tool server file and the one hooks file a manifest names
   // in place of a list. Its warning has the manifest's spelling. It looks in some folders whatever a manifest names there.
-  type Place = { file: string; hooks?: unknown; server?: string; read?: string; fixed?: true };
+  // "near" is another file or folder there, and "says" the warning it gets, which is not about this file.
+  type Place = { file: string; hooks?: unknown; server?: string; read?: string; fixed?: true; near?: Record<string, string>; says?: (fault: string) => string };
   const manifest = ".claude-plugin/plugin.json";
   const named = (read: string, file: string): Place => ({ file, hooks: read, read });
   const listed = (file: string): Place => ({ file, hooks: [`./${file}`] });
@@ -374,6 +375,9 @@ test("bounded check: a card says once that Packdeck cannot read a hooks file, wh
     { ...listed("hooks.json"), read: "hooks.json", fixed: true }, { ...listed("tools.json"), read: "./tools.json", server: "./tools.json" },
     named("./more.json", "more.json"), named("./config/more.json", "config/more.json"), named("./config/./more.json", "config/more.json"),
     named("./other/..//config/more.json/", "config/more.json"), listed("more.json"), listed("hooks/more.json"), listed("skills/more.json"), listed("commands/more.json"),
+    { ...listed(".mcp.json/more.json"), says: (fault) => fault === "has a folder that leads outside" ? "Skipped symlink outside boundary: .mcp.json" : "Could not read .mcp.json (not a regular file)" },
+    // The reader takes a backslash for a slash, so what it opens is another file.
+    { file: "config\\more.json", hooks: "config\\more.json", near: { "config/more.json": "{" }, says: () => "Invalid JSON in config\\more.json" },
     listed("hooks/hooks.json (ENAMETOOLONG)"), named("hooks/hooks.json (ENAMETOOLONG)", "hooks/hooks.json (ENAMETOOLONG)"),
   ];
   const looksIn = ({ file, fixed }: Place) => fixed || /^(?:hooks|skills|commands)\//.test(file);
@@ -409,8 +413,8 @@ test("bounded check: a card says once that Packdeck cannot read a hooks file, wh
     nothing: {},
     "a tool server file whose name ends the same": {
       server: (file) => `./mcp ${file}`, adds: (folder, file) => writeTree(folder, { [`mcp ${file}`]: "{" }),
-      // A manifest Packdeck cannot read names no tool server file, and only a .json file is one.
-      warns: (file) => file !== manifest && file.endsWith(".json") && `Invalid JSON in ./mcp ${file}`,
+      // A manifest Packdeck cannot read names no tool server file, and only a .json file without a backslash is one.
+      warns: (file) => file !== manifest && /^[^\\]+\.json$/.test(file) && `Invalid JSON in ./mcp ${file}`,
     },
     "a skill link with the same name": {
       adds: (folder, file) => { fs.mkdirSync(path.join(folder, "skills")); fs.symlinkSync(outside, path.join(folder, "skills", path.basename(file))); },
@@ -430,9 +434,9 @@ test("bounded check: a card says once that Packdeck cannot read a hooks file, wh
     // fits beside a file of its name, and a second hooks file needs a place and a folder of its own.
     .filter(({ other, fault, place: { file } }) => !(file === manifest && fault === "is not JSON") && !(path.dirname(file) === "." && fault.startsWith("has ")) && !(file.startsWith("skills/") && other.startsWith("a skill link"))
       && !(beside[other].unread && (file === beside[other].unread || (file.startsWith("hooks/") && fault.startsWith("has ")))));
-  const copies = cases.map(({ other, fault, place: { file, hooks, server }, scopes }, index) => scopes.map((scope) => {
+  const copies = cases.map(({ other, fault, place: { file, hooks, server, near }, scopes }, index) => scopes.map((scope) => {
     const folder = scope === "skills" ? path.join(homes.claude, "skills", `said-${index}`) : path.join(homes.claude, "plugins/cache/said", String(index), scope);
-    writeTree(folder, { [file]: "{}", [manifest]: JSON.stringify({ name: `said-${index}`, hooks, mcpServers: [server, beside[other].server?.(file)].filter(Boolean) }) });
+    writeTree(folder, { [file]: "{}", ...near, [manifest]: JSON.stringify({ name: `said-${index}`, hooks, mcpServers: [server, beside[other].server?.(file)].filter(Boolean) }) });
     beside[other].adds?.(folder, file);
     faults[fault].to(path.join(folder, file));
     return { scope, installPath: folder };
@@ -458,7 +462,7 @@ test("bounded check: a card says once that Packdeck cannot read a hooks file, wh
         warning = warning === "Skipped .claude-plugin/ symlink outside plugin root" ? `Skipped path outside boundary: ${from}` : warning.replace(manifest, from);
       }
       const what = `${place.file}, named as ${JSON.stringify(place.hooks)}, ${fault}, beside ${other}, in ${scopes.join(" and ")}`;
-      assert.deepEqual([...card.warnings].sort(), [warning, faults[fault].also?.(place), beside[other].warns?.(place.file)].filter(Boolean).sort(), what);
+      assert.deepEqual([...card.warnings].sort(), [warning, place.says?.(fault), faults[fault].also?.(place), beside[other].warns?.(place.file)].filter(Boolean).sort(), what);
       // Packdeck always looks for hooks/hooks.json, so a hooks folder it cannot open leaves that file unread too.
       const second = fault.startsWith("has ") && place.file.startsWith("hooks/") ? "hooks/hooks.json" : beside[other].unread;
       const rows = copies[index].flatMap(({ installPath }, at) => [...new Set([...at && second ? [second] : [], ...at || !warning ? [place.file] : []])].map((file) => `${installPath} may: ${file}`));

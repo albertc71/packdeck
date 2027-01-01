@@ -68,8 +68,7 @@ const isObject = (value: unknown): value is Record<string, unknown> => Boolean(v
 
 const short = (words: string): string => (words.length > 200 ? `${words.slice(0, 200)}…` : words);
 
-// The plain form of a path a manifest gives, or null when it leads out of the plugin or is no path to read.
-export function insidePlugin(relative: string): string | null {
+function insidePlugin(relative: string): string | null {
   if (relative.startsWith("/") || /[\0-\x1f]/.test(relative)) return null;
   const file = path.posix.normalize(relative).replace(/\/+$/, "");
   return file === "." || file === ".." || file.startsWith("../") ? null : file;
