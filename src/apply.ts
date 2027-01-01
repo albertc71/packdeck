@@ -6,14 +6,14 @@ import { isDeepStrictEqual } from "node:util";
 import { assertCommandsStopped } from "./command-records.ts";
 import { libraryCommandId } from "./commands.ts";
 import { COPY_HARNESSES, givenHarnesses, isSavedCopy } from "./copy-switches.ts";
-import { buildApplyDedupePlan, cannotCheckPlugins, copiesAfterUndo, copiesOutOfSight, createSwitchReads, GROK_COMPAT_KEYS, GROK_COMPAT_SECTIONS, hasDottedGrokCompat, hookClashName, planGrokPdGuard, readClaudePdPlugins, tomlScalarParts, type ProfilePluginDedupe } from "./dedupe.ts";
+import { antigravityPluginEnabled, assertPluginsOpen, buildApplyDedupePlan, cannotCheckPlugins, copiesAfterUndo, copiesOutOfSight, createSwitchReads, GROK_COMPAT_KEYS, GROK_COMPAT_SECTIONS, hasDottedGrokCompat, hookClashName, planGrokPdGuard, readClaudePdPlugins, tomlScalarParts, type DedupeCopyChange, type ProfilePluginDedupe } from "./dedupe.ts";
 import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { blockedByPlainFile, configHarnessesForRoot, entityAllowRoots, insideRoot, isPluginSlug, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, readPlain, resolveHarnessHomes, routeLeaf, type RouteWatch, indexFolderSpellings, sameFolderSpelledPlainly, skillLinkName, skillNameKey } from "./paths.ts";
 import { HARNESSES, reloadLine, type HarnessSpec } from "./harness-registry.ts";
 import { couldNotOpen, emptiedAgentFolders, foldersToLeaveOut, isLeftOut, leavingOut, leftOutAt, placesBesideJournals, refuseLeftOut, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { absentAgents, blockedSettingsAgents, isFolder, readersOfRoot, withPresentAgents } from "./harnesses.ts";
-import { antigravityConfigFaults, antigravityRepeatedKeyLabels, normalizePath, readGrokDisabled, type SettingsReader } from "./harness-state.ts";
+import { antigravityConfigFaults, antigravityRepeatedKeyLabels, normalizePath, readAntigravitySettings, readGrokDisabled, type SettingsReader } from "./harness-state.ts";
 import { modLeftOut, modsBesideParts } from "./mods.ts";
 import { antigravityHookGrouped, byName, COMMANDS_RECORD, commandSkill, literal, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, lostWith, packParts, PART_WORDS, PARTS_RECORD, readPayload, targetEntry, toolsAsList, unexpectedPayload, unreadMayBe, unreadMayHold, unsearchedFolders, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
 import { discoverSkills, frontmatter, isGone, listSkillFiles, readSkillText, skillTextFile } from "./skills.ts";
@@ -1722,15 +1722,23 @@ export function profileSettingsChecker(home: string, base: ApplyOptions, switche
   };
 }
 
-// Throws where one of the duplicate fix's checks or agent settings edits would stop it, with nothing written. It does not
-// build the plugins apply() writes, so it misses a plugin folder that is read-only.
-export function checkDedupeFix(configured: string, base: ApplyOptions): void {
+// The agent settings the duplicate fix would write, with nothing written. Throws where one of its checks or settings edits
+// would stop it, which rolls the whole fix back and not only the part for that agent. It does not build the plugins
+// apply() writes, so it misses a plugin folder that is read-only.
+export function draftDedupeFix(configured: string, base: ApplyOptions) {
   const { base: home } = publicationHome(configured);
   const options = { ...base, homes: withPresentAgents(base.homes) };
+  const { homes } = options;
   const profiles = loadProfiles(home);
   const storedPacks = loadPacks(home);
   const packs = publicationPacks(home, configured, storedPacks);
-  const state = loadState(home);
+  const switches = loadSwitches(home);
+  const settings = loadSettings(home);
+  const grokMode: GrokDedupeMode = settings.grokDedupeMode ?? "smart-omission";
+  const singleSkillSwitch = settings.singleSkillSwitch === "on";
+  const before = loadState(home);
+  const state = structuredClone(before);
+  assertPluginsOpen(configured, base.homes);
   assertCommandsStopped(home, { readOnly: true });
   checkProfileOwnership(home, options, profiles, state);
   assertPlainGeneratedMarketplace(home, profiles);
@@ -1739,23 +1747,36 @@ export function checkDedupeFix(configured: string, base: ApplyOptions): void {
     const present = writable(profile, packs);
     describe(present.profile, present.packs);
   }
-  const { read, edit } = draftSettings(options);
-  const draft: EditAgentSettings = (file, mutate, confirm) => {
-    const place = edit(file, (text, at) => {
+  const marketplace = path.join(configured, "generated", "marketplace");
+  const gemini = placeKey(homes.gemini);
+  const mayChange = (slug: string) => foreignAntigravityCopy(homes.gemini, gemini, state, slug) === null;
+  const codexFile = path.join(homes.codex, "config.toml");
+  const { read, edit: draft } = draftSettings(options, new Map(), (file) => file === codexFile
+    ? readCodexSettings(settingsPlace(file, options.allowRoots), options.allowRoots).text : readIf(file));
+  const edit: EditAgentSettings = (file, mutate, confirm) => {
+    const place = draft(file, (text, at) => {
       const next = mutate(text, at);
-      if (next === text) return next;
-      assertPlainWritableSettingsTarget(at, fs.lstatSync(at, { throwIfNoEntry: false }));
-      // The write stages a changed file in the folder it is in.
-      if (isFolder(path.dirname(at))) fs.accessSync(path.dirname(at), fs.constants.W_OK);
+      // commitWrite leaves identical files alone. A creation or replacement needs room to stage beside the file,
+      // or to create the missing folders first, even when the file itself is writable.
+      const prior = fs.lstatSync(at, { throwIfNoEntry: false });
+      if (!prior || next !== text) {
+        assertPlainWritableSettingsTarget(at, prior);
+        let folder = path.dirname(at);
+        while (!prior && path.dirname(folder) !== folder && !fs.statSync(folder, { throwIfNoEntry: false })) folder = path.dirname(folder);
+        fs.accessSync(folder, fs.constants.W_OK | fs.constants.X_OK);
+      }
       return next;
     });
     confirm?.(place);
     return place;
   };
-  state.takeovers = discoverTakeovers(options.homes, packs, read, settingsEdit);
-  const gemini = placeKey(options.homes.gemini);
-  writeAgentSettings(home, draft, options, state, profiles, storedPacks, path.join(configured, "generated", "marketplace"), state.takeovers, loadSwitches(home),
-    loadSettings(home).singleSkillSwitch === "on", (slug) => foreignAntigravityCopy(options.homes.gemini, gemini, state, slug) === null);
+  const switched = new Set<string>();
+  state.takeovers = discoverTakeovers(homes, packs, read, settingsEdit);
+  const { codexPlace } = writeAgentSettings(home, edit, options, state, profiles, storedPacks, marketplace, state.takeovers, switches, singleSkillSwitch, mayChange,
+    undefined, [], undefined, grokMode, undefined, undefined, (place, id) => switched.add(`${place}\0${id}`));
+  const antigravityPlugins: unknown = homes.inactiveAgents?.includes("antigravity") ? undefined
+    : readAntigravitySettings(path.join(homes.gemini, "config.json"), read).plugins;
+  return { home, options, before, state, profiles, storedPacks, packs, switches, grokMode, singleSkillSwitch, marketplace, mayChange, read, switched, codexPlace, antigravityPlugins };
 }
 
 // A competing copy can sit inside a different member. Neither its text nor its helpers belong in that member's files.
@@ -2230,8 +2251,9 @@ export function publishedCommandName(subRel: string): string {
 // .codex-plugin/plugin.json, whose skills list adds command-skills/, whose hooks entry names hooks/codex-hooks.json and
 // whose mcpServers entry names codex-mcp.json; Antigravity reads plugin.json, agents/, hooks.json and mcp_config.json,
 // and turns commands/ into skills when it installs the plugin. Returns notices for parts left out.
-// With dry given, nothing is written to disk: each file the plugin would hold, other than a skill's other files, is put
-// in dry by its place in the plugin instead, which is what a copy of this plugin may hold, and skillFolders, when given,
+// A preview never stages or writes files. For an install check it compares the complete entries, helpers included,
+// since any difference forgets a successful install. A dry map takes each file other than skill helpers
+// by its place in the plugin instead, which is what a copy of this plugin may hold, and skillFolders, when given,
 // receives the folder of each skill it would hold. unread, when given, receives the notice of each skill left out because
 // it is gone or because another has its name, of each skill, file or folder of a skill, subagent or command left out
 // because it could not be read, of each link skipped in a skill, of each pack manifest, config, command, subagent or
@@ -2240,11 +2262,12 @@ export function publishedCommandName(subRel: string): string {
 // in the plugin of each unreadable file or folder of a skill it still holds; in helpers, by its place in the plugin, each
 // readable plain helper file of a skill it still holds; in nestedSkills, each nested SKILL.md for Restore to inspect only
 // when published; and in switchedOff, by its place in the plugin, each file made from a switched-off subagent or command,
-// with its name. Only Restore gives helpers, nestedSkills and switchedOff.
+// with its name. Only Restore gives nestedSkills and switchedOff.
 // With keepUnchanged given, which only apply() gives, a published plugin that already is what this write would make stays
 // as it is, its record included. apply() runs for switches, yeses given or taken back and settings and profile edits.
 // subagentsOut, when given, receives the agents that load each of the person's own subagents the plugin holds.
-function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[], approvals: Approval[], inventory: Inventory = new Map(), dry?: Map<string, Buffer>, kept?: Map<string, Buffer | string>, skillFolders?: Set<string>, destination: string | ReturnType<typeof publicationHome> = home, replacing?: { digest: string; node: string | null }, switches = loadSwitches(home), changedPlugins?: Set<string>, dedupe?: WriteDedupe, grokOverridesOut?: Map<string, GrokPluginOverrides>, homes?: Homes, allowRoots?: string[], unread?: { notices: string[]; places: string[]; switchedOff?: Map<string, string>; helpers?: Map<string, RestoreHelper>; nestedSkills?: Map<string, RestoreNestedSkill> }, keepUnchanged = false, subagentsOut?: SubagentReaders): string[] {
+function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[], approvals: Approval[], inventory: Inventory = new Map(), preview?: Map<string, Buffer> | { unchangedManifest?: string }, kept?: Map<string, Buffer | string>, skillFolders?: Set<string>, destination: string | ReturnType<typeof publicationHome> = home, replacing?: { digest: string; node: string | null }, switches = loadSwitches(home), changedPlugins?: Set<string>, dedupe?: WriteDedupe, grokOverridesOut?: Map<string, GrokPluginOverrides>, homes?: Homes, allowRoots?: string[], unread?: { notices: string[]; places: string[]; switchedOff?: Map<string, string>; helpers?: Map<string, RestoreHelper>; nestedSkills?: Map<string, RestoreNestedSkill> }, keepUnchanged = false, subagentsOut?: SubagentReaders): string[] {
+  const dry = preview instanceof Map ? preview : undefined;
   const notices: string[] = [];
   const leaveOut = (what: string, from: string | null, why: string, inRestore = true) => {
     const line = `${profile.name}: left out ${what}${from === null ? "" : ` from ${from}`}; ${why}`;
@@ -2265,7 +2288,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
   let staging = `${targetDirectory}.next`;
   // A set never clears an earlier write's folder at that name: its recovery compares the whole generated folder.
   let stagingMade = false;
-  const plainCheck = dry || pluginWriteActive() ? null : plainUnder(targetRoot);
+  const plainCheck = preview || pluginWriteActive() ? null : plainUnder(targetRoot);
   const checkPlainDirectory = () => {
     plainCheck?.(targetDirectory);
   };
@@ -2286,7 +2309,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     return fd;
   };
   try {
-    if (!dry) {
+    if (!preview) {
       checkOutput();
       if (plainCheck === null) ensurePluginDirectory(path.dirname(targetDirectory));
       else {
@@ -2672,6 +2695,9 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
               const rel = file.split(path.sep).join("/");
               unread.nestedSkills.set(`${folder}/${rel}`, { folder, from: path.join(skill.directory, file), file: rel, skill });
             }
+          } else if (unread?.helpers) {
+            // Home compares what the agent would load, not the unfiltered declarations in the pack.
+            for (const [file, nested] of nestedFiles) dry.set(`${folder}/${file.split(path.sep).join("/")}`, nested.bytes);
           }
           skillFolders?.add(folder);
           if (unread?.helpers) {
@@ -2974,9 +3000,18 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     write("plugin.json", JSON.stringify({ ...manifest, skills: skillPaths("antigravity"), ...(antigravityOmittedAnyAgent ? { agents: antigravityKeptAgents } : {}) }, null, 2) + "\n");
     // Codex keeps its own copy of a plugin and replaces it only for a new version, so the version follows the content.
     const codexManifest = (hash?: string) => JSON.stringify({ ...manifest, version: hash === undefined ? manifest.version : `0.0.0-h${hash.slice(0, 12)}`, skills: skillPaths("codex"), ...(writeCodexHooks ? { hooks: `./${CODEX_HOOKS}` } : {}), ...(servers.size > 0 ? { mcpServers: `./${CODEX_SERVERS}` } : {}) }, null, 2) + "\n";
-    if (dry) {
-      write(CODEX_MANIFEST, codexManifest());
-      leaveOutUnreadFiles();
+    if (preview) {
+      if (preview instanceof Map) {
+        write(CODEX_MANIFEST, codexManifest());
+        leaveOutUnreadFiles();
+      } else {
+        let manifest: string | undefined;
+        const same = alreadyPublished(output, targetRoot, name, entries, "install", (hash) => {
+          manifest = codexManifest(hash);
+          return Buffer.from(manifest);
+        });
+        if (same) preview.unchangedManifest = manifest;
+      }
       return notices;
     }
     const leftOut = [...omissions.values()];
@@ -3083,20 +3118,19 @@ const CODEX_MANIFEST = ".codex-plugin/plugin.json";
 // pack's file to copy with its own permissions. One listed in unread, with the error, could not be read and is left out.
 type PluginEntry = { name: string } & ({ bytes: Buffer; mode: number | null } | { from: string; unread: Map<string, unknown> });
 
-// Whether the published plugin already is what writing these entries would make: the very folder Packdeck's record names,
-// holding exactly these files and their folders, each still the one Packdeck created, with these bytes and permissions.
-// The pack's files and the published ones are both read here, so nothing is taken from their times. A pack's file that
-// cannot be read is added to its entry's unread and compared as left out, so it does not make every switch write the plugin
-// again. Whatever else is missing, extra, linked or cannot be read answers no, and the write that follows then replaces it
-// or names what is wrong.
-function alreadyPublished(output: string, base: string, name: string, entries: readonly PluginEntry[], leftOut: SkillOmission[], codexManifest: (hash: string) => Buffer): boolean {
+// Skipping publication requires the recorded folder, exactly its files and directories, and the original identities,
+// bytes and permissions. A pack file we cannot read counts as omitted so it does not force a rewrite on every switch.
+// For install invalidation only, compare the proposed files with recorded digests and live file modes. That comparison
+// does not verify the published bytes, folder identity or extra entries and cannot authorize skipping publication.
+function alreadyPublished(output: string, base: string, name: string, entries: readonly PluginEntry[], leftOut: SkillOmission[] | "install", codexManifest: (hash: string) => Buffer): boolean {
   try {
     const directory = path.join(base, "generated", "marketplace", "plugins", name);
     const check = plainUnder(base);
     const record = loadPublished(base, name, check);
     const folder = fs.lstatSync(directory, { bigint: true, throwIfNoEntry: false });
-    if (record === null || folder === undefined || !sameInstance(record.instance, folder)) return false;
-    if (!isDeepStrictEqual(record.leftOut ?? [], leftOut)) return false;
+    if (record === null || folder === undefined) return false;
+    // Replacing the generated folder alone does not invalidate an install. Only changed file bytes or modes do.
+    if (leftOut !== "install" && (!sameInstance(record.instance, folder) || !isDeepStrictEqual(record.leftOut ?? [], leftOut))) return false;
     const mask = ~process.umask();
     const wanted: Staged = { files: new Map(), dirs: new Set(["skills"]) };
     const modes = new Map<string, number>();
@@ -3105,6 +3139,7 @@ function alreadyPublished(output: string, base: string, name: string, entries: r
       recordStaged(wanted, relative, entry);
       modes.set(relative, mode);
       const alternatives = record.files.get(relative);
+      if (leftOut === "install") return alternatives?.find(isWrote)?.sum === entry.sum;
       const only = alternatives?.length === 1 ? alternatives[0] : null;
       return only !== null && isWrote(only) && only.sum === entry.sum && only.len === entry.len;
     };
@@ -3131,6 +3166,13 @@ function alreadyPublished(output: string, base: string, name: string, entries: r
     }
     if (!recorded(CODEX_MANIFEST, codexManifest(version.digest("hex")), 0o644)) return false;
     if (wanted.files.size !== record.files.size) return false;
+    if (leftOut === "install") {
+      for (const [relative, mode] of modes) {
+        const stat = fs.lstatSync(path.join(directory, ...relative.split("/")), { bigint: true });
+        if (!stat.isFile() || (stat.mode & 0o7777n) !== permissionsOf(mode)) return false;
+      }
+      return true;
+    }
     if (wanted.dirs.size !== record.dirs.size || [...wanted.dirs].some((dir) => !isSteadyDir(record.dirs.get(dir)))) return false;
     const observed = new Map<string, string>();
     if (checkPublished(directory, record, check, observed, []).size !== wanted.files.size) return false;
@@ -4855,23 +4897,7 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
       if (profile) writeProfilePlugin(home, profile, packs, approvals, inventory, files, undefined, skillFolders, home, undefined, switches, undefined, dedupe, grokOverrides, homes);
       const plugin = readPayload(filesSource(files));
       if (files.size === 0) return { plugin, grok: plugin };
-      const grokFiles = new Map<string, Buffer>();
-      const overrides = grokOverrides.get(slug);
-      const scopedGrok = [...skillFolders].some((dir) => dir.startsWith("grok-skills/"));
-      const scopedManifest = scopedGrok || [...skillFolders].some((dir) => dir.startsWith("claude-skills/") || dir.startsWith("antigravity-skills/"));
-      for (const [file, bytes] of files) {
-        if ([...GROK_SKIP_TOP_DIRS].some((dir) => file.startsWith(`${dir}/`))) continue;
-        if (overrides?.omitFiles?.has(file)) continue;
-        if (file === "hooks/hooks.json" && overrides?.hooksJson === null) continue;
-        if (GROK_MANIFEST_FILES.has(file) && (scopedManifest || hasManifestAgents(bytes))) {
-          grokFiles.set(file, grokSkillsManifest(bytes, scopedGrok));
-        } else if (file === "hooks/hooks.json" && Buffer.isBuffer(overrides?.hooksJson)) {
-          grokFiles.set(file, overrides.hooksJson);
-        } else {
-          grokFiles.set(file, bytes);
-        }
-      }
-      for (const [file, bytes] of overrides?.extraFiles ?? []) grokFiles.set(file, bytes);
+      const grokFiles = grokPreviewFiles(files, skillFolders, grokOverrides.get(slug));
       return { plugin, grok: readPayload(filesSource(grokFiles)) };
     };
     // When what Packdeck writes cannot be worked out, a copy may hold nothing at all, so everything in it is named.
@@ -5885,6 +5911,91 @@ function isPlainGrokFolder(options: ApplyOptions, dest: string): boolean {
     if (isGone(error)) throw error;
     throw cannotCheckPlugins("grok", { path: path.join(options.homes.grok, "plugins"), error: error as NodeJS.ErrnoException });
   }
+}
+
+function grokPreviewFiles(files: Map<string, Buffer>, skillFolders: Set<string>, overrides?: GrokPluginOverrides): Map<string, Buffer> {
+  const grokFiles = new Map<string, Buffer>();
+  const scopedGrok = [...skillFolders].some((dir) => dir.startsWith("grok-skills/"));
+  const scopedManifest = scopedGrok || [...skillFolders].some((dir) => dir.startsWith("claude-skills/") || dir.startsWith("antigravity-skills/"));
+  for (const [file, bytes] of files) {
+    if ([...GROK_SKIP_TOP_DIRS].some((dir) => file.startsWith(`${dir}/`))) continue;
+    if (overrides?.omitFiles?.has(file)) continue;
+    if (file === "hooks/hooks.json" && overrides?.hooksJson === null) continue;
+    if (GROK_MANIFEST_FILES.has(file) && (scopedManifest || hasManifestAgents(bytes))) {
+      grokFiles.set(file, grokSkillsManifest(bytes, scopedGrok));
+    } else if (file === "hooks/hooks.json" && Buffer.isBuffer(overrides?.hooksJson)) {
+      grokFiles.set(file, overrides.hooksJson);
+    } else {
+      grokFiles.set(file, bytes);
+    }
+  }
+  for (const [file, bytes] of overrides?.extraFiles ?? []) grokFiles.set(file, bytes);
+  return grokFiles;
+}
+
+// What the drafted fix would do to one listed load. A refused fix changes none of them.
+export function dedupeCopyChange(fix: ReturnType<typeof draftDedupeFix> | undefined): DedupeCopyChange {
+  if (!fix) return () => undefined;
+  const { home, options, before, state, profiles, storedPacks, packs, switches, grokMode, singleSkillSwitch, marketplace, mayChange, read, switched, codexPlace, antigravityPlugins } = fix;
+  const { homes } = options;
+  const approvals = loadApprovals(home);
+  const grokReady = (slug?: string) => !homes.inactiveAgents?.includes("grok") && isFolder(homes.grok) &&
+    (slug === undefined || foreignGrokFolder(options, state, slug) === null);
+  const inventory: Inventory = new Map();
+  let plan: ReturnType<typeof buildApplyDedupePlan> | undefined;
+  const forSlug = (slug: string) => {
+    plan ??= buildApplyDedupePlan(home, homes, profiles, packs, approvals, inventory, switches, grokMode,
+      settingsAfterSwitches(home, options, before, storedPacks, switches, grokMode));
+    return plan.bySlug.get(slug);
+  };
+  const previews = new Map<string, { files: Map<string, Buffer>; grok: Map<string, Buffer>; helpers: Map<string, RestoreHelper> }>();
+  const rendered = (profile: Profile, slug: string) => {
+    const known = previews.get(slug);
+    if (known) return known;
+    const files = new Map<string, Buffer>();
+    const folders = new Set<string>();
+    const overrides = new Map<string, GrokPluginOverrides>();
+    const helpers = new Map<string, RestoreHelper>();
+    writeProfilePlugin(home, profile, packs, approvals, inventory, files, undefined, folders, home, undefined, switches,
+      undefined, forSlug(slug), overrides, homes, options.allowRoots, { notices: [], places: [], helpers });
+    const result = { files, grok: grokPreviewFiles(files, folders, overrides.get(slug)), helpers };
+    previews.set(slug, result);
+    return result;
+  };
+  return (target) => {
+    if (target.kind === "grok-compat") return grokReady() ? "settings" : undefined;
+    if (target.kind === "grok-fallback") return grokReady(target.slug) ? "settings" : undefined;
+    const { harness, slug, profile, installedInCodex } = target;
+    if (harness === "antigravity") {
+      // A native plugin can replace even an active profile's copy. A refused entry invalidates every switch.
+      if (!profile || homes.inactiveAgents?.includes("antigravity")) return;
+      if (mayChange(slug) && !antigravityPluginEnabled(antigravityPlugins, slug)) return "disable";
+      return;
+    }
+    if (!profile || (harness === "grok" && !grokReady(slug))) return;
+    if (installedInCodex) {
+      if (!options.registerWithCli || !options.runner || !codexPlace || !isFolder(homes.codex)) return;
+      const id = `${slug}@packdeck`;
+      if (desiredPlugins("codex", profiles, state.takeovers, singleSkillSwitch).get(id) !== true) return;
+      const book = state.files[bookKey(codexPlace)];
+      if (!book || foreignCodexCopy(book, path.dirname(codexPlace), id)) return;
+      try {
+        if (!marketplaceAsWritten(read(codexPlace), marketplace)) return;
+        // Only a switch or a change to the generated files invalidates an otherwise current install.
+        if (!switched.has(`${codexPlace}\0${id}`) && codexInstallCurrent(home, codexPlace, book, id, marketplace, () => {
+          const preview: { unchangedManifest?: string } = {};
+          writeProfilePlugin(home, profile, packs, approvals, inventory, preview, undefined, undefined, home, undefined, switches, undefined, forSlug(slug), undefined, homes, options.allowRoots);
+          return preview.unchangedManifest;
+        })) return;
+      } catch {
+        return;
+      }
+    }
+    return { preview: () => {
+      const { files, grok, helpers } = rendered(profile, slug);
+      return { files: harness === "grok" ? grok : files, helpers, readHelper: (from, remaining) => readPackFile(from, { remaining })!.bytes };
+    } };
+  };
 }
 
 export function grokCustodyOf(home: string, dest: string): { key: string; custody: Custody | null; recorded: Custody | null } {
@@ -7821,12 +7932,15 @@ function readCodexSettings(place: string, roots: string[]): CodexSettings {
 
 // Codex's cache holds one version of the plugin, the one Packdeck generates now, in the very copy its install left. Codex
 // runs that copy, not the generated plugin, so another version or a second one beside it needs the install.
-function holdsCodexVersion(book: FileJournal, codex: string, id: string, marketplace: string): boolean {
+function codexInstallCurrent(home: string, place: string, book: FileJournal, id: string, marketplace: string, preview?: () => string | undefined): boolean {
+  if (!installsDone(home, place).has(id)) return false;
   const slug = id.split("@")[0];
-  const copy = codexVersions(codex, slug);
+  const copy = codexVersions(path.dirname(place), slug);
   if (typeof copy !== "string" || copy === "" || copy.includes(",") || !book.codexInstalls?.includes(id) || book.codexCopies?.[id] !== copy) return false;
+  const manifest = preview?.();
+  if (preview && !manifest) return false;
   try {
-    const { version } = JSON.parse(fs.readFileSync(path.join(marketplace, "plugins", slug, ...CODEX_MANIFEST.split("/")), "utf8")) as { version?: unknown };
+    const { version } = JSON.parse(manifest ?? fs.readFileSync(path.join(marketplace, "plugins", slug, ...CODEX_MANIFEST.split("/")), "utf8")) as { version?: unknown };
     return typeof version === "string" && copy.startsWith(`${version}/`);
   } catch {
     return false;
@@ -7872,7 +7986,7 @@ function registerCodex(
     };
     const first = reading();
     const asWritten = first !== null && marketplaceAsWritten(first.text, marketplace);
-    if (asWritten && installsDone(home, place).has(id) && holdsCodexVersion(book, verified, id, marketplace)) continue;
+    if (asWritten && codexInstallCurrent(home, place, book, id, marketplace)) continue;
     if (foreignCodexCopy(book, verified, id)) {
       notices.push(`Codex plugin ${id} is installed, but this Packdeck library cannot verify it installed that copy, so Packdeck did not install over it; ${codexChoices(verified, id)}`);
       continue;

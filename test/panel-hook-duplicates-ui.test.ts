@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
+import { agents } from "./agent-commands.ts";
 import { installStandIns } from "./agent-env.ts";
 import { passesThrough } from "./agent-folders.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
@@ -91,7 +92,13 @@ test("pack hooks show Duplicate, not loaded until their plugin runs them beside 
 // Intent source: the report that Codex runs a hook twice after it could not install a profile again. Deduplicate must then
 // say what is left without calling Codex's copy of the profile, which Packdeck had installed, a manual one.
 test("Deduplicate says how many duplicate loads remain when Codex's old copy still holds your hook, and Home's Show lists that copy", async (t) => {
-  const { dir, requests, doc, refresh } = await setup(t);
+  const refused: { agent?: string } = {};
+  const sent: string[] = [];
+  const addCalls = () => sent.filter((line) => line === "codex add pd-work@packdeck").length;
+  const { dir, requests, doc, refresh } = await setup(t, undefined, (dir) => {
+    const homes = { packdeck: path.join(dir, "packdeck"), claude: path.join(dir, "claude"), codex: path.join(dir, "codex"), gemini: path.join(dir, "gemini"), grok: path.join(dir, "grok"), skillRoots: [] };
+    return { homes, registerWithCli: true, runner: agents(homes, refused, sent) };
+  });
   const write = (file: string, text: string) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text); };
   const declared = JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: "echo hi" }] }] } });
   const pack = path.join(dir, "guard");
@@ -102,8 +109,7 @@ test("Deduplicate says how many duplicate loads remain when Codex's old copy sti
   requests["packdeck.profile.create"]({ name: "Work" });
   requests["packdeck.profile.add"]({ name: "Work", pack: "guard" });
   requests["packdeck.profile.switch"]({ name: "Work", enabled: true });
-  // Agent commands are off here, so what Codex installed stays as it is, as when it cannot install.
-  fs.cpSync(path.join(dir, "packdeck", "generated", "marketplace", "plugins", "pd-work"), path.join(dir, "codex", "plugins", "cache", "packdeck", "pd-work", "1.0.0"), { recursive: true });
+  refused.agent = "codex";
   write(path.join(dir, "codex", "hooks.json"), declared);
   refresh();
   const press = async (key: string) => {
@@ -112,10 +118,13 @@ test("Deduplicate says how many duplicate loads remain when Codex's old copy sti
   };
   await press("dedupe-details-toggle");
   await waitForDom(doc, "Show to name the copy", () => doc.querySelector('[data-testid="dedupe-details"]')?.textContent?.includes("The copy of pd-work installed in Codex still carries hook"));
+  assert.equal(addCalls(), 1);
   await press("dedupe-fix");
   const said = () => doc.querySelector("#messages")?.textContent ?? "";
   await waitForDom(doc, "what Deduplicate did", () => said().includes("Deduplication"));
+  assert.equal(addCalls(), 2);
   assert.match(said(), /Deduplication applied\. 1 duplicate load and 0 shadowed items remain\. Open Home to see why\./);
+  assert.match(doc.querySelector('[data-testid="dedupe-details"]')?.textContent ?? "", /The copy of pd-work installed in Codex still carries hook/);
 });
 test("the Hooks list and Inspector never mark a pack hook as active in Antigravity for an event Antigravity lacks", async (t) => {
   const { dir, requests, doc, button, until } = await setup(t, undefined, (dir) => ({
