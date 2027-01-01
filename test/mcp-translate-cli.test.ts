@@ -130,7 +130,7 @@ test("a package runner is written by its own name, and only when its link leads 
 test("CLI preview, JSON output, terminal apply, stale-hash refusal, and Restore beside a closed OpenCode folder", {
   skip: readsEverything || passesThrough,
 }, async (t) => {
-  const { root, files, current, env, spec, run } = setup(t);
+  const { files, current, env, spec, run } = setup(t);
   const opencodeDir = path.dirname(files.opencode);
   const configDir = path.dirname(opencodeDir);
   const openHarnesses = ["antigravity", "claude", "codex", "gemini-cli", "grok"];
@@ -183,5 +183,4 @@ test("CLI preview, JSON output, terminal apply, stale-hash refusal, and Restore 
   assert.equal(stale.status, 1, stale.text);
   assert.match(stale.text, /changed; preview it again/);
   assert.deepEqual(Object.values(files).map((file) => fs.readFileSync(file, "utf8")), Object.values(current));
-  void root;
 });

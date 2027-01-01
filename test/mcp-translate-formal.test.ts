@@ -135,7 +135,7 @@ test("bounded closed folders: every closed MCP target folder skips only its agen
     current: Record<Harness, string>,
     expectedSkipped: Array<{ harness: Harness; path: string; code: "EACCES" | "ELOOP" }>,
     runClosed: (work: () => void) => void,
-    options: { checkStaleOnReopen?: boolean; restoreWhileClosed?: boolean } = {},
+    options: { checkStaleOnReopen?: boolean; restoreWhileClosed?: boolean; opencodeAbsent?: "empty" | "loop" } = {},
   ) => {
     cases += 1;
     const engines = () => openEngine({ home: homes.packdeck, homes, allowRoots: entityAllowRoots(homes) });
@@ -185,16 +185,8 @@ test("bounded closed folders: every closed MCP target folder skips only its agen
       }
     });
 
-    // After reopening (or replacing a symlink loop before checking), closed folders must remain byte-for-byte untouched,
-    // stale preview hashes from the closed state must be refused, and Restore must return every open agent byte-for-byte.
-    if (options.checkStaleOnReopen) {
-      assert.throws(
-        () => engines().applyMcpTranslation(linearSpec, staleSha),
-        /changed; preview it again/,
-        `${label}: stale hash refused after availability change`,
-      );
-    }
-
+    // After reopening, Restore must return every open agent byte-for-byte, closed folders must remain untouched,
+    // and stale preview hashes from the closed state must be refused once only folder availability differs.
     if (expectedOpen.length > 0 && !options.restoreWhileClosed) {
       const notices = engines().restore();
       assert.ok(notices.every((line) => !line.includes("kept the ownership record")), `${label}: restore notices: ${notices.join("\n")}`);
@@ -202,10 +194,31 @@ test("bounded closed folders: every closed MCP target folder skips only its agen
       assert.equal(journal.entries.length, 0, `${label}: journal emptied`);
     }
 
-    for (const harness of allHarnesses) {
-      if (files[harness] && fs.existsSync(files[harness])) {
-        assert.equal(fs.readFileSync(files[harness], "utf8"), current[harness], `${label}: ${harness} untouched/restored`);
+    if (options.checkStaleOnReopen) {
+      assert.throws(
+        () => engines().applyMcpTranslation(linearSpec, staleSha),
+        /changed; preview it again/,
+        `${label}: stale hash refused after availability change`,
+      );
+      if (expectedOpen.length > 0) {
+        const journal = JSON.parse(fs.readFileSync(path.join(homes.packdeck, "translated-mcp.json"), "utf8"));
+        assert.equal(journal.entries.length, 0, `${label}: journal still empty after stale refusal`);
       }
+    }
+
+    for (const harness of allHarnesses) {
+      if (harness === "opencode" && options.opencodeAbsent) {
+        assert.equal(fs.existsSync(files.opencode), false, `${label}: opencode.jsonc stays absent`);
+        assert.equal(fs.existsSync(path.join(homes.opencode!, "opencode.json")), false, `${label}: opencode.json stays absent`);
+        if (options.opencodeAbsent === "loop") {
+          assert.equal(fs.lstatSync(homes.opencode!).isSymbolicLink(), true, `${label}: opencode symlink loop stays untouched`);
+        } else {
+          assert.deepEqual(fs.readdirSync(homes.opencode!), [], `${label}: opencode folder stays empty`);
+        }
+        continue;
+      }
+      assert.equal(fs.existsSync(files[harness]), true, `${label}: ${harness} settings file still exists`);
+      assert.equal(fs.readFileSync(files[harness], "utf8"), current[harness], `${label}: ${harness} untouched/restored`);
     }
   };
 
@@ -223,10 +236,8 @@ test("bounded closed folders: every closed MCP target folder skips only its agen
       current,
       [{ harness: "opencode", path: homes.opencode!, code: "ELOOP" }],
       (work) => work(),
+      { opencodeAbsent: "loop" },
     );
-    fs.unlinkSync(homes.opencode!);
-    fs.mkdirSync(homes.opencode!, { recursive: true });
-    fs.writeFileSync(files.opencode, current.opencode);
   }
 
   if (readsEverything || passesThrough) return;
@@ -265,7 +276,11 @@ test("bounded closed folders: every closed MCP target folder skips only its agen
         current,
         [{ harness: "opencode", path: homes.opencode!, code: "EACCES" }],
         (work) => closed([homes.opencode!], work, mode.deny),
-        { checkStaleOnReopen: true, restoreWhileClosed: opencodeLayout === "opencode.jsonc" },
+        {
+          checkStaleOnReopen: true,
+          restoreWhileClosed: opencodeLayout === "opencode.jsonc",
+          ...(opencodeLayout === "empty" || opencodeLayout === "emptied-recorded" ? { opencodeAbsent: "empty" as const } : {}),
+        },
       );
     }
 

@@ -105,13 +105,6 @@ function exists(file: string): boolean {
   }
 }
 
-function closedFor(target: Target) {
-  const folder = outermostClosed(target.folder);
-  if (folder) return folder;
-  const parent = path.dirname(target.file);
-  return parent === target.folder ? undefined : outermostClosed(parent);
-}
-
 function detected(target: Target, homes: ApplyOptions["homes"]): boolean {
   if (target.harness === "claude") return exists(target.file) || isFolder(target.folder);
   return target.harness === "gemini-cli" ? geminiCliFound(homes) : isFolder(target.folder);
@@ -289,15 +282,11 @@ function plan(bytes: Buffer, options: Options) {
   const paths = new Set<string>();
   // A settings file made in one of these would hide that it is emptied from the next switch.
   const emptied = emptiedAgentFolders(options.home, options.homes);
-  let hasOpenCodeJsonc = false;
   for (const target of found) {
     const { harness } = target;
-    const unavailable = closedFor(target) ?? emptied.find((folder) => insideClosed([folder], target.folder));
-    if (target.key === "opencode-jsonc") {
-      if (unavailable || !exists(target.file)) continue;
-      hasOpenCodeJsonc = true;
-    }
-    if (target.key === "opencode-json" && hasOpenCodeJsonc) continue;
+    const unavailable = outermostClosed(target.folder) ?? outermostClosed(path.dirname(target.file)) ?? emptied.find((folder) => insideClosed([folder], target.folder));
+    if (target.key === "opencode-jsonc" && (unavailable || !exists(target.file))) continue;
+    if (target.key === "opencode-json" && !unavailable && exists(found.find((item) => item.key === "opencode-jsonc")!.file)) continue;
     let reason = unavailable ? couldNotOpen(unavailable) : !detected(target, options.homes) ? "not detected" : options.homes.inactiveAgents?.includes(harness) ? "paused in Packdeck" : null;
     const entry = nativeEntry(target, spec, program?.path ?? null);
     if (!entry) reason ??= "no documented environment reference for this entry";
