@@ -48,7 +48,7 @@ export function McpInspector({ mcpId }: { mcpId: string }) {
           {runs}
         </>
       )}
-      <DuplicateBox duplicate={mcp.duplicateStatus} />
+      <DuplicateBox duplicate={mcp.duplicateStatus} fixable={false} />
       <AgentsPart note={mcp.loadedBy?.length ? `Loaded by ${mcp.loadedBy.join(", ")}` : undefined} lines={mcp.states.map((s) => ({
         harness: s.harness, on, text: [entityStateLabel(s.status), library ? "" : s.detail].filter(Boolean).join(" · "),
         label: `Toggle ${mcp.name} for ${labels[s.harness] ?? s.harness}`,

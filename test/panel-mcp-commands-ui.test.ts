@@ -384,6 +384,36 @@ test("command details distinguish a shared name from two profile copies without 
   assert.equal(Boolean(panel.querySelector('[data-focus-key="panel-deduplicate"]')), false, "Deduplicate cannot remove a profile command");
 });
 
+test("a tool server that one agent loads from two places says Loads twice without offering Deduplicate", async (t) => {
+  const { dir, doc, service, nav, refresh } = await setup(t, undefined, (home) => ({ crewEnv: fileOnlyEnv(home) }));
+  const server = { command: "echo", args: ["notes"] };
+  const pack = path.join(dir, "notes");
+  writeFile(path.join(pack, ".claude-plugin/plugin.json"), JSON.stringify({ name: "notes" }));
+  writeFile(path.join(pack, ".mcp.json"), JSON.stringify({ mcpServers: { "team-notes": server } }));
+  writeFile(path.join(dir, "claude/settings.json"), JSON.stringify({ mcpServers: { "team-notes": server } }));
+  const { id } = service.add(pack);
+  service.createProfile("Notes");
+  service.addToProfile("Notes", id);
+  const waiting = service.mcpServers().find((item) => item.packId === id)!;
+  service.allowPart(waiting.id, waiting.approvalHash!);
+  service.on("Notes");
+  nav("skills");
+  await refresh();
+  const servers = () => doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:mcp"]');
+  await waitForDom(doc, "Tool servers in the Library", servers);
+  servers()!.click();
+  const copies = service.mcpServers().filter((item) => item.name === "team-notes");
+  assert.deepEqual(copies.map((item) => item.sourceKind).sort(), ["installed", "library"]);
+  for (const copy of copies) {
+    const row = () => doc.querySelector(`[data-mcp-id="${copy.id}"]`);
+    await waitForDom(doc, `the ${copy.sourceKind} copy`, () => row()?.textContent?.includes("Loads twice"));
+    const panel = await openItem(doc, row());
+    assert.match(panel.querySelector('[data-testid="duplicate-status"]')!.textContent!, /Loads twice/, copy.sourceKind);
+    assert.equal(Boolean(panel.querySelector('[data-focus-key="panel-deduplicate"]')), false, `Deduplicate cannot remove a tool server: ${copy.sourceKind}`);
+    await closePanel(doc);
+  }
+});
+
 test("a command whose backup is unverified says so in the Library, and its panel shows route and publication warnings", async (t) => {
   const { dir, dom, mount } = panelWindow(t);
   const env = seedFullEnv(dir);
