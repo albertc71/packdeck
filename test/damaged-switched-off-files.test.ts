@@ -229,6 +229,31 @@ test("bounded check: beside an entry Restore cannot use every other switched-off
   }
 });
 
+// Intent: the list looked through the folder of moved files again after each of them, so 400 files took over a minute.
+test("the list Restore shows first looks at as much for each switched-off file, however many lie in one folder", (t) => {
+  const { root, homes, record, switchFiles } = library(t);
+  const reviewer = (JSON.parse(switchFiles()) as EntityQuarantineEntry[]).find((entry) => entry.name === "reviewer")!;
+  const copies = path.dirname(reviewer.quarantinePath);
+  let looks = 0;
+  const { lstatSync, readdirSync } = fs;
+  const looksFor = (count: number) => {
+    for (let at = 0; at < count; at++) fs.copyFileSync(reviewer.quarantinePath, path.join(copies, `agent-${at}.md`));
+    // In the order the folder lists them, in which a search for a file that stays passes every one that went back.
+    const rows = fs.readdirSync(copies).reverse().map((name) => ({ ...reviewer, name, originalPath: path.join(path.dirname(reviewer.originalPath), name), quarantinePath: path.join(copies, name) }));
+    fs.writeFileSync(record, JSON.stringify(rows));
+    looks = 0;
+    const { restored } = restoreAllQuarantinedEntities(homes.packdeck, [root], new RestoreRun(true));
+    const seen = looks;
+    assert.equal(restored.length, rows.length);
+    return seen;
+  };
+  t.mock.method(fs, "lstatSync", ((...given: Parameters<typeof lstatSync>) => { looks++; return lstatSync(...given); }) as typeof lstatSync);
+  t.mock.method(fs, "readdirSync", ((...given: Parameters<typeof readdirSync>) => { const names = readdirSync(...given); looks += names.length; return names; }) as typeof readdirSync);
+  const [ten, twenty, thirty] = [10, 20, 30].map(looksFor);
+  assert.ok(ten > 0);
+  assert.equal(thirty - twenty, twenty - ten);
+});
+
 // Rule (bounded check): a switch and its undo move only the file of their own entry. They never replace another copy, and
 //   never drop another entry with the same id, which tells where a copy Packdeck could not match goes: VISION.md, "When a
 //   file cannot be read or matched to Packdeck's record, Packdeck leaves it alone and says so."

@@ -705,9 +705,10 @@ function isLink(target: string): boolean {
   }
 }
 
-function hashSkill(directory: string, moves: readonly Move[] = []): string {
+// without is what a listing of Restore said leaves that folder first.
+function hashSkill(directory: string, without: string[] = []): string {
   try {
-    const files = listSkillFiles(directory).filter((file) => moves.length === 0 || kindAfter(path.join(directory, file), moves));
+    const files = listSkillFiles(directory).filter((file) => !insideRoot(path.join(directory, file), without));
     const lines = files.map((file) => {
       const digest = createHash("sha256").update(fs.readFileSync(path.join(directory, file))).digest("hex");
       return `${digest}  ${file}`;
@@ -738,17 +739,20 @@ function entityIdentity(file: string): string | null {
 }
 
 // What a listing of Restore said it moves and did not: a file or folder from one place to another, a link made again, which
-// comes from nowhere, or an emptied folder removed.
+// comes from nowhere, or an emptied folder removed. Each place is resolved, as a look goes through them all.
 interface Move { from?: string; to?: string }
 
 // What is at a place after those moves, found by following them back to where it lies now.
-function kindAfter(place: string, moves: readonly Move[]): "link" | "folder" | "file" | "other" | undefined {
-  for (const { from, to } of moves.toReversed()) {
-    if (to && insideRoot(place, [to])) {
+function kindAfter(target: string, moves: readonly Move[]): "link" | "folder" | "file" | "other" | undefined {
+  const isIn = (place: string, folder: string) => place.startsWith(folder) && (place.length === folder.length || place[folder.length] === path.sep);
+  let place = path.resolve(target);
+  for (let at = moves.length - 1; at >= 0; at--) {
+    const { from, to } = moves[at];
+    if (to && isIn(place, to)) {
       if (!from) return "link";
-      place = path.join(from, path.relative(to, place));
-    } else if (to && insideRoot(to, [place])) return "folder";
-    else if (from && insideRoot(place, [from])) return undefined;
+      place = from + place.slice(to.length);
+    } else if (to && isIn(to, place)) return "folder";
+    else if (from && isIn(place, from)) return undefined;
   }
   const info = fs.lstatSync(place, { throwIfNoEntry: false });
   return info && (info.isSymbolicLink() ? "link" : info.isDirectory() ? "folder" : info.isFile() ? "file" : "other");
@@ -1021,7 +1025,7 @@ export function checkEntityRestore(entry: EntityQuarantineEntry, allowRoots: str
     // Every move records a digest, so a record without one was changed since.
     if (!entry.sha256 && entry.entityKind === "command") throw new PackdeckError(`Cannot restore ${entry.name}: Packdeck's record has no SHA-256 digest to check the quarantined copy against`, "CONFLICT");
     if (entry.sha256) {
-      const actual = entry.isDirectory ? hashSkill(entry.quarantinePath, moves) : hashFile(entry.quarantinePath);
+      const actual = entry.isDirectory ? hashSkill(entry.quarantinePath, moves.flatMap(({ from }) => from && insideRoot(from, [entry.quarantinePath]) ? [from] : [])) : hashFile(entry.quarantinePath);
       if (actual !== entry.sha256) {
         throw new PackdeckError(`Cannot restore ${entry.name}: quarantined copy no longer matches the recorded SHA-256 digest`, "CONFLICT");
       }
@@ -1139,14 +1143,14 @@ export function restoreAllQuarantinedEntities(
   const entries = usable.filter((entry) => scopedAgent === null || exclusiveOwner(entry, readers(entry)) === scopedAgent);
   const restored: EntityQuarantineEntry[] = [];
   const failed: Array<{ entry: EntityQuarantineEntry; error: string }> = [];
-  const moves: Move[] = [];
+  const moves: Move[] = [], holds = new Map<string, Set<string>>();
   for (const entry of entries) {
     const name = `${entry.entityKind} ${entry.name}`;
     try {
       if (run?.dry) {
         checkEntityRestore(entry, allowRoots, moves);
-        moves.push({ to: entry.originalPath, ...(entry.isSymlink ? {} : { from: entry.quarantinePath }) });
-        pruneEmptyDirs(path.dirname(entry.quarantinePath), path.join(home, "disabled"), moves);
+        moves.push({ to: path.resolve(entry.originalPath), ...(entry.isSymlink ? {} : { from: path.resolve(entry.quarantinePath) }) });
+        planEmptied(entry, path.join(home, "disabled"), moves, holds);
       } else restoreQuarantinedEntity(home, entry, allowRoots);
       restored.push(entry);
       run?.note("folder", name, entry.originalPath);
@@ -1161,16 +1165,34 @@ export function restoreAllQuarantinedEntities(
   return { restored, failed, ...(unread ? { unread } : {}) };
 }
 
-// With moves it removes nothing, and adds what it would.
-function pruneEmptyDirs(dir: string, stopAt: string, moves?: Move[]): void {
+// For a listing: adds to the moves the folders pruneEmptyDirs would remove once this entry went back. holds keeps the names
+// left in each folder, so that one with many files is read once and not again after each of them.
+function planEmptied(entry: EntityQuarantineEntry, stopAt: string, moves: Move[], holds: Map<string, Set<string>>): void {
+  const copy = path.resolve(entry.quarantinePath);
+  let gone = entry.isSymlink ? undefined : copy;
+  try {
+    for (let folder = path.dirname(copy); isStrictDescendant(folder, stopAt) && kindAfter(folder, moves) === "folder"; folder = path.dirname(folder)) {
+      const names = holds.get(folder) ?? new Set(fs.readdirSync(folder));
+      holds.set(folder, names);
+      if (gone) names.delete(path.basename(gone));
+      if (names.size > 0) return;
+      moves.push({ from: folder });
+      gone = folder;
+    }
+  } catch {
+    // pruneEmptyDirs leaves a folder it cannot look into.
+  }
+}
+
+function pruneEmptyDirs(dir: string, stopAt: string): void {
   const stop = path.resolve(stopAt);
   let current = path.resolve(dir);
   while (isStrictDescendant(current, stop)) {
     try {
-      if (kindAfter(current, moves ?? []) !== "folder") break;
-      if (fs.readdirSync(current).some((name) => !moves || kindAfter(path.join(current, name), moves))) break;
-      if (moves) moves.push({ from: current });
-      else fs.rmdirSync(current);
+      const info = fs.lstatSync(current);
+      if (info.isSymbolicLink() || !info.isDirectory()) break;
+      if (fs.readdirSync(current).length > 0) break;
+      fs.rmdirSync(current);
       current = path.dirname(current);
     } catch {
       break;
