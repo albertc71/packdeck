@@ -168,7 +168,7 @@ const interruptionPoints = {
 for (const [route, points] of Object.entries(interruptionPoints)) for (const step of points) {
   // Windows will not move the staging folder while Packdeck holds the copy in it open, so nobody can empty the settings folder at
   // these points there. The killed-writer tests stop a write at both on Windows too.
-  const skip = process.platform === "win32" && /empty|access/.test(step) && "Windows does not let the folder be emptied while its copy is open";
+  const skip = process.platform === "win32" && /empty|access/.test(step) && "Windows has no way to move a folder that holds an open file";
   test(`${route}: the next switch or Restore cleans up an emptied settings folder at ${step}`, { skip }, (t) => {
     for (const retryWhileEmpty of [false, true]) for (const action of ["switch", "Restore"]) {
       const label = `${step}, retry while empty: ${retryWhileEmpty}, ${action}`;
@@ -616,7 +616,7 @@ test("hooks switched together and stopped by a new reader put settings back over
 
 // Intent: the same ask, for the record a later Restore removes the profile's plugin by. The whole engine needs Windows' own file
 // modes, so only Windows runs this one.
-test("a profile deleted, cleared by Restore and made again at once keeps its plugin record", { skip: process.platform !== "win32" && "needs Windows" }, (t) => {
+test("a profile deleted, cleared by Restore and made again at once keeps its plugin record", { skip: process.platform !== "win32" && "only Windows runs the whole engine with its own file modes" }, (t) => {
   const { home, open } = setup(t);
   const engine = open();
   engine.on("Daily");
