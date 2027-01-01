@@ -358,6 +358,11 @@ test("bounded check: a hook switch that finds disabled-hooks.json damaged on its
   const { root, homes, at, claudeSettings } = hookedLibrary(t);
   const notify = path.join(homes.codex, "hooks.json"), stash = at(STASH);
   fs.writeFileSync(notify, JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: "npm run notify" }] }] } }));
+  // Claude Code's settings hold the hook that is switched and one that never is.
+  const lint = { PostToolUse: [{ matcher: "Write", hooks: [{ type: "command", command: "npm run lint" }] }] };
+  const remind = { UserPromptSubmit: [{ hooks: [{ type: "command", command: "npm run remind" }] }] };
+  const settings = { ...JSON.parse(fs.readFileSync(claudeSettings, "utf8")) as object, hooks: { ...lint, ...remind } };
+  fs.writeFileSync(claudeSettings, JSON.stringify(settings));
   let damage: string | undefined, damageAt: number | string = 1, writes: string[] = [];
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false, beforeWrite: (file) => {
     if ([writes.push(file), file].includes(damageAt) && damage !== undefined) fs.writeFileSync(stash, damage);
@@ -367,6 +372,7 @@ test("bounded check: a hook switch that finds disabled-hooks.json damaged on its
   for (const enabled of [false, true]) {
     damage = undefined;
     if (enabled) engine.switchNamedHooks(ids, false);
+    writes = [];
     const before = [claudeSettings, notify, stash].map((file) => [file, fs.existsSync(file) ? fs.readFileSync(file) : undefined] as const);
     const reset = () => {
       damage = undefined;
@@ -374,11 +380,6 @@ test("bounded check: a hook switch that finds disabled-hooks.json damaged on its
       for (const [file, content] of before) content ? fs.writeFileSync(file, content) : fs.rmSync(file, { force: true });
     };
     const asked = bytes();
-    engine.switchNamedHooks([ids[0]], enabled);
-    // Once a switch went through, the profiles are written too, which lays the same settings out anew.
-    const held = () => bytes().map((text) => JSON.parse(text) as unknown), firstOnly = held();
-    assert.notDeepEqual(firstOnly[0], JSON.parse(asked[0]));
-    reset();
     const switches: Record<string, () => unknown> = {
       "one hook": () => engine.toggleHook(ids[1], enabled),
       "a list of hooks": () => engine.switchNamedHooks(ids, enabled),
@@ -401,7 +402,8 @@ test("bounded check: a hook switch that finds disabled-hooks.json damaged on its
       }
       [damage, damageAt] = [text, 2];
       assert.throws(() => engine.switchNamedHooks(ids, enabled), (thrown: Error) => thrown.message.startsWith(`${ids[1]} cannot be switched: ${error}`) && thrown.message.endsWith(`; ${ids[0]} could not be put back: ${error}`), label);
-      assert.deepEqual([writes, held(), bytes()[1], fs.readFileSync(stash, "utf8")], [[claudeSettings, notify], firstOnly, asked[1], text], label);
+      const [first, second] = bytes();
+      assert.deepEqual([writes, JSON.parse(first), second, fs.readFileSync(stash, "utf8")], [[claudeSettings, notify], { ...settings, hooks: enabled ? { ...lint, ...remind } : remind }, asked[1], text], label);
       reset();
     }
   }
@@ -409,7 +411,7 @@ test("bounded check: a hook switch that finds disabled-hooks.json damaged on its
   const [, text, error] = both[1].damaged.at(-1)!, off = bytes();
   [damage, damageAt] = [text, notify];
   const notices = engine.restore().filter((line) => line.includes(error)), [claude, codex] = bytes();
-  assert.deepEqual([notices.length, claude.includes("npm run lint"), codex, fs.readFileSync(stash, "utf8")], [2, false, off[1], text], notices.join("\n"));
+  assert.deepEqual([notices.length, JSON.parse(claude), codex, fs.readFileSync(stash, "utf8")], [2, { hooks: remind }, off[1], text], notices.join("\n"));
 });
 
 // The window's Enable takes every hook ticked, those already on too, which a switch of each alone passes over.
@@ -424,7 +426,10 @@ test("a selection in the window goes through beside a damaged disabled-hooks.jso
   assert.equal(select(true).length, 2);
   requests["packdeck.hooks.toggleMany"]({ items: select(true) });
   assert.deepEqual([on(), inSettings("npm run remind"), fs.readFileSync(at(STASH), "utf8")], [true, true, text]);
-  assert.throws(() => requests["packdeck.hooks.toggleMany"]({ items: select(false) }), { message: error });
+  // The hook that does not need the file comes first, so only a check of the whole selection stops it from being switched.
+  const off = select(false).reverse();
+  assert.deepEqual([off.length, off[1].id], [2, remind]);
+  assert.throws(() => requests["packdeck.hooks.toggleMany"]({ items: off }), { message: error });
   assert.deepEqual([on(), inSettings("npm run remind"), fs.readFileSync(at(STASH), "utf8")], [true, true, text], "one hook that needs the file stops the selection before its first switch");
 });
 
