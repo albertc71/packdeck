@@ -3730,7 +3730,9 @@ test("bounded check: packdeck hooks, packdeck dedupe and Loadout count an Antigr
         const dedupe = panel["packdeck.dedupe"]({});
         const dedupeHarnesses = dedupe.activeDuplicates.filter((d) => d.kind === "hook").map((d) => d.harness);
         assert.deepEqual(dedupeHarnesses, loads ? ["antigravity"] : [], `dedupe ${where}`);
-        if (unknown) assert.ok(dedupe.warnings.some((w) => w.path === copy), `dedupe warning ${where}`);
+        const unusable = configOff ? undefined : kind === "broken" || kind === "folder" ? rootManifest
+          : kind === "preferred-broken" || unknown ? path.join(preferredDir, "PLUGIN.JSON") : undefined;
+        assert.deepEqual(dedupe.warnings.filter((w) => w.path?.startsWith(copy)).map((w) => w.path), unusable ? [unusable] : [], `dedupe warning ${where}`);
 
         const loadout = computeLoadout(homes, homes.packdeck);
         const agy = loadout.agents.find((a) => a.harness === "antigravity")!;
@@ -3867,13 +3869,14 @@ test("bounded check: earlier same-name Antigravity folders, renamed/deleted prof
   if (canLinkFiles(t, root)) {
     const outside = path.join(root, "outside-manifest.json");
     write(outside, JSON.stringify({ name: "pd-work" }));
-    fs.mkdirSync(path.join(copy, ".antigravity-plugin"), { recursive: true });
-    fs.symlinkSync(outside, path.join(copy, ".antigravity-plugin", "plugin.json"));
+    const linked = path.join(copy, ".antigravity-plugin", "plugin.json");
+    fs.mkdirSync(path.dirname(linked), { recursive: true });
+    fs.symlinkSync(outside, linked);
     assert.equal(scanNativePlugins(homes, homes.packdeck).plugins.find((p) => p.id === "antigravity:pd-work")?.state, "unknown");
     assert.deepEqual(panel["packdeck.hooks.list"]({}).filter((h) => h.duplicateStatus.status === "active-duplicate"), []);
     const dedupeLinked = panel["packdeck.dedupe"]({});
     assert.deepEqual(dedupeLinked.activeDuplicates.filter((d) => d.kind === "hook"), []);
-    assert.ok(dedupeLinked.warnings.some((w) => w.path === copy));
+    assert.ok(dedupeLinked.warnings.some((w) => w.path === linked));
     const loadoutLinked = computeLoadout(homes, homes.packdeck);
     assert.equal(loadoutLinked.agents.find((a) => a.harness === "antigravity")!.totals.loaded, 1);
     assert.ok(loadoutLinked.warnings.some((w) => w.path === copy));

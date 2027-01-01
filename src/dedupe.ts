@@ -3753,14 +3753,19 @@ export function loadedPlugins(
   })();
   const projected = agy && afterApply?.(agy);
   const unopenedCopies: ClosedFolder[] = [];
-  const noteAntigravityUnknown = (entry: AntigravityPluginState | undefined, folder: string, slug: string, former = false) => {
+  const noteAntigravityNotLoaded = (entry: AntigravityPluginState | undefined, folder: string, slug: string, former = false) => {
+    const closed = entry?.state === "unknown" && entry.folder ? entry.unopenedFolders.flatMap((item) => closedAt(item.path) ?? []) : [];
+    for (const item of closed) unopenedPlugin?.(item.path, item.error);
+    if (closed.length && !former) {
+      unopenedCopies.push(...closed);
+      return;
+    }
+    if (entry?.unusableManifest && !former) {
+      const reason = entry.manifestStatus === "rejected" ? "does not hold a JSON object" : "could not be read";
+      pushWarningOnce(warnings, { code: "unreadable-path", harness: "antigravity", path: entry.unusableManifest, message: `${entry.unusableManifest} ${reason}` });
+      return;
+    }
     if (entry?.state === "unknown" && entry.folder) {
-      const closed = entry.unopenedFolders.flatMap((item) => closedAt(item.path) ?? []);
-      for (const item of closed) unopenedPlugin?.(item.path, item.error);
-      if (closed.length && !former) {
-        unopenedCopies.push(...closed);
-        return;
-      }
       pushWarningOnce(warnings, { code: "unreadable-path", harness: "antigravity", path: folder, message: `${folder}: ${entry.stateDetail}` });
       return;
     }
@@ -3784,7 +3789,7 @@ export function loadedPlugins(
         const entry = current?.state === "off" ? projected?.get(slug) ?? current : current;
         const folder = entry?.folder ?? path.join(homes.gemini, "plugins", slug);
         if (entry?.state === "on") return [{ harness, profile, slug, folder, installedInCodex: false, manifest: entry.manifest }];
-        noteAntigravityUnknown(entry, folder, slug);
+        noteAntigravityNotLoaded(entry, folder, slug);
         return [];
       }
       if (!places[harness].loads(slug, profile.on)) return [];
@@ -3813,7 +3818,7 @@ export function loadedPlugins(
         pushWarningOnce(warnings, { code: "unreadable-path", harness: "antigravity", path: folder, message: message.includes(slug) ? message : `${slug}: ${message}` });
       }
       if (entry?.state === "on") plugins.push({ harness: "antigravity", slug, folder, installedInCodex: false, manifest: entry.manifest });
-      else noteAntigravityUnknown(entry, folder, slug, true);
+      else noteAntigravityNotLoaded(entry, folder, slug, true);
     }
     if (agy?.catalog.pluginsDirWarning && !closedBy(homes.gemini)) {
       const pluginsDir = path.join(homes.gemini, "plugins");

@@ -747,6 +747,8 @@ type ManifestReading = {
   manifest: Record<string, unknown> | null;
   status?: ManifestStatus;
   relativePath?: string;
+  // The manifest that settles the status, which a later one can follow with display metadata.
+  decidingFile?: string;
   codexHooks?: unknown;
 };
 
@@ -1057,6 +1059,7 @@ function inspectManifestAt(
   // A later manifest can still supply display metadata, but an earlier one we skipped, or one Antigravity stops at, settles
   // whether the agent loads the plugin.
   let settled: ManifestStatus | undefined;
+  let decidingFile: string | undefined;
   const candidates = order.map((rel) => {
     const [first, ...rest] = rel.split("/");
     return { dir: rest.length > 0 ? first : undefined, file: path.join(root, first, ...rest), rel };
@@ -1106,6 +1109,7 @@ function inspectManifestAt(
       }
       continue;
     }
+    if (!settled) decidingFile = candidate.file;
     const resolved = resolveWithinPlugin(candidate.file, root, realRoot);
     if (resolved.status === "closed" || resolved.status === "outside") settled ??= "unknown";
     if (resolved.status === "closed") {
@@ -1123,16 +1127,16 @@ function inspectManifestAt(
       continue;
     }
     const bytes = safeReadBytes(candidate.file, realRoot, MAX_JSON_BYTES, warnings, candidate.rel);
-    if (!bytes) return { manifest: null, status: settled ?? "unknown", relativePath: candidate.rel };
+    if (!bytes) return { manifest: null, status: settled ?? "unknown", relativePath: candidate.rel, decidingFile };
     const text = bytes.toString("utf8");
     let manifest = parseJsonRecord(antigravity ? antigravityJson(text) : text, warnings, candidate.rel);
     if (manifest && order === GROK_MANIFEST_ORDER && (!isUtf8(bytes) || !validGrokFields(text))) {
       warnings.push(`Invalid text or duplicate field in ${candidate.rel}`);
       manifest = null;
     }
-    return { manifest, status: settled ?? (manifest ? "checked" : "rejected"), relativePath: candidate.rel };
+    return { manifest, status: settled ?? (manifest ? "checked" : "rejected"), relativePath: candidate.rel, decidingFile };
   }
-  return { manifest: null, status: settled ?? "checked" };
+  return { manifest: null, status: settled ?? "checked", decidingFile };
 }
 
 export function resolveManifestSubpath(
@@ -1212,7 +1216,7 @@ function inspectPluginDirectory(
     modsFor?: string;
     stateOnly?: boolean;
   } = {},
-): { mods?: NativeMod[]; manifest: Record<string, unknown> | null; parts: NativePluginParts; unopenedFolders: NativePluginUnopenedFolder[]; realRoot?: string; manifestStatus?: ManifestStatus; grokConvention?: string | null } {
+): { mods?: NativeMod[]; manifest: Record<string, unknown> | null; parts: NativePluginParts; unopenedFolders: NativePluginUnopenedFolder[]; realRoot?: string; manifestStatus?: ManifestStatus; manifestFile?: string; grokConvention?: string | null } {
   const unseen = (problem: string) => (options.modsFor === undefined ? {} : { mods: [unseenCopy(options.modsFor, installPath, problem)] });
   const rootProbe = probeLstat(installPath);
   if (!rootProbe.ok) {
@@ -1270,6 +1274,7 @@ function inspectPluginDirectory(
     parts,
     realRoot,
     ...(status && { manifestStatus: status }),
+    manifestFile: reading.decidingFile,
     grokConvention,
     unopenedFolders: finalized.map(({ folder, path: at, code }) => ({ folder, path: at, code })),
   };
@@ -2439,6 +2444,8 @@ export interface AntigravityPluginState {
   folder: string | null;
   manifest: Record<string, unknown> | null;
   manifestStatus?: ManifestStatus;
+  // The manifest that keeps this copy from loading, unless config.json switches the copy off anyway.
+  unusableManifest?: string;
   installationUnknown: boolean;
   state: NativePluginState;
   stateDetail: string;
@@ -2518,6 +2525,7 @@ function inspectAntigravityPluginFolders(
     folder: string;
     manifest: Record<string, unknown> | null;
     manifestStatus?: ManifestStatus;
+    manifestFile?: string;
     fault: string | null;
     parts: NativePluginParts;
     warnings: string[];
@@ -2569,6 +2577,7 @@ function inspectAntigravityPluginFolders(
       folder,
       manifest: inspected.manifest,
       manifestStatus: inspected.manifestStatus,
+      manifestFile: inspected.manifestFile,
       fault,
       parts: inspected.parts,
       warnings,
@@ -2662,6 +2671,7 @@ function inspectAntigravityPluginFolders(
           folder,
           manifest,
           manifestStatus,
+          unusableManifest: manifestStatus !== "checked" && enabled !== false ? entry?.manifestFile : undefined,
           installationUnknown,
           state: stateKind,
           stateDetail,
