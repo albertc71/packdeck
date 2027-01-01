@@ -51,12 +51,11 @@ test("only what the signed-in Windows account owns and nobody else may open is a
 
 // Windows' own folder of user profiles belongs to SYSTEM, which Windows writes as SY, and no account may use it. Both ways
 // of reading an owner, one PowerShell for a single check and one shared by many, must give the account behind the letters.
-test("on Windows, letters in an owner are read as the account Windows means by them", { skip: process.platform !== "win32" && "only Windows writes owners as letters" }, async (t) => {
-  const root = plainFolder("packdeck-owner-");
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+test("on Windows, letters in an owner are read as the account Windows means by them", { skip: process.platform !== "win32" && "only Windows writes owners as letters" }, async () => {
   const seen: string[] = [];
-  const profiles = path.join(process.env.SystemDrive ?? "C:", "\\Users");
-  const store = openAccounts(profiles, path.join(root, "library"), { descriptor: (_, sddl) => { seen.push(sddl); return sddl; } });
+  const drive = process.env.SystemDrive ?? "C:";
+  // Only named, never made: the library must lie outside the accounts folder, and a temporary folder is inside this one.
+  const store = openAccounts(path.join(drive, "\\Users"), path.join(drive, "\\packdeck-library"), { descriptor: (_, sddl) => { seen.push(sddl); return sddl; } });
   const refused = /belongs to another account|can be opened by other accounts/;
   assert.throws(() => store.check(), refused);
   await assert.rejects(store.readYielding("grok"), refused);
