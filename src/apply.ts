@@ -1674,9 +1674,9 @@ function withoutPackdeck(book: FileJournal, next: string, options: ApplyOptions)
     }
   }
   // A blank JSON file becomes an object on first write. Restore its bytes only if no settings remain.
-  const body = isAntigravityConfig(book.path) ? stripAntigravityBom(next).body : next;
-  if (book.emptyOriginal !== undefined && jsonFileEmpty(body)) next = book.emptyOriginal;
-  const blank = jsonFileEmpty(body) || (!next.trim() && [path.join(options.homes.codex, "config.toml"), grokConfigFile(options), path.join(options.homes.grok, "disabled-hooks")].some((file) => sameFile(book.path, file)));
+  const emptyJson = (text: string) => jsonFileEmpty(isAntigravityConfig(book.path) ? stripAntigravityBom(text).body : text);
+  if (book.emptyOriginal !== undefined && emptyJson(next)) next = book.emptyOriginal;
+  const blank = emptyJson(next) || (!next.trim() && [path.join(options.homes.codex, "config.toml"), grokConfigFile(options), path.join(options.homes.grok, "disabled-hooks")].some((file) => sameFile(book.path, file)));
   return book.created && blank ? null : next;
 }
 

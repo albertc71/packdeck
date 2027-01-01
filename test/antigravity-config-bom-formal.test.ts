@@ -2,8 +2,8 @@
 // JSON whitespace) supports switching profiles on and off, takeover/release, change-set apply/undo, and restore while
 // keeping the exact leading byte order mark iff it was originally present and leaving unrelated bytes intact; two
 // leading marks, whitespace before a mark, and a leading mark before JSON content in other JSON settings files are
-// refused without writing, while mark-only or no-break-space-only Claude Code settings.json files keep their
-// default-branch switch and restore behavior.
+// refused without writing, while mark-only or no-break-space-only Claude Code settings.json files still switch on and
+// off and Restore returns their exact bytes.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -324,6 +324,31 @@ test("malformed BOM in Antigravity config.json and BOM before JSON in other sett
     assert.equal(JSON.parse(fs.readFileSync(claudeSettings, "utf8")).enabledPlugins["pd-work@packdeck"], false);
     engine.restore();
     assert.deepEqual(fs.readFileSync(claudeSettings), Buffer.from(blank), `Claude ${label}-only settings.json restores exact bytes`);
+  }
+
+  for (const [agent, blank, tag] of [
+    ["claude", "", "empty"],
+    ["claude", "  \n", "space"],
+    ["claude", BOM, "bom"],
+    ["antigravity", "", "empty"],
+    ["antigravity", BOM, "bom"],
+  ] as const) {
+    const { homes, config, engine } = setupLibrary(t, `recreated-blank-${agent}-${tag}`, agent === "antigravity" ? blank : "{}");
+    const target = agent === "claude" ? path.join(homes.claude, "settings.json") : config;
+    // A sibling file keeps the agent folder from looking like an emptied mountpoint when target is deleted.
+    fs.writeFileSync(path.join(path.dirname(target), "keep"), "1");
+    if (agent === "claude") fs.writeFileSync(target, blank);
+    engine.on("Work");
+    // Deleting the file while a profile is on makes the next switch set created while backupFirst's emptyOriginal stays.
+    fs.rmSync(target);
+    engine.off("Work");
+    assert.equal(fs.existsSync(target), true, `${agent} (${tag}): switch recreates deleted settings file`);
+    const journal = loadState(homes.packdeck).files[target];
+    assert.equal(journal?.created, true, `${agent} (${tag}): recreated file marks journal created`);
+    assert.equal(journal?.emptyOriginal, blank, `${agent} (${tag}): journal keeps original blank bytes`);
+    engine.restore();
+    assert.equal(fs.existsSync(target), true, `${agent} (${tag}): Restore keeps recreated blank file instead of removing it`);
+    assert.deepEqual(fs.readFileSync(target), Buffer.from(blank), `${agent} (${tag}): Restore returns exact original blank bytes`);
   }
 
   {
