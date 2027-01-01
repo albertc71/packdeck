@@ -1748,9 +1748,19 @@ journey("the closed folder of one profile's plugin is named in the Library, ever
 
     await tab(page, "Home");
     await click(page, "Show duplicates");
+    const fix = page.locator('[data-focus-key="dedupe-fix"]');
+    await fix.waitFor();
     const before = agentFiles();
     reopen = denyRead(plugin);
-    await page.locator('[data-focus-key="dedupe-fix"]').click();
+    // Home drops the button once it reads the closed folder, which can happen before a click lands. The command palette
+    // offers Deduplicate whatever Home found, so it can still be run here.
+    await rescan(page);
+    const details = await openHomeDuplicates(page);
+    await details.getByText("deploy-checks", { exact: true }).waitFor();
+    assert.equal(await fix.count(), 0, "Home offers no Deduplicate that the closed folder would refuse");
+    await page.keyboard.press("Control+k");
+    await page.getByLabel("Command palette search").fill("Deduplicate");
+    await page.getByRole("option", { name: /Deduplicate skills, hooks and agents/ }).click();
     await messages.getByText(`Packdeck could not open ${plugin} (EACCES), so it cannot check what Grok Build terminal loads from there and changed nothing. Once you can open that folder, try again.`).waitFor();
     await idle(page);
     await shot(page, "closed-profile-plugin-folder-deduplicate");
@@ -1765,8 +1775,8 @@ journey("the closed folder of one profile's plugin is named in the Library, ever
     await click(page, "Refresh");
     await closedNotice(page, "Profile plugin").waitFor({ state: "detached" });
     await tab(page, "Home");
-    if (!await page.locator('[data-focus-key="dedupe-fix"]').isVisible()) await click(page, "Show duplicates");
-    await page.locator('[data-focus-key="dedupe-fix"]').click();
+    if (!await fix.isVisible()) await click(page, "Show duplicates");
+    await fix.click();
     await messages.getByText("Deduplication applied.").waitFor();
     assert.notDeepEqual(agentFiles(), before, "Deduplicate goes through once the folder opens");
   } finally {
@@ -1892,13 +1902,29 @@ journey("Antigravity's and Codex's plugins folders closed as a whole are named i
     await tab(page, "Home");
     await click(page, "Show duplicates");
     assert.equal(await page.locator("#content").getByText("could not be read").count(), 0, "Home does not name the folders a second time");
+    const assertPlainClosedBanner = async (where: string) => {
+      const text = await messages.locator(".notice .text").first().innerText();
+      const lines = text.split("\n").map((line) => line.trim()).filter(Boolean);
+      assert.doesNotMatch(text, /permission denied|lstat|readdir/i, `${where}: ${text}`);
+      assert.doesNotMatch(text, /remove that copy|reinstall the plugin there|copies Packdeck cannot check/i, `${where}: ${text}`);
+      for (const folder of folders) {
+        const hits = lines.filter((line) => line.includes(folder));
+        assert.equal(hits.length, 1, `${where}: expected 1 line for ${folder}: ${text}`);
+        assert.ok(hits[0].startsWith(`Packdeck could not open ${folder} (EACCES), so `), `${where}: ${hits[0]}`);
+        assert.ok(!lines.some((line) => line.includes(`${folder}${path.sep}`)), `${where}: child path named inside ${folder}: ${text}`);
+      }
+    };
     await page.locator('[data-focus-key="dedupe-fix"]').click();
     await messages.getByText("Deduplication applied.").waitFor();
+    await assertPlainClosedBanner("Deduplicate");
     await shot(page, "closed-plugins-folders-deduplicate");
+    await page.locator('#messages button[aria-label="Dismiss notice"]').click();
     await profileSwitch(page, "Release").click();
     await page.waitForFunction(() => document.querySelector('[role="dialog"] [data-focus-key="confirm-switch"]') || document.querySelector('[data-focus-key="profile-switch:Release"]')?.getAttribute("aria-checked") === "true");
     await confirmImpactIfOpen(page);
     assert.equal(await profileSwitch(page, "Release").getAttribute("aria-checked"), "true", await messages.innerText());
+    await messages.locator(".notice .text").first().waitFor();
+    await assertPlainClosedBanner("switching Release on");
 
     open();
     await tab(page, "Installed");
@@ -5221,6 +5247,209 @@ test("the window shows a build Send's reply as it is written, holds the reader's
   await shot(page, "live-build-history");
 });
 
+async function openHomeDuplicates(page: Page): Promise<Locator> {
+  await tab(page, "Home");
+  await click(page, "Show duplicates");
+  return page.getByTestId("dedupe-details");
+}
+
+async function homeDedupeShots(page: Page, name: string): Promise<void> {
+  if (!shots) return;
+  await page.emulateMedia({ colorScheme: "light" });
+  for (const width of [1440, 760]) {
+    await page.setViewportSize({ width, height: 900 });
+    await settled(page);
+    await shot(page, `home-dedupe-${name}-${width}`);
+  }
+}
+
+journey("Home offers Deduplicate for the generated copy, not for an old Antigravity copy or personal hooks", { timeout: 90_000 + QUIT_ROOM_MS + 8 * SHOT_ROOM_MS }, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  const engine = engineFromEnv(env);
+  const source = path.join(root, "guard");
+  fs.mkdirSync(path.join(source, ".claude-plugin"), { recursive: true });
+  fs.mkdirSync(path.join(source, "hooks"));
+  const own = path.join(root, "guard.mjs");
+  const script = "process.exit(0);\n";
+  fs.writeFileSync(own, script);
+  fs.writeFileSync(path.join(source, "guard.mjs"), script);
+  fs.writeFileSync(path.join(source, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "guard", version: "1.0.0" }));
+  const declared = (command: string) => ({ hooks: { PreToolUse: [{ hooks: [{ type: "command", command }] }] } });
+  fs.writeFileSync(path.join(source, "hooks", "hooks.json"), JSON.stringify(declared('node "${CLAUDE_PLUGIN_ROOT}/guard.mjs"')));
+  const pack = engine.add(source);
+  for (const part of engine.parts()) if (part.kind === "hook") engine.allowPart(part.id, part.hash);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", pack.id);
+  engine.on("Work");
+  const generated = path.join(env.PACKDECK_HOME!, "generated", "marketplace", "plugins");
+  const copy = path.join(env.PACKDECK_GEMINI_HOME!, "plugins", "pd-work");
+  fs.cpSync(path.join(generated, "pd-work"), copy, { recursive: true });
+  engine.off("Work");
+  engine.renameProfile("Work", "Daily");
+  engine.on("Daily");
+  const personal = declared(`node ${JSON.stringify(own)}`);
+  const agySettings = path.join(env.PACKDECK_GEMINI_HOME!, "hooks.json");
+  fs.writeFileSync(agySettings, JSON.stringify(personal));
+  const copyBefore = fs.readFileSync(path.join(copy, "hooks.json"));
+  const claudeSettings = path.join(env.PACKDECK_CLAUDE_HOME!, "settings.json");
+  const original = JSON.parse(fs.readFileSync(claudeSettings, "utf8"));
+  const generatedHooks = path.join(generated, "pd-daily", "hooks", "hooks.json");
+  assert.ok(fs.existsSync(generatedHooks));
+
+  const { page } = await launch(root, env);
+  const details = await openHomeDuplicates(page);
+  const action = details.getByRole("button", { name: "Deduplicate", exact: true });
+  const antigravity = details.getByText(/The copy of pd-work installed in Antigravity.*leaves that copy in place/);
+  await antigravity.waitFor();
+  await homeDedupeShots(page, "antigravity-only");
+  assert.equal(await action.count(), 0, "the old Antigravity copy is reported, not offered for repair");
+
+  const claudeBefore = JSON.stringify({ ...original, ...personal });
+  fs.writeFileSync(claudeSettings, claudeBefore);
+  await rescan(page);
+  await openHomeDuplicates(page);
+  const projected = details.getByText(/Published plugin pd-daily still carries hook.*for claude/);
+  await projected.waitFor();
+  await antigravity.waitFor();
+  await homeDedupeShots(page, "mixed");
+  await action.click();
+  await idle(page);
+  await projected.waitFor({ state: "hidden" });
+  await antigravity.waitFor();
+  await homeDedupeShots(page, "mixed-fixed");
+  assert.equal(await action.count(), 0, "the remaining duplicate is not repairable");
+  assert.equal(fs.existsSync(generatedHooks), false, "the generated copy no longer holds the hook");
+  assert.equal(fs.readFileSync(claudeSettings, "utf8"), claudeBefore, "the personal hook setting is untouched");
+  assert.deepEqual(fs.readFileSync(path.join(copy, "hooks.json")), copyBefore);
+
+  fs.rmSync(agySettings);
+  const grokHooks = path.join(env.PACKDECK_GROK_HOME!, "hooks");
+  fs.mkdirSync(grokHooks, { recursive: true });
+  fs.writeFileSync(path.join(grokHooks, "guard.json"), JSON.stringify(personal));
+  await rescan(page);
+  await openHomeDuplicates(page);
+  await details.getByText(/is active in both/).waitFor();
+  await homeDedupeShots(page, "personal-only");
+  assert.equal(await action.count(), 0, "the action would not change either personal hook");
+});
+
+journey("Home leaves reports alone and offers Deduplicate for the Grok fallback it can stop", { timeout: 90_000 + QUIT_ROOM_MS + 10 * SHOT_ROOM_MS }, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  const writeSkill = (dir: string, name: string, desc: string) => {
+    fs.mkdirSync(path.join(dir, name), { recursive: true });
+    fs.writeFileSync(path.join(dir, name, "SKILL.md"), `---\nname: ${name}\ndescription: ${desc}\n---\n\n# ${name}\n`);
+  };
+  const engine = engineFromEnv(env);
+  engine.createProfile("Work");
+  const skill = "release-check";
+  writeSkill(env.PACKDECK_AGENTS_SKILLS!, skill, "Verify what will ship.");
+  writeSkill(env.PACKDECK_PI_SKILLS!, skill, "Verify what the release contains.");
+  const claude = path.join(env.PACKDECK_CLAUDE_HOME!, "settings.json");
+  const { page } = await launch(root, env);
+  const details = await openHomeDuplicates(page);
+  const action = details.getByRole("button", { name: "Deduplicate", exact: true });
+  const shadowed = details.getByText("Shadowed", { exact: true });
+  await shadowed.first().waitFor();
+  await homeDedupeShots(page, "shadowed-only");
+  assert.equal(await action.count(), 0, "shadowing is informational");
+
+  fs.rmSync(path.join(env.PACKDECK_PI_SKILLS!, skill), { recursive: true });
+  const foreign = path.join(env.PACKDECK_GROK_HOME!, "plugins", "pd-work");
+  fs.mkdirSync(foreign, { recursive: true });
+  fs.writeFileSync(claude, JSON.stringify({ enabledPlugins: { "pd-work@packdeck": true } }));
+  await rescan(page);
+  await openHomeDuplicates(page);
+  await details.getByText("grok-foreign-plugin", { exact: true }).waitFor();
+  assert.equal(await shadowed.count(), 0);
+  await homeDedupeShots(page, "warning-only");
+  assert.equal(await action.count(), 0, "an unmanaged Grok folder is reported but left untouched");
+
+  fs.rmdirSync(foreign);
+  writeSkill(env.PACKDECK_PI_SKILLS!, skill, "Verify what the release contains.");
+  await rescan(page);
+  await openHomeDuplicates(page);
+  const leak = details.getByText(/Claude plugin slug is reachable/);
+  await leak.waitFor();
+  await homeDedupeShots(page, "grok-leak");
+  await action.click();
+  await idle(page);
+  await leak.waitFor({ state: "hidden" });
+  await shadowed.first().waitFor();
+  await homeDedupeShots(page, "grok-fixed");
+  assert.equal(await action.count(), 0);
+  assert.ok(!engine.dedupe().grokFallbacks.some((item) => item.leaked));
+
+  const grokConfig = path.join(env.PACKDECK_GROK_HOME!, "config.toml");
+  const outsideDir = path.join(root, "outside-grok");
+  fs.mkdirSync(outsideDir, { recursive: true });
+  const outsideConfig = path.join(outsideDir, "config.toml");
+  fs.writeFileSync(outsideConfig, '[cli]\ninstaller = "internal"\n');
+  const probe = path.join(outsideDir, "probe-link");
+  let canLink = true;
+  try {
+    fs.symlinkSync(outsideConfig, probe, "file");
+    fs.unlinkSync(probe);
+  } catch (error) {
+    if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM") throw error;
+    canLink = false;
+  }
+  if (canLink) {
+    fs.writeFileSync(claude, JSON.stringify({ enabledPlugins: { "pd-work@packdeck": true } }));
+    fs.rmSync(grokConfig);
+    fs.symlinkSync(outsideConfig, grokConfig, "file");
+    await rescan(page);
+    await openHomeDuplicates(page);
+    await details.getByText(/Packdeck leaves this plugin setting in place\./).waitFor();
+    await homeDedupeShots(page, "blocked-leak");
+    assert.equal(await action.count(), 0, "a blocked Grok config offers no Deduplicate button");
+  }
+});
+
+journey("Home hides Deduplicate for a retained plugin-plus-skill hook until one copy becomes stale", { timeout: 90_000 + QUIT_ROOM_MS + 6 * SHOT_ROOM_MS }, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  const engine = engineFromEnv(env);
+  const source = path.join(root, "release");
+  const script = '#!/usr/bin/env node\nprocess.exit(0);\n';
+  const command = 'node "${CLAUDE_PLUGIN_ROOT}/check.mjs" --strict';
+  fs.mkdirSync(path.join(source, ".claude-plugin"), { recursive: true });
+  fs.mkdirSync(path.join(source, "hooks"));
+  fs.mkdirSync(path.join(source, "skills", "ship"), { recursive: true });
+  fs.writeFileSync(path.join(source, "check.mjs"), script);
+  fs.writeFileSync(path.join(source, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "release", version: "1.0.0" }));
+  const declared = { hooks: { PreToolUse: [{ hooks: [{ type: "command", command }] }] } };
+  fs.writeFileSync(path.join(source, "hooks", "hooks.json"), JSON.stringify(declared));
+  const skillText = (withHook: boolean) => `---\nname: ship\ndescription: Ships a release.\n${withHook ? `hooks: ${JSON.stringify(declared.hooks)}\n` : ""}---\nShip it.\n`;
+  fs.writeFileSync(path.join(source, "skills", "ship", "SKILL.md"), skillText(true));
+  const pack = engine.add(source);
+  for (const part of engine.parts()) if (part.kind === "hook") engine.allowPart(part.id, part.hash);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", pack.id);
+  engine.on("Work");
+
+  const { page } = await launch(root, env);
+  const details = await openHomeDuplicates(page);
+  const action = details.getByRole("button", { name: "Deduplicate", exact: true });
+  const overlap = details.getByText(/Skill ship in published plugin pd-work (?:declares|still declares) hook/);
+  await overlap.waitFor();
+  await homeDedupeShots(page, "retained-plugin-skill");
+  assert.equal(await action.count(), 0, "an unchanged plugin-plus-skill hook stays after rebuilding");
+
+  fs.writeFileSync(path.join(env.PACKDECK_HOME!, "library", pack.id, "files", "skills", "ship", "SKILL.md"), skillText(false));
+  await rescan(page);
+  await openHomeDuplicates(page);
+  await details.getByText(/Skill ship in published plugin pd-work still declares hook.*run packdeck dedupe --fix to regenerate/).waitFor();
+  await homeDedupeShots(page, "stale-plugin-skill");
+  await action.click();
+  await idle(page);
+  await overlap.waitFor({ state: "hidden" });
+  await homeDedupeShots(page, "stale-plugin-skill-fixed");
+  assert.equal(await action.count(), 0);
+});
+
+
 // A long hook command left only a few pixels for its explanation on Home. Shadowed items and Grok plugin names use the same layout.
 journey("Home gives duplicate, shadowed and plugin explanations room below long names", { timeout: 90_000 + QUIT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t);
@@ -5394,8 +5623,7 @@ if (payload.includes("rm -rf")) {
   assert.match(await page.locator('[data-need="duplicates"]').innerText(), /^1 thing may load twice/);
   await page.locator('[data-focus-key="dedupe-details-toggle"]').click();
   assert.match(await page.locator('[data-testid="dedupe-details"]').innerText(), /shared-review/);
-  await page.locator('[data-focus-key="dedupe-fix"]').click();
-  await idle(page);
+  assert.equal(await page.locator('[data-focus-key="dedupe-fix"]').count(), 0, "personal copies cannot be fixed by Deduplicate");
   await page.locator('#nav [data-focus-key="nav:skills"]').click();
 
   // 3. Hooks tab: library hook Approve/Deny + installed hook interactive Test Run

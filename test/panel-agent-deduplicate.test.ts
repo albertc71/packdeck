@@ -96,7 +96,7 @@ test("bounded check: the Agent Inspector offers Deduplicate only for a warning t
   }
 });
 
-// One refusal stops the whole fix, so what each Inspector offers is checked against the real fix in the same state.
+// One refusal stops the whole fix, so what Home and each Inspector offer is checked against the real fix in the same state.
 function refusalBox(t: TestContext) {
   const root = scratchFolder(t, "pd-fix-refused-");
   const homes = defaultHomes(root);
@@ -121,7 +121,7 @@ function refusalBox(t: TestContext) {
 }
 type RefusalBox = ReturnType<typeof refusalBox>;
 
-test("bounded check: neither Inspector offers Deduplicate where a check or agent settings edit would stop the fix", (t) => {
+test("bounded check: neither Home nor an Inspector offers Deduplicate where a check or agent settings edit would stop the fix", (t) => {
   const moveBehindLink = (place: string, root: string, kind: "junction" | "file") => {
     const moved = path.join(root, "moved");
     if (fs.existsSync(place)) fs.renameSync(place, moved);
@@ -175,10 +175,11 @@ test("bounded check: neither Inspector offers Deduplicate where a check or agent
     const box = refusalBox(t);
     arrange?.(box);
     closed(shut ? [shut(box)] : [], () => {
-      const { subagents, hooks } = createPanelRequests(box.open(commands))["packdeck.snapshot"]();
+      const { subagents, hooks, dedupe } = createPanelRequests(box.open(commands))["packdeck.snapshot"]();
       const pair = subagents.filter(({ duplicateStatus }) => duplicateStatus.status === "active-duplicate").map(({ canDeduplicate }) => Boolean(canDeduplicate));
       assert.deepEqual(pair, withoutGrok ? [] : [!refusal, !refusal], `subagents: ${name}`);
       assert.equal(hooks.some(({ canDeduplicate }) => canDeduplicate), !refusal, `hooks: ${name}`);
+      assert.equal([...dedupe.activeDuplicates, ...dedupe.grokFallbacks, ...dedupe.warnings].some(({ fixable }) => fixable), !refusal, `Home: ${name}`);
       const config = path.join(box.homes.grok, "config.toml");
       const text = () => fs.existsSync(config) ? fs.readFileSync(config, "utf8") : "";
       const waiting = text();

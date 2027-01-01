@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import os from "node:os";
-import { markAgentPluginDuplicates } from "./agents.ts";
+import { markAgentPluginDuplicates, type AgentSwitch } from "./agents.ts";
 import { startsProgram } from "./ai-programs.ts";
 import { engineFromEnv, type SendStage } from "./engine.ts";
 import { liveText } from "./live-text.ts";
@@ -435,9 +435,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     const closed = [...engine.closedAgentFolders(), ...emptied];
     // Two skill roots can hold the same folder, which is named once.
     const unopened = new Map<string, UnopenedFolder>(closed.map(({ path, error, emptied }) => [path, { path, code: error.code ?? "error", agentFolder: true, ...(emptied ? { emptied } : {}) }]));
-    let fixBlocked = false;
-    const named = (holds: Omit<UnopenedFolder, "path" | "code">) => (folder: string, { code }: NodeJS.ErrnoException, blocksFix = false) => {
-      fixBlocked ||= blocksFix;
+    const named = (holds: Omit<UnopenedFolder, "path" | "code">) => (folder: string, { code }: NodeJS.ErrnoException) => {
       if (!insideClosed(closed, folder)) unopened.set(folder, { path: folder, code: code ?? "error", ...holds });
     };
     // Outside the shared reads, because taking the write lock can first finish an interrupted write.
@@ -460,14 +458,14 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       try { bindings = engine.bindings(); } catch (error) { bindingsError = failure(error); }
       // Each agent's own choice of copies is more than half of a large library's answer, and the screens show only the
       // names of the skills it leaves an agent with.
-      const { harnesses, ...dedupe } = engine.dedupe({
+      const { harnesses, fixRefused, ...dedupe } = engine.dedupe({
         unopened: named({ pluginFolder: true }),
-        unopenedPlugin: (folder, error, above, blocksFix) => named(above ? { pluginFolder: true, switchesGoOn: true } : { profilePlugin: true })(folder, error, blocksFix),
+        unopenedPlugin: (folder, error, above) => named(above ? { pluginFolder: true, switchesGoOn: true } : { profilePlugin: true })(folder, error),
+        forecastFix: true,
       });
       // One refusal stops the whole rebuild, including a fix for a different agent.
-      fixBlocked ||= engine.dedupeFixRefused();
-      const hooks = finishHooks(fixBlocked ? undefined : harnesses);
-      const markedSubagents = markAgentPluginDuplicates(finishSubagents(fixBlocked ? undefined : dedupe.warnings), dedupe.activeDuplicates);
+      const hooks = finishHooks(fixRefused ? undefined : harnesses);
+      const markedSubagents = markAgentPluginDuplicates(finishSubagents(fixRefused ? undefined : dedupe.warnings), dedupe.activeDuplicates);
       // Grok Build's own settings go by a skill's name and Antigravity's by its folder's name, so they hold off a
       // profile's copy too, although the plugin written for the agent has it. That copy's folder has the skill's name.
       const grokSkillsOff = engine.grokSkillsOff();
@@ -748,10 +746,11 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     },
     "packdeck.agents.list": ({ harness, sourceKind, agentKind }: { harness?: HarnessId; sourceKind?: "installed" | "library"; agentKind?: "agent" | "persona" } = {}) =>
       engine.agents({ ...(harness ? { harness } : {}), ...(sourceKind ? { sourceKind } : {}), ...(agentKind ? { agentKind } : {}) }),
-    "packdeck.agents.toggle": ({ id, enabled, harness }: { id: string; enabled: boolean; harness?: HarnessId }) =>
-      engine.toggleAgent(id, enabled, harness),
-    "packdeck.agents.toggleMany": ({ items }: { items: Array<{ id: string; enabled: boolean; harness?: HarnessId }> }) =>
-      engine.toggleAgentsMany(items),
+    // A press that names an agent is for that agent alone until the person was told which others the switch reaches.
+    "packdeck.agents.toggle": ({ id, enabled, harness, told = harness ? [harness] : undefined }: AgentSwitch) =>
+      engine.toggleAgent(id, enabled, harness, undefined, told),
+    "packdeck.agents.toggleMany": ({ items }: { items: AgentSwitch[] }) =>
+      engine.toggleAgentsMany(items.map(({ told, ...item }) => ({ ...item, told: told ?? (item.harness ? [item.harness] : undefined) }))),
     "packdeck.agents.read": ({ id }: { id: string }) => whileShowing(() => engine.readAgent(id), engine.emptiedAgentFolders()),
     "packdeck.nativePlugins.list": () => engine.nativePlugins(),
     "packdeck.instructions.list": () => engine.instructions(),

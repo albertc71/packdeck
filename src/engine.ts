@@ -10,11 +10,11 @@ import path from "node:path";
 import { setImmediate as yieldTurn } from "node:timers/promises";
 import { needsPreview, switchClashes } from "./profile-preview-rule.ts";
 import { forgetPreviewed, markPreviewed, previewedUnchanged, profileScope } from "./profile-previews.ts";
-import { GROK_EFFECT, publicationHome, publicationPacks, profileOmissions, savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, allProfileClashes, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, checkDedupeFix, clashes, codexSkillAvailability, switchOffCodexSkill, grokCopies, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, finishRestore, grokSkillsOff, keepStoppedWrite, settingsReloads, profileOutcome, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, refreshWithdrawnGrokCopies, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, watchAgentFolders, writeProfilePlugins, writtenSkillOffs, type ApplyOptions, type GrokPluginOverrides, type PluginWrites } from "./apply.ts";
+import { GROK_EFFECT, publicationHome, publicationPacks, profileOmissions, savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, allProfileClashes, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, clashes, codexSkillAvailability, dedupeCopyChange, draftDedupeFix, switchOffCodexSkill, grokCopies, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, finishRestore, grokSkillsOff, keepStoppedWrite, settingsReloads, profileOutcome, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, refreshWithdrawnGrokCopies, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, watchAgentFolders, writeProfilePlugins, writtenSkillOffs, type ApplyOptions, type GrokPluginOverrides, type PluginWrites } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { jobLauncher, launcherEnv, POWERSHELL_LIMITED, powershellLimitedNote } from "./windows-job.ts";
 import { isSavedCopy } from "./copy-switches.ts";
-import { assertPluginsOpen, closedSubagentFolders, runDedupeCheck, type DedupeReport, type UnopenedGrokFolder, type UnopenedPlugin } from "./dedupe.ts";
+import { assertPluginsOpen, closedSubagentFolders, runDedupeCheck, type DedupeReport, type DedupeWarning, type UnopenedPlugin } from "./dedupe.ts";
 import {
   listBindingViews,
   prepareBindingProfileDelete,
@@ -41,9 +41,9 @@ import { crewBadge, crewScanner, crewSource, crewState, infinitaryDataFolder, re
 import { CREW_ID, CREW_LABEL, CREW_RELOAD, CREW_ROOTS, type CrewBadge, type CrewConfig, type CrewCopy } from "./crew-reader-contract.ts";
 import { checkQuarantineRestore, isStrictDescendant, orderQuarantineRestores, pruneQuarantinedAncestors, quarantineSkill, restoreAllQuarantined, restoreAllQuarantinedEntities, restoreQuarantinedSkill, skillQuarantinePaths, SkillStaysOnError, switchRoutes, undoMergedRestore, type MergeRestoreUndo } from "./quarantine.ts";
 import { publicHookRecord } from "./hook-env.ts";
-import { LIBRARY_HOOK_HARNESSES, readHooks, readHookSource, restoreAllStashedHooks, scanHooks, switchNamedHooks, toggleHook, toggleHooksMany, type HookBatchItem, type HookSourceRead, type HookSwitchMode, type HookToggleResult, type HooksToggleManyResult, type UnopenedHookPlugin } from "./hooks.ts";
+import { isCodexConfigTomlHook, legacyHookRefOf, LIBRARY_HOOK_HARNESSES, readHooks, readHookSource, restoreAllStashedHooks, scanHooks, switchNamedHooks, toggleHook, toggleHooksMany, type HookBatchItem, type HookSourceRead, type HookSwitchMode, type HookToggleResult, type HooksToggleManyResult, type UnopenedHookPlugin } from "./hooks.ts";
 import { hookGuardrails, previewHookGuardrails, previewHookTest, removeHookGuardrail, runHookTest, saveHookGuardrail, verifyHookGuardrails, type HookGuardrailInput, type HookRunOptions, type HookTestOptions, type HookTestPreview, type HookTestResult } from "./hook-runner.ts";
-import { LIBRARY_AGENT_HARNESSES, markRemovableAgentLoads, readAgentSource, scanAgents, toggleAgent, toggleAgentsMany, type AgentSourceRead, type AgentToggleResult } from "./agents.ts";
+import { LIBRARY_AGENT_HARNESSES, markRemovableAgentLoads, readAgentSource, scanAgents, toggleAgent, toggleAgentsMany, type AgentSourceRead, type AgentSwitch, type AgentToggleResult } from "./agents.ts";
 import { scanNativePlugins, skillsKeptByPlugins, type NativePluginReport } from "./native-plugins.ts";
 import { scanInstructionsAndRules, type InstructionsDriftReport } from "./instructions-drift.ts";
 import { LIBRARY_SERVER_HARNESSES, createMcpAuditContext, readMcpServerSource, restoreAllStashedMcpServers, scanMcpAndPartSummaries, scanMcpServers, toggleMcpServer, toggleMcpServersMany, type McpSourceRead, type McpToggleResult } from "./mcp.ts";
@@ -203,14 +203,51 @@ function mergeTags(existing: string[], add: string[], remove: Set<string> = new 
   return normalizeTags([...existing.filter((item) => !remove.has(item.toLowerCase())), ...add]);
 }
 
-// An older tag holds only the id, so keep the association visible at the first matching scan. Never fall back to
-// that id on later reads: a different command can take it, even while the tagged command is still in the file.
-function bindHookTags(tags: Record<string, string[]>, hooks: HookRecord[]): Map<string, string> {
+const rawHooksForSnapshot = new WeakMap<HookRecord[], HookRecord[]>();
+
+function hookTagBindings(hooks: HookRecord[]): Map<string, string> {
   const keys = new Map<string, string>();
-  for (const { id, tagKey } of hooks) {
-    if (!tagKey) continue;
-    const legacy = `hook:${id}`;
-    keys.set(legacy, tagKey);
+  const idCounts = new Map<string, number>();
+  const tagKeyCounts = new Map<string, number>();
+  const legacyIdCounts = new Map<string, number>();
+  const legacyTagKeyCounts = new Map<string, number>();
+  for (const hook of hooks) {
+    idCounts.set(hook.id, (idCounts.get(hook.id) ?? 0) + 1);
+    if (hook.tagKey) tagKeyCounts.set(hook.tagKey, (tagKeyCounts.get(hook.tagKey) ?? 0) + 1);
+    const ref = legacyHookRefOf(hook);
+    if (ref) {
+      legacyIdCounts.set(ref.legacyId, (legacyIdCounts.get(ref.legacyId) ?? 0) + 1);
+      if (ref.legacyTagKey) legacyTagKeyCounts.set(ref.legacyTagKey, (legacyTagKeyCounts.get(ref.legacyTagKey) ?? 0) + 1);
+    }
+  }
+  for (const hook of hooks) {
+    if (!hook.tagKey) continue;
+    keys.set(`hook:${hook.id}`, hook.tagKey);
+    const ref = legacyHookRefOf(hook);
+    if (!ref) continue;
+    if ((idCounts.get(ref.legacyId) ?? 0) === 0 && (legacyIdCounts.get(ref.legacyId) ?? 0) === 1) {
+      keys.set(`hook:${ref.legacyId}`, hook.tagKey);
+    }
+    if (ref.legacyTagKey && (tagKeyCounts.get(ref.legacyTagKey) ?? 0) === 0 && (legacyTagKeyCounts.get(ref.legacyTagKey) ?? 0) === 1) {
+      keys.set(ref.legacyTagKey, hook.tagKey);
+    }
+  }
+  return keys;
+}
+
+function hasBindableHookTags(tags: Record<string, string[]>, hooks: HookRecord[]): boolean {
+  for (const legacy of hookTagBindings(hooks).keys()) {
+    if (tags[legacy]) return true;
+  }
+  return false;
+}
+
+// An older tag holds only the id (or a pre-fix parted matcher's reserved slot), so keep the association visible at the
+// first matching scan. Never fall back to that key on later reads: a different command can take an unreserved id, and
+// deleting a recovered key prevents a cleared tag from returning.
+function bindHookTags(tags: Record<string, string[]>, hooks: HookRecord[]): Map<string, string> {
+  const keys = hookTagBindings(hooks);
+  for (const [legacy, tagKey] of keys) {
     if (!tags[legacy]) continue;
     tags[tagKey] = mergeTags(tags[tagKey] ?? [], tags[legacy]);
     delete tags[legacy];
@@ -650,8 +687,7 @@ export function openEngine(options: EngineOptions) {
   // displayed declaration directly, so a settings change between display and save cannot redirect the edit. An older tag
   // no snapshot has bound yet is bound before either edit, or the next snapshot would bring back what the edit cleared.
   const tagKeys = (keys: string[], tags: Record<string, string[]>) => {
-    const older = (key: string) => /^hook:(?!settings:)[^:]+:/.test(key);
-    if (!keys.some(older) && !(keys.some((key) => key.startsWith("hook:settings:")) && Object.keys(tags).some(older))) return keys;
+    if (!keys.some((key) => key.startsWith("hook:"))) return keys;
     const bound = bindHookTags(tags, scanHooks(options.homes, options.home));
     return keys.map((key) => bound.get(key) ?? key);
   };
@@ -2200,12 +2236,15 @@ export function openEngine(options: EngineOptions) {
         }
         const checked = profileHookMember(hook);
         if (!checked.ok) {
-          if (!hook.quarantined && !hook.stashed && hook.states.some((s) => s.status === "on")) {
+          const readOnlyCodex = isCodexConfigTomlHook(hook) && hook.states.every((s) => s.status === "read-only");
+          if (!hook.quarantined && !hook.stashed && (hook.states.some((s) => s.status === "on") || readOnlyCodex)) {
             omitted.push({
               reason: "installed-hook",
               kind: "hook",
               name: hook.name,
-              detail: "Installed hook stays local; toggle it directly in Hooks.",
+              detail: readOnlyCodex
+                ? "Read-only installed hook stays local; edit it in its config file."
+                : "Installed hook stays local; toggle it directly in Hooks.",
             });
           }
           continue;
@@ -3177,8 +3216,22 @@ export function openEngine(options: EngineOptions) {
         }
       });
     },
-    dedupe(opts?: { fix?: boolean; verifyGrok?: boolean; grokBin?: string; unopened?: UnopenedGrokFolder; unopenedPlugin?: UnopenedPlugin }): DedupeReport & { applied?: ApplyReport } {
-      const check = (homes: Homes) => runDedupeCheck(options.home, homes, { verifyGrok: opts?.verifyGrok, grokBin: opts?.grokBin, unopened: opts?.unopened, unopenedPlugin: opts?.unopenedPlugin });
+    dedupe(opts?: { fix?: boolean; verifyGrok?: boolean; grokBin?: string; unopened?: DiscoverOptions["unopened"]; unopenedPlugin?: UnopenedPlugin; forecastFix?: boolean }): DedupeReport & { applied?: ApplyReport; fixRefused?: boolean } {
+      let fix: ReturnType<typeof draftDedupeFix> | undefined;
+      if (opts?.forecastFix) {
+        try {
+          // The Library reads a file it cannot parse as an empty one, but the fix stops there.
+          fix = collectingSettingsErrors(undefined, () => leavingClosed(() => draftDedupeFix(options.home, { ...options, ...effectiveHomes() }), (drafted) => drafted));
+        } catch { /* Any refusal hides the button everywhere; a run of the fix is what names it. */ }
+      }
+      const copyChange = opts?.forecastFix ? dedupeCopyChange(fix) : undefined;
+      const check = (homes: Homes) => runDedupeCheck(options.home, homes, {
+        verifyGrok: opts?.verifyGrok,
+        grokBin: opts?.grokBin,
+        unopened: opts?.unopened,
+        unopenedPlugin: opts?.unopenedPlugin,
+        copyChange,
+      });
       // The desktop snapshot already names unopened folders and shares its scan with the rest of the Library.
       // A standalone report needs its own warnings, not a clean bill of health for a partial scan; runDedupeCheck leaves
       // out absent agents, including any whose own folder is closed, while leavingOut skips the closed folders themselves.
@@ -3196,7 +3249,7 @@ export function openEngine(options: EngineOptions) {
           return { ...report, clean: false };
         }
       }
-      if (!opts?.fix) return check(registry().homes);
+      if (!opts?.fix) return { ...check(registry().homes), ...(opts?.forecastFix ? { fixRefused: !fix } : {}) };
       let left: ClosedFolder[] = [];
       const applied = locked(() => leavingClosed((closed) => {
         left = closed;
@@ -3205,16 +3258,11 @@ export function openEngine(options: EngineOptions) {
       }, named, (once) => `it changed nothing there and kept its record of what it wrote there. ${once}, run packdeck dedupe --fix again.`));
       // Only the folders the fix named are left out, so one that closed since then stops the check by name. The writer
       // can omit recorded duplicates for a closed agent, but the report cannot check what that agent currently loads.
-      return { ...leavingOut(left, () => check(registry().homes)), applied };
-    },
-    dedupeFixRefused(): boolean {
-      try {
-        // The Library reads a file it cannot parse as an empty one, but the fix stops there.
-        collectingSettingsErrors(undefined, () => leavingClosed(() => checkDedupeFix(options.home, options), (checked) => checked));
-        return false;
-      } catch {
-        return true;
-      }
+      const report = leavingOut(left, () => check(registry().homes));
+      const warnings = applied.effects.length
+        ? report.warnings.map((warn) => closedPluginWarningCovered(warn, applied.effects) ? { ...warn, inEffects: true as const } : warn)
+        : report.warnings;
+      return { ...report, warnings, applied };
     },
     loadout(opts?: { workspaceDir?: string; pendingReloads?: string[] }): LoadoutReport {
       const expanded = auditWorkspace(opts?.workspaceDir, os.homedir());
@@ -3314,10 +3362,14 @@ export function openEngine(options: EngineOptions) {
       return { packageRunners: next, ...refreshed };
     },
     bindSettingsHookTags(hooks: HookRecord[], tags: Record<string, string[]>) {
-      if (!hooks.some((hook) => hook.tagKey && tags[`hook:${hook.id}`])) return tags;
+      if (!Object.keys(tags).some((key) => key.startsWith("hook:"))) return tags;
+      const sourceHooks = rawHooksForSnapshot.get(hooks) ?? hooks;
+      if (!hasBindableHookTags(tags, sourceHooks)) return tags;
       return locked(() => {
         const current = loadTags(options.home);
-        bindHookTags(current, hooks);
+        const freshHooks = scanHooks(options.homes, options.home);
+        if (!hasBindableHookTags(current, freshHooks)) return current;
+        bindHookTags(current, freshHooks);
         saveTags(options.home, current);
         return current;
       });
@@ -3379,11 +3431,16 @@ export function openEngine(options: EngineOptions) {
       rejectedAntigravityFile?: (issue: AntigravityHookFileRejection) => void,
     ) {
       const finish = readHooks(options.homes, options.home, { unopened, rejectedAntigravityFile });
-      return (harnesses?: DedupeReport["harnesses"]) => finish(harnesses && {
-        harnesses,
-        // Without agent commands the generated plugin changes but Codex's cache does not.
-        installsInCodex: Boolean(options.registerWithCli && options.runner) && harnesses.some(({ harness }) => harness === "codex"),
-      }).map(publicHookRecord);
+      return (harnesses?: DedupeReport["harnesses"]) => {
+        const all = finish(harnesses && {
+          harnesses,
+          // Without agent commands the generated plugin changes but Codex's cache does not.
+          installsInCodex: Boolean(options.registerWithCli && options.runner) && harnesses.some(({ harness }) => harness === "codex"),
+        });
+        const mapped = all.map(publicHookRecord);
+        rawHooksForSnapshot.set(mapped, all);
+        return mapped;
+      };
     },
     hooks(
       filters?: { harness?: HarnessId; sourceKind?: HookRecord["sourceKind"]; event?: string },
@@ -3471,10 +3528,10 @@ export function openEngine(options: EngineOptions) {
     readAgent(id: string): AgentSourceRead {
       return readAgentSource(options.homes, options.home, id);
     },
-    toggleAgent(id: string, enabled: boolean, harness?: HarnessId, mode?: "named"): AgentToggleResult {
-      return toggleAgent(options.home, options, id, enabled, harness, mode);
+    toggleAgent(id: string, enabled: boolean, harness?: HarnessId, mode?: "named", told?: HarnessId[]): AgentToggleResult {
+      return toggleAgent(options.home, options, id, enabled, harness, mode, told);
     },
-    toggleAgentsMany(items: Array<{ id: string; enabled: boolean; harness?: HarnessId }>, mode?: "named") {
+    toggleAgentsMany(items: AgentSwitch[], mode?: "named") {
       return toggleAgentsMany(options.home, options, items, mode);
     },
     skillsKeptByPlugins(): KeptByPlugin[] {
@@ -3721,7 +3778,7 @@ export function openEngine(options: EngineOptions) {
       // nothing an agent may run is missing from the list. A profile's list names only copies of that profile's plugin, and
       // a closed plugins folder, which may hold one.
       const slug = profileName === undefined ? null : pluginSlug(profileName);
-      const unknown = unlistedParts(active.filter(({ id, where, copy, unopened }) => !listed.has(id) && (slug === null || (unopened && copy === undefined) || where.split(/[\\/]/).includes(slug))));
+      const unknown = unlistedParts(active.filter(({ id, where, copy, unopened, closed }) => !listed.has(id) && (slug === null || ((unopened || closed) && copy === undefined) || where.split(/[\\/]/).includes(slug))));
       // What is at a generated plugin's staging name is no copy agents load: it is listed as kept, with the
       // profile whose plugin that name is for.
       const kept = audited.filter((item) => item.kept && (slug === null || item.slug === slug));
@@ -4224,12 +4281,14 @@ export function openEngine(options: EngineOptions) {
     }),
     toggleAgent: (...args: Parameters<typeof engine.toggleAgent>) => locked(() => {
       const result = switching(() => engine.toggleAgent(...args), nextSwitch);
-      const [id, on, harness] = args;
-      recordDirectReceipt(options.home, "subagent", `Switch subagent ${id}${harness ? ` for ${harness}` : ""} ${on ? "on" : "off"}`, result.effects, "Toggle the subagent back, or use Restore agent settings.");
+      if (result.shared) return { ...result, effects: [] };
+      const [id, on, harness, , told = harness ? [harness] : []] = args;
+      recordDirectReceipt(options.home, "subagent", `Switch subagent ${id}${told.length ? ` for ${told.join(", ")}` : ""} ${on ? "on" : "off"}`, result.effects, "Toggle the subagent back, or use Restore agent settings.");
       return result;
     }),
     toggleAgentsMany: (...args: Parameters<typeof engine.toggleAgentsMany>) => locked(() => {
       const result = switching(() => engine.toggleAgentsMany(...args));
+      if (result.shared) return { ...result, effects: [] };
       recordDirectReceipt(options.home, "subagent", `Switch ${args[0].length} subagent${args[0].length === 1 ? "" : "s"}`, result.effects, "Toggle those subagents back, or use Restore agent settings.");
       return result;
     }),
@@ -5107,6 +5166,31 @@ function appendProfileMember(profile: Profile, item: ProfileMember): void {
         ? { packId: item.packId, skillName: item.skillName }
         : { packId: item.packId, skillName: item.skillName, relativePath: item.relativePath },
   );
+}
+
+// Whether dedupe --fix's applied.effects already names this closed Antigravity, Codex or Claude Code plugins or cache
+// folder in plain words (resolving linked agent homes so both CLI and desktop app agree).
+function closedPluginWarningCovered(warn: DedupeWarning, effects: readonly string[]): boolean {
+  if (warn.code !== "unreadable-path" || !warn.path) return false;
+  if (!warn.message.startsWith(`${warn.path} could not be read (`) && !warn.message.startsWith(`${warn.path} could not be listed (`)) return false;
+  const places = [warn.path];
+  try {
+    const real = fs.realpathSync.native(warn.path);
+    if (real !== warn.path) places.push(real);
+  } catch {
+    try {
+      const realParent = fs.realpathSync.native(path.dirname(warn.path));
+      const joined = path.join(realParent, path.basename(warn.path));
+      if (joined !== warn.path) places.push(joined);
+    } catch {}
+  }
+  return places.some((place) => effects.some((line) =>
+    ((line.startsWith(`Packdeck could not open ${place} (`) || line.startsWith(`Packdeck could not open ${place}, `))
+      && (line.includes(", so it changed nothing there and left Antigravity's settings for unchecked profile plugins")
+        || line.includes(", so it changed nothing there and could not check ")))
+    || ((line.startsWith(`Packdeck could not list ${place} (`) || line.startsWith(`Packdeck could not list ${place}, `))
+      && line.includes(", so it could not check all of "))
+  ));
 }
 
 export type { Homes };
