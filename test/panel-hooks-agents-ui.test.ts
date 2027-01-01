@@ -22,7 +22,7 @@ function writeSkill(dir: string, name: string, description: string) {
   );
 }
 
-async function setupHub(t: import("node:test").TestContext, opts: { emptySkills?: boolean; slowHook?: boolean; grokDesktop?: boolean; packHook?: string } = {}) {
+async function setupHub(t: import("node:test").TestContext, opts: { emptySkills?: boolean; slowHook?: boolean; grokDesktop?: boolean; packHook?: string; extraClaudeGroups?: Array<{ matcher?: string; hooks: Record<string, unknown>[] }> } = {}) {
   const { dir, dom, mount } = panelWindow(t);
 
   const claudeHome = path.join(dir, ".claude");
@@ -79,6 +79,7 @@ if (payload.includes("rm -rf")) {
             matcher: "Bash",
             hooks: [{ type: "command", command: `${JSON.stringify(process.execPath)} ${JSON.stringify(guardScript)}`, timeout: 15 }],
           },
+          ...(opts.extraClaudeGroups ?? []),
         ],
       },
     }, null, 2),
@@ -478,6 +479,55 @@ test("Hook Test Run Stop cancels a running hook cleanly via packdeck.hook.cancel
   await waitForDom(doc, "cancelled test finishes", () => doc.querySelector('[data-testid="hook-test-result"]'));
   assert.ok(calls.some((c) => c.name === "packdeck.hook.cancel"), "Stop dispatched packdeck.hook.cancel");
   assert.match(doc.querySelector('[data-testid="hook-verdict-badge"]')!.textContent!, /Cancelled/);
+  await tick();
+});
+
+test("Hook Test Run refuses a Claude Code agent hook, hides Saved guardrails and Resolved command, and keeps Run test disabled", async (t) => {
+  const { doc, nav, calls, idle } = await setupHub(t, {
+    extraClaudeGroups: [
+      { matcher: "Edit", hooks: [{ type: "agent", prompt: "Verify all tests pass; echo pwned" }] },
+      { matcher: "Write", hooks: [{ type: "prompt", prompt: "Confirm edits stay inside src/" }] },
+    ],
+  });
+
+  nav("skills");
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:hooks"]')!.click();
+
+  const inspectButton = (needle: string) =>
+    [...doc.querySelectorAll<HTMLButtonElement>('[data-focus-key^="hook-inspect:"]')]
+      .find((b) => (b.title || b.textContent || "").includes(needle))!;
+
+  await openItem(doc, inspectButton("Verify all tests pass; echo pwned"));
+  await openPart(doc, "try");
+  await waitForDom(doc, "agent hook preview loaded", () => doc.querySelector('[data-testid="hook-preview-hash"]'));
+  const agentTab = doc.querySelector('[data-testid="hook-test-run-tab"]')!;
+  assert.match(agentTab.textContent!, /Agent hooks are evaluated by an LLM/);
+  assert.equal(doc.querySelector<HTMLButtonElement>('[data-focus-key="hook-test-run"]')?.disabled, true);
+  assert.ok(!agentTab.querySelector('[aria-label="Saved guardrails"]'));
+  assert.doesNotMatch(agentTab.textContent!, /Resolved command/);
+  assert.match(doc.querySelector('[data-testid="hook-preview-timeout"]')!.textContent!, /60s/);
+
+  const panelSwitch = itemPanel(doc)!.querySelector<HTMLButtonElement>('[data-focus-key="panel-switch"]')!;
+  panelSwitch.click();
+  await idle();
+  await waitForDom(doc, "stashed agent hook stays refused", () =>
+    doc.querySelector('[data-testid="hook-state"]')?.textContent?.includes("Off")
+      && doc.querySelector<HTMLButtonElement>('[data-focus-key="hook-test-run"]')?.disabled === true,
+  );
+  assert.match(doc.querySelector('[data-testid="hook-test-run-tab"]')!.textContent!, /Agent hooks are evaluated by an LLM/);
+  assert.ok(!doc.querySelector('[aria-label="Saved guardrails"]'));
+  await closePanel(doc);
+
+  await openItem(doc, inspectButton("Confirm edits stay inside src/"));
+  await openPart(doc, "try");
+  await waitForDom(doc, "prompt hook preview loaded", () => doc.querySelector('[data-testid="hook-preview-hash"]'));
+  const promptTab = doc.querySelector('[data-testid="hook-test-run-tab"]')!;
+  assert.match(promptTab.textContent!, /Prompt hooks are evaluated by an LLM/);
+  assert.equal(doc.querySelector<HTMLButtonElement>('[data-focus-key="hook-test-run"]')?.disabled, true);
+  assert.ok(!promptTab.querySelector('[aria-label="Saved guardrails"]'));
+  assert.doesNotMatch(promptTab.textContent!, /Resolved command/);
+  assert.equal(calls.filter((c) => c.name === "packdeck.hook.test").length, 0);
+  await closePanel(doc);
   await tick();
 });
 

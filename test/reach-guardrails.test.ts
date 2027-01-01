@@ -258,7 +258,7 @@ test("PACK-418 review: the Hook Inspector's reach reads a standalone hook's own 
 // Formal rule (PACK-393 builder spec; VISION.md exact-byte approval): saved guardrails run only the cases and hook bytes
 // that were previewed. Bounded check: each of six changes, made after the preview or between the two cases, and no
 // change; then each hook kind saved guardrails do not support.
-test("PACK-418 formal: verification runs only the previewed cases and hook bytes (13 runs, 3 unsupported kinds)", async (t) => {
+test("PACK-418 formal: verification runs only the previewed cases and hook bytes (13 runs, 4 unsupported kinds)", async (t) => {
   type Change = (home: ReturnType<typeof guardedHome>) => { file: string; text: string };
   const store = (home: string, edit: (cases: Record<string, unknown>[]) => Record<string, unknown>[]) => {
     const file = path.join(home, "hook-guardrails.json");
@@ -303,6 +303,7 @@ test("PACK-418 formal: verification runs only the previewed cases and hook bytes
     ["an inline shell pipeline", (command) => ({ type: "command", command: `${command} | cat` }), /need a local command hook/],
     ["an HTTP hook", () => ({ type: "http", url: "http://127.0.0.1:9/hook" }), /need a local command hook/],
     ["a prompt hook", () => ({ type: "prompt", prompt: "Refuse a forced push." }), /Prompt hooks are evaluated by an LLM/],
+    ["an agent hook", () => ({ type: "agent", prompt: "Refuse a forced push." }), /Agent hooks are evaluated by an LLM/],
   ];
   for (const [kind, hook, reason] of unsupported) {
     const { root, homes, home, settings, scripts: [script], command } = guardedHome(t);
@@ -311,5 +312,17 @@ test("PACK-418 formal: verification runs only the previewed cases and hook bytes
     assert.throws(() => saveHookGuardrail(homes, home, id, { name: "Block force push", expect: "deny", stdinJson: toolInput("git push --force") }), reason, kind);
     assert.equal(fs.existsSync(path.join(home, "hook-guardrails.json")), false, kind);
     assert.deepEqual(executions(root), [], kind);
+  }
+
+  {
+    const { root, homes, home, settings, scripts: [script], command, hookId } = guardedHome(t);
+    const cmdText = command(script);
+    saveHookGuardrail(homes, home, hookId(), { name: "Block force push", expect: "deny", stdinJson: toolInput("git push --force") });
+    const savedId = hookId();
+    const { previewHash } = previewHookGuardrails(homes, home, savedId);
+    write(settings, JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "agent", prompt: cmdText }] }] } }));
+    assert.throws(() => previewHookGuardrails(homes, home, savedId), /Agent hooks are evaluated by an LLM/);
+    await assert.rejects(() => verifyHookGuardrails(homes, home, savedId, previewHash), /Agent hooks are evaluated by an LLM/);
+    assert.deepEqual(executions(root), []);
   }
 });

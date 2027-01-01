@@ -208,6 +208,15 @@ test("formal rule 2: bounded check of never-autorun, HTTP dry-run default, and z
                 { type: "command", command: `"${process.execPath}" "${cmdScript}"` },
                 { type: "http", url: `http://127.0.0.1:${port}/dry` },
                 { type: "prompt", prompt: "Verify command" },
+                { type: "agent", prompt: `Verify command; "${process.execPath}" "${cmdScript}"` },
+              ],
+            },
+          ],
+          PostToolUse: [
+            {
+              matcher: "Write",
+              hooks: [
+                { type: "agent", prompt: `Verify write; "${process.execPath}" "${cmdScript}"` },
               ],
             },
           ],
@@ -257,11 +266,13 @@ test("formal rule 2: bounded check of never-autorun, HTTP dry-run default, and z
     engine.allowPart(libChanged.partId, libChanged.approvalHash);
     fs.appendFileSync(path.join(libChanged.pluginRoot!, "hooks", "run.mjs"), "// modified after approval\n");
 
-    // Create both a quarantined standalone hook and a stashed inline hook.
+    // Create a quarantined standalone hook, a stashed command hook, and a stashed agent hook.
     const copilotHook = engine.hooks({ harness: "copilot" })[0];
-    const claudeCmdHook = engine.hooks({ harness: "claude" }).find((h) => h.kind === "command")!;
+    const claudeCmdHook = engine.hooks({ harness: "claude" }).find((h) => h.kind === "command" && !h.prompt)!;
+    const claudePostAgentHook = engine.hooks({ harness: "claude" }).find((h) => h.event === "PostToolUse" && h.prompt)!;
     engine.toggleHook(copilotHook.id, false);
     engine.toggleHook(claudeCmdHook.id, false);
+    engine.toggleHook(claudePostAgentHook.id, false);
 
     // Also add a second active installed command hook so installed/on command hooks are covered alongside stashed.
     const activeScript = path.join(homes.codex, "hooks", "active.mjs");
@@ -275,9 +286,11 @@ test("formal rule 2: bounded check of never-autorun, HTTP dry-run default, and z
 
     const panel = createPanelRequests(engine);
     const allHooks = engine.hooks();
-    assert.ok(allHooks.some((h) => h.sourceKind === "installed" && h.kind === "command" && !h.stashed && !h.quarantined), "missing installed command hook");
+    assert.ok(allHooks.some((h) => h.sourceKind === "installed" && h.kind === "command" && !h.prompt && !h.stashed && !h.quarantined), "missing installed command hook");
     assert.ok(allHooks.some((h) => h.sourceKind === "installed" && h.kind === "http"), "missing installed http hook");
     assert.ok(allHooks.some((h) => h.sourceKind === "installed" && h.kind === "prompt"), "missing installed prompt hook");
+    assert.ok(allHooks.some((h) => h.sourceKind === "installed" && h.kind === "command" && h.prompt && !h.stashed), "missing active installed agent hook");
+    assert.ok(allHooks.some((h) => h.sourceKind === "installed" && h.kind === "command" && h.prompt && h.stashed), "missing stashed installed agent hook");
     assert.ok(allHooks.some((h) => h.sourceKind === "installed" && h.kind === "extension"), "missing extension hook");
     assert.ok(allHooks.some((h) => h.sourceKind === "policy"), "missing policy hook");
     assert.ok(allHooks.some((h) => h.stashed === true), "missing stashed hook");
@@ -553,5 +566,198 @@ test("formal rule 3: bounded verdict totality and 256 KiB stream cap + timeout b
     const randSec = rng() < 0.3 ? rng() * 0.05 : rng() < 0.7 ? 1 + rng() * 119 : 121 + rng() * 10_000;
     const t = resolveTimeoutMs(undefined, { dialect: pick(HOOK_DIALECTS, rng), event: "PreToolUse", timeoutSec: randSec });
     assert.ok(t.timeoutMs >= MIN_HOOK_TIMEOUT_MS && t.timeoutMs <= Math.min(t.maxMs, MAX_HOOK_TIMEOUT_MS));
+  }
+});
+
+// Formal Rule 4 (Bounded exhaustive check):
+// Across every supported settings/stash source (Claude JSON active/stashed/legacy-stashed, Grok JSON,
+// Cursor JSON, Antigravity grouped JSON, Grok TOML active/stashed/legacy-stashed), every model-evaluated
+// handler shape (type: "agent"/"AGENT" with prompt/command/args, typeless prompt, type: "prompt"), and
+// every shell-metacharacter payload class, previewHookTest always reports runnable: false, resolvedCommand: null,
+// argv: [], useShell: false, and an explicit refusal reason, and runHookTest, packdeck.hook.test, and
+// saveHookGuardrail all refuse without starting a process, creating any marker file, or writing approvals.json.
+test("formal rule 4: bounded exhaustive check that model-evaluated agent and prompt hooks never run as programs", async (t) => {
+  const { root, homes, cleanup } = makeTempHomes();
+  try {
+    const marker = path.join(root, "never-created.marker");
+    const markerCmd = `echo ran > ${JSON.stringify(marker)}`;
+    const payloads = [
+      { label: "plain", text: "Verify all tests pass before finishing" },
+      { label: "semicolon", text: `Verify tests; ${markerCmd}` },
+      { label: "and-chain", text: `true && ${markerCmd}` },
+      { label: "subshell", text: `Check $(${markerCmd})` },
+      { label: "backtick", text: `Check \`${markerCmd}\`` },
+      { label: "pipe", text: `echo check | sh -c ${JSON.stringify(markerCmd)}` },
+    ] as const;
+
+    const jsonShapes: Array<{ label: string; expect: RegExp; make: (text: string) => Record<string, unknown> }> = [
+      { label: "type-agent-prompt", expect: /Agent hooks are evaluated by an LLM/, make: (text) => ({ type: "agent", prompt: text }) },
+      { label: "type-AGENT-prompt", expect: /Agent hooks are evaluated by an LLM/, make: (text) => ({ type: "AGENT", prompt: text }) },
+      { label: "type-agent-command", expect: /Agent hooks are evaluated by an LLM/, make: (text) => ({ type: "agent", command: text }) },
+      { label: "type-agent-args", expect: /Agent hooks are evaluated by an LLM/, make: (text) => ({ type: "agent", prompt: text, args: ["--strict"] }) },
+      { label: "typeless-prompt", expect: /Agent hooks are evaluated by an LLM/, make: (text) => ({ prompt: text }) },
+      { label: "type-prompt", expect: /Prompt hooks are evaluated by an LLM/, make: (text) => ({ type: "prompt", prompt: text }) },
+    ];
+
+    const tomlShapes: Array<{ label: string; expect: RegExp; type: string }> = [
+      { label: "toml-agent", expect: /Agent hooks are evaluated by an LLM/, type: "agent" },
+      { label: "toml-AGENT", expect: /Agent hooks are evaluated by an LLM/, type: "AGENT" },
+      { label: "toml-prompt", expect: /Prompt hooks are evaluated by an LLM/, type: "prompt" },
+      { label: "toml-PROMPT", expect: /Prompt hooks are evaluated by an LLM/, type: "PROMPT" },
+    ];
+
+    const engine = openEngine({
+      home: homes.packdeck,
+      homes,
+      allowRoots: [...new Set([...entityAllowRoots(homes), ...homes.skillRoots.map((r) => r.path)])],
+      registerWithCli: false,
+    });
+    const panel = createPanelRequests(engine);
+    const approvalsFile = path.join(homes.packdeck, "approvals.json");
+    const claudeSettings = path.join(homes.claude, "settings.json");
+    const grokJson = path.join(homes.grok, "hooks", "agent-check.json");
+    const cursorJson = path.join(homes.cursor!, "hooks.json");
+    const agyJson = path.join(homes.gemini, "hooks.json");
+    const grokToml = path.join(homes.grok, "config.toml");
+    const stashFile = path.join(homes.packdeck, "disabled-hooks.json");
+    fs.mkdirSync(path.dirname(grokJson), { recursive: true });
+
+    const assertRefused = async (id: string, expectReason: RegExp, caseLabel: string) => {
+      const preview = panel["packdeck.hook.preview"]({ id });
+      assert.equal(preview.runnable, false, `${caseLabel}: runnable must be false`);
+      assert.match(preview.refusedReason ?? "", expectReason, `${caseLabel}: refusedReason`);
+      assert.equal(preview.rawCommand, null, `${caseLabel}: rawCommand must be null`);
+      assert.equal(preview.resolvedCommand, null, `${caseLabel}: resolvedCommand must be null`);
+      assert.deepEqual(preview.argv, [], `${caseLabel}: argv must be empty`);
+      assert.equal(preview.useShell, false, `${caseLabel}: useShell must be false`);
+      assert.equal(preview.scriptPath, null, `${caseLabel}: scriptPath must be null`);
+      assert.equal(preview.scriptSha256, null, `${caseLabel}: scriptSha256 must be null`);
+      assert.ok(preview.warnings.includes(preview.refusedReason!), `${caseLabel}: warning missing refusedReason`);
+
+      await assert.rejects(
+        () => engine.runHookTest(id, { confirmed: true, previewHash: preview.previewHash }),
+        expectReason,
+        `${caseLabel}: runHookTest must reject`,
+      );
+      await assert.rejects(
+        () => panel["packdeck.hook.test"]({ id, previewHash: preview.previewHash }),
+        expectReason,
+        `${caseLabel}: panel packdeck.hook.test must reject`,
+      );
+      assert.throws(
+        () => engine.saveHookGuardrail(id, { name: "Guard", expect: "deny", stdinJson: "{}" }),
+        expectReason,
+        `${caseLabel}: saveHookGuardrail must reject`,
+      );
+      assert.equal(fs.existsSync(marker), false, `${caseLabel}: marker must never be created`);
+      assert.equal(fs.existsSync(approvalsFile), false, `${caseLabel}: approvals.json must never be created`);
+    };
+
+    let cases = 0;
+
+    const jsonFiles: Array<{ label: string; rootId: string; file: string; write: (groups: unknown[]) => void }> = [
+      { label: "claude-json", rootId: "claude", file: claudeSettings, write: (groups) => fs.writeFileSync(claudeSettings, JSON.stringify({ hooks: { PreToolUse: groups } })) },
+      { label: "grok-json", rootId: "grok", file: grokJson, write: (groups) => fs.writeFileSync(grokJson, JSON.stringify({ hooks: { PreToolUse: groups } })) },
+      { label: "cursor-json", rootId: "cursor", file: cursorJson, write: (groups) => fs.writeFileSync(cursorJson, JSON.stringify({ hooks: { preToolUse: groups } })) },
+      { label: "antigravity-json", rootId: "gemini", file: agyJson, write: (groups) => fs.writeFileSync(agyJson, JSON.stringify({ "agent-group": { enabled: true, PreToolUse: groups } })) },
+    ];
+    for (const source of jsonFiles) {
+      for (const shape of jsonShapes) {
+        const expectedByMatcher = new Map<string, { label: string; expect: RegExp }>();
+        const groups = payloads.map((payload, idx) => {
+          const matcher = `M${idx}`;
+          expectedByMatcher.set(matcher, { label: `${source.label}/${shape.label}/${payload.label}`, expect: shape.expect });
+          return { matcher, hooks: [shape.make(payload.text)] };
+        });
+        source.write(groups);
+        const scanned = engine.hooks().filter((h) => h.rootId === source.rootId && expectedByMatcher.has(h.matcher));
+        assert.equal(scanned.length, expectedByMatcher.size, `${source.label}/${shape.label}: expected every case scanned`);
+        for (const hook of scanned) {
+          const meta = expectedByMatcher.get(hook.matcher)!;
+          await assertRefused(hook.id, meta.expect, meta.label);
+          cases += 1;
+        }
+      }
+      fs.rmSync(source.file, { force: true });
+    }
+
+    for (const shape of jsonShapes) {
+      const claudeMeta = new Map<string, { label: string; expect: RegExp }>();
+      const groups = payloads.map((payload, idx) => {
+        const matcher = `M${idx}`;
+        claudeMeta.set(matcher, { label: `${shape.label}/${payload.label}`, expect: shape.expect });
+        return { matcher, hooks: [shape.make(payload.text)] };
+      });
+      fs.writeFileSync(claudeSettings, JSON.stringify({ hooks: { PreToolUse: groups } }));
+      const activeBatch = engine.hooks().filter((h) => h.rootId === "claude" && claudeMeta.has(h.matcher));
+      assert.equal(activeBatch.length, payloads.length);
+      for (const hook of activeBatch) engine.toggleHook(hook.id, false);
+      const newlyStashed = engine.hooks().filter((h) => h.rootId === "claude" && h.stashed);
+      assert.equal(newlyStashed.length, payloads.length);
+      for (const hook of newlyStashed) {
+        const meta = claudeMeta.get(hook.matcher)!;
+        await assertRefused(hook.id, meta.expect, `stashed-json/${meta.label}`);
+        cases += 1;
+      }
+      // Strip hookSnapshot.prompt from every stashed entry to simulate stashes written by an older Packdeck version.
+      const rawStash = JSON.parse(fs.readFileSync(stashFile, "utf8")) as Array<{ hookSnapshot: Record<string, unknown> }>;
+      for (const item of rawStash) delete item.hookSnapshot.prompt;
+      fs.writeFileSync(stashFile, JSON.stringify(rawStash, null, 2));
+      const legacyStashed = engine.hooks().filter((h) => h.rootId === "claude" && h.stashed);
+      assert.equal(legacyStashed.length, payloads.length);
+      for (const hook of legacyStashed) {
+        const meta = claudeMeta.get(hook.matcher)!;
+        await assertRefused(hook.id, meta.expect, `legacy-stashed-json/${meta.label}`);
+        cases += 1;
+      }
+      fs.rmSync(stashFile, { force: true });
+      fs.rmSync(claudeSettings, { force: true });
+    }
+
+    for (const shape of tomlShapes) {
+      const tomlMeta = new Map<string, { label: string; expect: RegExp }>();
+      const tomlBlocks = payloads.map((payload, idx) => {
+        const matcher = `T${idx}`;
+        tomlMeta.set(matcher, { label: `${shape.label}/${payload.label}`, expect: shape.expect });
+        return `[[hooks.PreToolUse]]\nmatcher = ${JSON.stringify(matcher)}\nhooks = [{ type = ${JSON.stringify(shape.type)}, command = ${JSON.stringify(payload.text)} }]\n`;
+      });
+      fs.writeFileSync(grokToml, tomlBlocks.join("\n"));
+      const tomlActive = engine.hooks({ harness: "grok" }).filter((h) => tomlMeta.has(h.matcher));
+      assert.equal(tomlActive.length, payloads.length);
+      for (const hook of tomlActive) {
+        const meta = tomlMeta.get(hook.matcher)!;
+        await assertRefused(hook.id, meta.expect, `active-toml/${meta.label}`);
+        cases += 1;
+      }
+      for (const hook of tomlActive) engine.toggleHook(hook.id, false);
+      const tomlStashed = engine.hooks({ harness: "grok" }).filter((h) => h.stashed && tomlMeta.has(h.matcher));
+      assert.equal(tomlStashed.length, payloads.length);
+      for (const hook of tomlStashed) {
+        const meta = tomlMeta.get(hook.matcher)!;
+        await assertRefused(hook.id, meta.expect, `stashed-toml/${meta.label}`);
+        cases += 1;
+      }
+      const rawTomlStash = JSON.parse(fs.readFileSync(stashFile, "utf8")) as Array<{ hookSnapshot: Record<string, unknown>; tomlBlock?: string; tomlInlineItem?: string }>;
+      for (const item of rawTomlStash) {
+        delete item.hookSnapshot.prompt;
+        // Older Packdeck versions matched TOML type === "prompt" case-sensitively and stored uppercase PROMPT as kind "command".
+        if (/"PROMPT"/.test(item.tomlInlineItem ?? item.tomlBlock ?? "")) item.hookSnapshot.kind = "command";
+      }
+      fs.writeFileSync(stashFile, JSON.stringify(rawTomlStash, null, 2));
+      const tomlLegacy = engine.hooks({ harness: "grok" }).filter((h) => h.stashed && tomlMeta.has(h.matcher));
+      assert.equal(tomlLegacy.length, payloads.length);
+      for (const hook of tomlLegacy) {
+        const meta = tomlMeta.get(hook.matcher)!;
+        await assertRefused(hook.id, meta.expect, `legacy-stashed-toml/${meta.label}`);
+        cases += 1;
+      }
+      fs.rmSync(stashFile, { force: true });
+      fs.rmSync(grokToml, { force: true });
+    }
+
+    assert.equal(cases, 144 + 72 + 72);
+    t.diagnostic(`${cases} bounded model-evaluated hook refusal cases`);
+  } finally {
+    cleanup();
   }
 });

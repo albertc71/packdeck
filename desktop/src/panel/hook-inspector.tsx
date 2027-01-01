@@ -667,7 +667,7 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
         />
       </section>
 
-      {hook.kind === "command" ? (
+      {hook.kind === "command" && !hook.prompt ? (
         <HookGuardrails hookId={hook.id} hookVersion={`${hook.sha256}:${hook.approvalHash ?? ""}`} input={{ dialect: activeDialect, event: activeEvent, stdinJson: displayedStdin }}
           canSave={Boolean(preview?.runnable && preview.scriptPath && preview.scriptSha256 && !preview.useShell && displayedStdin && !previewLoading && !previewError)}
           unsupported={Boolean(preview && (!preview.runnable || !preview.scriptPath || !preview.scriptSha256 || preview.useShell))}
@@ -848,7 +848,7 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
                   <span>Send live HTTP request (unchecked stays dry-run)</span>
                 </label>
               </>
-            ) : (
+            ) : preview.resolvedCommand || preview.argv.length > 0 ? (
               <div className="flex flex-col gap-1">
                 <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
                   <TerminalIcon className="size-3.5" />
@@ -858,7 +858,7 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
                   {preview.resolvedCommand ?? preview.argv.join(" ")}
                 </pre>
               </div>
-            )}
+            ) : null}
 
             {preview.expansions.length > 0 ? (
               <div className="text-xs text-muted-foreground">
