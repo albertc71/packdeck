@@ -8,7 +8,7 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { MOD_LEFT_OUT, MOD_WARNING } from "../../../src/mod-words"
 import { nameList } from "./hub-shared"
 import { Refusal } from "./home-parts"
-import { MOD_UNSURE, modLine, modPluginLabel, modsLeftOutOf, modState, type ModRecord } from "./mods-model"
+import { MOD_UNSURE, modLine, modPluginLabel, modsLeftOutOf, type ModRecord } from "./mods-model"
 import { Facts, Missing, PanelShell, Path, Said, SourcePart, StateBox } from "./panel-parts"
 import { useMods, usePanel, type ModsRead } from "./panel-state"
 
@@ -30,10 +30,7 @@ export function ModsUnread({ mods, packsOnly = false, className }: { mods: ModsR
 
 function ModState({ record }: { record: ModRecord }) {
   const { profiles, profilesError } = usePanel()
-  if (record.state !== "left-out") {
-    const loads = modState(record)
-    return <StateBox testId="mod-state" title={modPluginLabel(record)} detail={loads === "on" ? "Claude Code loads the mod with it." : loads === "off" ? "Claude Code does not load the mod." : record.state === "on" ? `${MOD_UNSURE}.` : undefined} />
-  }
+  if (record.state !== "left-out") return <StateBox testId="mod-state" title={modPluginLabel(record)} detail={record.state === "on" ? `${MOD_UNSURE}.` : undefined} />
   // Profiles Packdeck could not read may hold its pack. None of them holds the mod itself.
   const holders = profiles.filter((profile) => modsLeftOutOf(profile, [record]).length).map((profile) => profile.name)
   return <StateBox testId="mod-state" title={profilesError ? modPluginLabel(record) : holders.length ? `Left out of your ${nameList(holders)} ${holders.length === 1 ? "profile" : "profiles"}` : "No profile uses its pack"} detail={`${MOD_LEFT_OUT}.`} />

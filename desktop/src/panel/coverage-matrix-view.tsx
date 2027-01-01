@@ -367,7 +367,7 @@ export function CoverageMatrixView({
                             >
                               {row.name}
                             </button>
-                            <div title={row.subtitle} className={`text-xs text-muted-foreground ${row.mod ? "line-clamp-3 [overflow-wrap:anywhere]" : "truncate"}`}>{row.subtitle}</div>
+                            <div title={row.subtitle} className={`text-xs text-muted-foreground ${row.mod ? "line-clamp-5 [overflow-wrap:anywhere]" : "truncate"}`}>{row.subtitle}</div>
                           </div>
                         </div>
                       </th>

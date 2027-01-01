@@ -166,7 +166,7 @@ test("bounded check: each mod is one row that is only read and counted as what i
       assert.ok(entry.line.includes(known) && entry.line.includes(mod.problem ?? "can change your files and run programs"), which);
       assert.equal(entry.line.includes("not in Packdeck's copy"), Boolean(mod.notHeld), which);
       const row = rows.find((candidate) => candidate.id === entry.key)!;
-      assert.equal(row.subtitle, `${label} · ${known}${mod.problem ? `: ${mod.problem}` : mod.notHeld ? ": not in Packdeck's copy" : ""}`, which);
+      assert.equal(row.subtitle, `${label} · ${entry.line}`, which);
       assert.equal(row.toggle, undefined, which);
       assert.deepEqual(Object.values(row.cells).map((cell) => [cell.state === "on", cell.canToggle]), [[on[index], false]], which);
     }

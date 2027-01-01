@@ -144,9 +144,9 @@ export function ProfilePage({ profile: p, onExport }: { profile: Profile; onExpo
             return <CodeRow key={hook.id} off={!p.on} name={hookTitle(hook)} detail={`Hook, runs on ${hook.event}`} part={partFor(hook.id)} status={hook.approvalStatus} clash={clashIn("hook", ...hookNames(hook))}
               onOpen={() => actions.openHookInspector(hook.id)} menu={menuFor(hook.packId, "hook", named(hook.id, name))} />
           })}
-          {modsLeftOutOf(p, mods?.list ?? []).map(({ id, mod, packId }) => (
+          {modsLeftOutOf(p, mods?.list ?? []).map(({ id, mod }) => (
             <ItemRow key={id} name={mod.plugin} detail={mod.problem ? modLine(mod) : `${mod.file} stays out. ${MOD_LEFT_OUT}.`} focusKey={`mod-inspect:${id}`}
-              onOpen={() => actions.openModInspector(id)} menu={packMenu(packId)}><StateWord tone="warn">Left out</StateWord><Kind>{modLabel(mod)}</Kind></ItemRow>
+              onOpen={() => actions.openModInspector(id)} menu={[]}><StateWord tone="warn">Left out</StateWord><Kind>{modLabel(mod)}</Kind></ItemRow>
           ))}
           {all.servers.map((server) => (
             <CodeRow key={server.id} off={!p.on} name={server.name} detail="Tool server, starts a program your agents can call" part={partFor(server.id)} status={server.approvalStatus} clash={clashIn("mcp", server.name)}

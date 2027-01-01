@@ -13,10 +13,10 @@ import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Spinner } from "@/components/ui/spinner"
 
 import { agentName, oldAgentNames } from "../../../src/harness-registry"
-import type { NativePluginAgent, NativePluginRecord, NativePluginReport, NativePluginState } from "../../../src/native-plugins"
+import type { NativeMod, NativePluginAgent, NativePluginRecord, NativePluginReport, NativePluginState } from "../../../src/native-plugins"
 import { COLUMN } from "./home-parts"
-import { count, request } from "./model"
-import { modLabel, modLine, modPlace, modRecords } from "./mods-model"
+import { request } from "./model"
+import { modCounts, modLabel, modLine, modPlace, modRecords } from "./mods-model"
 import { usePanel } from "./panel-state"
 
 const AGENT_FILTER_OPTIONS: Array<[NativePluginAgent | "all", string]> = [
@@ -35,8 +35,13 @@ const STATE_BADGE: Record<NativePluginState, { label: string; variant: "success"
 
 const folderErrorReason = (code: string) => (code === "EACCES" || code === "EPERM" ? `permission denied, ${code}` : code)
 
-// A hooks file Packdeck could not read is named among the warnings, not as a mod.
-const knownMods = (plugin: NativePluginRecord) => (plugin.mods ?? []).filter((mod) => !mod.unknown)
+// The card's warnings speak for the copy whose parts it lists, and not for every file there that may declare a mod.
+function inWarnings(plugin: NativePluginRecord, mod: NativeMod) {
+  if (mod.installPath !== plugin.installPath) return false
+  return mod.declaredIn === "." || plugin.warnings.some((warning) => warning.endsWith(` ${mod.declaredIn}`) || warning.endsWith(` ./${mod.declaredIn}`))
+    || Boolean(plugin.unopenedFolders?.some(({ folder }) => mod.declaredIn.startsWith(`${folder}/`)))
+}
+const shownMods = (plugin: NativePluginRecord) => (plugin.mods ?? []).filter((mod) => !mod.unknown || !inWarnings(plugin, mod))
 
 function partsSummaryText(plugin: NativePluginRecord): Array<{ label: string; detail: string; kind: "skills" | "hooks" | "agents" | "commands" | "mcp" | "other" }> {
   const out: Array<{ label: string; detail: string; kind: "skills" | "hooks" | "agents" | "commands" | "mcp" | "other" }> = []
@@ -84,27 +89,28 @@ function partsSummaryText(plugin: NativePluginRecord): Array<{ label: string; de
       kind: "other",
     })
   }
-  const mods = knownMods(plugin)
-  if (mods.length) out.push({ label: count(mods.length, "mod"), detail: mods.map(modPlace).join(", "), kind: "other" })
+  const mods = shownMods(plugin)
+  if (mods.length) out.push({ label: modCounts(mods).join(" · "), detail: mods.map(modPlace).join(", "), kind: "other" })
   return out
 }
 
-const modsOf = (plugin: NativePluginRecord) => modRecords(knownMods(plugin).map((mod) => ({ ...mod, pluginId: plugin.pluginId, state: plugin.state })))
+const modsOf = (plugin: NativePluginRecord) => modRecords(shownMods(plugin).map((mod) => ({ ...mod, pluginId: plugin.pluginId, state: plugin.state })))
 
 function PluginMods({ plugin }: { plugin: NativePluginRecord }) {
   const { state, actions } = usePanel()
   const mods = modsOf(plugin)
   if (!mods.length) return null
+  const copies = new Set(mods.map(({ folder }) => folder))
   return (
     <ul aria-label={`Mods in ${plugin.name}`} className="m-0 -mx-1.5 flex list-none flex-col p-0">
-      {mods.map(({ id, mod }) => {
+      {mods.map(({ id, mod, folder }) => {
         const open = state.reader?.kind === "mod" && state.reader.modId === id
         return (
           <li key={id}>
             <button type="button" data-mod-id={id} data-focus-key={`mod-inspect:${id}`} aria-expanded={open} onClick={() => open ? actions.closeReader() : actions.openModInspector(id)}
               className={`flex min-h-8 w-full items-center gap-2 rounded-md px-1.5 py-1 text-left text-[13px] outline-none hover:bg-surface focus-visible:outline-2 focus-visible:outline-brand ${open ? "bg-surface" : ""}`}>
               <Badge variant={mod.problem ? "warning" : "secondary"}>{modLabel(mod)}</Badge>
-              <span className="min-w-0 flex-1 text-muted-foreground [overflow-wrap:anywhere]">{modLine(mod)}</span>
+              <span className="min-w-0 flex-1 text-muted-foreground [overflow-wrap:anywhere]">{modLine(mod)}{copies.size > 1 || folder !== plugin.installPath ? <span className="block font-mono text-[11px]">{folder}</span> : null}</span>
             </button>
           </li>
         )
@@ -287,7 +293,7 @@ export function ThirdPartyPluginsView({ search, setSearch }: { search: string; s
           ...p.parts.commands,
           ...p.parts.mcpServers,
           ...p.parts.hooks.events,
-          ...knownMods(p).map((mod) => `mod ${mod.file ?? mod.declared}`),
+          ...shownMods(p).map((mod) => `mod ${modPlace(mod)}`),
           ...p.overlaps.map((o) => `${o.profile} ${o.name}`),
           ...p.warnings,
           ...(p.unopenedFolders?.map((f) => `${f.folder} ${f.path}`) ?? []),

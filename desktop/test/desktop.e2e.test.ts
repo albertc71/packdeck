@@ -2627,14 +2627,15 @@ journey("the pack review, Hooks, Plugins and a profile each name a mod, and none
     await view(page, "Who has what");
     const inMatrix = page.locator('[data-matrix-row^="[\\"mod\\""]');
     await inMatrix.nth(4).waitFor();
-    assert.match(await inMatrix.filter({ hasText: "torn-notes" }).innerText(), /May hold a mod · hooks\/hooks\.json: it is not valid JSON[^]*Not known/);
+    assert.match(await inMatrix.filter({ hasText: "torn-notes" }).innerText(), /May hold a mod · Packdeck cannot read hooks\/hooks\.json: it is not valid JSON[^]*Not known/);
+    assert.match(await inMatrix.filter({ hasText: "session-note" }).innerText(), /Mod · hooks\/register\.js can change your files and run programs[^]*Plugin on/);
     await settled(page);
     await fits(`Who has what at ${width}`);
     await shot(page, `mods-matrix-${width}`);
     await view(page, "List");
 
     for (const [name, state, says] of [
-      ["session-note", /^Its plugin is on\s+Claude Code loads the mod with it\.$/, /hooks\/register\.js[^]*hooks\/hooks\.json/],
+      ["session-note", /^Its plugin is on\s+Packdeck cannot tell whether Claude Code loads the mod\.$/, /hooks\/register\.js[^]*hooks\/hooks\.json/],
       ["torn-notes", /^Its plugin is on\s+Packdeck cannot tell whether Claude Code loads the mod\.$/, /This plugin may hold a mod[^]*hooks\/hooks\.json/],
       ["greeter", /^Left out of your Work profile\b/, /hooks\/register\.js[^]*does not hold it[^]*hooks\/hooks\.json/],
     ] as const) {
@@ -2669,6 +2670,7 @@ journey("the pack review, Hooks, Plugins and a profile each name a mod, and none
     const left = work.locator('[aria-label="In Work"] li').filter({ has: page.locator('[data-focus-key^="mod-inspect:"]') });
     await left.waitFor();
     assert.match(await left.innerText(), /greeter[^]*hooks\/register\.js[^]*Left out[^]*Mod/);
+    assert.equal(await left.getByRole("button").count(), 1, "the mod's row only opens it");
     await settled(page);
     await fits(`the profile at ${width}`);
     await shot(page, `mods-profile-${width}`);
