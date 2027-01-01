@@ -45,7 +45,7 @@ test("A profile's page names a skill gone from a folder held whole, and removing
 test("A profile's page says Packdeck could not open a closed whole folder instead of calling its skills gone, and recovers when it opens", {
   skip: readsEverything || (process.platform === "win32" && "Windows lets a path pass through a folder it may not list"),
 }, async t => {
-  const { dir, service, doc, button, nav, tick, until } = await setup(t, undefined, dir => {
+  const { dir, service, doc, nav, refresh, tick, until } = await setup(t, undefined, dir => {
     const claude = path.join(dir, 'claude', 'skills');
     for (const name of ['code-review', 'sql-tuning']) {
       fs.mkdirSync(path.join(claude, name), { recursive: true });
@@ -66,8 +66,7 @@ test("A profile's page says Packdeck could not open a closed whole folder instea
   const idle = () => doc.querySelector('#app[aria-busy=false]');
   const refreshAndOpenDaily = async () => {
     nav('skills');
-    await until('Refresh is shown in the Library', () => [...doc.querySelectorAll('button')].some(node => node.textContent?.trim() === 'Refresh'));
-    button('Refresh').click();
+    await refresh();
     await tick();
     await until('the refresh finishes', idle);
     await openProfile(doc, 'Daily');
