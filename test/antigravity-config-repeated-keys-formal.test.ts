@@ -129,6 +129,7 @@ test("repeated plugins key at the root ignores every entry and warns without mar
     `{"plugins":{${switched}},"plugins":false}`,
     `{"\\u0070lugins":{},"plugins":{${switched}}}`,
     `\uFEFF{"plugins":{},"plugins":{${switched}}}`,
+    `{"plugins":{},"plugins":{"ghost":{"enabled":false},"refused":false,${switched}}}`,
   ];
   for (const text of files) {
     fs.writeFileSync(path.join(homes.gemini, "config.json"), text);
@@ -136,6 +137,7 @@ test("repeated plugins key at the root ignores every entry and warns without mar
     const plugins = new Map(report.plugins.map((found) => [found.pluginId, found]));
     assert.equal(report.incomplete, undefined, text);
     assert.ok(report.warnings.some((w) => w.includes('repeats "plugins"')), text);
+    assert.deepEqual([...plugins.keys()].sort(), ["pd-daily", "pd-weekly"], `an ignored entry lists no plugin: ${text}`);
     assert.equal(plugins.get("pd-daily")!.state, "on", text);
     assert.ok(plugins.get("pd-daily")!.stateDetail.endsWith('Antigravity ignores every entry in config.json plugins because of a repeated key ("plugins")'), text);
     assert.equal(plugins.get("pd-weekly")!.state, "off", text);
