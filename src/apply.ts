@@ -308,7 +308,7 @@ export function windowPlugin(home: string, rawOptions: ApplyOptions, name: strin
   const variant = profiles.map((item) => ({ ...item, on: item.name === name }));
   const profile = variant.find((item) => item.name === name);
   if (!profile) throw new PackdeckError(`no profile ${name}`);
-  const packs = loadPacks(base);
+  const packs = publicationPacks(base, home, loadPacks(base));
   const state = loadState(base);
   if (write) checkProfileOwnership(base, options, profiles, state);
   const approvals = loadApprovals(base);
