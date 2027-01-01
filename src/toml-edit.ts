@@ -893,6 +893,12 @@ export type TomlHookSplice =
       onlyKeyInTable: boolean;
     };
 
+type HookDeclarationSpan = {
+  start: number;
+  end: number;
+  inline?: { start: number; end: number; item: string };
+};
+
 export interface ParsedTomlHook {
   style: "grok-event-table" | "grok-table-array" | "kimi-array-table";
   event: string;
@@ -916,6 +922,12 @@ export interface ParsedTomlHook {
   grouped?: { group: ReadonlyMap<string, unknown>; hook: ReadonlyMap<string, unknown> };
   groupIndex: number;
   hookIndex: number;
+  // An event-table declaration can span unrelated settings. Its readable pieces are not a safe splice range.
+  declarationSpans: HookDeclarationSpan[];
+  // Shared reference to the enclosing group's spans so many children and subtables stay linear in memory and time.
+  groupSpans?: HookDeclarationSpan[];
+  // True when a parted [[hooks.<Event>.hooks]] block omitted matcher and inherited a non-empty group matcher that older versions read as "".
+  legacyLostMatcher?: boolean;
   rawHookIndex?: number;
   groupOrderIndex?: number;
   // Exact character span of the removable block in source text (the [[hooks]] or [[hooks.<Event>]] / [[hooks.<Event>.hooks]] block).
@@ -1370,15 +1382,23 @@ export function parseTomlHookLayout(text: string, userHome?: string): TomlHookLa
     contentEnd: number;
     groupHeader: string;
     groupResults: ParsedTomlHook[];
+    groupSpans: HookDeclarationSpan[];
     inlineCount: number;
     lastChildRawEnd: number;
     parted: boolean;
   };
   let currentEventBlock: EventGroupBlock | null = null;
+  // Mirrors pre-fix main, where another event's child did not clear the active header.
+  let legacyEventBlock: EventGroupBlock | null = null;
+  let legacyLastChildRawEnd = -1;
   let lastKimiHook: ParsedTomlHook | null = null;
   let lastHookRawEnd = -1;
   // The last group of each event and that group's last hook, which any later table under either still belongs to.
-  const lastGroups = new Map<string, { group: Map<string, unknown>; hook?: Map<string, unknown>; block: EventGroupBlock }>();
+  const lastGroups = new Map<string, {
+    group: Map<string, unknown>;
+    hook?: { keys: Map<string, unknown>; entry?: ParsedTomlHook };
+    block: EventGroupBlock;
+  }>();
   const markGroupParted = (groupBlock: EventGroupBlock | undefined): void => {
     if (!groupBlock) return;
     groupBlock.parted = true;
@@ -1453,6 +1473,7 @@ export function parseTomlHookLayout(text: string, userHome?: string): TomlHookLa
         const itemEnd = hooksArrStart + iSpan.end;
         addInline(itemRaw, {
           style: "grok-table-array",
+          declarationSpans: [],
           event,
           matcher,
           type: hookType,
@@ -1535,10 +1556,13 @@ export function parseTomlHookLayout(text: string, userHome?: string): TomlHookLa
       results.push(hook);
     };
     const contentEnd = blockContentEnd(text, block.headerEnd, block.end);
+    const span = { start: block.start, end: contentEnd };
 
     // [hooks] table with <Event> = [{ matcher = ..., hooks = [...] }]
     if (!isArray && segs.length === 1 && segs[0] === "hooks") {
       currentEventBlock = null;
+      legacyEventBlock = null;
+      legacyLastChildRawEnd = -1;
       lastHookRawEnd = -1;
       const stmts = statementSpans(body);
       for (const stmt of stmts) {
@@ -1559,6 +1583,8 @@ export function parseTomlHookLayout(text: string, userHome?: string): TomlHookLa
     // Kimi Code style: [[hooks]] with event & command/url
     if (isArray && segs.length === 1 && segs[0] === "hooks") {
       currentEventBlock = null;
+      legacyEventBlock = null;
+      legacyLastChildRawEnd = -1;
       const event = typeof fields.event === "string" ? fields.event : "PreToolUse";
       const matcher = typeof fields.matcher === "string" ? fields.matcher : "";
       const command = typeof fields.command === "string" ? fields.command : undefined;
@@ -1579,6 +1605,7 @@ export function parseTomlHookLayout(text: string, userHome?: string): TomlHookLa
       const name = typeof fields.name === "string" ? fields.name : undefined;
       const parsedKimi: ParsedTomlHook = {
         style: "kimi-array-table",
+        declarationSpans: [],
         event,
         matcher,
         type: hookType,
@@ -1646,10 +1673,13 @@ export function parseTomlHookLayout(text: string, userHome?: string): TomlHookLa
         contentEnd,
         groupHeader,
         groupResults: [],
+        groupSpans: !Array.isArray(fields.hooks) && !isDirect ? [span] : [],
         inlineCount: 0,
         lastChildRawEnd: -1,
         parted: false,
       };
+      legacyEventBlock = currentEventBlock;
+      legacyLastChildRawEnd = -1;
       const group = tableKeys(body);
       lastGroups.set(event, { group, block: currentEventBlock });
       lastHookRawEnd = -1;
@@ -1677,6 +1707,8 @@ export function parseTomlHookLayout(text: string, userHome?: string): TomlHookLa
           const headers = isStringRecord(rec.headers) ? rec.headers : isStringRecord(rec.http_headers) ? rec.http_headers : undefined;
           currentEventBlock.inlineCount += 1;
           const parsedInline: ParsedTomlHook = {
+            declarationSpans: [{ ...span, inline: { ...hooksSpan!, item: itemRaw } }],
+            groupSpans: currentEventBlock.groupSpans,
             style: "grok-event-table",
             event,
             matcher,
@@ -1733,6 +1765,8 @@ export function parseTomlHookLayout(text: string, userHome?: string): TomlHookLa
         const env = isStringRecord(fields.env) ? fields.env : undefined;
         const headers = isStringRecord(fields.headers) ? fields.headers : isStringRecord(fields.http_headers) ? fields.http_headers : undefined;
         const parsedDirect: ParsedTomlHook = {
+          declarationSpans: [span],
+          groupSpans: currentEventBlock.groupSpans,
           style: "grok-event-table",
           event,
           matcher,
@@ -1769,9 +1803,16 @@ export function parseTomlHookLayout(text: string, userHome?: string): TomlHookLa
       const last = lastGroups.get(event);
       const parentMatch = currentEventBlock && currentEventBlock.event === event ? currentEventBlock : null;
       const ownerBlock = parentMatch ?? last?.block ?? null;
-      // When another table parted this hook from its [[hooks.<Event>]] header, refuse splicing every hook of the group.
-      if (!parentMatch) markGroupParted(last?.block);
-      const matcher = typeof fields.matcher === "string" ? fields.matcher : (parentMatch?.matcher ?? "");
+      if (!parentMatch) {
+        markGroupParted(last?.block);
+        // This child also interrupts the other event if its next child follows here.
+        currentEventBlock = null;
+      }
+      const ownMatcher = typeof fields.matcher === "string" ? fields.matcher : undefined;
+      const matcher = ownMatcher ?? ownerBlock?.matcher ?? "";
+      const legacyParentMatch = legacyEventBlock && legacyEventBlock.event === event ? legacyEventBlock : null;
+      const legacyLostMatcher = ownMatcher === undefined && !legacyParentMatch && matcher !== "";
+      if (legacyParentMatch) legacyLastChildRawEnd = block.end;
       const groupIndex = ownerBlock ? ownerBlock.groupIndex : (eventGroupCounts.get(event) ?? 0);
       // Count every nested handler before skipping non-command/url entries so both group removal and legacy guardrail hookIndex stay aligned.
       const hookIndex = ownerBlock ? ownerBlock.hookIndex++ : 0;
@@ -1790,7 +1831,7 @@ export function parseTomlHookLayout(text: string, userHome?: string): TomlHookLa
         }
       }
       const hook = tableKeys(body);
-      if (last) last.hook = hook;
+      if (last) last.hook = { keys: hook };
       const command = typeof fields.command === "string" ? fields.command : undefined;
       const url = typeof fields.url === "string" ? fields.url : undefined;
       if (!command && !url) {
@@ -1829,8 +1870,10 @@ export function parseTomlHookLayout(text: string, userHome?: string): TomlHookLa
         ...(enforced !== undefined ? { enforced } : {}),
         ...(env ? { env } : {}),
         ...(headers ? { headers } : {}),
-        // Without parentMatch the group's matcher was not read, so what the hook runs on is not known.
-        ...(last && parentMatch ? { grouped: { group: last.group, hook } } : {}),
+        ...(last ? { grouped: { group: last.group, hook } } : {}),
+        declarationSpans: [span],
+        ...(ownerBlock ? { groupSpans: ownerBlock.groupSpans } : {}),
+        ...(legacyLostMatcher ? { legacyLostMatcher: true } : {}),
         groupIndex,
         hookIndex,
         rawHookIndex,
@@ -1852,6 +1895,7 @@ export function parseTomlHookLayout(text: string, userHome?: string): TomlHookLa
             }
           : {}),
       };
+      if (last?.hook) last.hook.entry = parsedHook;
       addHandler(parsedHook);
       lastHookRawEnd = block.end;
       if (ownerBlock) ownerBlock.groupResults.push(parsedHook);
@@ -1860,13 +1904,36 @@ export function parseTomlHookLayout(text: string, userHome?: string): TomlHookLa
 
     if (segs[0] === "hooks" && segs.length > 2) {
       const last = lastGroups.get(segs[1]);
-      if (segs[2] === "hooks" && segs.length > 3) last?.hook?.set(segs.slice(3).join("."), undefined);
-      else last?.group.set(segs.slice(2).join("."), undefined);
+      const nested = segs[2] === "hooks" && segs.length > 3;
+      if (nested && last?.hook) {
+        last.hook.keys.set(segs.slice(3).join("."), undefined);
+        last.hook.entry?.declarationSpans.push(span);
+      } else if (last) {
+        last.group.set(segs.slice(2).join("."), undefined);
+        last.block.groupSpans.push(span);
+      }
+      // Resolve headers by TOML ownership, keep detached env out of hook records and Test Hook,
+      // and extend a removable range only for adjacent blocks below.
+      const subKey = segs[segs.length - 1];
+      const owner = nested && segs.length === 4 ? last?.hook?.entry
+        : segs.length === 3 && last?.block.groupInfo.kind === "direct" ? last.block.groupResults[0] : undefined;
+      if (owner && !isArray && subKey !== "env") attachHookFields(owner, subKey, fields);
     }
 
     // Subtable belonging directly to the preceding TOML hook block (headers, http_headers, env, etc.).
+    let legacyAttachedPromptChild = false;
     if (!isArray && segs[0] === "hooks") {
       let attachedPromptChild = false;
+      if (
+        legacyEventBlock &&
+        segs.length >= 4 &&
+        segs[1] === legacyEventBlock.event &&
+        segs[2] === "hooks" &&
+        legacyLastChildRawEnd === block.start
+      ) {
+        legacyLastChildRawEnd = block.end;
+        legacyAttachedPromptChild = true;
+      }
       if (
         currentEventBlock &&
         segs.length >= 4 &&
@@ -1887,19 +1954,7 @@ export function parseTomlHookLayout(text: string, userHome?: string): TomlHookLa
         last.blockEnd = contentEnd;
         lastHookRawEnd = block.end;
         if (last.splice?.kind === "block" || last.splice?.kind === "nested-table") last.splice.end = contentEnd;
-        if (segs[segs.length - 1] === "headers" || segs[segs.length - 1] === "http_headers") {
-          const merged: Record<string, string> = { ...(last.headers ?? {}) };
-          for (const [k, v] of Object.entries(fields)) {
-            if (typeof v === "string") merged[k] = v;
-          }
-          if (Object.keys(merged).length > 0) last.headers = merged;
-        } else if (segs[segs.length - 1] === "env") {
-          const merged: Record<string, string> = { ...(last.env ?? {}) };
-          for (const [k, v] of Object.entries(fields)) {
-            if (typeof v === "string") merged[k] = v;
-          }
-          if (Object.keys(merged).length > 0) last.env = merged;
-        }
+        attachHookFields(last, segs[segs.length - 1], fields);
         continue;
       }
       if (attachedPromptChild) {
@@ -1916,14 +1971,64 @@ export function parseTomlHookLayout(text: string, userHome?: string): TomlHookLa
     }
 
     currentEventBlock = null;
+    if (!legacyAttachedPromptChild) {
+      legacyEventBlock = null;
+      legacyLastChildRawEnd = -1;
+    }
     lastHookRawEnd = -1;
   }
 
   return { hooks: results, groups, eventArrays };
 }
 
+function attachHookFields(hook: ParsedTomlHook, key: string, fields: Record<string, unknown>): void {
+  const field = key === "http_headers" ? "headers" : key;
+  if (field !== "headers" && field !== "env") return;
+  const merged = { ...hook[field] };
+  for (const [k, v] of Object.entries(fields)) {
+    if (typeof v === "string") merged[k] = v;
+  }
+  if (Object.keys(merged).length > 0) hook[field] = merged;
+}
+
 export function parseTomlHooks(text: string): ParsedTomlHook[] {
   return parseTomlHookLayout(text).hooks;
+}
+
+// Include this table's leading comments, not comments introducing the next table.
+function sliceTomlSpan(text: string, span: HookDeclarationSpan): string {
+  let leadStart = span.start;
+  while (leadStart > 0) {
+    const prevEnd = text[leadStart - 1] === "\n" ? leadStart - 1 : leadStart;
+    const prevLineStart = text.lastIndexOf("\n", prevEnd - 1) + 1;
+    const prevLine = text.slice(prevLineStart, prevEnd).replace(/\r$/, "");
+    if (!/^[ \t]*#/.test(prevLine)) break;
+    leadStart = prevLineStart;
+  }
+  const { inline } = span;
+  if (!inline) return text.slice(leadStart, span.end).trimEnd();
+  return (text.slice(leadStart, inline.start) + `[${inline.item}]` + text.slice(inline.end, span.end)).trimEnd();
+}
+
+// Source reads the file again after scanning. A new command in the old slot must not be returned as the selection.
+export function extractTomlHookDeclaration(
+  text: string,
+  target: Pick<ParsedTomlHook, "event" | "groupIndex" | "hookIndex" | "command" | "url">,
+): string | null {
+  const fullTarget = (item: ParsedTomlHook) =>
+    (item.command && item.args?.length ? [item.command, ...item.args].join(" ") : item.command) ?? item.url;
+  const wantTarget = target.command ?? target.url;
+  const found = parseTomlHooks(text).find(
+    (item) =>
+      item.style === "grok-event-table" &&
+      item.event === target.event &&
+      item.groupIndex === target.groupIndex &&
+      item.hookIndex === target.hookIndex &&
+      fullTarget(item) === wantTarget,
+  );
+  if (!found) return null;
+  const spans = [...(found.groupSpans ?? []), ...found.declarationSpans].sort((a, b) => a.start - b.start);
+  return `${spans.map((span) => sliceTomlSpan(text, span)).join("\n\n")}\n`;
 }
 
 function isStringRecord(value: unknown): value is Record<string, string> {

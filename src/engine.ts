@@ -41,7 +41,7 @@ import { crewBadge, crewScanner, crewSource, crewState, infinitaryDataFolder, re
 import { CREW_ID, CREW_LABEL, CREW_RELOAD, CREW_ROOTS, type CrewBadge, type CrewConfig, type CrewCopy } from "./crew-reader-contract.ts";
 import { checkQuarantineRestore, isStrictDescendant, orderQuarantineRestores, pruneQuarantinedAncestors, quarantineSkill, restoreAllQuarantined, restoreAllQuarantinedEntities, restoreQuarantinedSkill, skillQuarantinePaths, SkillStaysOnError, switchRoutes, undoMergedRestore, type MergeRestoreUndo } from "./quarantine.ts";
 import { publicHookRecord } from "./hook-env.ts";
-import { LIBRARY_HOOK_HARNESSES, readHooks, readHookSource, restoreAllStashedHooks, scanHooks, switchNamedHooks, toggleHook, toggleHooksMany, type HookBatchItem, type HookSourceRead, type HookSwitchMode, type HookToggleResult, type HooksToggleManyResult, type UnopenedHookPlugin } from "./hooks.ts";
+import { isCodexConfigTomlHook, legacyHookRefOf, LIBRARY_HOOK_HARNESSES, readHooks, readHookSource, restoreAllStashedHooks, scanHooks, switchNamedHooks, toggleHook, toggleHooksMany, type HookBatchItem, type HookSourceRead, type HookSwitchMode, type HookToggleResult, type HooksToggleManyResult, type UnopenedHookPlugin } from "./hooks.ts";
 import { hookGuardrails, previewHookGuardrails, previewHookTest, removeHookGuardrail, runHookTest, saveHookGuardrail, verifyHookGuardrails, type HookGuardrailInput, type HookRunOptions, type HookTestOptions, type HookTestPreview, type HookTestResult } from "./hook-runner.ts";
 import { LIBRARY_AGENT_HARNESSES, markRemovableAgentLoads, readAgentSource, scanAgents, toggleAgent, toggleAgentsMany, type AgentSourceRead, type AgentToggleResult } from "./agents.ts";
 import { scanNativePlugins, skillsKeptByPlugins, type NativePluginReport } from "./native-plugins.ts";
@@ -203,14 +203,51 @@ function mergeTags(existing: string[], add: string[], remove: Set<string> = new 
   return normalizeTags([...existing.filter((item) => !remove.has(item.toLowerCase())), ...add]);
 }
 
-// An older tag holds only the id, so keep the association visible at the first matching scan. Never fall back to
-// that id on later reads: a different command can take it, even while the tagged command is still in the file.
-function bindHookTags(tags: Record<string, string[]>, hooks: HookRecord[]): Map<string, string> {
+const rawHooksForSnapshot = new WeakMap<HookRecord[], HookRecord[]>();
+
+function hookTagBindings(hooks: HookRecord[]): Map<string, string> {
   const keys = new Map<string, string>();
-  for (const { id, tagKey } of hooks) {
-    if (!tagKey) continue;
-    const legacy = `hook:${id}`;
-    keys.set(legacy, tagKey);
+  const idCounts = new Map<string, number>();
+  const tagKeyCounts = new Map<string, number>();
+  const legacyIdCounts = new Map<string, number>();
+  const legacyTagKeyCounts = new Map<string, number>();
+  for (const hook of hooks) {
+    idCounts.set(hook.id, (idCounts.get(hook.id) ?? 0) + 1);
+    if (hook.tagKey) tagKeyCounts.set(hook.tagKey, (tagKeyCounts.get(hook.tagKey) ?? 0) + 1);
+    const ref = legacyHookRefOf(hook);
+    if (ref) {
+      legacyIdCounts.set(ref.legacyId, (legacyIdCounts.get(ref.legacyId) ?? 0) + 1);
+      if (ref.legacyTagKey) legacyTagKeyCounts.set(ref.legacyTagKey, (legacyTagKeyCounts.get(ref.legacyTagKey) ?? 0) + 1);
+    }
+  }
+  for (const hook of hooks) {
+    if (!hook.tagKey) continue;
+    keys.set(`hook:${hook.id}`, hook.tagKey);
+    const ref = legacyHookRefOf(hook);
+    if (!ref) continue;
+    if ((idCounts.get(ref.legacyId) ?? 0) === 0 && (legacyIdCounts.get(ref.legacyId) ?? 0) === 1) {
+      keys.set(`hook:${ref.legacyId}`, hook.tagKey);
+    }
+    if (ref.legacyTagKey && (tagKeyCounts.get(ref.legacyTagKey) ?? 0) === 0 && (legacyTagKeyCounts.get(ref.legacyTagKey) ?? 0) === 1) {
+      keys.set(ref.legacyTagKey, hook.tagKey);
+    }
+  }
+  return keys;
+}
+
+function hasBindableHookTags(tags: Record<string, string[]>, hooks: HookRecord[]): boolean {
+  for (const legacy of hookTagBindings(hooks).keys()) {
+    if (tags[legacy]) return true;
+  }
+  return false;
+}
+
+// An older tag holds only the id (or a pre-fix parted matcher's reserved slot), so keep the association visible at the
+// first matching scan. Never fall back to that key on later reads: a different command can take an unreserved id, and
+// deleting a recovered key prevents a cleared tag from returning.
+function bindHookTags(tags: Record<string, string[]>, hooks: HookRecord[]): Map<string, string> {
+  const keys = hookTagBindings(hooks);
+  for (const [legacy, tagKey] of keys) {
     if (!tags[legacy]) continue;
     tags[tagKey] = mergeTags(tags[tagKey] ?? [], tags[legacy]);
     delete tags[legacy];
@@ -650,8 +687,7 @@ export function openEngine(options: EngineOptions) {
   // displayed declaration directly, so a settings change between display and save cannot redirect the edit. An older tag
   // no snapshot has bound yet is bound before either edit, or the next snapshot would bring back what the edit cleared.
   const tagKeys = (keys: string[], tags: Record<string, string[]>) => {
-    const older = (key: string) => /^hook:(?!settings:)[^:]+:/.test(key);
-    if (!keys.some(older) && !(keys.some((key) => key.startsWith("hook:settings:")) && Object.keys(tags).some(older))) return keys;
+    if (!keys.some((key) => key.startsWith("hook:"))) return keys;
     const bound = bindHookTags(tags, scanHooks(options.homes, options.home));
     return keys.map((key) => bound.get(key) ?? key);
   };
@@ -2200,12 +2236,15 @@ export function openEngine(options: EngineOptions) {
         }
         const checked = profileHookMember(hook);
         if (!checked.ok) {
-          if (!hook.quarantined && !hook.stashed && hook.states.some((s) => s.status === "on")) {
+          const readOnlyCodex = isCodexConfigTomlHook(hook) && hook.states.every((s) => s.status === "read-only");
+          if (!hook.quarantined && !hook.stashed && (hook.states.some((s) => s.status === "on") || readOnlyCodex)) {
             omitted.push({
               reason: "installed-hook",
               kind: "hook",
               name: hook.name,
-              detail: "Installed hook stays local; toggle it directly in Hooks.",
+              detail: readOnlyCodex
+                ? "Read-only installed hook stays local; edit it in its config file."
+                : "Installed hook stays local; toggle it directly in Hooks.",
             });
           }
           continue;
@@ -3319,10 +3358,14 @@ export function openEngine(options: EngineOptions) {
       return { packageRunners: next, ...refreshed };
     },
     bindSettingsHookTags(hooks: HookRecord[], tags: Record<string, string[]>) {
-      if (!hooks.some((hook) => hook.tagKey && tags[`hook:${hook.id}`])) return tags;
+      if (!Object.keys(tags).some((key) => key.startsWith("hook:"))) return tags;
+      const sourceHooks = rawHooksForSnapshot.get(hooks) ?? hooks;
+      if (!hasBindableHookTags(tags, sourceHooks)) return tags;
       return locked(() => {
         const current = loadTags(options.home);
-        bindHookTags(current, hooks);
+        const freshHooks = scanHooks(options.homes, options.home);
+        if (!hasBindableHookTags(current, freshHooks)) return current;
+        bindHookTags(current, freshHooks);
         saveTags(options.home, current);
         return current;
       });
@@ -3384,11 +3427,16 @@ export function openEngine(options: EngineOptions) {
       rejectedAntigravityFile?: (issue: AntigravityHookFileRejection) => void,
     ) {
       const finish = readHooks(options.homes, options.home, { unopened, rejectedAntigravityFile });
-      return (harnesses?: DedupeReport["harnesses"]) => finish(harnesses && {
-        harnesses,
-        // Without agent commands the generated plugin changes but Codex's cache does not.
-        installsInCodex: Boolean(options.registerWithCli && options.runner) && harnesses.some(({ harness }) => harness === "codex"),
-      }).map(publicHookRecord);
+      return (harnesses?: DedupeReport["harnesses"]) => {
+        const all = finish(harnesses && {
+          harnesses,
+          // Without agent commands the generated plugin changes but Codex's cache does not.
+          installsInCodex: Boolean(options.registerWithCli && options.runner) && harnesses.some(({ harness }) => harness === "codex"),
+        });
+        const mapped = all.map(publicHookRecord);
+        rawHooksForSnapshot.set(mapped, all);
+        return mapped;
+      };
     },
     hooks(
       filters?: { harness?: HarnessId; sourceKind?: HookRecord["sourceKind"]; event?: string },

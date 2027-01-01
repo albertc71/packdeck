@@ -15,7 +15,7 @@ import { readHookHome, type HomeReading, type HookHome } from "./hook-home.ts";
 import { installedCommandFiles } from "./commands.ts";
 import { closedAgentFolders, closedBy, emptiedAgentFolders, insideClosed, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { harnessReports } from "./harnesses.ts";
-import { antigravityGroupHooks, parseJsonOrJsonc, scanLoadoutHooks } from "./hooks.ts";
+import { antigravityGroupHooks, isCodexConfigTomlHook, parseJsonOrJsonc, scanLoadoutHooks } from "./hooks.ts";
 import { ANTIGRAVITY_MANIFEST_ORDER, antigravityLoadKey, antigravityManifestFault, antigravityPluginsRefusalMessage, antigravityPluginState, parseAntigravityJsonText, type AntigravityManifestStatus } from "./native-plugins.ts";
 import { insideSource, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, routeLeaf } from "./paths.ts";
 import { antigravityHookGrouped, antigravityMatcher, askedProgram, folderSource, gateFrontMatter, isPackInterpreter, packParts, targetEntry, type ExecPart, type Inventory, type PayloadSource, type PluginParts, type Target } from "./plugin-parts.ts";
@@ -2607,10 +2607,11 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions,
       const writtenEvent = hook.rawEvent ?? hook.event;
       const ignored =
         !hook.enforced &&
-        hook.storage === "inline-json" &&
-        ((harness === "antigravity" && !antigravityRuns(writtenEvent)) ||
-          (harness === "codex" && !codexRuns(writtenEvent)));
-      const eligible = hook.enforced ? true : (!ignored && !hook.quarantined && !hook.stashed && state?.status === "on");
+        ((harness === "antigravity" && hook.storage === "inline-json" && !antigravityRuns(writtenEvent)) ||
+          (harness === "codex" &&
+            (hook.storage === "inline-json" || isCodexConfigTomlHook(hook)) &&
+            !codexRuns(writtenEvent)));
+      const eligible = hook.enforced ? true : (!ignored && !hook.quarantined && !hook.stashed && (state?.status === "on" || (isCodexConfigTomlHook(hook) && state?.status === "read-only")));
       const statusDetail = hook.enforced
         ? (hook.policyReason ?? "Enforced by policy")
         : (state?.detail ?? (!eligible ? (hook.quarantined ? "Quarantined" : hook.stashed ? "Stashed" : "Off") : undefined));
