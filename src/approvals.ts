@@ -60,7 +60,7 @@ function refusalFile(home: string): string {
 export function loadRefusals(home: string): Refusal[] {
   try {
     const parsed = JSON.parse(fs.readFileSync(refusalFile(home), "utf8")) as { refusals?: unknown };
-    return Array.isArray(parsed.refusals) ? (parsed.refusals as Refusal[]).filter((item) => typeof item?.id === "string") : [];
+    return Array.isArray(parsed.refusals) ? (parsed.refusals as Refusal[]).filter((item) => [item?.id, item?.packId, item?.hash].every((field) => typeof field === "string")) : [];
   } catch {
     return [];
   }

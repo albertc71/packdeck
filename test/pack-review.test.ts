@@ -10,6 +10,7 @@ import { loadApprovals } from "../src/approvals.ts";
 import { openEngine } from "../src/engine.ts";
 import { LIST_CHANGED, type ShownPart } from "../src/pack-review.ts";
 import { defaultHomes } from "../src/paths.ts";
+import { RestoreChanged } from "../src/restore-plan.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
 import { scopeExecutableSearch, writeExecutableStandIn } from "./executable-stand-in.ts";
 import { scratchFolder } from "./scratch-folder.ts";
@@ -182,6 +183,47 @@ test("a later yes, removing the pack and Restore each forget a refusal", (t) => 
   refuseAll();
   engine.removePack(guard);
   assert.equal(refusals(), 0, "after the pack is removed");
+});
+
+// The contract: "Before anything changes, you can see what it would do", and Restore "only while that list still holds".
+test("bounded check: Restore held to a list forgets only the refusals that list named", (t) => {
+  const { engine, homes, guard, filesRoot, list, running, forget } = setup(t);
+  const file = path.join(homes.packdeck, "refusals.json");
+  const kept = () => (fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "");
+  const refuse = (names: readonly (typeof RUNS)[number][]) => { if (names.length) engine.refusePack(guard, list(guard), names.map((name) => running(name))); };
+  const named = () => engine.restorePlan().changes.filter((change) => change.name.startsWith("your refusal"));
+  let cases = 0;
+  for (const before of subsets(RUNS)) {
+    const later: { what: string; change: () => void }[] = [
+      { what: "nothing new", change: () => {} },
+      ...RUNS.filter((name) => !before.includes(name)).map((name) => ({ what: `${name} refused`, change: () => refuse([name]) })),
+      ...before.map((name) => ({ what: `${name} changed and refused again`, change: () => {
+        fs.appendFileSync(path.join(filesRoot, name), "# changed\n");
+        refuse([name]);
+      } })),
+    ];
+    for (const { what, change } of later) {
+      for (const name of RUNS) fs.writeFileSync(path.join(filesRoot, name), GUARD[name]);
+      forget();
+      refuse(before);
+      cases += 1;
+      const label = `refused ${before.join(" ") || "nothing"}, then ${what}`;
+      const listed = kept();
+      const plan = engine.restorePlan();
+      assert.equal(named().length, before.length, label);
+      assert.equal(kept(), listed, `${label}: listing forgets nothing`);
+      change();
+      const now = kept();
+      if (now === listed) engine.restore(false, { expect: plan.sha256 });
+      else {
+        assert.throws(() => engine.restore(false, { expect: plan.sha256 }), RestoreChanged, label);
+        assert.equal(kept(), now, `${label}: every refusal is still there`);
+        engine.restore(false, { expect: engine.restorePlan().sha256 });
+      }
+      assert.equal(named().length, 0, label);
+    }
+  }
+  assert.equal(cases, 32);
 });
 
 // The ask: each hook and tool server with its "exact command, files", and "a refused part names its reason". An address

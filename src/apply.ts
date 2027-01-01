@@ -9,7 +9,7 @@ import { COPY_HARNESSES, givenHarnesses, isSavedCopy } from "./copy-switches.ts"
 import { antigravityPluginEnabled, assertPluginsOpen, buildApplyDedupePlan, cannotCheckPlugins, copiesAfterUndo, copiesOutOfSight, createSwitchReads, GROK_COMPAT_KEYS, GROK_COMPAT_SECTIONS, hasDottedGrokCompat, hookClashName, planGrokPdGuard, readClaudePdPlugins, streamPlainFile, tomlScalarParts, type ApplyDedupePlan, type DedupeApplyPreview, type DedupeCopyChange, type DedupeOmission, type ProfilePluginDedupe } from "./dedupe.ts";
 import { withPlannedPlugins, type PlannedFile, type PluginPlan } from "./planned-skills.ts";
 import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
-import { approvedNow, loadApprovals, saveApprovals, dropRefusals, type Approval } from "./approvals.ts";
+import { approvedNow, loadApprovals, loadRefusals, saveApprovals, dropRefusals, type Approval, type Refusal } from "./approvals.ts";
 import { blockedByPlainFile, configHarnessesForRoot, entityAllowRoots, insideRoot, installedAgentPlace, installedCommandPlace, isPluginSlug, linkedTargets, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, readPlain, readRegularText, resolvedPlace, resolveHarnessHomes, routeLeaf, type RouteWatch, indexFolderSpellings, sameFolderSpelledPlainly, skillLinkName, skillNameKey } from "./paths.ts";
 import { HARNESSES, reloadLine, type HarnessSpec } from "./harness-registry.ts";
 import { closedBy, couldNotOpen, emptiedAgentFolders, foldersToLeaveOut, isLeftOut, leavingOut, leftOutAt, placesBesideJournals, refuseLeftOut, unopenedParent, whileShowing, type ClosedFolder } from "./closed-folders.ts";
@@ -947,6 +947,7 @@ export function restore(home: string, optionsFor: (settings: PackdeckSettings) =
   // settings and copies.
   const full = scope.kind === "all";
   const approved = run && full ? approvalsToName(home) : null;
+  const refused = run && full ? loadRefusals(home) : [];
   if (!listing && full) saveApprovals(home, [], "all");
   if (!listing && full) dropRefusals(home, () => true);
   // The parts are named last: naming them reads the pack records, and a read before the cleanup's own would take the
@@ -954,7 +955,7 @@ export function restore(home: string, optionsFor: (settings: PackdeckSettings) =
   try {
     return cleanAfterWithdrawal(home, homePlace, optionsFor, run);
   } finally {
-    if (run && full) noteApprovedParts(home, run, approved);
+    if (run && full) noteTakenBack(home, run, approved, refused);
   }
 }
 
@@ -1096,26 +1097,30 @@ function approvalsToName(home: string): Pick<Approval, "kind" | "id" | "packId" 
   }
 }
 
-// Every yes Restore takes back, named as the hook or tool server it was given to.
-function noteApprovedParts(home: string, run: RestoreRun, approvals: ReturnType<typeof approvalsToName>): void {
-  if (approvals === null) {
-    run.note("part", "every hook and tool server you allowed");
-    return;
-  }
+// Every yes Restore takes back and every refusal it forgets, named as the hook or tool server it was given for.
+function noteTakenBack(home: string, run: RestoreRun, approvals: ReturnType<typeof approvalsToName>, refusals: Refusal[]): void {
+  if (approvals === null) run.note("part", "every hook and tool server you allowed");
   let packs: PackRecord[] = [];
-  try { packs = loadPacks(home); } catch { /* each yes is then named by its record alone */ }
+  try { packs = loadPacks(home); } catch { /* each answer is then named by its record alone */ }
   const read = new Map<string, Map<string, string>>();
-  for (const approval of approvals) {
-    let labels = read.get(approval.packId);
+  const labelOf = (packId: string, id: string): string | undefined => {
+    let labels = read.get(packId);
     if (!labels) {
       labels = new Map();
-      const pack = packs.find((item) => item.id === approval.packId);
+      const pack = packs.find((item) => item.id === packId);
       try {
         if (pack) for (const root of packParts(packFilesRoot(home, pack.id), pack, undefined, { allowPackageRunners: false })) for (const part of [...root.hooks, ...root.servers]) labels.set(part.id, part.label);
       } catch { /* a pack that cannot be read is named by its record */ }
-      read.set(approval.packId, labels);
+      read.set(packId, labels);
     }
-    run.note("part", `${labels.get(approval.id) ?? `${approval.kind === "hook" ? "hook" : "tool server"} ${approval.command}`} from ${approval.packId}`);
+    return labels.get(id);
+  };
+  for (const approval of approvals ?? []) {
+    run.note("part", `${labelOf(approval.packId, approval.id) ?? `${approval.kind === "hook" ? "hook" : "tool server"} ${approval.command}`} from ${approval.packId}`);
+  }
+  // The id and hash tell two refusals apart, so a list held to its sha256 covers each one.
+  for (const { id, packId, hash } of refusals) {
+    run.note("removed", `your refusal of ${labelOf(packId, id) ?? "a hook or tool server"} from ${packId} (${id}, SHA-256 ${hash.slice(0, 12)})`);
   }
 }
 
