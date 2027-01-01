@@ -14,6 +14,7 @@ import type { HookDialect, HookGuardrailInput } from "./hook-runner.ts";
 import { hookReach, mcpReach, skillDetails } from "./checks.ts";
 import { PREVIEW_HASH_RE, type TerminalLaunchPreviewInput, type TerminalLaunchRunInput } from "./terminal-launch.ts";
 import { insideClosed, whileShowing } from "./closed-folders.ts";
+import { MOD_LEFT_OUT, MOD_WARNING, shownMod } from "./mods.ts";
 import { createSharedReads } from "./dedupe.ts";
 import { isExactExcludeMatch } from "./harness-state.ts";
 import { skillLinkName } from "./paths.ts";
@@ -754,6 +755,11 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       engine.toggleAgentsMany(items.map(({ told, ...item }) => ({ ...item, told: told ?? (item.harness ? [item.harness] : undefined) }))),
     "packdeck.agents.read": ({ id }: { id: string }) => whileShowing(() => engine.readAgent(id), engine.emptiedAgentFolders()),
     "packdeck.nativePlugins.list": () => engine.nativePlugins(),
+    // Mods are read from every pack and plugin on the disk, so they are a request of their own and no part of a snapshot.
+    "packdeck.mods.list": () => {
+      const { mods, unseen } = whileShowing(() => engine.mods(), engine.emptiedAgentFolders());
+      return { mods: mods.map(shownMod), unseen: unseen.map(({ warning }) => warning), warning: MOD_WARNING, leftOut: MOD_LEFT_OUT };
+    },
     "packdeck.instructions.list": () => engine.instructions(),
     "packdeck.mcp.list": ({ harness, sourceKind, transport }: { harness?: HarnessId; sourceKind?: "installed" | "library"; transport?: "stdio" | "http" | "sse" | "unknown" } = {}) =>
       engine.mcpServers({ ...(harness ? { harness } : {}), ...(sourceKind ? { sourceKind } : {}), ...(transport ? { transport } : {}) }),

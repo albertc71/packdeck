@@ -10,7 +10,7 @@ import { AgentStack, COLUMN } from "./home-parts"
 import { firstToggleableHookHarness, hookIsReadOnly } from "./hub-shared"
 import { EntryFacts } from "./library-facts"
 import { tileHeight, useLibraryColumns, useVisibleLines } from "./library-lines"
-import { libraryLines, typeLabel, type LibraryEntry, type LibraryKind } from "./library-model"
+import { canPick, libraryLines, typeLabel, type EntryKind, type LibraryEntry, type LibraryKind } from "./library-model"
 import { useDescription, usePanel, type Panel } from "./panel-state"
 import { PanelSwitch, StateWord, switchLabel } from "./parts"
 
@@ -20,14 +20,15 @@ type Shared = Pick<Panel, "set" | "latestActions" | "labels"> & { details: boole
 // Rows are not redrawn when a request starts or ends. Only their controls, which it locks, are.
 const Busy = React.createContext(false)
 
-export const PREFIX: Record<LibraryKind, string> = { skills: "skill", hooks: "hook", agents: "agent", mcp: "mcp", commands: "command" }
-const ITEM_ATTRIBUTE: Record<LibraryKind, string> = { skills: "data-skill-key", hooks: "data-hook-id", agents: "data-agent-id", mcp: "data-mcp-id", commands: "data-command-id" }
+export const PREFIX: Record<EntryKind, string> = { skills: "skill", hooks: "hook", agents: "agent", mcp: "mcp", commands: "command", mods: "mod" }
+const ITEM_ATTRIBUTE: Record<EntryKind, string> = { skills: "data-skill-key", hooks: "data-hook-id", agents: "data-agent-id", mcp: "data-mcp-id", commands: "data-command-id", mods: "data-mod-id" }
 
 export function openEntry(actions: Actions, entry: LibraryEntry) {
   if (entry.kind === "skills") actions.openReader(entry.packId, entry.name, entry.record.relativePath, entry.key, entry.record.skill.studioKey)
   else if (entry.kind === "hooks") actions.openHookInspector(entry.key)
   else if (entry.kind === "agents") actions.openAgentInspector(entry.key)
   else if (entry.kind === "mcp") actions.openMcpInspector(entry.key)
+  else if (entry.kind === "mods") actions.openModInspector(entry.key)
   else actions.openCommandInspector(entry.key)
 }
 
@@ -40,7 +41,7 @@ export function switchEntry(actions: Actions, entry: LibraryEntry) {
   } else if (entry.kind === "hooks") actions.toggleHook(entry.key, next, firstToggleableHookHarness(entry.record))
   else if (entry.kind === "agents") actions.toggleAgentEntity(entry.key, next)
   else if (entry.kind === "mcp") actions.toggleMcp(entry.key, next)
-  else actions.toggleCommand(entry.key, next)
+  else if (entry.kind === "commands") actions.toggleCommand(entry.key, next)
 }
 
 export function testEntry(actions: Actions, entry: LibraryEntry) {
@@ -57,7 +58,7 @@ export function entrySwitchLabel(entry: LibraryEntry) {
     const { control } = entry
     return canToggle ? switchLabel(`Toggle ${entry.name}`, copies, entry.packId, reach) : `Toggle ${entry.name}${control.type === "switch" && control.asks ? `. ${control.why}` : ""}`
   }
-  return `Toggle ${({ hooks: "hook", agents: "subagent", mcp: "tool server", commands: "command" } as const)[entry.kind]} ${entry.name}`
+  return `Toggle ${({ hooks: "hook", agents: "subagent", mcp: "tool server", commands: "command", mods: "mod" } as const)[entry.kind]} ${entry.name}`
 }
 
 const above = "relative z-10"
@@ -105,9 +106,9 @@ const Item = React.memo(function Item({ entry, tile, details, selected, open, po
   const id = React.useId()
   const testable = entry.kind === "skills" || entry.kind === "agents"
   const agents = entry.agents.map((agent) => ({ id: agent, display: labels[agent] ?? agent }))
-  // Faded logos say off. A hook Packdeck only reads may well be running.
-  const faded = !entry.on && !(entry.kind === "hooks" && hookIsReadOnly(entry.record))
-  const tick = (
+  // Faded logos say off. A hook Packdeck only reads may well be running, as may a mod whose plugin it could not check.
+  const faded = !entry.on && !(entry.kind === "hooks" && hookIsReadOnly(entry.record)) && !(entry.kind === "mods" && entry.record.state === "unknown")
+  const tick = !canPick(entry) ? null : (
     <Checkbox
       checked={selected}
       aria-label={`Select ${entry.name}`}
@@ -182,7 +183,7 @@ export function LibraryList({ kind, entries, groups, heading, tiles, resetKey, o
   kind: LibraryKind
   entries: LibraryEntry[]
   groups: string[] | null
-  heading: (packId: string, size: number) => React.ReactNode
+  heading: (packId: string, size: number, mods: number) => React.ReactNode
   tiles: boolean
   resetKey: string
   openKey?: string
@@ -243,7 +244,7 @@ export function LibraryList({ kind, entries, groups, heading, tiles, resetKey, o
               if (!line) return null
               const at = { top: startOf(index), height: (startOf(index + 1) || total) - startOf(index) }
               if (line.type === "group") {
-                return <div key={line.key} role="listitem" aria-setsize={size} aria-posinset={places[index]} data-item={line.key} className="absolute inset-x-0" style={at}>{heading(line.packId, line.size)}</div>
+                return <div key={line.key} role="listitem" aria-setsize={size} aria-posinset={places[index]} data-item={line.key} className="absolute inset-x-0" style={at}>{heading(line.packId, line.size, line.mods)}</div>
               }
               if (line.type === "row") return <div key={line.key} role="presentation" className="absolute -inset-x-2.5 max-[900px]:-inset-x-1.5" style={at}>{item(line.entry, places[index])}</div>
               return (

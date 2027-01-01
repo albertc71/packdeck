@@ -13,6 +13,7 @@ export const readerId = (reader: ReaderTarget): string =>
   : reader.kind === "agent" ? `agent:${reader.agentId}`
   : reader.kind === "mcp" ? `mcp:${reader.mcpId}`
   : reader.kind === "command" ? `command:${reader.commandId}`
+  : reader.kind === "mod" ? `mod:${reader.modId}`
   : JSON.stringify([reader.pack, reader.skill, reader.relativePath, reader.studioKey])
 
 // Escape first belongs to a field that holds text, such as the search box, which clears.

@@ -15,7 +15,8 @@ import { Spinner } from "@/components/ui/spinner"
 import { agentName, oldAgentNames } from "../../../src/harness-registry"
 import type { NativePluginAgent, NativePluginRecord, NativePluginReport, NativePluginState } from "../../../src/native-plugins"
 import { COLUMN } from "./home-parts"
-import { request } from "./model"
+import { count, request } from "./model"
+import { modLabel, modLine, modRecords } from "./mods-model"
 import { usePanel } from "./panel-state"
 
 const AGENT_FILTER_OPTIONS: Array<[NativePluginAgent | "all", string]> = [
@@ -33,6 +34,9 @@ const STATE_BADGE: Record<NativePluginState, { label: string; variant: "success"
 }
 
 const folderErrorReason = (code: string) => (code === "EACCES" || code === "EPERM" ? `permission denied, ${code}` : code)
+
+// A hooks file Packdeck could not read is named among the warnings, not as a mod.
+const knownMods = (plugin: NativePluginRecord) => (plugin.mods ?? []).filter((mod) => !mod.unknown)
 
 function partsSummaryText(plugin: NativePluginRecord): Array<{ label: string; detail: string; kind: "skills" | "hooks" | "agents" | "commands" | "mcp" | "other" }> {
   const out: Array<{ label: string; detail: string; kind: "skills" | "hooks" | "agents" | "commands" | "mcp" | "other" }> = []
@@ -72,6 +76,10 @@ function partsSummaryText(plugin: NativePluginRecord): Array<{ label: string; de
     })
   }
   for (const extra of plugin.parts.other) {
+    if (extra.kind === "mod") {
+      out.push({ label: count(extra.count, "mod"), detail: knownMods(plugin).map((mod) => mod.file ?? mod.declared).join(", "), kind: "other" })
+      continue
+    }
     out.push({
       label: `${extra.count} ${extra.kind}`,
       detail: `${extra.count} ${extra.kind}`,
@@ -79,6 +87,28 @@ function partsSummaryText(plugin: NativePluginRecord): Array<{ label: string; de
     })
   }
   return out
+}
+
+function PluginMods({ plugin }: { plugin: NativePluginRecord }) {
+  const { state, actions } = usePanel()
+  const mods = modRecords(knownMods(plugin).map((mod) => ({ ...mod, pluginId: plugin.pluginId, state: plugin.state })))
+  if (!mods.length) return null
+  return (
+    <ul aria-label={`Mods in ${plugin.name}`} className="m-0 -mx-1.5 flex list-none flex-col p-0">
+      {mods.map(({ id, mod }) => {
+        const open = state.reader?.kind === "mod" && state.reader.modId === id
+        return (
+          <li key={id}>
+            <button type="button" data-mod-id={id} data-focus-key={`mod-inspect:${id}`} aria-expanded={open} onClick={() => open ? actions.closeReader() : actions.openModInspector(id)}
+              className={`flex min-h-8 w-full items-center gap-2 rounded-md px-1.5 py-1 text-left text-[13px] outline-none hover:bg-surface focus-visible:outline-2 focus-visible:outline-brand ${open ? "bg-surface" : ""}`}>
+              <Badge variant={mod.problem ? "warning" : "secondary"}>{modLabel(mod)}</Badge>
+              <span className="min-w-0 flex-1 text-muted-foreground [overflow-wrap:anywhere]">{modLine(mod)}</span>
+            </button>
+          </li>
+        )
+      })}
+    </ul>
+  )
 }
 
 function PluginCard({ plugin }: { plugin: NativePluginRecord }) {
@@ -119,6 +149,8 @@ function PluginCard({ plugin }: { plugin: NativePluginRecord }) {
       {parts.length > 0 || (!plugin.unopenedFolders?.length && !plugin.installationUnknown) ? (
         <p className="text-xs text-muted-foreground">{parts.length ? parts.map((part) => part.kind === "mcp" ? `${part.label} (${part.detail})` : part.label).join(" · ") : "Packdeck found nothing inside it."}</p>
       ) : null}
+
+      <PluginMods plugin={plugin} />
 
       {plugin.overlaps.length > 0 ? (
         <div className="flex flex-wrap items-center gap-1.5 rounded-md border border-warning-border bg-warning-soft px-2.5 py-1.5 text-xs text-warning-foreground">
@@ -248,6 +280,7 @@ export function ThirdPartyPluginsView({ search, setSearch }: { search: string; s
           ...p.parts.commands,
           ...p.parts.mcpServers,
           ...p.parts.hooks.events,
+          ...knownMods(p).map((mod) => `mod ${mod.file ?? mod.declared}`),
           ...p.overlaps.map((o) => `${o.profile} ${o.name}`),
           ...p.warnings,
           ...(p.unopenedFolders?.map((f) => `${f.folder} ${f.path}`) ?? []),

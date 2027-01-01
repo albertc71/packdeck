@@ -33,7 +33,7 @@ import {
 import { COLUMN } from "./home-parts"
 import { typeLabel, type LibraryKind } from "./library-model"
 import { count, SHARED_FOLDER_WARNING } from "./model"
-import { usePanel } from "./panel-state"
+import { useMods, usePanel } from "./panel-state"
 import { ClearFilters, FilterSelect } from "./skill-filters"
 
 const PAGE_SIZE = 120
@@ -202,10 +202,12 @@ export function CoverageMatrixView({
 
   const catalog = getCatalog()
   const skillDuplicates = getSkillDuplicates()
+  const mods = useMods()?.list
   const allRows = React.useMemo(
     () => buildMatrixRows({
       catalog,
       hooks,
+      mods,
       subagents,
       mcpServers,
       commands,
@@ -213,7 +215,7 @@ export function CoverageMatrixView({
       drift: state.data?.drift,
       labels,
     }),
-    [catalog, hooks, subagents, mcpServers, commands, skillDuplicates, state.data?.drift, labels],
+    [catalog, hooks, mods, subagents, mcpServers, commands, skillDuplicates, state.data?.drift, labels],
   )
 
   const columns = React.useMemo(
@@ -239,6 +241,7 @@ export function CoverageMatrixView({
     else if (target.kind === "hook") actions.openHookInspector(target.hookId)
     else if (target.kind === "agent") actions.openAgentInspector(target.agentId)
     else if (target.kind === "mcp") actions.openMcpInspector(target.mcpId)
+    else if (target.kind === "mod") actions.openModInspector(target.modId)
     else actions.openCommandInspector(target.commandId)
   }
 

@@ -1,4 +1,4 @@
-// What the panel beside the list holds: the open skill, hook, subagent, tool server or command.
+// What the panel beside the list holds: the open skill, hook, mod, subagent, tool server or command.
 import * as React from "react"
 
 import { FileIcon, LockIcon, SparklesIcon, TerminalIcon } from "@/components/icons"
@@ -15,6 +15,7 @@ import { movesSharedFolder, omissionLabel, omissionReason } from "./hub-shared"
 import { keptOn, skillEntry } from "./library-model"
 import { isMarkdown, Markdown } from "./markdown"
 import { McpInspector } from "./mcp-inspector"
+import { ModInspector } from "./mod-inspector"
 import {
   agentList,
   count,
@@ -48,6 +49,7 @@ export function Reader() {
   if (r.kind === "agent") return <AgentInspector key={r.agentId} agentId={r.agentId} />
   if (r.kind === "mcp") return <McpInspector key={r.mcpId} mcpId={r.mcpId} />
   if (r.kind === "command") return <CommandInspector key={r.commandId} commandId={r.commandId} />
+  if (r.kind === "mod") return <ModInspector modId={r.modId} />
   return <SkillReader key={JSON.stringify([r.pack, r.skill, r.relativePath, r.studioKey])} r={r} />
 }
 

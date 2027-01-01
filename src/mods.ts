@@ -13,6 +13,9 @@ export const MOD_WARNING = "A mod is code that Claude Code runs with your own ac
 // Why a library pack's mod is not in a profile's plugin.
 export const MOD_LEFT_OUT = "Packdeck writes no mods into a profile's plugin";
 
+// Save keeps a hooks file and not every module it names, so this alone is no fault in the pack.
+export const MOD_NOT_HELD = "Packdeck's copy holds no such file";
+
 const MANIFEST = ".claude-plugin/plugin.json";
 const HOOKS_FILE = "hooks/hooks.json";
 // Claude Code compares these endings case for case.
@@ -41,6 +44,15 @@ export interface PackMod extends Mod {
 }
 
 export type ListedMod = PackMod | (Mod & { installPath: string; pluginId: string; state: "on" | "off" | "unknown" });
+
+// A mod as the desktop app lists it: one whose only trouble is that Packdeck's copy does not hold its file is marked, not faulted.
+export type ShownMod = ListedMod & { notHeld?: true };
+
+export function shownMod(mod: ListedMod): ShownMod {
+  if (mod.problem !== MOD_NOT_HELD) return mod;
+  const { problem: _, declared: __, ...held } = mod;
+  return { ...held, notHeld: true };
+}
 
 export function listedModWords(mod: ListedMod): string {
   return "packId" in mod
@@ -162,7 +174,7 @@ function packFolder(reader: PackReader, root: string): PluginFolder {
     moduleFault(relative) {
       const full = path.join(root, relative);
       if (reader.size(full) !== null || reader.read(full)) return null;
-      return fault(full) ?? (reader.folder(full) ? "it is a folder" : "Packdeck's copy holds no such file");
+      return fault(full) ?? (reader.folder(full) ? "it is a folder" : MOD_NOT_HELD);
     },
   };
 }

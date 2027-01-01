@@ -13,6 +13,7 @@ import { needsPreview, switchClashes } from "../../../src/profile-preview-rule"
 import { buildCatalogSkills, count, findOpenHook, frontMatter, grokOnly, keptByLink, notesOf, packTitle, report, request, requestWithNotes, restorable, skillFile, type AgentSourceRead, type CatalogSkill, type Clash, type CommandSourceRead, type DraftSummary, type HarnessId, type HealthReport, type HookLeftOut, type HookRecord, type HookSharedReaders, type HookSourceRead, type InstalledSkill, type McpSourceRead, type PartItem, type Profile, type ProfileMemberKind, type Reload, type SkillDetails, type Snapshot, type TerminalTestTarget, type TrayCommand } from "./model"
 import { buildSkillDuplicateMap, dedupeIssueCounts, hookTitle, type SkillDuplicateStatus } from "./hub-shared"
 import { NO_FILTERS, type LibraryFilters } from "./library-model"
+import { modRecords, type ModRecord } from "./mods-model"
 import { clashVersions, homeNeeds, impactSwitches, skillSwitchedText, undoSwitches, type ProfileImpactRequest, type ProfileSwitch } from "./home-model"
 import { covers, type Health } from "./health-needs"
 import { indexSkillSwitches } from "./skill-switches"
@@ -61,6 +62,9 @@ export type ReaderTarget =
   | { kind: "agent"; agentId: string; from: View; key?: string }
   | { kind: "mcp"; mcpId: string; section?: "config"; from: View; key?: string }
   | { kind: "command"; commandId: string; from: View; key?: string }
+  | { kind: "mod"; modId: string; from: View; key?: string }
+// The mods the last read found, what it could not look into, and the command's own words about mods.
+export type ModsRead = { list: ModRecord[]; unseen: string[]; warning: string; leftOut: string; error: string }
 export type LinkedSkillOff = { pack: string; path: string; name: string; harness?: HarnessId | "all"; reason: string; warning: string }
 // A switch for one agent that changed nothing yet, since the engine named other agents that read the same thing.
 export type SharedSwitch = {
@@ -107,6 +111,8 @@ export type State = {
   showDetails: boolean
   // How many plugins and instruction files the agents have, once read; the rest of the Library is in the snapshot.
   typeCounts: { generation: number; plugins: number | null; instructions: number | null } | null
+  // Read once a screen that lists mods is open; null until the first answer.
+  mods: ModsRead | null
   // The pack whose heading the Library scrolls to next, set by a control that names one pack.
   packAim: string
   parts: PartItem[]
@@ -243,7 +249,7 @@ export type SignIn = {
 const initial: State = {
   data: null, unchecked: false, view: "profiles", hubTab: "skills", drafts: [], thread: "", compose: "build-skill", skillsMode: "all", skillsLayout: "list",
   selected: "", target: "",
-  filters: NO_FILTERS, filtersOpen: false, onlyOn: false, picking: false, addTo: "", typeCounts: null, showDetails: false, packAim: "",
+  filters: NO_FILTERS, filtersOpen: false, onlyOn: false, picking: false, addTo: "", typeCounts: null, mods: null, showDetails: false, packAim: "",
   parts: [],
   partsError: "",
   selectedKeys: [], paletteOpen: false, addOpen: false, addThread: "", captureProfileOpen: false, customRootInput: "", loadoutWorkspace: "",
@@ -1718,6 +1724,19 @@ function usePanelState() {
         },
       )
     },
+    // The mod itself is in state.mods: Packdeck never reads the code it names.
+    openModInspector: (modId: string) => {
+      if (!viewOn(state.data, "inspector")) {
+        set({ notice: "The panel beside the list is switched off in Plugins. Switch view:inspector on to open a mod." })
+        return
+      }
+      rememberTrigger()
+      readSeq.current++
+      set({
+        reader: { kind: "mod", modId, key: `mod:${modId}`, from: state.view },
+        files: [], file: "", text: null, hookRead: null, agentRead: null, mcpRead: null, commandRead: null, readerError: "",
+      })
+    },
     openDraftFiles: (id: string, title: string) => {
       read({
         reader: { kind: "skill", pack: "", skill: title, draft: id, from: state.view },
@@ -1986,9 +2005,18 @@ function usePanelState() {
     }, 0)
     return () => clearTimeout(timer)
   }, [state.busy, state.data, state.profileImpact, state.confirmOff, state.sharedSwitch, dispatchTrayCommand])
+  const modsAsked = React.useRef<{ data: Snapshot; generation: number } | null>(null)
+  const readMods = React.useCallback((data: Snapshot, generation: number) => {
+    if (modsAsked.current?.data === data && modsAsked.current.generation === generation) return
+    const asked = modsAsked.current = { data, generation }
+    void request("packdeck.mods.list").then(
+      ({ mods, ...said }): ModsRead => ({ ...said, list: modRecords(mods), error: "" }),
+      (error: unknown): ModsRead => ({ list: [], unseen: [], warning: "", leftOut: "", error: error instanceof Error ? error.message : String(error) }),
+    ).then((mods) => { if (modsAsked.current === asked) set({ mods }) })
+  }, [set])
   const descriptionStore = React.useMemo(() => ({ descriptions: descriptions.current, subscribeDescriptions }), [subscribeDescriptions])
   return {
-    state, set, keep, run, showLastLibrary, actions, latestActions, librarySearch, getCatalog, wantMany, forgetDescriptions, generation, descriptionStore,
+    state, set, keep, run, showLastLibrary, actions, latestActions, librarySearch, getCatalog, wantMany, forgetDescriptions, generation, readMods, descriptionStore,
     agents, labels, profiles, profilesError, bindings, bindingsError, packs, installed, hooks, subagents, mcpServers, commands, parts, partsError, dedupe, skillsLoaded: state.data?.skillsLoaded, getSkillDuplicates, tags, packFor, profileFor, target, memberSkills, enabled, clashes, allClashes, needs, needsProfilePreview, undoOf, recentRoutes,
   }
 }
@@ -2014,6 +2042,13 @@ export function useDescription(pack: string, skill: string, relativePath?: strin
   const id = descriptionKey({ pack, skill, relativePath, studioKey })
   const subscribe = React.useCallback((listener: () => void) => subscribeDescriptions(id, listener), [subscribeDescriptions, id])
   return React.useSyncExternalStore(subscribe, () => descriptions.get(id))
+}
+
+// The mods, read again with each library reading while a screen that wants them is open. Screens open together share one read.
+export function useMods(wanted = true): ModsRead | null {
+  const { state: { data, mods }, readMods, generation } = usePanel()
+  React.useEffect(() => { if (wanted && data) readMods(data, generation) }, [wanted, data, generation, readMods])
+  return mods
 }
 
 export function usePanel(): Panel {

@@ -14,6 +14,7 @@ import type {
 import { ACTIVE_UNKNOWN, hookTitle } from "./hub-shared.ts"
 import type { CatalogSkill, HarnessSkillState } from "./model.ts"
 import { nameList, omissionLabel, sharedHookAgents } from "./hub-shared.ts"
+import { modLine, modStateLabel, type ModRecord } from "./mods-model.ts"
 
 export type MatrixItemKind = "skill" | "hook" | "agent" | "mcp" | "command"
 export type MatrixKindFilter = "all" | MatrixItemKind
@@ -67,6 +68,7 @@ export type MatrixInspectTarget =
   | { kind: "agent"; agentId: string }
   | { kind: "mcp"; mcpId: string }
   | { kind: "command"; commandId: string }
+  | { kind: "mod"; modId: string }
 
 export type MatrixToggleTarget =
   | { kind: "installed-skill"; packId: string; relativePath: string }
@@ -588,6 +590,30 @@ function hookRow(hook: HookRecord, labels: Record<string, string>): MatrixRow {
   }
 }
 
+const MOD_CELL: Record<ModRecord["state"], Pick<MatrixCell, "state" | "label">> = {
+  on: { state: "on", label: MATRIX_STATE_META.on.short },
+  off: { state: "off-external", label: MATRIX_STATE_META["off-external"].short },
+  unknown: { state: "read-only", label: "Not known" },
+  "left-out": { state: "not-applicable", label: "—" },
+}
+
+// A mod stands among the hooks, as in the Library's list, and has no switch.
+function modRow(record: ModRecord, labels: Record<string, string>): MatrixRow {
+  const { mod } = record
+  const cell: MatrixCell = { ...MOD_CELL[record.state], detail: modStateLabel(record), canToggle: false }
+  return {
+    id: record.id,
+    kind: "hook",
+    name: mod.plugin,
+    subtitle: `Mod · ${record.sourceKind}`,
+    sourceKind: record.sourceKind,
+    searchText: [mod.plugin, modLine(mod), mod.declaredIn, record.packId, record.pluginId ?? "", "mod", ...record.harnesses, ...record.harnesses.map((h) => labels[h] ?? h)].join(" ").toLowerCase(),
+    inspect: { kind: "mod", modId: record.id },
+    cells: Object.fromEntries(record.harnesses.map((h) => [h, cell])),
+    hasIssue: Boolean(mod.problem),
+  }
+}
+
 function agentRow(agent: AgentRecord, labels: Record<string, string>): MatrixRow {
   const perHarness = new Map<HarnessId, MatrixCellInput[]>()
   for (const s of agent.states) {
@@ -702,6 +728,7 @@ const KIND_ORDER: Record<MatrixItemKind, number> = {
 export function buildMatrixRows(input: {
   catalog: readonly CatalogSkill[]
   hooks: readonly HookRecord[]
+  mods?: readonly ModRecord[]
   subagents: readonly AgentRecord[]
   mcpServers: readonly McpServerRecord[]
   commands: readonly SlashCommandRecord[]
@@ -713,6 +740,7 @@ export function buildMatrixRows(input: {
   const rows: MatrixRow[] = [
     ...input.catalog.map((item) => skillRow(item, input.skillDuplicates.get(item.key), skillDrift, input.labels)),
     ...input.hooks.map((hook) => hookRow(hook, input.labels)),
+    ...(input.mods ?? []).map((mod) => modRow(mod, input.labels)),
     ...input.subagents.map((agent) => agentRow(agent, input.labels)),
     ...input.mcpServers.map((mcp) => mcpRow(mcp, mcpDrift, input.labels)),
     ...input.commands.map((cmd) => commandRow(cmd, input.labels)),

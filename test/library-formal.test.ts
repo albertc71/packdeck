@@ -1,10 +1,13 @@
-// Bounded checks of two rules of the approved Library (a dot on a type that waits for a yes, and every way to draw the
-// list), each run over every case up to the stated bound against the panel's own code.
+// Bounded checks of three rules of the approved Library (a dot on a type that waits for a yes, every way to draw the
+// list, and a mod that is only ever shown), each run over every case up to the stated bound against the panel's own code.
 import assert from "node:assert/strict";
 import test from "node:test";
 import { canApproveHook, canApproveMcp, canDenyHook, canDenyMcp } from "../desktop/src/panel/hub-shared.ts";
-import { hookEntry, libraryLines, NO_FILTERS, serverEntry, shownEntries, typeButtons, waitsForYes, type LibraryEntry } from "../desktop/src/panel/library-model.ts";
-import type { HookRecord, McpServerRecord } from "../src/types.ts";
+import { buildMatrixRows } from "../desktop/src/panel/coverage-matrix.ts";
+import { canPick, hookEntry, libraryLines, modEntry, NO_FILTERS, serverEntry, shownEntries, typeButtons, waitsForYes, type LibraryEntry } from "../desktop/src/panel/library-model.ts";
+import { modRecords, modsLeftOutOf } from "../desktop/src/panel/mods-model.ts";
+import type { Mod, ShownMod } from "../src/mods.ts";
+import type { HookRecord, McpServerRecord, Profile } from "../src/types.ts";
 
 type Approval = NonNullable<HookRecord["approvalStatus"]>;
 const HASH = "a".repeat(64);
@@ -108,4 +111,56 @@ test("bounded check: every way to draw the list keeps every item once and in ord
     }
   }
   assert.equal(drawn, 21860);
+});
+
+// The rule: every mod the engine names is one row of its own in the Library's list and in Who has what, which names its
+// file or what Packdeck could not read, cannot be switched or picked, and reads as on only when its plugin is installed
+// and on. A profile names as left out exactly the mods of the packs it takes something from.
+test("bounded check: each mod is one row that is only read, and a profile names exactly the mods it leaves out, for every list of up to 3 mods (11,155 lists)", () => {
+  const origins = [
+    { packId: "greeter", root: "." }, { packId: "toolkit", root: "plugins/notes" },
+    ...(["on", "off", "unknown"] as const).map((state) => ({ pluginId: "notes@local", installPath: "/claude/plugins/notes", state })),
+  ];
+  const kinds: Array<Omit<Mod, "plugin">> = [
+    { declaredIn: "hooks/hooks.json", file: "hooks/register.js" },
+    { declaredIn: "hooks/hooks.json", file: "hooks/gone.js", declared: '"./gone.js"', problem: "the plugin holds no such file" },
+    { declaredIn: "hooks/hooks.json", declared: '"../../outside.js"', problem: "it leaves the plugin folder" },
+    { declaredIn: ".", problem: "EACCES", unknown: true },
+  ];
+  const mods = origins.flatMap((origin) => ["packId" in origin ? [...kinds, { ...kinds[0], notHeld: true as const }] : kinds].flat().map((kind): ShownMod => ({ plugin: "notes", ...kind, ...origin })));
+  const member = { packId: "greeter" };
+  const profiles = ([[], [member], [{ ...member, skillName: "hello" }], [{ packId: "toolkit" }, { packId: "installed:claude" }], [member, { packId: "toolkit" }]] as Profile["members"][])
+    .map((members) => ({ name: "Work", members }) as Profile);
+  const lists: ShownMod[][] = [[]];
+  for (let from = 0, length = 1; length <= 3; length++) {
+    const end = lists.length;
+    for (; from < end; from++) for (const mod of mods) lists.push([...lists[from], mod]);
+  }
+  for (const list of lists) {
+    const which = JSON.stringify(list);
+    const records = modRecords(list);
+    const entries = records.map((record) => modEntry(record, {}));
+    const on = list.map((mod) => "state" in mod && mod.state === "on");
+    assert.deepEqual(records.map(({ mod }) => mod), list, which);
+    assert.equal(new Set(entries.map((entry) => entry.key)).size, list.length, which);
+    assert.deepEqual(shownEntries(entries, { query: "mod", filters: NO_FILTERS, onlyOn: false }), entries, which);
+    assert.deepEqual(shownEntries(entries, { query: "", filters: NO_FILTERS, onlyOn: true }), entries.filter((_, index) => on[index]), which);
+    const rows = buildMatrixRows({ catalog: [], hooks: [], mods: records, subagents: [], mcpServers: [], commands: [], skillDuplicates: new Map(), labels: {} });
+    assert.equal(rows.length, list.length, which);
+    for (const [index, mod] of list.entries()) {
+      const entry = entries[index];
+      assert.equal(entry.control.type === "fixed" && entry.control.text, mod.unknown ? "May hold a mod" : "Mod", which);
+      assert.equal(canPick(entry), false, which);
+      assert.equal(entry.on, on[index], which);
+      assert.ok(entry.line.includes(mod.file ?? mod.declared ?? "its folder") && entry.line.includes(mod.problem ?? "can change your files and run programs"), which);
+      const row = rows.find((candidate) => candidate.id === entry.key)!;
+      assert.equal(row.toggle, undefined, which);
+      assert.deepEqual(Object.values(row.cells).map((cell) => [cell.state === "on", cell.canToggle]), [[on[index], false]], which);
+    }
+    for (const profile of profiles) {
+      const holds = new Set(profile.members.map((held) => held.packId));
+      assert.deepEqual(modsLeftOutOf(profile, records), records.filter((_, index) => "packId" in list[index] && holds.has(list[index].packId)), `${JSON.stringify(profile.members)}, ${which}`);
+    }
+  }
+  assert.equal(lists.length, 11155);
 });
