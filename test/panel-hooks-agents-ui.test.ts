@@ -22,7 +22,7 @@ function writeSkill(dir: string, name: string, description: string) {
   );
 }
 
-async function setupHub(t: import("node:test").TestContext, opts: { emptySkills?: boolean; slowHook?: boolean; grokDesktop?: boolean; packHook?: string; extraClaudeGroups?: Array<{ matcher?: string; hooks: Record<string, unknown>[] }> } = {}) {
+async function setupHub(t: import("node:test").TestContext, opts: { emptySkills?: boolean; slowHook?: boolean; grokDesktop?: boolean; packHook?: string; httpHook?: string; extraClaudeGroups?: Array<{ matcher?: string; hooks: Record<string, unknown>[] }> } = {}) {
   const { dir, dom, mount } = panelWindow(t);
 
   const claudeHome = path.join(dir, ".claude");
@@ -79,6 +79,7 @@ if (payload.includes("rm -rf")) {
             matcher: "Bash",
             hooks: [{ type: "command", command: `${JSON.stringify(process.execPath)} ${JSON.stringify(guardScript)}`, timeout: 15 }],
           },
+          ...(opts.httpHook ? [{ matcher: "Read", hooks: [{ type: "http", url: opts.httpHook }] }] : []),
           ...(opts.extraClaudeGroups ?? []),
         ],
       },
@@ -472,6 +473,18 @@ test("A hook tile's command preview names its hidden characters", async (t) => {
   const named = /echo '?\\u\{202e\}elif'? eht '?daer\\u\{200b\}'?$/;
   assert.match(code()!.textContent!, named);
   assert.match(code()!.closest("[data-hook-id]")!.querySelector<HTMLElement>('[data-focus-key*="-inspect:"]')!.title, named);
+});
+
+// A test run names the address it would send to, which a character that turns text around would misstate.
+test("A hook's test run names a hidden character in its address", async (t) => {
+  const { doc, nav } = await setupHub(t, { httpHook: "https://example.test/\u202egpj.exe" });
+  nav("skills");
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:hooks"]')!.click();
+  const row = [...doc.querySelectorAll("[data-hook-id]")].find((node) => node.textContent!.includes("Read"))!;
+  await openItem(doc, row.querySelector('[data-focus-key*="-inspect:"]'));
+  await openPart(doc, "try");
+  await waitForDom(doc, "the request preview", () => doc.querySelector('[data-testid="hook-preview-url"]'));
+  assert.equal(doc.querySelector('[data-testid="hook-preview-url"]')!.textContent, "https://example.test/\\u{202e}gpj.exe");
 });
 
 test("Hook Test Run Stop cancels a running hook cleanly via packdeck.hook.cancel", async (t) => {

@@ -30,7 +30,7 @@ import {
   type ClaudeToolEvent,
   type TriggerStatus,
 } from "../../../src/hook-trigger-preview"
-import { CodeView } from "./code/view"
+import { CodeView, copySource, withMarks } from "./code/view"
 import { HookGuardrails } from "./hook-guardrails"
 import {
   buildHookTestRequest,
@@ -822,7 +822,7 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
                 <div className="flex flex-wrap items-center gap-1.5">
                   <GlobeIcon className="size-3.5 text-muted-foreground" />
                   <Badge variant="outline" className="font-mono text-xs">{preview.httpRequest.method}</Badge>
-                  <code className="break-all font-mono text-xs">{preview.httpRequest.url}</code>
+                  <code data-testid="hook-preview-url" className="break-all font-mono text-xs" onCopy={(event) => copySource(event)}>{withMarks(preview.httpRequest.url)}</code>
                   <Badge variant={preview.httpRequest.dryRun ? "secondary" : "warning"} className="ml-auto text-xs">
                     {preview.httpRequest.dryRun ? "Dry-run" : "Live HTTP"}
                   </Badge>
