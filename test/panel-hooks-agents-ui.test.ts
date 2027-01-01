@@ -510,12 +510,24 @@ test("Hook Test Run refuses a Claude Code agent hook, hides Saved guardrails and
   const panelSwitch = itemPanel(doc)!.querySelector<HTMLButtonElement>('[data-focus-key="panel-switch"]')!;
   panelSwitch.click();
   await idle();
-  await waitForDom(doc, "stashed agent hook stays refused", () =>
-    doc.querySelector('[data-testid="hook-state"]')?.textContent?.includes("Off")
-      && doc.querySelector<HTMLButtonElement>('[data-focus-key="hook-test-run"]')?.disabled === true,
+  await waitForDom(doc, "agent hook switched off", () =>
+    Boolean(doc.querySelector('[data-testid="hook-state"]')?.textContent?.includes("Off")),
   );
-  assert.match(doc.querySelector('[data-testid="hook-test-run-tab"]')!.textContent!, /Agent hooks are evaluated by an LLM/);
-  assert.ok(!doc.querySelector('[aria-label="Saved guardrails"]'));
+  // Reopen the stashed hook so Try it fetches a fresh post-stash preview rather than reusing the pre-switch one.
+  const previewsBeforeReopen = calls.filter((c) => c.name === "packdeck.hook.preview").length;
+  await closePanel(doc);
+  await openItem(doc, inspectButton("Verify all tests pass; echo pwned"));
+  await openPart(doc, "try");
+  await waitForDom(doc, "fresh stashed agent hook preview loaded", () =>
+    calls.filter((c) => c.name === "packdeck.hook.preview").length > previewsBeforeReopen
+      && Boolean(doc.querySelector('[data-testid="hook-preview-hash"]'))
+      && doc.querySelector<HTMLButtonElement>('[data-focus-key="hook-preview-refresh"]')?.disabled === false,
+  );
+  const stashedTab = doc.querySelector('[data-testid="hook-test-run-tab"]')!;
+  assert.match(stashedTab.textContent!, /Agent hooks are evaluated by an LLM/);
+  assert.equal(doc.querySelector<HTMLButtonElement>('[data-focus-key="hook-test-run"]')?.disabled, true);
+  assert.ok(!stashedTab.querySelector('[aria-label="Saved guardrails"]'));
+  assert.doesNotMatch(stashedTab.textContent!, /Resolved command/);
   await closePanel(doc);
 
   await openItem(doc, inspectButton("Confirm edits stay inside src/"));

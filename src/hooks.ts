@@ -1753,24 +1753,30 @@ function writeStashSwitch(home: string, { sourceFile, place, text, entries, enab
   };
 }
 
-function tomlHookIdentityMeta(item: ParsedTomlHook, baseDir: string): {
-  kind: HookKind;
-  fullCommand: string | undefined;
-  listed: string[] | undefined;
-  identity: ReturnType<typeof buildHookIdentity>;
-} {
+function tomlHookType(item: Pick<ParsedTomlHook, "type" | "command" | "url">): { kind: HookKind; prompt?: true } {
   const rawType = item.type.toLowerCase();
   const kind: HookKind = rawType === "http" || (!rawType && item.url)
     ? "http"
     : rawType === "prompt"
       ? "prompt"
       : "command";
+  return { kind, ...(item.command && rawType === "agent" ? { prompt: true as const } : {}) };
+}
+
+function tomlHookIdentityMeta(item: ParsedTomlHook, baseDir: string): {
+  kind: HookKind;
+  prompt?: true;
+  fullCommand: string | undefined;
+  listed: string[] | undefined;
+  identity: ReturnType<typeof buildHookIdentity>;
+} {
+  const { kind, prompt } = tomlHookType(item);
   const fullCommand = item.command && item.args && item.args.length > 0
     ? [item.command, ...item.args].join(" ")
     : item.command;
   const listed = item.command && item.args ? [item.command, ...item.args] : undefined;
   const identity = buildHookIdentity(item.event, item.matcher, kind, fullCommand, item.url, baseDir, listed);
-  return { kind, fullCommand, listed, identity };
+  return { kind, ...(prompt ? { prompt } : {}), fullCommand, listed, identity };
 }
 
 // Grok Build 2.0.15 reads ~/.claude and ~/.cursor under the user's home regardless of CLAUDE_CONFIG_DIR.
@@ -2465,11 +2471,9 @@ function extractGrokReaderSlots(
     const item = layout.hooks[i];
     const grokName = names.get(i);
     if (!grokName) continue;
-    const rawType = item.type.toLowerCase();
-    const kind: HookKind = rawType === "http" ? "http" : rawType === "prompt" ? "prompt" : "command";
+    const { kind, prompt } = tomlHookType(item);
     const fullCommand = item.command && item.args && item.args.length > 0 ? [item.command, ...item.args].join(" ") : item.command;
     const listed = item.command && item.args ? [item.command, ...item.args] : undefined;
-    const isPrompt = Boolean(fullCommand && rawType === "agent");
     out.push({
       grokName,
       rawEvent: item.event,
@@ -2480,7 +2484,7 @@ function extractGrokReaderSlots(
       kind,
       ...(fullCommand !== undefined ? { command: fullCommand } : {}),
       ...(listed ? { argv: listed, explicitArgv: true } : {}),
-      ...(isPrompt ? { prompt: true } : {}),
+      ...(prompt ? { prompt: true } : {}),
       ...(item.url !== undefined ? { url: item.url } : {}),
       ...(item.timeout !== undefined ? { timeout: item.timeout } : {}),
       ...(item.failClosed !== undefined ? { failClosed: item.failClosed } : {}),
@@ -3854,23 +3858,15 @@ function scanTomlHookFile(
     const item = parsed[i];
     if (opts.harness === "codex" && item.style !== "grok-event-table") continue;
     const computed = itemMeta[i];
-    const rawType = item.type.toLowerCase();
-    const kind: HookKind = computed
-      ? computed.kind
-      : rawType === "http" || (!rawType && item.url)
-        ? "http"
-        : rawType === "prompt"
-          ? "prompt"
-          : "command";
+    const { kind, prompt } = computed ?? tomlHookType(item);
     const fullCommand = computed
       ? computed.fullCommand
       : item.command && item.args && item.args.length > 0
         ? [item.command, ...item.args].join(" ")
         : item.command;
     const listed = computed ? computed.listed : (item.command && item.args ? [item.command, ...item.args] : undefined);
-    const isPrompt = Boolean(fullCommand && rawType === "agent");
     if (!Array.isArray(opts.records)) {
-      opts.records.inSettings.push({ kind, command: fullCommand, ...(isPrompt ? { prompt: true } : {}), env: item.env, [unknownHome]: item[unknownHome], ...(listed ? { argv: listed, explicitArgv: true } : {}), sourceFile: filePath });
+      opts.records.inSettings.push({ kind, command: fullCommand, ...(prompt ? { prompt: true } : {}), env: item.env, [unknownHome]: item[unknownHome], ...(listed ? { argv: listed, explicitArgv: true } : {}), sourceFile: filePath });
       continue;
     }
     const identity = computed ? computed.identity : buildHookIdentity(item.event, item.matcher, kind, fullCommand, item.url, baseDir, listed);
@@ -3978,7 +3974,7 @@ function scanTomlHookFile(
       matcher: item.matcher,
       ...(fullCommand !== undefined ? { command: fullCommand } : {}),
       ...(listed ? { argv: listed, explicitArgv: true } : identity.argv ? { argv: identity.argv } : {}),
-      ...(isPrompt ? { prompt: true } : {}),
+      ...(prompt ? { prompt: true } : {}),
       ...(item.url !== undefined ? { url: item.url, host: parseHost(item.url) } : {}),
       ...(item.timeout !== undefined ? { timeout: item.timeout } : {}),
       ...(item.failClosed !== undefined ? { failClosed: item.failClosed } : {}),
@@ -4715,13 +4711,14 @@ function appendQuarantinedAndStashedHooks(home: string, records: HookRecord[]): 
       : entry.hookSnapshot.timeout;
     const tomlText = stashedTomlHookText(entry);
     const tomlHook = tomlText ? parseTomlHooks(tomlText)[0] : undefined;
+    const tomlMeta = tomlHook ? tomlHookType(tomlHook) : undefined;
     // Older stashed entries omitted prompt from hookSnapshot and matched TOML type === "prompt" case-sensitively.
-    const stashedKind: HookKind = entry.hookSnapshot.kind === "command" && tomlHook?.type.toLowerCase() === "prompt"
+    const stashedKind: HookKind = entry.hookSnapshot.kind === "command" && tomlMeta?.kind === "prompt"
       ? "prompt"
       : entry.hookSnapshot.kind;
     const stashedPrompt = entry.hookSnapshot.prompt === true
       || Boolean(entry.entryJson && extractHookDetails(entry.entryJson)?.prompt)
-      || Boolean(tomlHook && entry.hookSnapshot.command !== undefined && tomlHook.type.toLowerCase() === "agent");
+      || Boolean(tomlMeta?.prompt);
     const onFailure = entry.hookSnapshot.onFailure
       ?? (entry.entryJson ? parseHookOnFailure(entry.entryJson.onFailure) : undefined)
       ?? tomlHook?.onFailure;

@@ -323,6 +323,9 @@ test("formal rule 2: bounded check of never-autorun, HTTP dry-run default, and z
       assert.equal(fs.existsSync(marker), false, `stale hash executed ${hook.id}`);
 
       // 4. Refused / non-runnable hooks always refuse without executing; HTTP dry-run sends 0 requests
+      if (hook.kind === "prompt" || hook.kind === "extension" || hook.prompt || hook.refused) {
+        assert.equal(preview.runnable, false, `non-runnable hook ${hook.id} must preview with runnable=false`);
+      }
       if (!preview.runnable) {
         await assert.rejects(() => panel["packdeck.hook.test"]({ id: hook.id, previewHash: preview.previewHash }));
         assert.equal(fs.existsSync(marker), false);
@@ -569,13 +572,17 @@ test("formal rule 3: bounded verdict totality and 256 KiB stream cap + timeout b
   }
 });
 
-// Formal Rule 4 (Bounded exhaustive check):
-// Across every supported settings/stash source (Claude JSON active/stashed/legacy-stashed, Grok JSON,
-// Cursor JSON, Antigravity grouped JSON, Grok TOML active/stashed/legacy-stashed), every model-evaluated
-// handler shape (type: "agent"/"AGENT" with prompt/command/args, typeless prompt, type: "prompt"), and
-// every shell-metacharacter payload class, previewHookTest always reports runnable: false, resolvedCommand: null,
-// argv: [], useShell: false, and an explicit refusal reason, and runHookTest, packdeck.hook.test, and
-// saveHookGuardrail all refuse without starting a process, creating any marker file, or writing approvals.json.
+// Formal Rule 4 (Bounded exhaustive check — 944 cases):
+// Across the listed settings and stash sources (active JSON in Claude settings.json, Codex hooks.json,
+// GitHub Copilot hooks.json, Grok hooks/*.json, Cursor hooks.json, and Antigravity hooks.json enabled and
+// disabled; newly stashed and legacy-stashed JSON from Claude, Codex, Copilot, Grok hooks/*.json, and
+// Cursor; active Codex config.toml; and active, newly stashed, and legacy-stashed Grok config.toml),
+// 6 JSON handler shapes (type "agent"/"AGENT" with prompt, type "agent" with command, type "agent" with
+// prompt and args, typeless prompt, and type "prompt") or 4 TOML handler shapes (type "agent"/"AGENT"/
+// "prompt"/"PROMPT"), and 8 payload strings (plain text, ;, &&, ||, newline, $(), backticks, and |),
+// previewHookTest always reports runnable: false, resolvedCommand: null, argv: [], useShell: false, and
+// an explicit refusal reason, and runHookTest, packdeck.hook.test, and saveHookGuardrail all refuse without
+// starting a process, creating any marker file, or writing approvals.json.
 test("formal rule 4: bounded exhaustive check that model-evaluated agent and prompt hooks never run as programs", async (t) => {
   const { root, homes, cleanup } = makeTempHomes();
   try {
@@ -585,6 +592,8 @@ test("formal rule 4: bounded exhaustive check that model-evaluated agent and pro
       { label: "plain", text: "Verify all tests pass before finishing" },
       { label: "semicolon", text: `Verify tests; ${markerCmd}` },
       { label: "and-chain", text: `true && ${markerCmd}` },
+      { label: "or-chain", text: `false || ${markerCmd}` },
+      { label: "newline", text: `Verify tests\n${markerCmd}` },
       { label: "subshell", text: `Check $(${markerCmd})` },
       { label: "backtick", text: `Check \`${markerCmd}\`` },
       { label: "pipe", text: `echo check | sh -c ${JSON.stringify(markerCmd)}` },
@@ -615,6 +624,9 @@ test("formal rule 4: bounded exhaustive check that model-evaluated agent and pro
     const panel = createPanelRequests(engine);
     const approvalsFile = path.join(homes.packdeck, "approvals.json");
     const claudeSettings = path.join(homes.claude, "settings.json");
+    const codexJson = path.join(homes.codex, "hooks.json");
+    const codexToml = path.join(homes.codex, "config.toml");
+    const copilotJson = path.join(homes.copilot!, "hooks.json");
     const grokJson = path.join(homes.grok, "hooks", "agent-check.json");
     const cursorJson = path.join(homes.cursor!, "hooks.json");
     const agyJson = path.join(homes.gemini, "hooks.json");
@@ -655,13 +667,16 @@ test("formal rule 4: bounded exhaustive check that model-evaluated agent and pro
 
     let cases = 0;
 
-    const jsonFiles: Array<{ label: string; rootId: string; file: string; write: (groups: unknown[]) => void }> = [
-      { label: "claude-json", rootId: "claude", file: claudeSettings, write: (groups) => fs.writeFileSync(claudeSettings, JSON.stringify({ hooks: { PreToolUse: groups } })) },
-      { label: "grok-json", rootId: "grok", file: grokJson, write: (groups) => fs.writeFileSync(grokJson, JSON.stringify({ hooks: { PreToolUse: groups } })) },
-      { label: "cursor-json", rootId: "cursor", file: cursorJson, write: (groups) => fs.writeFileSync(cursorJson, JSON.stringify({ hooks: { preToolUse: groups } })) },
-      { label: "antigravity-json", rootId: "gemini", file: agyJson, write: (groups) => fs.writeFileSync(agyJson, JSON.stringify({ "agent-group": { enabled: true, PreToolUse: groups } })) },
+    const jsonSources: Array<{ label: string; rootId: string; file: string; stashable: boolean; write: (groups: unknown[]) => void }> = [
+      { label: "claude-json", rootId: "claude", file: claudeSettings, stashable: true, write: (groups) => fs.writeFileSync(claudeSettings, JSON.stringify({ hooks: { PreToolUse: groups } })) },
+      { label: "codex-json", rootId: "codex", file: codexJson, stashable: true, write: (groups) => fs.writeFileSync(codexJson, JSON.stringify({ hooks: { PreToolUse: groups } })) },
+      { label: "copilot-json", rootId: "copilot", file: copilotJson, stashable: true, write: (groups) => fs.writeFileSync(copilotJson, JSON.stringify({ hooks: { preToolUse: groups } })) },
+      { label: "grok-json", rootId: "grok", file: grokJson, stashable: true, write: (groups) => fs.writeFileSync(grokJson, JSON.stringify({ hooks: { PreToolUse: groups } })) },
+      { label: "cursor-json", rootId: "cursor", file: cursorJson, stashable: true, write: (groups) => fs.writeFileSync(cursorJson, JSON.stringify({ hooks: { preToolUse: groups } })) },
+      { label: "antigravity-json-on", rootId: "gemini", file: agyJson, stashable: false, write: (groups) => fs.writeFileSync(agyJson, JSON.stringify({ "agent-group": { enabled: true, PreToolUse: groups } })) },
+      { label: "antigravity-json-off", rootId: "gemini", file: agyJson, stashable: false, write: (groups) => fs.writeFileSync(agyJson, JSON.stringify({ "agent-group": { enabled: false, PreToolUse: groups } })) },
     ];
-    for (const source of jsonFiles) {
+    for (const source of jsonSources) {
       for (const shape of jsonShapes) {
         const expectedByMatcher = new Map<string, { label: string; expect: RegExp }>();
         const groups = payloads.map((payload, idx) => {
@@ -677,85 +692,82 @@ test("formal rule 4: bounded exhaustive check that model-evaluated agent and pro
           await assertRefused(hook.id, meta.expect, meta.label);
           cases += 1;
         }
+        if (source.stashable) {
+          for (const hook of scanned) engine.toggleHook(hook.id, false);
+          const newlyStashed = engine.hooks().filter((h) => h.rootId === source.rootId && h.stashed && expectedByMatcher.has(h.matcher));
+          assert.equal(newlyStashed.length, payloads.length, `${source.label}/${shape.label}: expected all stashed`);
+          for (const hook of newlyStashed) {
+            const meta = expectedByMatcher.get(hook.matcher)!;
+            await assertRefused(hook.id, meta.expect, `stashed-${meta.label}`);
+            cases += 1;
+          }
+          // Strip hookSnapshot.prompt from every stashed entry to simulate stashes written by an older Packdeck version.
+          const rawStash = JSON.parse(fs.readFileSync(stashFile, "utf8")) as Array<{ hookSnapshot: Record<string, unknown> }>;
+          for (const item of rawStash) delete item.hookSnapshot.prompt;
+          fs.writeFileSync(stashFile, JSON.stringify(rawStash, null, 2));
+          const legacyStashed = engine.hooks().filter((h) => h.rootId === source.rootId && h.stashed && expectedByMatcher.has(h.matcher));
+          assert.equal(legacyStashed.length, payloads.length, `${source.label}/${shape.label}: expected all legacy stashed`);
+          for (const hook of legacyStashed) {
+            const meta = expectedByMatcher.get(hook.matcher)!;
+            await assertRefused(hook.id, meta.expect, `legacy-stashed-${meta.label}`);
+            cases += 1;
+          }
+          fs.rmSync(stashFile, { force: true });
+        }
+        fs.rmSync(source.file, { force: true });
       }
-      fs.rmSync(source.file, { force: true });
     }
 
-    for (const shape of jsonShapes) {
-      const claudeMeta = new Map<string, { label: string; expect: RegExp }>();
-      const groups = payloads.map((payload, idx) => {
-        const matcher = `M${idx}`;
-        claudeMeta.set(matcher, { label: `${shape.label}/${payload.label}`, expect: shape.expect });
-        return { matcher, hooks: [shape.make(payload.text)] };
-      });
-      fs.writeFileSync(claudeSettings, JSON.stringify({ hooks: { PreToolUse: groups } }));
-      const activeBatch = engine.hooks().filter((h) => h.rootId === "claude" && claudeMeta.has(h.matcher));
-      assert.equal(activeBatch.length, payloads.length);
-      for (const hook of activeBatch) engine.toggleHook(hook.id, false);
-      const newlyStashed = engine.hooks().filter((h) => h.rootId === "claude" && h.stashed);
-      assert.equal(newlyStashed.length, payloads.length);
-      for (const hook of newlyStashed) {
-        const meta = claudeMeta.get(hook.matcher)!;
-        await assertRefused(hook.id, meta.expect, `stashed-json/${meta.label}`);
-        cases += 1;
+    const tomlSources: Array<{ label: string; harness: "codex" | "grok"; file: string; stashable: boolean }> = [
+      { label: "codex-toml", harness: "codex", file: codexToml, stashable: false },
+      { label: "grok-toml", harness: "grok", file: grokToml, stashable: true },
+    ];
+    for (const source of tomlSources) {
+      for (const shape of tomlShapes) {
+        const tomlMeta = new Map<string, { label: string; expect: RegExp }>();
+        const tomlBlocks = payloads.map((payload, idx) => {
+          const matcher = `T${idx}`;
+          tomlMeta.set(matcher, { label: `${source.label}/${shape.label}/${payload.label}`, expect: shape.expect });
+          return `[[hooks.PreToolUse]]\nmatcher = ${JSON.stringify(matcher)}\nhooks = [{ type = ${JSON.stringify(shape.type)}, command = ${JSON.stringify(payload.text)} }]\n`;
+        });
+        fs.writeFileSync(source.file, tomlBlocks.join("\n"));
+        const tomlActive = engine.hooks({ harness: source.harness }).filter((h) => tomlMeta.has(h.matcher));
+        assert.equal(tomlActive.length, payloads.length, `${source.label}/${shape.label}: expected every TOML case scanned`);
+        for (const hook of tomlActive) {
+          const meta = tomlMeta.get(hook.matcher)!;
+          await assertRefused(hook.id, meta.expect, `active-${meta.label}`);
+          cases += 1;
+        }
+        if (source.stashable) {
+          for (const hook of tomlActive) engine.toggleHook(hook.id, false);
+          const tomlStashed = engine.hooks({ harness: source.harness }).filter((h) => h.stashed && tomlMeta.has(h.matcher));
+          assert.equal(tomlStashed.length, payloads.length);
+          for (const hook of tomlStashed) {
+            const meta = tomlMeta.get(hook.matcher)!;
+            await assertRefused(hook.id, meta.expect, `stashed-${meta.label}`);
+            cases += 1;
+          }
+          const rawTomlStash = JSON.parse(fs.readFileSync(stashFile, "utf8")) as Array<{ hookSnapshot: Record<string, unknown>; tomlBlock?: string; tomlInlineItem?: string }>;
+          for (const item of rawTomlStash) {
+            delete item.hookSnapshot.prompt;
+            // Older Packdeck versions matched TOML type === "prompt" case-sensitively and stored uppercase PROMPT as kind "command".
+            if (/"PROMPT"/.test(item.tomlInlineItem ?? item.tomlBlock ?? "")) item.hookSnapshot.kind = "command";
+          }
+          fs.writeFileSync(stashFile, JSON.stringify(rawTomlStash, null, 2));
+          const tomlLegacy = engine.hooks({ harness: source.harness }).filter((h) => h.stashed && tomlMeta.has(h.matcher));
+          assert.equal(tomlLegacy.length, payloads.length);
+          for (const hook of tomlLegacy) {
+            const meta = tomlMeta.get(hook.matcher)!;
+            await assertRefused(hook.id, meta.expect, `legacy-stashed-${meta.label}`);
+            cases += 1;
+          }
+          fs.rmSync(stashFile, { force: true });
+        }
+        fs.rmSync(source.file, { force: true });
       }
-      // Strip hookSnapshot.prompt from every stashed entry to simulate stashes written by an older Packdeck version.
-      const rawStash = JSON.parse(fs.readFileSync(stashFile, "utf8")) as Array<{ hookSnapshot: Record<string, unknown> }>;
-      for (const item of rawStash) delete item.hookSnapshot.prompt;
-      fs.writeFileSync(stashFile, JSON.stringify(rawStash, null, 2));
-      const legacyStashed = engine.hooks().filter((h) => h.rootId === "claude" && h.stashed);
-      assert.equal(legacyStashed.length, payloads.length);
-      for (const hook of legacyStashed) {
-        const meta = claudeMeta.get(hook.matcher)!;
-        await assertRefused(hook.id, meta.expect, `legacy-stashed-json/${meta.label}`);
-        cases += 1;
-      }
-      fs.rmSync(stashFile, { force: true });
-      fs.rmSync(claudeSettings, { force: true });
     }
 
-    for (const shape of tomlShapes) {
-      const tomlMeta = new Map<string, { label: string; expect: RegExp }>();
-      const tomlBlocks = payloads.map((payload, idx) => {
-        const matcher = `T${idx}`;
-        tomlMeta.set(matcher, { label: `${shape.label}/${payload.label}`, expect: shape.expect });
-        return `[[hooks.PreToolUse]]\nmatcher = ${JSON.stringify(matcher)}\nhooks = [{ type = ${JSON.stringify(shape.type)}, command = ${JSON.stringify(payload.text)} }]\n`;
-      });
-      fs.writeFileSync(grokToml, tomlBlocks.join("\n"));
-      const tomlActive = engine.hooks({ harness: "grok" }).filter((h) => tomlMeta.has(h.matcher));
-      assert.equal(tomlActive.length, payloads.length);
-      for (const hook of tomlActive) {
-        const meta = tomlMeta.get(hook.matcher)!;
-        await assertRefused(hook.id, meta.expect, `active-toml/${meta.label}`);
-        cases += 1;
-      }
-      for (const hook of tomlActive) engine.toggleHook(hook.id, false);
-      const tomlStashed = engine.hooks({ harness: "grok" }).filter((h) => h.stashed && tomlMeta.has(h.matcher));
-      assert.equal(tomlStashed.length, payloads.length);
-      for (const hook of tomlStashed) {
-        const meta = tomlMeta.get(hook.matcher)!;
-        await assertRefused(hook.id, meta.expect, `stashed-toml/${meta.label}`);
-        cases += 1;
-      }
-      const rawTomlStash = JSON.parse(fs.readFileSync(stashFile, "utf8")) as Array<{ hookSnapshot: Record<string, unknown>; tomlBlock?: string; tomlInlineItem?: string }>;
-      for (const item of rawTomlStash) {
-        delete item.hookSnapshot.prompt;
-        // Older Packdeck versions matched TOML type === "prompt" case-sensitively and stored uppercase PROMPT as kind "command".
-        if (/"PROMPT"/.test(item.tomlInlineItem ?? item.tomlBlock ?? "")) item.hookSnapshot.kind = "command";
-      }
-      fs.writeFileSync(stashFile, JSON.stringify(rawTomlStash, null, 2));
-      const tomlLegacy = engine.hooks({ harness: "grok" }).filter((h) => h.stashed && tomlMeta.has(h.matcher));
-      assert.equal(tomlLegacy.length, payloads.length);
-      for (const hook of tomlLegacy) {
-        const meta = tomlMeta.get(hook.matcher)!;
-        await assertRefused(hook.id, meta.expect, `legacy-stashed-toml/${meta.label}`);
-        cases += 1;
-      }
-      fs.rmSync(stashFile, { force: true });
-      fs.rmSync(grokToml, { force: true });
-    }
-
-    assert.equal(cases, 144 + 72 + 72);
+    assert.equal(cases, 7 * 6 * 8 + 5 * 2 * 6 * 8 + 4 * 4 * 8);
     t.diagnostic(`${cases} bounded model-evaluated hook refusal cases`);
   } finally {
     cleanup();
