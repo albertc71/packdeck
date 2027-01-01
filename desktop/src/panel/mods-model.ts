@@ -2,13 +2,15 @@
 // React and of the browser, so checks can run every shape of mod against it directly.
 import type { Mod, ShownMod } from "../../../src/mods"
 import type { HarnessId, Profile } from "../../../src/types"
+import { count } from "./hub-shared.ts"
 
 export type ModRecord = {
   id: string
   mod: Mod & { notHeld?: true }
   sourceKind: "installed" | "library"
   packId: string
-  // An installed mod is on with its plugin. Packdeck writes no mod into a profile's plugin, so one in a pack is never on.
+  // The setting of the plugin an installed mod came with. Packdeck writes no mod into a profile's plugin, so one in a pack
+  // is left out.
   state: "on" | "off" | "unknown" | "left-out"
   harnesses: HarnessId[]
   // The plugin folder: inside the pack's files, or where Claude Code installed it.
@@ -33,12 +35,25 @@ export function modRecords(mods: readonly ShownMod[]): ModRecord[] {
 // Packdeck cannot tell whether a hooks file it could not read declares a mod, so that one is not called a mod.
 export const modLabel = (mod: Mod) => mod.unknown ? "May hold a mod" : "Mod"
 
-export const modLine = (mod: Mod) => mod.problem
-  ? `Packdeck cannot read ${mod.declaredIn === "." ? "its folder" : mod.unknown ? mod.declaredIn : mod.file ?? mod.declared}: ${mod.problem}`
-  : `${mod.file} can change your files and run programs`
+// The file, entry or place a mod is known by.
+export const modPlace = (mod: Mod) => mod.declaredIn === "." ? "its folder" : mod.unknown ? mod.declaredIn : mod.file ?? mod.declared ?? mod.declaredIn
 
-const STATES: Record<ModRecord["state"], string> = { on: "On with its plugin", off: "Off with its plugin", unknown: "Packdeck cannot tell if its plugin is on", "left-out": "Left out of profiles" }
-export const modStateLabel = ({ state }: ModRecord) => STATES[state]
+export const modLine = (mod: ShownMod | Mod) => mod.problem
+  ? `Packdeck cannot read ${modPlace(mod)}: ${mod.problem}`
+  : `${mod.file}${"notHeld" in mod ? ", not in Packdeck's copy," : ""} can change your files and run programs`
+
+// A plugin that is on does not say that Claude Code loads an entry Packdeck cannot read, or which of several it loads.
+export const modState = ({ state, mod }: ModRecord): ModRecord["state"] => state === "on" && (mod.problem || mod.note) ? "unknown" : state
+export const MOD_UNSURE = "Packdeck cannot tell whether Claude Code loads the mod"
+
+const PLUGIN: Record<ModRecord["state"], string> = { on: "Its plugin is on", off: "Its plugin is off", unknown: "Can't tell whether its plugin is on", "left-out": "Left out of profiles" }
+export const modPluginLabel = ({ state }: ModRecord) => PLUGIN[state]
+
+// A file that may declare a mod is not counted as one.
+export function modCounts(mods: readonly Mod[]): string[] {
+  const possible = mods.filter((mod) => mod.unknown).length, named = mods.length - possible
+  return [...(named ? [count(named, "mod")] : []), ...(possible ? [count(possible, "possible mod")] : [])]
+}
 
 // A skill or part picked alone brings its pack's mod no more than the whole pack does, so each pack a profile takes from counts.
 export const modsLeftOutOf = (profile: Profile, mods: readonly ModRecord[]) =>

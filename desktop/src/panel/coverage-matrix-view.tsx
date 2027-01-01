@@ -32,7 +32,9 @@ import {
 } from "./coverage-matrix"
 import { COLUMN } from "./home-parts"
 import { typeLabel, type LibraryKind } from "./library-model"
+import { ModsUnread } from "./mod-inspector"
 import { count, SHARED_FOLDER_WARNING } from "./model"
+import { modCounts } from "./mods-model"
 import { useMods, usePanel } from "./panel-state"
 import { ClearFilters, FilterSelect } from "./skill-filters"
 
@@ -202,7 +204,8 @@ export function CoverageMatrixView({
 
   const catalog = getCatalog()
   const skillDuplicates = getSkillDuplicates()
-  const mods = useMods()?.list
+  const modsRead = useMods()
+  const mods = modsRead?.list
   const allRows = React.useMemo(
     () => buildMatrixRows({
       catalog,
@@ -229,6 +232,7 @@ export function CoverageMatrixView({
   )
 
   const visible = filtered.slice(0, limit)
+  const filteredMods = filtered.flatMap((row) => row.mod ? [row.mod] : [])
   const activeFilters = Boolean(search.trim() || statusFilter !== "all")
   const clearFilters = () => {
     setSearch("")
@@ -277,11 +281,14 @@ export function CoverageMatrixView({
             </Toggle>
           ) : null}
           <div className="ml-auto flex items-center gap-1.5 text-[13px] text-muted-foreground">
-            <span role="status" className="tabular-nums">{`${filtered.length} ${everyType ? "of every type" : typeLabel(kind).toLowerCase()} · ${count(columns.length, "agent")}`}</span>
+            <span role="status" className="tabular-nums">{(everyType ? [`${filtered.length} of every type`] : [`${filtered.length - filteredMods.length} ${typeLabel(kind).toLowerCase()}`, ...modCounts(filteredMods)]).concat(count(columns.length, "agent")).join(" · ")}</span>
             {activeFilters ? <ClearFilters onClear={clearFilters} /> : null}
           </div>
         </div>
       </div>
+
+      {/* The Library says this above the list of hooks, whatever its layout. */}
+      {everyType && kind !== "hooks" ? <ModsUnread mods={modsRead} className="mx-auto w-full max-w-[900px] shrink-0 px-8 pb-3 max-[700px]:pr-4" /> : null}
 
       {columns.length === 0 ? (
         <Empty className="m-auto max-w-md flex-none">
@@ -360,7 +367,7 @@ export function CoverageMatrixView({
                             >
                               {row.name}
                             </button>
-                            <div className="truncate text-xs text-muted-foreground">{row.subtitle}</div>
+                            <div title={row.subtitle} className={`text-xs text-muted-foreground ${row.mod ? "line-clamp-3 [overflow-wrap:anywhere]" : "truncate"}`}>{row.subtitle}</div>
                           </div>
                         </div>
                       </th>

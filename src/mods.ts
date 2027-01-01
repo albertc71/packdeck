@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { MOD_LEFT_OUT } from "./mod-words.ts";
 import { PackReader, packParts, pluginRootOf, type Inventory } from "./plugin-parts.ts";
 import { isGone } from "./skills.ts";
 import type { PackRecord } from "./types.ts";
@@ -7,11 +8,6 @@ import type { PackRecord } from "./types.ts";
 // A Claude Code mod is code a plugin loads through the "modules" list of a hooks file
 // (https://code.claude.com/docs/en/plugins/mods/overview). Only that declaration is read here: a module is never opened,
 // run or changed. What Claude Code loads or refuses is as claude plugin validate 2.1.358 reports it.
-
-export const MOD_WARNING = "A mod is code that Claude Code runs with your own access, not in a sandbox: it can read and change your files, run programs and use the network. Packdeck reads where a mod is declared and does not run, block or change it.";
-
-// Why a library pack's mod is not in a profile's plugin.
-export const MOD_LEFT_OUT = "Packdeck writes no mods into a profile's plugin";
 
 // Save keeps a hooks file and not every module it names, so this alone is no fault in the pack.
 export const MOD_NOT_HELD = "Packdeck's copy holds no such file";

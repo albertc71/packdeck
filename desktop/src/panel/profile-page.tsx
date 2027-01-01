@@ -9,10 +9,12 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSepara
 import { Input } from "@/components/ui/input"
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 
+import { MOD_LEFT_OUT } from "../../../src/mod-words"
 import { agentReach, hookNames, nameList, versionsText } from "./home-model"
 import { hookTitle, omissionFor, omissionReason } from "./hub-shared"
 import { AgentStack, Fold, MEDIUM, MENU, MENU_ITEM, PAGE, QUIET, Refusal, ScreenHeading, Sheet, SheetEnd, SMALL, useContents, useLoaded, useMenuFocus } from "./home-parts"
 import { agentList, count, isSkillMember, isWholePackMember, keptByLink, packSwitchState, packTitle, request, type CatalogSkill, type Member, type PartItem, type Profile, type SkillOmission } from "./model"
+import { ModsUnread } from "./mod-inspector"
 import { modLabel, modLine, modsLeftOutOf } from "./mods-model"
 import { acting, useDescription, useMods, usePanel } from "./panel-state"
 import { PanelSwitch, StateWord, switchLabel } from "./parts"
@@ -113,6 +115,7 @@ export function ProfilePage({ profile: p, onExport }: { profile: Profile; onExpo
         <span className="flex pt-1.5"><PanelSwitch checked={p.on} label={`Turn ${p.on ? "off" : "on"} ${p.name}`} focusKey={`profile-switch:${p.name}`} disabled={busy} onChange={() => actions.toggleProfile(p.name, !p.on)} /></span>
       </div>
       {partsError ? <Refusal>{partsError}</Refusal> : null}
+      {empty ? null : <ModsUnread mods={mods} packsOnly className="mb-4" />}
       {empty ? (
         <div className="rounded-xl bg-muted px-5 py-9 text-center">
           <p className="font-medium">No skills in this profile yet</p>
@@ -142,7 +145,7 @@ export function ProfilePage({ profile: p, onExport }: { profile: Profile; onExpo
               onOpen={() => actions.openHookInspector(hook.id)} menu={menuFor(hook.packId, "hook", named(hook.id, name))} />
           })}
           {modsLeftOutOf(p, mods?.list ?? []).map(({ id, mod, packId }) => (
-            <ItemRow key={id} name={mod.plugin} detail={mod.problem ? modLine(mod) : `${mod.file} stays out. ${mods!.leftOut}.`} focusKey={`mod-inspect:${id}`}
+            <ItemRow key={id} name={mod.plugin} detail={mod.problem ? modLine(mod) : `${mod.file} stays out. ${MOD_LEFT_OUT}.`} focusKey={`mod-inspect:${id}`}
               onOpen={() => actions.openModInspector(id)} menu={packMenu(packId)}><StateWord tone="warn">Left out</StateWord><Kind>{modLabel(mod)}</Kind></ItemRow>
           ))}
           {all.servers.map((server) => (

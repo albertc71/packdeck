@@ -704,7 +704,7 @@ These commands name each mod with its plugin and file:
 - `packdeck parts [<profile>]`, for library packs, as rows of kind `mod`.
 - `packdeck native-plugins`, for installed plugins, including one in `~/.claude/skills` that also has its own `SKILL.md`.
 
-The desktop app names them too: in the review before you save a pack, in **Library → Hooks** and **Library → Plugins**, and on a profile's page, which marks each one it leaves out. Press a mod for what it can do, where it is declared and whether its plugin is on. A pack's mod also says when Packdeck's copy does not hold its file. There is no switch for a mod.
+The desktop app names them too: in the review before you save a pack, in **Library → Hooks** and **Library → Plugins**, and on a profile's page, which marks each one it leaves out. In the review, open a mod's **Details** for what it can do and where it is declared. Everywhere else, press the mod: its panel also says whether an installed mod's plugin is on, or when Packdeck's copy of the pack does not hold the file. There is no switch for a mod.
 
 Packdeck writes no mods into a profile's plugin, so switching a profile names each mod of its packs as left out. A `modules` entry Packdeck cannot read, such as one that names a missing file or leaves the plugin folder, is named with the reason. A hooks file, plugin manifest or plugin folder it cannot read is named too. `hooks list` also says when it cannot read Claude Code's list of plugins, or does not read a plugin behind a link that leaves the skills folder, instead of saying there are no hooks.
 

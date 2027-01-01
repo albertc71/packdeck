@@ -16,7 +16,7 @@ import { agentName, oldAgentNames } from "../../../src/harness-registry"
 import type { NativePluginAgent, NativePluginRecord, NativePluginReport, NativePluginState } from "../../../src/native-plugins"
 import { COLUMN } from "./home-parts"
 import { count, request } from "./model"
-import { modLabel, modLine, modRecords } from "./mods-model"
+import { modLabel, modLine, modPlace, modRecords } from "./mods-model"
 import { usePanel } from "./panel-state"
 
 const AGENT_FILTER_OPTIONS: Array<[NativePluginAgent | "all", string]> = [
@@ -76,22 +76,24 @@ function partsSummaryText(plugin: NativePluginRecord): Array<{ label: string; de
     })
   }
   for (const extra of plugin.parts.other) {
-    if (extra.kind === "mod") {
-      out.push({ label: count(extra.count, "mod"), detail: knownMods(plugin).map((mod) => mod.file ?? mod.declared).join(", "), kind: "other" })
-      continue
-    }
+    // The mods are counted from every installed copy, as they are listed.
+    if (extra.kind === "mod") continue
     out.push({
       label: `${extra.count} ${extra.kind}`,
       detail: `${extra.count} ${extra.kind}`,
       kind: "other",
     })
   }
+  const mods = knownMods(plugin)
+  if (mods.length) out.push({ label: count(mods.length, "mod"), detail: mods.map(modPlace).join(", "), kind: "other" })
   return out
 }
 
+const modsOf = (plugin: NativePluginRecord) => modRecords(knownMods(plugin).map((mod) => ({ ...mod, pluginId: plugin.pluginId, state: plugin.state })))
+
 function PluginMods({ plugin }: { plugin: NativePluginRecord }) {
   const { state, actions } = usePanel()
-  const mods = modRecords(knownMods(plugin).map((mod) => ({ ...mod, pluginId: plugin.pluginId, state: plugin.state })))
+  const mods = modsOf(plugin)
   if (!mods.length) return null
   return (
     <ul aria-label={`Mods in ${plugin.name}`} className="m-0 -mx-1.5 flex list-none flex-col p-0">
@@ -230,7 +232,7 @@ function PluginCard({ plugin }: { plugin: NativePluginRecord }) {
 }
 
 export function ThirdPartyPluginsView({ search, setSearch }: { search: string; setSearch: (value: string) => void }) {
-  const { state, generation } = usePanel()
+  const { state, set, generation } = usePanel()
   const [data, setData] = React.useState<NativePluginReport | null>(null)
   const [error, setError] = React.useState("")
   const [loading, setLoading] = React.useState(true)
@@ -257,6 +259,11 @@ export function ThirdPartyPluginsView({ search, setSearch }: { search: string; s
     )
     return () => { live = false }
   }, [state.data, generation])
+
+  React.useEffect(() => {
+    set({ pluginMods: data?.plugins.flatMap(modsOf) ?? [] })
+    return () => set({ pluginMods: [] })
+  }, [data, set])
 
   const filtered = React.useMemo(() => {
     if (!data) return []

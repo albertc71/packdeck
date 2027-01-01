@@ -2,7 +2,7 @@
 import * as React from "react"
 
 import { HarnessIcon } from "@/components/harness-icons"
-import { LayoutGridIcon, LibraryIcon, ListIcon, PlusIcon, RefreshCwIcon, SearchIcon, SlidersHorizontalIcon, Table2Icon, TagIcon, TriangleAlertIcon, XIcon } from "@/components/icons"
+import { LayoutGridIcon, LibraryIcon, ListIcon, PlusIcon, RefreshCwIcon, SearchIcon, SlidersHorizontalIcon, Table2Icon, TagIcon, XIcon } from "@/components/icons"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
 import {
@@ -22,8 +22,9 @@ import {
   type LibraryEntry, type LibraryFilters, type LibraryKind,
 } from "./library-model"
 import { LibraryList } from "./library-rows"
-import { count, packSearchHaystack, packSwitchState, request } from "./model"
-import type { ModRecord } from "./mods-model"
+import { packSearchHaystack, packSwitchState, request } from "./model"
+import { ModsUnread } from "./mod-inspector"
+import { modCounts, type ModRecord } from "./mods-model"
 import { PackHeading } from "./pack-care"
 import { NOT_PICKING, useMods, usePanel, type HubTab, type SkillsLayout, type State } from "./panel-state"
 import { ClearFilters, FilterSelect } from "./skill-filters"
@@ -98,7 +99,7 @@ export function Library() {
   const mods = useMods(kind === "hooks" || state.showDetails)
   const entries = useLibraryEntries(kind ?? "skills")
   const pickable = React.useMemo(() => entries.filter(canPick), [entries])
-  const listed = entries.length - pickable.length
+  const listed = React.useMemo(() => modCounts(entries.flatMap((entry) => entry.kind === "mods" ? [entry.record.mod] : [])), [entries])
   const shown = React.useMemo(() => shownEntries(entries, { query: deferred, filters, onlyOn }), [entries, deferred, filters, onlyOn])
   const narrowed = Boolean(query.trim() || onlyOn || anyFilter(filters))
   const clear = () => {
@@ -116,7 +117,7 @@ export function Library() {
     counts: {
       // Without a snapshot, only Skills, Hooks and the open type stay (with unknown counts); Plugins and Instructions still read their own files.
       skills: snapCount("skills", packs.reduce((n, pack) => n + pack.skills.length, 0)),
-      hooks: snapCount("hooks", hooks.length + (mods?.list.length ?? 0)),
+      hooks: snapCount("hooks", hooks.length),
       agents: snapCount("agents", subagents.length),
       mcp: snapCount("mcp", mcpServers.length),
       commands: snapCount("commands", commands.length),
@@ -126,6 +127,7 @@ export function Library() {
     waits: ready ? { hooks: hooks.filter(waitsForYes).length, mcp: mcpServers.filter(waitsForYes).length } : {},
     failed: { mcp: Boolean(state.data?.mcpStashError) },
     unread: ready ? { hooks: unreadIn("hooks"), agents: unreadIn("agents"), mcp: unreadIn("mcp"), commands: unreadIn("commands") } : {},
+    mods: ready && mods ? modCounts(mods.list.map(({ mod }) => mod)) : [],
     open: hubTab,
   })
 
@@ -141,7 +143,7 @@ export function Library() {
   const openKey = !open ? undefined
     : open.kind === "hook" ? open.hookId : open.kind === "agent" ? open.agentId : open.kind === "mcp" ? open.mcpId : open.kind === "command" ? open.commandId : open.kind === "mod" ? open.modId : open.key
   const onAimed = React.useCallback(() => set({ packAim: "" }), [set])
-  const heading = React.useCallback((packId: string, size: number, mods: number) => <PackHeading packId={packId} size={size} mods={mods} kind={kind ?? "skills"} />, [kind])
+  const heading = React.useCallback((packId: string, size: number, mods: ModRecord["mod"][]) => <PackHeading packId={packId} size={size} mods={mods} kind={kind ?? "skills"} />, [kind])
   const picking = ready && kind !== null && !matrix && (state.picking || state.selectedKeys.length > 0)
 
   return (
@@ -159,13 +161,13 @@ export function Library() {
           </div>
           <div className="mt-3 flex min-h-7 flex-wrap items-center gap-x-3 gap-y-1.5">
             <div role="group" aria-label="Types" className="-ml-0.5 flex flex-wrap gap-1">
-              {types.map(({ id, label, count, waits, unread }) => {
+              {types.map(({ id, label, count, mods, waits, unread }) => {
                 const dot = waits ? `${waits} ${waits === 1 ? "needs" : "need"} your yes` : unread
                 return (
                   <button key={id} type="button" aria-pressed={id === hubTab} data-focus-key={`hub-tab:${id}`} onClick={() => actions.setHubTab(id)}
                     className="flex h-7 cursor-pointer items-center gap-[7px] rounded-lg px-[11px] text-[13px] text-muted-foreground transition-colors duration-120 hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring aria-pressed:bg-accent aria-pressed:font-semibold aria-pressed:text-foreground">
                     {label}
-                    {count !== null && (id === hubTab || state.showDetails) ? <span className="font-normal text-muted-foreground tabular-nums">{count}</span> : null}
+                    {count !== null && (id === hubTab || state.showDetails) ? <span className="font-normal text-muted-foreground tabular-nums">{[...(count || !mods ? [count] : []), ...(mods ?? [])].join(" · ")}</span> : null}
                     {dot ? <span role="img" aria-label={dot} title={dot} className="size-[7px] rounded-full bg-warning" /> : null}
                   </button>
                 )
@@ -173,7 +175,7 @@ export function Library() {
             </div>
             {kind && ready && !matrix ? (
               <div className="ml-auto flex items-center gap-1.5 text-[13px] text-muted-foreground">
-                <span role="status" className={narrowed ? "tabular-nums" : "sr-only"}>{narrowed ? `${shown.length} of ${entries.length}` : `${pickable.length} ${typeLabel(kind).toLowerCase()}${listed ? `, ${count(listed, "mod")}` : ""}`}</span>
+                <span role="status" className={narrowed ? "tabular-nums" : "sr-only"}>{narrowed ? `${shown.length} of ${entries.length}` : [`${pickable.length} ${typeLabel(kind).toLowerCase()}`, ...listed].join(", ")}</span>
                 {narrowed && shown.length ? <ClearFilters onClear={clear} /> : null}
               </div>
             ) : null}
@@ -195,17 +197,7 @@ export function Library() {
             </Alert>
           </div>
         ) : null}
-        {kind === "hooks" && ready && (mods?.error || mods?.unseen.length) ? (
-          <div className="mx-auto w-full max-w-[900px] px-8 pb-3 max-[700px]:pr-4">
-            <Alert variant="warning">
-              <TriangleAlertIcon className="size-4" />
-              <AlertTitle>A mod may be missing from this list</AlertTitle>
-              <AlertDescription className="text-xs [overflow-wrap:anywhere]">
-                {mods.error ? <div>{`Packdeck could not look for mods: ${mods.error}`}</div> : mods.unseen.map((warning) => <div key={warning}>{warning}</div>)}
-              </AlertDescription>
-            </Alert>
-          </div>
-        ) : null}
+        {kind === "hooks" && ready ? <ModsUnread mods={mods} className={`${COLUMN} pb-3`} /> : null}
         {kind === "mcp" && state.data?.mcpStashError ? (
           <div className={`${COLUMN} pb-3`}>
             <Alert variant="destructive"><AlertDescription className="[overflow-wrap:anywhere]">{`Packdeck cannot read its record of the tool servers it switched off: ${state.data.mcpStashError}. Switches for installed tool servers stay locked until this is repaired.`}</AlertDescription></Alert>

@@ -14,7 +14,7 @@ import type {
 import { ACTIVE_UNKNOWN, hookTitle } from "./hub-shared.ts"
 import type { CatalogSkill, HarnessSkillState } from "./model.ts"
 import { nameList, omissionLabel, sharedHookAgents } from "./hub-shared.ts"
-import { modLine, modStateLabel, type ModRecord } from "./mods-model.ts"
+import { MOD_UNSURE, modLabel, modLine, modPlace, modPluginLabel, modState, type ModRecord } from "./mods-model.ts"
 
 export type MatrixItemKind = "skill" | "hook" | "agent" | "mcp" | "command"
 export type MatrixKindFilter = "all" | MatrixItemKind
@@ -88,6 +88,7 @@ export type MatrixRow = {
   toggle?: MatrixToggleTarget
   cells: Record<HarnessId, MatrixCell>
   hasIssue: boolean
+  mod?: ModRecord["mod"]
 }
 
 export type MatrixCellInput = {
@@ -591,8 +592,8 @@ function hookRow(hook: HookRecord, labels: Record<string, string>): MatrixRow {
 }
 
 const MOD_CELL: Record<ModRecord["state"], Pick<MatrixCell, "state" | "label">> = {
-  on: { state: "on", label: MATRIX_STATE_META.on.short },
-  off: { state: "off-external", label: MATRIX_STATE_META["off-external"].short },
+  on: { state: "on", label: "Plugin on" },
+  off: { state: "off-external", label: "Plugin off" },
   unknown: { state: "read-only", label: "Not known" },
   "left-out": { state: "not-applicable", label: "—" },
 }
@@ -600,17 +601,20 @@ const MOD_CELL: Record<ModRecord["state"], Pick<MatrixCell, "state" | "label">> 
 // A mod stands among the hooks, as in the Library's list, and has no switch.
 function modRow(record: ModRecord, labels: Record<string, string>): MatrixRow {
   const { mod } = record
-  const cell: MatrixCell = { ...MOD_CELL[record.state], detail: modStateLabel(record), canToggle: false }
+  const state = modState(record), plugin = modPluginLabel(record)
+  const cell: MatrixCell = { ...MOD_CELL[state], detail: state === record.state ? plugin : `${plugin}. ${MOD_UNSURE}`, canToggle: false }
+  const why = mod.problem ?? (mod.notHeld ? "not in Packdeck's copy" : "")
   return {
     id: record.id,
     kind: "hook",
     name: mod.plugin,
-    subtitle: `Mod · ${record.sourceKind}`,
+    subtitle: `${modLabel(mod)} · ${modPlace(mod)}${why ? `: ${why}` : ""}`,
     sourceKind: record.sourceKind,
     searchText: [mod.plugin, modLine(mod), mod.declaredIn, record.packId, record.pluginId ?? "", "mod", ...record.harnesses, ...record.harnesses.map((h) => labels[h] ?? h)].join(" ").toLowerCase(),
     inspect: { kind: "mod", modId: record.id },
     cells: Object.fromEntries(record.harnesses.map((h) => [h, cell])),
     hasIssue: Boolean(mod.problem),
+    mod,
   }
 }
 

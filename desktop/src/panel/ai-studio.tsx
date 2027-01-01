@@ -548,17 +548,18 @@ function ReviewCard({ id, kind, draft, checks: report, busy, compared = true, on
             {(preview.mods as DraftMod[]).map((mod, i) => (
               <li key={i} className="flex items-baseline gap-2">
                 <Badge variant={mod.problem ? "warning" : "secondary"}>{modLabel(mod)}</Badge>
-                <span className="min-w-0 flex-1 [overflow-wrap:anywhere]"><b>{mod.plugin}</b> <span className="text-muted-foreground">{modLine(mod)}{mod.saved || mod.problem ? "" : ". Save leaves it out"}</span></span>
+                <div className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+                  <b>{mod.plugin}</b> <span className="text-muted-foreground">{modLine(mod)}{mod.saved || mod.problem ? "" : ". Save leaves it out"}</span>
+                  <details className="mt-0.5 text-muted-foreground">
+                    <summary className="w-fit cursor-pointer">Details</summary>
+                    <p className="m-0 mt-1">{preview.modWarning}</p>
+                    {mod.note ? <p className="m-0 mt-1">{mod.note}.</p> : null}
+                    {mod.declaredIn === "." ? null : <p className="m-0 mt-1">Declared in <span className="font-mono text-[11px] break-all">{mod.root === "." ? mod.declaredIn : `${mod.root}/${mod.declaredIn}`}</span></p>}
+                  </details>
+                </div>
               </li>
             ))}
           </ul>
-          <details>
-            <summary className="w-fit cursor-pointer text-muted-foreground">More about these mods</summary>
-            <p className="m-0 mt-1 text-muted-foreground">{preview.modWarning}</p>
-            <ul className="m-0 mt-1 flex list-none flex-col gap-0.5 p-0 text-muted-foreground">
-              {[...new Set((preview.mods as DraftMod[]).filter((mod) => mod.declaredIn !== ".").map((mod) => mod.root === "." ? mod.declaredIn : `${mod.root}/${mod.declaredIn}`))].map((file) => <li key={file}>Declared in <span className="font-mono text-[11px] break-all">{file}</span></li>)}
-            </ul>
-          </details>
         </section>
       ) : null}
 

@@ -63,8 +63,8 @@ export type ReaderTarget =
   | { kind: "mcp"; mcpId: string; section?: "config"; from: View; key?: string }
   | { kind: "command"; commandId: string; from: View; key?: string }
   | { kind: "mod"; modId: string; from: View; key?: string }
-// The mods the last read found, what it could not look into, and the command's own words about mods.
-export type ModsRead = { list: ModRecord[]; unseen: string[]; warning: string; leftOut: string; error: string }
+// The mods the last read found, and what it could not look into.
+export type ModsRead = { list: ModRecord[]; unseen: string[]; error: string }
 export type LinkedSkillOff = { pack: string; path: string; name: string; harness?: HarnessId | "all"; reason: string; warning: string }
 // A switch for one agent that changed nothing yet, since the engine named other agents that read the same thing.
 export type SharedSwitch = {
@@ -113,6 +113,8 @@ export type State = {
   typeCounts: { generation: number; plugins: number | null; instructions: number | null } | null
   // Read once a screen that lists mods is open; null until the first answer.
   mods: ModsRead | null
+  // The mods the open Plugins list shows, so the panel of one of them needs no read of its own.
+  pluginMods: ModRecord[]
   // The pack whose heading the Library scrolls to next, set by a control that names one pack.
   packAim: string
   parts: PartItem[]
@@ -249,7 +251,7 @@ export type SignIn = {
 const initial: State = {
   data: null, unchecked: false, view: "profiles", hubTab: "skills", drafts: [], thread: "", compose: "build-skill", skillsMode: "all", skillsLayout: "list",
   selected: "", target: "",
-  filters: NO_FILTERS, filtersOpen: false, onlyOn: false, picking: false, addTo: "", typeCounts: null, mods: null, showDetails: false, packAim: "",
+  filters: NO_FILTERS, filtersOpen: false, onlyOn: false, picking: false, addTo: "", typeCounts: null, mods: null, pluginMods: [], showDetails: false, packAim: "",
   parts: [],
   partsError: "",
   selectedKeys: [], paletteOpen: false, addOpen: false, addThread: "", captureProfileOpen: false, customRootInput: "", loadoutWorkspace: "",
@@ -2010,8 +2012,8 @@ function usePanelState() {
     if (modsAsked.current?.data === data && modsAsked.current.generation === generation) return
     const asked = modsAsked.current = { data, generation }
     void request("packdeck.mods.list").then(
-      ({ mods, ...said }): ModsRead => ({ ...said, list: modRecords(mods), error: "" }),
-      (error: unknown): ModsRead => ({ list: [], unseen: [], warning: "", leftOut: "", error: error instanceof Error ? error.message : String(error) }),
+      ({ mods, unseen }): ModsRead => ({ list: modRecords(mods), unseen, error: "" }),
+      (error: unknown): ModsRead => ({ list: [], unseen: [], error: error instanceof Error ? error.message : String(error) }),
     ).then((mods) => { if (modsAsked.current === asked) set({ mods }) })
   }, [set])
   const descriptionStore = React.useMemo(() => ({ descriptions: descriptions.current, subscribeDescriptions }), [subscribeDescriptions])

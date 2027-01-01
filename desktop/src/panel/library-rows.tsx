@@ -11,6 +11,7 @@ import { firstToggleableHookHarness, hookIsReadOnly } from "./hub-shared"
 import { EntryFacts } from "./library-facts"
 import { tileHeight, useLibraryColumns, useVisibleLines } from "./library-lines"
 import { canPick, libraryLines, typeLabel, type EntryKind, type LibraryEntry, type LibraryKind } from "./library-model"
+import { modState, type ModRecord } from "./mods-model"
 import { useDescription, usePanel, type Panel } from "./panel-state"
 import { PanelSwitch, StateWord, switchLabel } from "./parts"
 
@@ -106,8 +107,8 @@ const Item = React.memo(function Item({ entry, tile, details, selected, open, po
   const id = React.useId()
   const testable = entry.kind === "skills" || entry.kind === "agents"
   const agents = entry.agents.map((agent) => ({ id: agent, display: labels[agent] ?? agent }))
-  // Faded logos say off. A hook Packdeck only reads may well be running, as may a mod whose plugin it could not check.
-  const faded = !entry.on && !(entry.kind === "hooks" && hookIsReadOnly(entry.record)) && !(entry.kind === "mods" && entry.record.state === "unknown")
+  // Faded logos say off. A hook Packdeck only reads may well be running, as may a mod it cannot tell about.
+  const faded = !entry.on && !(entry.kind === "hooks" && hookIsReadOnly(entry.record)) && !(entry.kind === "mods" && modState(entry.record) === "unknown")
   const tick = !canPick(entry) ? null : (
     <Checkbox
       checked={selected}
@@ -183,7 +184,7 @@ export function LibraryList({ kind, entries, groups, heading, tiles, resetKey, o
   kind: LibraryKind
   entries: LibraryEntry[]
   groups: string[] | null
-  heading: (packId: string, size: number, mods: number) => React.ReactNode
+  heading: (packId: string, size: number, mods: ModRecord["mod"][]) => React.ReactNode
   tiles: boolean
   resetKey: string
   openKey?: string

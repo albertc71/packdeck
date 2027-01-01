@@ -7,7 +7,7 @@ import {
   hookTitle, hubTabShown, keptByLink, mcpCanDirectToggle, mcpIsOn, mcpTagKey, NO_READER_NOTE, omissionLabel, omissionReason, readerless,
 } from "./hub-shared.ts"
 import type { CatalogSkill } from "./model"
-import { modLabel, modLine, type ModRecord } from "./mods-model.ts"
+import { modLabel, modLine, modState, type ModRecord } from "./mods-model.ts"
 import type { HubTab } from "./panel-state"
 
 export type LibraryKind = "skills" | "hooks" | "agents" | "mcp" | "commands"
@@ -177,7 +177,7 @@ export function modEntry(record: ModRecord, labels: Record<string, string>): Lib
   const { mod } = record
   const line = modLine(mod)
   return {
-    kind: "mods", record, key: record.id, name: mod.plugin, packId: record.packId, line, agents: record.harnesses, on: record.state === "on",
+    kind: "mods", record, key: record.id, name: mod.plugin, packId: record.packId, line, agents: record.harnesses, on: modState(record) === "on",
     control: { type: "fixed", text: modLabel(mod), ...(mod.problem ? { warn: true, why: line } : {}) },
     waits: false, trouble: null, duplicate: undefined, tags: [], tagKey: "", source: record.sourceKind, event: "", transport: "",
     search: searchText(["mod", mod.plugin, mod.file, mod.declared, mod.declaredIn, record.packId, record.pluginId], record.harnesses, labels, []),
@@ -256,7 +256,7 @@ const isOffState = ({ status, knownOff }: { status: string; knownOff?: true }) =
 // A thing can be on for one agent and off for another, so a chosen agent answers for itself.
 export function hasStatus(entry: LibraryEntry, agent: string, status: string): boolean {
   if (status === "all") return true
-  if (entry.kind === "mods") return status === entry.record.state
+  if (entry.kind === "mods") return status === modState(entry.record)
   const states = (entry.record.states as Array<{ harness: HarnessId; status: string; knownOff?: true }>).filter((s) => agent === "all" || s.harness === agent)
   if (status === "duplicate" && entry.kind === "commands" && agent !== "all" && entry.duplicate?.status === "active-duplicate") {
     return Boolean(entry.duplicate.harnesses?.includes(agent))
@@ -365,17 +365,17 @@ export const TYPES: Array<[HubTab, string]> = [
 ]
 export const typeLabel = (tab: HubTab) => TYPES.find(([id]) => id === tab)![1]
 
-export type TypeButton = { id: HubTab; label: string; count: number | null; waits: number; unread?: string }
+export type TypeButton = { id: HubTab; label: string; count: number | null; mods?: string[]; waits: number; unread?: string }
 
 // One button for each type the person has. A null count is a type whose number is not known yet.
-export function typeButtons(input: { counts: Record<HubTab, number | null>; waits: Partial<Record<HubTab, number>>; failed: Partial<Record<HubTab, boolean>>; unread?: Partial<Record<HubTab, string>>; open: HubTab }): TypeButton[] {
+export function typeButtons(input: { counts: Record<HubTab, number | null>; waits: Partial<Record<HubTab, number>>; failed: Partial<Record<HubTab, boolean>>; unread?: Partial<Record<HubTab, string>>; mods?: string[]; open: HubTab }): TypeButton[] {
   return TYPES
     .filter(([id]) => hubTabShown(id, input.counts[id], input.open, Boolean(input.failed[id] || input.unread?.[id])))
-    .map(([id, label]) => ({ id, label, count: input.counts[id], waits: input.waits[id] ?? 0, ...(input.unread?.[id] ? { unread: input.unread[id] } : {}) }))
+    .map(([id, label]) => ({ id, label, count: input.counts[id], ...(id === "hooks" && input.mods?.length ? { mods: input.mods } : {}), waits: input.waits[id] ?? 0, ...(input.unread?.[id] ? { unread: input.unread[id] } : {}) }))
 }
 
 export type LibraryLine =
-  | { type: "group"; key: string; packId: string; size: number; mods: number }
+  | { type: "group"; key: string; packId: string; size: number; mods: ModRecord["mod"][] }
   | { type: "row"; key: string; entry: LibraryEntry; index: number }
   | { type: "tiles"; key: string; entries: LibraryEntry[]; index: number }
 
@@ -401,7 +401,7 @@ export function libraryLines(entries: LibraryEntry[], { groups, tiles, columns }
   }
   for (const packId of new Set([...groups, ...byPack.keys()])) {
     const list = byPack.get(packId) ?? []
-    lines.push({ type: "group", key: `group:${packId}`, packId, size: list.length, mods: list.filter((entry) => entry.kind === "mods").length })
+    lines.push({ type: "group", key: `group:${packId}`, packId, size: list.length, mods: list.flatMap((entry) => entry.kind === "mods" ? [entry.record.mod] : []) })
     add(list)
   }
   return lines

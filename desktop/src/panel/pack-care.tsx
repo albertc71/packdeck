@@ -13,6 +13,7 @@ import { MENU, MENU_ITEM, MEDIUM, Refusal, Sheet, SheetEnd, SMALL } from "./home
 import { isUpdatablePack } from "./hub-shared"
 import { TYPES, type LibraryKind } from "./library-model"
 import { count, grokOnly, installedPackInfo, isWholePackMember, packName, packSwitchState, packTitle, request, type Pack, type Profile } from "./model"
+import { modCounts, type ModRecord } from "./mods-model"
 import { usePanel, type State } from "./panel-state"
 import { PackBadge, PanelSwitch } from "./parts"
 
@@ -45,7 +46,7 @@ function PackSwitch({ pack }: { pack: Pack }) {
 
 const UPDATES_OFF = "Pack updates are off by default. Settings has the switch."
 
-export function PackHeading({ packId, size, mods, kind }: { packId: string; size: number; mods: number; kind: LibraryKind }) {
+export function PackHeading({ packId, size, mods, kind }: { packId: string; size: number; mods: ModRecord["mod"][]; kind: LibraryKind }) {
   const { profiles, packFor } = usePanel()
   const pack = packFor(packId)
   const care = usePackCare(pack)
@@ -59,8 +60,8 @@ export function PackHeading({ packId, size, mods, kind }: { packId: string; size
     info ? (skills ? info.compactPath : "") : pack?.author,
     pack?.commit ? `@${pack.commit.slice(0, 7)}` : "",
     pack?.libraryOnly ? "In the library only" : "",
-    mods && size === mods ? "" : count(size - mods, noun.replace(/s$/, "")),
-    mods ? count(mods, "mod") : "",
+    mods.length && size === mods.length ? "" : count(size - mods.length, noun.replace(/s$/, "")),
+    ...modCounts(mods),
     skills && care?.sw.total ? care.sw.statusText : "",
     skills && care?.sw.systemCount ? `${care.sw.systemCount} system kept on` : "",
   ].filter(Boolean).join(" · ")

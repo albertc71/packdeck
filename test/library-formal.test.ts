@@ -5,7 +5,7 @@ import test from "node:test";
 import { canApproveHook, canApproveMcp, canDenyHook, canDenyMcp } from "../desktop/src/panel/hub-shared.ts";
 import { buildMatrixRows } from "../desktop/src/panel/coverage-matrix.ts";
 import { canPick, hookEntry, libraryLines, modEntry, NO_FILTERS, serverEntry, shownEntries, typeButtons, waitsForYes, type LibraryEntry } from "../desktop/src/panel/library-model.ts";
-import { modRecords, modsLeftOutOf } from "../desktop/src/panel/mods-model.ts";
+import { modCounts, modRecords, modsLeftOutOf } from "../desktop/src/panel/mods-model.ts";
 import type { Mod, ShownMod } from "../src/mods.ts";
 import type { HookRecord, McpServerRecord, Profile } from "../src/types.ts";
 
@@ -113,24 +113,31 @@ test("bounded check: every way to draw the list keeps every item once and in ord
   assert.equal(drawn, 21860);
 });
 
-// The rule: every mod the engine names is one row of its own in the Library's list and in Who has what, which names its
-// file or what Packdeck could not read, cannot be switched or picked, and reads as on only when its plugin is installed
-// and on. A profile names as left out exactly the mods of the packs it takes something from.
-test("bounded check: each mod is one row that is only read, and a profile names exactly the mods it leaves out, for every list of up to 3 mods (11,155 lists)", () => {
+// The rule: every mod the engine names is one row of its own in the Library's list and in Who has what, which says whether
+// it is a mod or may be one, names its file or what Packdeck could not read, and cannot be switched or picked. It reads as
+// on only when its plugin is installed and on and Packdeck can read it as that plugin's one mod. Every count says how many
+// are mods and how many may be. A profile names as left out exactly the mods of the packs it takes something from.
+test("bounded check: each mod is one row that is only read and counted as what it is, and a profile names exactly the mods it leaves out, for every list of up to 3 mods (20,440 lists)", () => {
   const origins = [
     { packId: "greeter", root: "." }, { packId: "toolkit", root: "plugins/notes" },
     ...(["on", "off", "unknown"] as const).map((state) => ({ pluginId: "notes@local", installPath: "/claude/plugins/notes", state })),
   ];
   const kinds: Array<Omit<Mod, "plugin">> = [
     { declaredIn: "hooks/hooks.json", file: "hooks/register.js" },
+    { declaredIn: "hooks/hooks.json", file: "hooks/second.js", note: "Claude Code loads one mod per plugin" },
     { declaredIn: "hooks/hooks.json", file: "hooks/gone.js", declared: '"./gone.js"', problem: "the plugin holds no such file" },
     { declaredIn: "hooks/hooks.json", declared: '"../../outside.js"', problem: "it leaves the plugin folder" },
     { declaredIn: ".", problem: "EACCES", unknown: true },
   ];
-  const mods = origins.flatMap((origin) => ["packId" in origin ? [...kinds, { ...kinds[0], notHeld: true as const }] : kinds].flat().map((kind): ShownMod => ({ plugin: "notes", ...kind, ...origin })));
+  const notHeld = { ...kinds[0], notHeld: true as const };
+  const mods = origins.flatMap((origin) => ("packId" in origin ? [...kinds, notHeld] : kinds).map((kind): ShownMod => ({ plugin: "notes", ...kind, ...origin })));
   const member = { packId: "greeter" };
   const profiles = ([[], [member], [{ ...member, skillName: "hello" }], [{ packId: "toolkit" }, { packId: "installed:claude" }], [member, { packId: "toolkit" }]] as Profile["members"][])
     .map((members) => ({ name: "Work", members }) as Profile);
+  const counted = (list: readonly ShownMod[]) => {
+    const maybe = list.filter((mod) => mod.unknown).length, sure = list.length - maybe;
+    return [sure === 1 ? "1 mod" : sure ? `${sure} mods` : "", maybe === 1 ? "1 possible mod" : maybe ? `${maybe} possible mods` : ""].filter(Boolean);
+  };
   const lists: ShownMod[][] = [[]];
   for (let from = 0, length = 1; length <= 3; length++) {
     const end = lists.length;
@@ -140,20 +147,26 @@ test("bounded check: each mod is one row that is only read, and a profile names 
     const which = JSON.stringify(list);
     const records = modRecords(list);
     const entries = records.map((record) => modEntry(record, {}));
-    const on = list.map((mod) => "state" in mod && mod.state === "on");
+    const on = list.map((mod) => "state" in mod && mod.state === "on" && !mod.problem && !mod.note);
     assert.deepEqual(records.map(({ mod }) => mod), list, which);
     assert.equal(new Set(entries.map((entry) => entry.key)).size, list.length, which);
     assert.deepEqual(shownEntries(entries, { query: "mod", filters: NO_FILTERS, onlyOn: false }), entries, which);
     assert.deepEqual(shownEntries(entries, { query: "", filters: NO_FILTERS, onlyOn: true }), entries.filter((_, index) => on[index]), which);
+    assert.deepEqual(modCounts(list), counted(list), which);
+    for (const line of libraryLines(entries, { groups: [], tiles: false, columns: 1 })) {
+      if (line.type === "group") assert.deepEqual(line.mods, list.filter((mod) => ("packId" in mod ? mod.packId : "installed:claude") === line.packId), which);
+    }
     const rows = buildMatrixRows({ catalog: [], hooks: [], mods: records, subagents: [], mcpServers: [], commands: [], skillDuplicates: new Map(), labels: {} });
     assert.equal(rows.length, list.length, which);
     for (const [index, mod] of list.entries()) {
-      const entry = entries[index];
-      assert.equal(entry.control.type === "fixed" && entry.control.text, mod.unknown ? "May hold a mod" : "Mod", which);
+      const entry = entries[index], label = mod.unknown ? "May hold a mod" : "Mod", known = mod.file ?? mod.declared ?? "its folder";
+      assert.equal(entry.control.type === "fixed" && entry.control.text, label, which);
       assert.equal(canPick(entry), false, which);
       assert.equal(entry.on, on[index], which);
-      assert.ok(entry.line.includes(mod.file ?? mod.declared ?? "its folder") && entry.line.includes(mod.problem ?? "can change your files and run programs"), which);
+      assert.ok(entry.line.includes(known) && entry.line.includes(mod.problem ?? "can change your files and run programs"), which);
+      assert.equal(entry.line.includes("not in Packdeck's copy"), Boolean(mod.notHeld), which);
       const row = rows.find((candidate) => candidate.id === entry.key)!;
+      assert.equal(row.subtitle, `${label} · ${known}${mod.problem ? `: ${mod.problem}` : mod.notHeld ? ": not in Packdeck's copy" : ""}`, which);
       assert.equal(row.toggle, undefined, which);
       assert.deepEqual(Object.values(row.cells).map((cell) => [cell.state === "on", cell.canToggle]), [[on[index], false]], which);
     }
@@ -162,5 +175,5 @@ test("bounded check: each mod is one row that is only read, and a profile names 
       assert.deepEqual(modsLeftOutOf(profile, records), records.filter((_, index) => "packId" in list[index] && holds.has(list[index].packId)), `${JSON.stringify(profile.members)}, ${which}`);
     }
   }
-  assert.equal(lists.length, 11155);
+  assert.equal(lists.length, 20440);
 });
