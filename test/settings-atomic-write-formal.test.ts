@@ -51,9 +51,9 @@ import { writtenPath } from "./written-path.ts";
 const matt = fileURLToPath(new URL("./fixtures/matt", import.meta.url));
 const posix = process.platform !== "win32";
 const nonRootPosix = posix && process.getuid?.() !== 0;
-const linuxX64WorkerOnly = { skip: only.skip && "needs the Linux x64 worker" };
+const linuxX64WorkerOnly = { skip: only.skip && "runs only on Linux x64" };
 const linuxX64NonRootOnly = {
-  skip: (only.skip && "needs the Linux x64 worker") || (!nonRootPosix && "needs non-root POSIX permissions"),
+  skip: (only.skip && "runs only on Linux x64") || (!nonRootPosix && "needs non-root POSIX permissions"),
 };
 
 // Codex stores a portable marketplace path; Claude and individual skill entries use native paths.
@@ -1258,24 +1258,23 @@ test("bounded check: private pre-write staging, ownership, real Linux POSIX ACLs
 });
 
 test(
-  "bounded check: registered-harness switch and restore preserve secondary gid and Linux POSIX ACLs",
+  "bounded check: registered-harness switch and restore preserve mode, secondary gid, and Linux POSIX ACLs",
   linuxX64WorkerOnly,
   async (t) => {
     const made = harnessScratch(t);
-    if (!linuxPosixAclAvailable(made.dir)) {
-      t.skip("needs Linux POSIX ACL support");
-      return;
-    }
     const secondaryGid = assignableSecondaryGid(made.dir);
+    const aclOk = linuxPosixAclAvailable(made.dir);
     fs.chmodSync(made.file, 0o600);
     if (secondaryGid !== undefined) fs.chownSync(made.file, -1, secondaryGid);
-    const expectedHarnessAcl = setNamedUserAcl(made.file);
+    const expectedHarnessAcl = aclOk ? setNamedUserAcl(made.file) : null;
     made.approve();
     await made.flip("alpha");
-    assert.equal(readLinuxAclRaw(made.file), expectedHarnessAcl);
+    if (aclOk) assert.equal(readLinuxAclRaw(made.file), expectedHarnessAcl);
+    else assert.equal(fs.lstatSync(made.file).mode & 0o777, 0o600);
     if (secondaryGid !== undefined) assert.equal(fs.lstatSync(made.file).gid, secondaryGid);
     assert.deepEqual(made.engine.restore(), []);
-    assert.equal(readLinuxAclRaw(made.file), expectedHarnessAcl);
+    if (aclOk) assert.equal(readLinuxAclRaw(made.file), expectedHarnessAcl);
+    else assert.equal(fs.lstatSync(made.file).mode & 0o777, 0o600);
     if (secondaryGid !== undefined) assert.equal(fs.lstatSync(made.file).gid, secondaryGid);
   },
 );
