@@ -114,7 +114,7 @@ export type Snapshot = {
   partSummaries?: PartItem[]
   mcpStashError?: string
   commands?: SlashCommandRecord[]
-  dedupe?: Omit<DedupeReport, "harnesses">
+  dedupe?: Omit<DedupeReport, "harnesses"> & { fixRefused?: boolean }
   skillsLoaded?: Partial<Record<HarnessId, string[]>>
   keptByPlugin?: KeptByPlugin[]
   drift?: SnapshotDrift

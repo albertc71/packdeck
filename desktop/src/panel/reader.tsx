@@ -544,9 +544,11 @@ function SkillReader({ r }: { r: Extract<ReaderTarget, { skill: string }> }) {
                       <b className="font-semibold">{duplicate.status === "active-duplicate" ? "Active duplicate load" : duplicate.status === "shadowed" ? "Shadowed skill" : "Symlink alias"}</b>
                       {duplicate.detail ? <div className="mt-0.5 text-foreground">{duplicate.detail}</div> : null}
                     </div>
-                    <Button type="button" variant="outline" size="xs" disabled={busy} onClick={actions.runDeduplicate}>
-                      <GitCompareIcon data-icon="inline-start" />Deduplicate
-                    </Button>
+                    {state.data?.dedupe?.fixRefused ? null : (
+                      <Button type="button" variant="outline" size="xs" disabled={busy} onClick={actions.runDeduplicate}>
+                        <GitCompareIcon data-icon="inline-start" />Deduplicate
+                      </Button>
+                    )}
                   </div>
                 </section>
               ) : null}
