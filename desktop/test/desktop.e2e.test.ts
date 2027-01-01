@@ -4266,6 +4266,14 @@ journey("native titlebar geometry leaves the Packdeck mark, sheet and keyboard f
           if (beside) {
             assert.equal(sizes.sheet.top, 8, `${label}: the sheet reclaims the top beside the traffic lights`);
             assert.ok(sizes.drag.height <= 16, `${label}: only the empty top edge can drag over the sheet`);
+            const edgeDrags = await page.evaluate(() => {
+              const hit = new Set(document.elementsFromPoint(200, 12));
+              // Electron applies app regions in document order, not visual stacking order.
+              const lastRegion = [...document.querySelectorAll("#app *")].findLast((element) =>
+                hit.has(element) && ["drag", "no-drag"].includes(getComputedStyle(element).getPropertyValue("-webkit-app-region")));
+              return lastRegion?.matches(".window-drag-surface");
+            });
+            assert.equal(edgeDrags, true, `${label}: the empty top edge of the sheet can drag`);
           } else {
             assert.ok(sizes.sheet.top > sizes.overlay.bottom, `${label}: sheet clears overhanging native controls`);
           }
