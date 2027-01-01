@@ -20,7 +20,7 @@ function FileDiff({ file, only }: { file: DiffFile; only: boolean }) {
   const [open, setOpen] = React.useState(only)
   return (
     <details open={open} onToggle={(e) => setOpen(e.currentTarget.open)} className="rounded-md border text-xs">
-      <summary className="cursor-pointer px-2.5 py-1.5"><span className="font-mono text-[11px] font-semibold">{file.path}</span> <span className="text-muted-foreground">{STATUS[file.status]}</span></summary>
+      <summary className="cursor-pointer px-2.5 py-1.5"><span className="font-mono text-xs font-semibold">{file.path}</span> <span className="text-muted-foreground">{STATUS[file.status]}</span></summary>
       {!open ? null : file.rows ? (
         <SideBySideTable rows={file.rows} ariaLabel={`Side by side: ${file.path}`} />
       ) : (

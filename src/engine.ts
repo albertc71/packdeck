@@ -153,7 +153,7 @@ import type { AgentId, AgentKind, AgentRecord, AntigravityHookFileRejection, App
 import { atomicWrite, LOCK_WARNING, withWriteLock, withWriteLockYielding } from "./transaction.ts";
 import { assertMixCurrent, cancelMix, checkMix, confirmMix, inspectMix, stageMix, validateMix } from "./mix-draft.ts";
 import { cancelImport, checkImport, confirmImport, inspectImport, listTree, previewImport, reviewFilesOfImport, stageFolder, stageImport, validateImport } from "./import-draft.ts";
-import { buildRequest, cancelBuild, checkBuild, confirmBuild, fixRequest, improveDiff, inspectBuild, reviewFilesOfBuild, reviseRequest, stageBuild, stageImprove, validateBuild, type DraftMaker, type PersonConfirmation } from "./build-draft.ts";
+import { buildRequest, cancelBuild, checkBuild, confirmBuild, fixRequest, improveDiff, inspectBuild, previewBuildRequest, reviewFilesOfBuild, reviseRequest, stageBuild, stageImprove, validateBuild, type DraftMaker, type PersonConfirmation } from "./build-draft.ts";
 import { AskRequestChanged, CONVERSATION_LIMITS, conversationRouteUses, converseRequest, decideSuggestion, deleteConversation, forgetConversation, keepExchange, listConversations, parseConverseReply, readConversation, requireConversationSpace, type ConverseInput, type ConverseTarget } from "./conversation.ts";
 import { discoverOrganizerSkills, inventoryPause, keepOrganizerReply, libraryListing, ORGANIZER_LIMITS, organizerRequest, organizerRouteUses, parseOrganizerReply, recheckOrganizerBatch, retainedOrganizerReply, type OrganizerReply, type OrganizerRequest, type OrganizerSkill } from "./organizer.ts";
 import { addBuiltinPack, isBuiltinSource } from "./builtin-packs.ts";
@@ -902,7 +902,7 @@ export function openEngine(options: EngineOptions) {
       withdrawFirst: loadSettings(options.home).withdrawBeforeRemoval !== "off",
       off: new Set([...switches.filter((item) => !item.enabled && !item.harness), ...quarantine].map((item) => `${item.packId}\0${item.name}`)),
       offKnown: saved.error === undefined,
-      draft: (id) => (findDraftKind(options.home, id) === "import" ? previewImport(options.home, id) : "there is no such import draft; stage the link in AI Studio or with packdeck stage import first"),
+      draft: (id) => (findDraftKind(options.home, id) === "import" ? previewImport(options.home, id) : "there is no such import draft; stage the link in Create or with packdeck stage import first"),
       checkProfileSettings: profileSettingsChecker(options.home, options, switches),
       profileOutcome: (homes, profiles, worldPacks) => profileOutcome(options.home, options, homes, profiles, worldPacks, approvals, switches),
       profileClashes: (profiles, packs) => clashes(options.home, profiles, switches, packs),
@@ -1748,6 +1748,15 @@ export function openEngine(options: EngineOptions) {
       const chosen = named.length === 0 ? HARNESSES.filter((spec) => spec.profile !== "none" && !off.has(`agent:${spec.id}`)).map((spec) => spec.id) : named;
       if (named.length === 0 && chosen.length === 0) throw new PackdeckError("every agent is switched off in Plugins");
       return stageBuild(options.home, text, chosen, kind, made);
+    },
+    previewBuildRequest(text: string, agents: string[], kind: string) {
+      const off = pluginEffects(options.home).off;
+      if (!Array.isArray(agents)) return seal(previewBuildRequest(options.home, text, agents, kind));
+      const switchedOff = agents.find((agent) => off.has(`agent:${agent}`));
+      if (switchedOff !== undefined) throw new PackdeckError(`${switchedOff} is switched off in Plugins; switch agent:${switchedOff} on to build for it`);
+      const chosen = agents.length === 0 ? HARNESSES.filter((spec) => spec.profile !== "none" && !off.has(`agent:${spec.id}`)).map((spec) => spec.id) : agents;
+      if (agents.length === 0 && chosen.length === 0) throw new PackdeckError("every agent is switched off in Plugins");
+      return seal(previewBuildRequest(options.home, text, chosen, kind));
     },
     // Resolve the exact catalog key without running the link-following installed scan.
     stageImprove(input: { pack: string; skill: string; studioKey?: string; relativePath?: string; mode: "improve" | "fork"; name?: string }) {

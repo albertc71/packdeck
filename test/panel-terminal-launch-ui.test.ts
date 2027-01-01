@@ -270,22 +270,18 @@ test("the files of a staged draft that is not saved offer no Test in terminal", 
     path.join(draftFolder, "skills", "draft-only", "SKILL.md"),
     "---\nname: draft-only\ndescription: Unsaved draft.\n---\n\n# draft-only\n",
   );
-  // Navigate to AI Studio -> Review a folder -> stage draft -> Open files
+  // Navigate to Create -> check local folder -> open its skill page -> verify no Test in terminal
   doc.querySelector<HTMLButtonElement>('#nav [data-focus-key="nav:studio"]')!.click();
-  await waitForDom(doc, "studio view", () => doc.querySelector('[data-focus-key="compose:review"]'));
-  doc.querySelector<HTMLButtonElement>('[data-focus-key="compose:review"]')!.click();
-  await waitForDom(doc, "folder input", () => doc.querySelector('input[placeholder*="GitHub" i], input[placeholder*="folder" i]'));
-  const srcInput = doc.querySelector<HTMLInputElement>('input[placeholder*="GitHub" i], input[placeholder*="folder" i]')!;
-  const proto = doc.defaultView!.HTMLInputElement.prototype;
+  await waitForDom(doc, "Create input", () => doc.querySelector('[data-testid="create-input"]'));
+  const srcInput = doc.querySelector<HTMLTextAreaElement>('[data-testid="create-input"]')!;
+  const proto = doc.defaultView!.HTMLTextAreaElement.prototype;
   Object.getOwnPropertyDescriptor(proto, "value")!.set!.call(srcInput, draftFolder);
   srcInput.dispatchEvent(new doc.defaultView!.Event("input", { bubbles: true }));
-  doc.querySelector<HTMLButtonElement>('[data-focus-key="start-thread"]')!.click();
-  await waitForDom(doc, "open draft files", () => [...doc.querySelectorAll("#content button")].find((b) => /Open files/i.test(b.textContent ?? "")) ?? null);
-  const readBtn = [...doc.querySelectorAll("#content button")].find((b) => /Open files/i.test(b.textContent ?? "")) as HTMLButtonElement;
-  readBtn.click();
-  const files = () => doc.querySelector('[data-testid="draft-files"]');
-  await waitForDom(doc, "the draft's files open", () => files() && !files()!.textContent!.includes("Loading…"));
-  assert.doesNotMatch(files()!.textContent!, /Test in terminal/, "a draft that is not saved has nothing to test in a terminal");
+  srcInput.dispatchEvent(new doc.defaultView!.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+  await waitForDom(doc, "draft reply opens", () => doc.querySelector('[data-testid="open-skill-page"]'));
+  doc.querySelector<HTMLButtonElement>('[data-testid="open-skill-page"]')!.click();
+  await waitForDom(doc, "draft skill page opens", () => doc.querySelector('[data-testid="create-skill-page"]'));
+  assert.doesNotMatch(doc.querySelector('[data-testid="create-skill-page"]')!.textContent!, /Test in terminal/, "a draft that is not saved has nothing to test in a terminal");
 });
 
 test("Zero detected CLIs and zero detected terminals still allow preview, edit, and Copy command fallback", async (t) => {

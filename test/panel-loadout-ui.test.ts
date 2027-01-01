@@ -171,6 +171,8 @@ for (const { how, skip, leave, short, title, cell, state, why, notice } of outOf
     assert.equal(doc.querySelector('[data-testid="matrix-show-all-agents"]')!.textContent, `Agents not found (${absent})`);
 
     nav("settings");
+    await waitForDom(doc, "Settings Agents row", () => doc.querySelector('[data-testid="settings-open-agents"]'));
+    doc.querySelector<HTMLButtonElement>('[data-testid="settings-open-agents"]')!.click();
     await waitForDom(doc, "the agent in Settings", () => doc.querySelector('[data-settings-agent="claude"]')?.textContent?.includes(state));
 
     nav("loadout");

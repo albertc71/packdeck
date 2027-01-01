@@ -73,7 +73,7 @@ export function Organizer() {
       {items.length ? items.map((g, i) => (
         <div key={i} className="rounded-md border px-2.5 py-1.5 text-xs">
           <div>{g.why}</div>
-          <ul className="m-0 mt-1 ml-4 list-disc font-mono text-[11px]">{g.keys.map((k) => <li key={k}>{k}</li>)}</ul>
+          <ul className="m-0 mt-1 ml-4 list-disc font-mono text-xs">{g.keys.map((k) => <li key={k}>{k}</li>)}</ul>
           <span className="text-muted-foreground">{from}</span>
         </div>
       )) : <span className="text-xs text-muted-foreground">None found.</span>}
@@ -91,7 +91,7 @@ export function Organizer() {
         <Card size="sm" aria-label="Request" className="gap-2.5 px-3.5 py-3">
           <div className="flex flex-wrap items-center gap-2">
             <Cap>Request</Cap>
-            <Badge variant="secondary" className="font-mono text-[10.5px]">{`organize v${shown.prompt.version}`}</Badge>
+            <Badge variant="secondary" className="font-mono text-xs">{`organize v${shown.prompt.version}`}</Badge>
             <span className="text-xs text-muted-foreground">{`${bytes(shown.bytes)} · ${count(shown.skills, "skill")}${shown.omitted ? ` · ${shown.omitted} left out` : ""}${shown.unaudited ? ` · ${shown.unaudited} not audited` : ""}`}</span>
             <div className="ml-auto flex flex-wrap items-center gap-2">
               <Button size="sm" variant="outline" data-focus-key="refresh-organizer" disabled={state.busy || Boolean(sending)} onClick={() => show(shown.page)}>Read the library again</Button>
@@ -109,14 +109,14 @@ export function Organizer() {
             </div>
           ) : null}
           {sending ? <SendProgress sending={sending} onCancel={() => actions.cancelSend("organizer")} /> : null}
-          <div className="font-mono text-[11px] break-all text-muted-foreground">{`sha256 ${shown.sha256}`}</div>
+          <div className="font-mono text-xs break-all text-muted-foreground">{`sha256 ${shown.sha256}`}</div>
           {sendable ? (
             <>
-              {shown.sendSystem ? <details open><summary>{`Send also includes your system prompt v${shown.sendSystem.version}`}</summary><pre className="max-h-60 overflow-auto font-mono text-[11px] whitespace-pre-wrap">{shown.sendSystem.text}</pre></details> : null}
-              <pre aria-label="Request text" tabIndex={0} className="max-h-[260px] overflow-auto rounded-md bg-muted px-3 py-2.5 font-mono text-[11px] whitespace-pre-wrap">{shown.prompt.text}</pre>
+              {shown.sendSystem ? <details open><summary>{`Send also includes your system prompt v${shown.sendSystem.version}`}</summary><pre className="max-h-60 overflow-auto font-mono text-xs whitespace-pre-wrap">{shown.sendSystem.text}</pre></details> : null}
+              <pre aria-label="Request text" tabIndex={0} className="max-h-[260px] overflow-auto rounded-md bg-muted px-3 py-2.5 font-mono text-xs whitespace-pre-wrap">{shown.prompt.text}</pre>
               <label className="flex flex-col gap-1.5 text-xs font-medium">
                 Paste the reply
-                <Textarea rows={4} value={pasted} disabled={state.busy || Boolean(sending)} onChange={(e) => setPasted(e.target.value)} placeholder="The AI's whole reply, unchanged" className="font-mono text-[11px]" />
+                <Textarea rows={4} value={pasted} disabled={state.busy || Boolean(sending)} onChange={(e) => setPasted(e.target.value)} placeholder="The AI's whole reply, unchanged" className="font-mono text-xs" />
               </label>
               <div><Button size="sm" data-focus-key="check-reply" disabled={state.busy || Boolean(sending)} onClick={check}>Check reply</Button></div>
             </>
@@ -135,7 +135,7 @@ export function Organizer() {
                 <Cap>Suggested tags</Cap>
                 {reply.tags.length ? reply.tags.map((t) => (
                   <div key={t.key} className="flex flex-wrap items-center gap-2 text-xs">
-                    <span className="font-mono text-[11px]">{t.key}</span>
+                    <span className="font-mono text-xs">{t.key}</span>
                     {t.add.map((tag) => {
                       const choice = picked.find((p) => p.key === t.key && p.tag === tag)
                       return (

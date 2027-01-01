@@ -90,10 +90,10 @@ function PaletteDialog() {
       <DialogContent
         finalFocus={false}
         showCloseButton={false}
-        aria-label="Command palette"
+        aria-label="Search or ask"
         className="command-palette top-[12vh] max-w-[560px] translate-y-0 gap-0 overflow-hidden p-0 shadow-2xl sm:max-w-[560px]"
       >
-        <DialogTitle className="sr-only">Command palette</DialogTitle>
+        <DialogTitle className="sr-only">Search or ask</DialogTitle>
         <div className="flex items-center gap-2 border-b px-3 py-2.5">
           <SearchIcon className="size-4 shrink-0 text-muted-foreground" />
           <Input
@@ -104,7 +104,7 @@ function PaletteDialog() {
             aria-controls={resultsId}
             aria-activedescendant={active}
             aria-label="Command palette search"
-            placeholder="Search skills, hooks, subagents, tool servers, commands, packs, profiles or actions…"
+            placeholder="Search or ask…"
             className="h-7 border-0 bg-transparent px-0 text-sm focus-visible:outline-none"
             value={query}
             onChange={(e) => { setQuery(e.target.value); select(0) }}
@@ -248,7 +248,7 @@ function Panel() {
   const item = Boolean(state.data && state.reader && !draft)
   const docked = state.askDock && state.data?.askPanel !== "studio" && viewOn(state.data, "ask-packdeck")
   return (
-    <SidebarProvider id="app" open={!narrow} keyboardShortcut={false} aria-busy={state.busy || state.readerRefreshing} className="h-svh min-h-0 overflow-hidden bg-sidebar">
+    <SidebarProvider id="app" open={!narrow && shown !== "studio"} keyboardShortcut={false} aria-busy={state.busy || state.readerRefreshing} className="h-svh min-h-0 overflow-hidden bg-sidebar">
       <PanelSidebar />
       {/* Not SidebarInset, which is a main element: a view's heading is the page's banner and only the screen is its main
           content. */}

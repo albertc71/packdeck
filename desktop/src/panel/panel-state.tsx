@@ -21,9 +21,24 @@ import { indexSkillSwitches } from "./skill-switches"
 import type { StagedSet } from "./staged-sets"
 import type { AgentStep } from "./parts"
 import type { SendRoute } from "./send-rule"
+import { nextCreateExample, type CreateJob } from "./create-rules"
 import { finishOrganizerSend, organizerBatch, type OrganizerReply, type OrganizerRequest, type OrganizerSelections, type TagPick } from "./organizer-review"
 
 export type View = "profiles" | "skills" | "loadout" | "studio" | "live" | "plugins" | "settings"
+export type SettingsPage = null | "agents" | "packs" | "connections" | "advanced"
+
+export type CreateSession = {
+  text: string
+  jobOverride: Exclude<CreateJob, "unclear"> | null
+  askClarify: boolean
+  mixSetupOpen: boolean
+  mixName: string
+  mixProfiles: string[]
+  requestOpen: boolean
+  manualPasteOpen: boolean
+  pastedReply: string
+  exampleIndex: number
+}
 
 function mcpPreviewFromRecord(mcp: McpSourceRead["mcp"]): McpSourceRead {
   const preview: Record<string, unknown> = {
@@ -149,6 +164,11 @@ export type State = {
   profileImpact: ProfileImpactRequest | null
   focusConnections: boolean
   focusAgents: boolean
+  focusCreateAi: boolean
+  settingsPage: SettingsPage
+  createAi: string
+  createAgentsExcluded: string[]
+  createSession: CreateSession
   // Home's Review waits here until the Plugins view has drawn the change card.
   focusStaged: boolean
   // The sets a coding agent staged, for Home's row and the change card: null until first read.
@@ -220,7 +240,7 @@ export type AskMessage = { role: "you" | "ai"; at: number; text: string; route?:
 export type AskConversation = { id: string; title: string; leftOut?: number; messages: AskMessage[] }
 type RouteUse = { at: number; route: string }
 type AskSummary = { id: string; title: string; updatedAt: number; messages: number; kind?: "plan" }
-export type AskRequest = { sha256: string; bytes: number; history: number; dropped: number; library: number; sendable: string[]; sendSystem?: { version: number; text: string }; prompt: { id: string; version: number; text: string }; shared: { path: string; bytes: number }[]; omitted: { path: string; reason: string }[] }
+export type AskRequest = { sha256: string; bytes: number; history: number; dropped: number; library: number; sendable: string[]; sendSystem?: { version: number; text: string }; sendNote?: { version: number; text: string }; prompt: { id: string; version: number; text: string }; shared: { path: string; bytes: number }[]; omitted: { path: string; reason: string }[] }
 type AskState = { current: AskConversation | null; list: AskSummary[]; text: string; library: boolean; attachment: string; shown: AskRequest | null; pasted: string; refused: string }
 
 export type ChangeOperation =
@@ -241,7 +261,7 @@ export type PlanRecord = {
 }
 export type PlanMessage = { role: "you" | "ai"; at: number; text: string; route?: string; reply?: string; plan?: PlanRecord }
 export type PlanConversation = { id: string; title: string; leftOut?: number; kind?: "plan"; messages: PlanMessage[] }
-export type PlanRequest = { sha256: string; bytes: number; history: number; dropped: number; plugins: number; leftOut: number; sendable: string[]; sendSystem?: { version: number; text: string }; prompt: { id: string; version: number; text: string } }
+export type PlanRequest = { sha256: string; bytes: number; history: number; dropped: number; plugins: number; leftOut: number; sendable: string[]; sendSystem?: { version: number; text: string }; sendNote?: { version: number; text: string }; prompt: { id: string; version: number; text: string } }
 type PlanState = { current: PlanConversation | null; list: AskSummary[]; text: string; shown: PlanRequest | null; pasted: string; refused: string }
 type SendTarget = Pick<ActiveSend, "send" | "target" | "scope" | "request" | "label" | "organizer">
 type OrganizerSendResult = { reply: OrganizerReply; warning?: string }
@@ -258,6 +278,19 @@ export type SignIn = {
   event: null | { event: "link"; url: string; paste: boolean } | { event: "device-code"; url: string; code: string; expiresIn: number }
 }
 
+const emptyCreateSession = (exampleIndex = 0): CreateSession => ({
+  text: "",
+  jobOverride: null,
+  askClarify: false,
+  mixSetupOpen: false,
+  mixName: "",
+  mixProfiles: [],
+  requestOpen: false,
+  manualPasteOpen: false,
+  pastedReply: "",
+  exampleIndex,
+})
+
 // The panel counts as busy until its first snapshot arrives.
 const initial: State = {
   data: null, unchecked: false, view: "profiles", hubTab: "skills", drafts: [], thread: "", compose: "build-skill", skillsMode: "all", skillsLayout: "list",
@@ -267,7 +300,7 @@ const initial: State = {
   partsError: "",
   selectedKeys: [], paletteOpen: false, addOpen: false, addThread: "", captureProfileOpen: false, customRootInput: "", loadoutWorkspace: "",
   create: false,
-  name: "", error: "", notice: "", reload: [], busy: true, activity: "", readerRefreshing: false, confirmPack: "", confirmOff: null, sharedSwitch: null, profileImpact: null, focusConnections: false, focusAgents: false, focusStaged: false, staged: null, stagedError: "",
+  name: "", error: "", notice: "", reload: [], busy: true, activity: "", readerRefreshing: false, confirmPack: "", confirmOff: null, sharedSwitch: null, profileImpact: null, focusConnections: false, focusAgents: false, focusCreateAi: false, settingsPage: null, createAi: "", createAgentsExcluded: [], createSession: emptyCreateSession(0), focusStaged: false, staged: null, stagedError: "",
   profileOpen: "", packReview: "", undo: null, skipped: [], firstDone: null, restoreOpen: false, health: { report: null, error: "" }, refusalsShown: [],
   fingerprints: null, reader: null, readerError: "", refusedChange: null, files: [], file: "", text: null, skillDetails: null, hookRead: null, openHook: null, agentRead: null, mcpRead: null, commandRead: null,
   terminalTarget: null, lastTerminalCwd: "",
@@ -277,8 +310,20 @@ const initial: State = {
 }
 
 const SHOW_DETAILS_KEY = "packdeck-show-details"
+const CREATE_AI_KEY = "packdeck-create-ai"
+const CREATE_AGENTS_EXCLUDED_KEY = "packdeck-create-agents-excluded"
 function savedShowDetails() {
   try { return localStorage.getItem(SHOW_DETAILS_KEY) === "on" } catch { return false }
+}
+function savedCreateAi() {
+  try { return localStorage.getItem(CREATE_AI_KEY) ?? "" } catch { return "" }
+}
+function savedCreateAgentsExcluded(): string[] {
+  try {
+    const raw = localStorage.getItem(CREATE_AGENTS_EXCLUDED_KEY)
+    const parsed = raw ? JSON.parse(raw) : []
+    return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === "string") : []
+  } catch { return [] }
 }
 
 // Ends Select several. The profile it was picking for goes with it, so the next selection offers every profile again.
@@ -372,7 +417,12 @@ export async function applyChecked(change: ChangeSet) {
 }
 
 function usePanelState() {
-  const [state, setState] = React.useState<State>(() => ({ ...initial, showDetails: savedShowDetails() }))
+  const [state, setState] = React.useState<State>(() => ({
+    ...initial,
+    showDetails: savedShowDetails(),
+    createAi: savedCreateAi(),
+    createAgentsExcluded: savedCreateAgentsExcluded(),
+  }))
   // Kept outside React's state, so typing in the search box draws the Library alone, and leaving it keeps the words.
   const [librarySearch] = React.useState(createTextStore)
   const readSeq = React.useRef(0)
@@ -1262,10 +1312,67 @@ function usePanelState() {
         sharedSwitch: null,
         focusConnections: false,
         focusAgents: false,
+        focusCreateAi: false,
+        ...(view === "settings" ? { settingsPage: null } : {}),
+        ...(view === "studio" && s.view !== "studio" && !s.thread && !s.createSession.text.trim()
+          ? { createSession: { ...s.createSession, exampleIndex: nextCreateExample(s.createSession.exampleIndex) } }
+          : {}),
         focusStaged: false,
         ...(view === "profiles" ? { profileOpen: "", packReview: "" } : {}),
       }))
       if (view === "plugins" || view === "profiles") askStaged()
+    },
+    openSettingsPage: (page: SettingsPage, opts: { focusCreateAi?: boolean; focusAgents?: boolean; focusConnections?: boolean } = {}) => {
+      set({
+        view: "settings",
+        settingsPage: page,
+        reader: null,
+        confirmPack: "",
+        sharedSwitch: null,
+        focusCreateAi: Boolean(opts.focusCreateAi),
+        focusAgents: Boolean(opts.focusAgents),
+        focusConnections: Boolean(opts.focusConnections),
+      })
+    },
+    setCreateAi: (route: string) => {
+      try {
+        if (route) localStorage.setItem(CREATE_AI_KEY, route)
+        else localStorage.removeItem(CREATE_AI_KEY)
+      } catch { /* lasts until the window closes */ }
+      set({ createAi: route })
+    },
+    setCreateAgentsExcluded: (excluded: string[]) => {
+      try { localStorage.setItem(CREATE_AGENTS_EXCLUDED_KEY, JSON.stringify(excluded)) } catch { /* lasts until the window closes */ }
+      set({ createAgentsExcluded: excluded })
+    },
+    updateCreateSession: (patch: Partial<CreateSession>) => set((s) => ({ createSession: { ...s.createSession, ...patch } })),
+    resetCreateSession: () => set((s) => ({
+      thread: "",
+      compose: "build-skill",
+      createSession: emptyCreateSession(nextCreateExample(s.createSession.exampleIndex)),
+    })),
+    openCreateWithAsk: (words: string) => {
+      const trimmed = words.trim()
+      set((s) => ({
+        view: "studio",
+        thread: "",
+        compose: "ask",
+        reader: null,
+        confirmPack: "",
+        sharedSwitch: null,
+        paletteOpen: false,
+        ask: { ...s.ask, current: null, text: trimmed, shown: null, pasted: "" },
+        createSession: {
+          ...s.createSession,
+          text: trimmed,
+          jobOverride: "ask",
+          askClarify: false,
+          mixSetupOpen: false,
+          requestOpen: true,
+          manualPasteOpen: false,
+          pastedReply: "",
+        },
+      }))
     },
     // The review is the change card in the Plugins view; Home only takes the person there.
     reviewStaged: () => {
@@ -1864,7 +1971,34 @@ function usePanelState() {
       set({ terminalTarget: null })
     },
     // Create opens on its composer, or on a thread.
-    studio: (compose?: Compose) => set((s) => ({ view: "studio", thread: "", compose: compose ?? s.compose, reader: null, confirmPack: "", sharedSwitch: null })),
+    studio: (compose?: Compose) => set((s) => {
+      const nextCompose = compose ?? s.compose
+      const mappedJob: Exclude<CreateJob, "unclear"> | null =
+        compose === "build-skill" ? "build-skill"
+        : compose === "build-plugin" ? "build-plugin"
+        : compose === "mix" ? "mix"
+        : compose === "review" ? "check-pack"
+        : compose === "organize" ? "tidy"
+        : compose === "ask" ? "ask"
+        : null
+      const keepSession = compose === undefined && s.createSession.text.trim() !== ""
+      return {
+        view: "studio",
+        thread: "",
+        compose: nextCompose,
+        reader: null,
+        confirmPack: "",
+        sharedSwitch: null,
+        createSession: keepSession
+          ? s.createSession
+          : {
+              ...emptyCreateSession(nextCreateExample(s.createSession.exampleIndex)),
+              jobOverride: mappedJob,
+              mixSetupOpen: compose === "mix",
+              ...(compose === "organize" ? { text: "Tidy my skills", requestOpen: true } : {}),
+            },
+      }
+    }),
     openThread: (id: string) => set({ view: "studio", thread: id, reader: null, sharedSwitch: null }),
     // Staging a link and cancelling it run beside other requests, so the list is read again on their own answers.
     refreshDrafts: async () => { try { set({ drafts: await request("packdeck.draft.list") }) } catch { /* the next request reads it again */ } },
@@ -1924,8 +2058,15 @@ function usePanelState() {
       updateAsk({ current, shown: null, text: "", attachment: "", pasted: "" })
       await refreshAsk()
     },
-    sendAsk: async (route: SendRoute) => {
-      const { current, shown, text, library, attachment } = state.ask
+    sendAsk: async (
+      route: SendRoute,
+      override?: { current?: AskConversation | null; shown?: AskRequest; text?: string; library?: boolean; attachment?: string },
+    ) => {
+      const current = override && "current" in override ? (override.current ?? null) : state.ask.current
+      const shown = override?.shown ?? state.ask.shown
+      const text = override?.text ?? state.ask.text
+      const library = override?.library ?? state.ask.library
+      const attachment = override?.attachment ?? state.ask.attachment
       if (!shown || state.sending.ask) return
       const active = beginSend("ask", route, "ask", shown.sha256)
       let outcome: SendOutcome

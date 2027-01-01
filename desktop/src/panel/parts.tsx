@@ -33,9 +33,9 @@ export function AgentStepDetail({ agent, children }: { agent: AgentStep; childre
   )
 }
 
-// A section's small upper-case heading, such as "Whole packs".
+// A section's heading, in sentence case.
 export function Cap({ children, className = "" }: { children: React.ReactNode; className?: string }) {
-  return <div className={`text-xs font-semibold tracking-[.06em] text-muted-foreground uppercase ${className}`}>{children}</div>
+  return <div className={`text-sm font-semibold text-foreground ${className}`}>{children}</div>
 }
 
 export const builtLabel = (built: { localCopy?: boolean }) => built.localCopy ? "Local copy" : "Built with AI"

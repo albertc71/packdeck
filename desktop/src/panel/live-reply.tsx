@@ -35,7 +35,7 @@ function Follow({ label, text, held, onScrolled, onJump }: { label: string; text
   }
   return (
     <div className="relative">
-      <pre ref={box} aria-label={label} tabIndex={0} onScroll={onScroll} className="max-h-[320px] overflow-auto rounded-md bg-muted px-3 py-2.5 font-mono text-[11px] whitespace-pre-wrap">{text}</pre>
+      <pre ref={box} aria-label={label} tabIndex={0} onScroll={onScroll} className="max-h-[320px] overflow-auto rounded-md bg-muted px-3 py-2.5 font-mono text-xs whitespace-pre-wrap">{text}</pre>
       {held ? <Button variant="outline" size="sm" className="absolute right-3 bottom-2" onClick={jump}>Jump to latest</Button> : null}
     </div>
   )
@@ -43,7 +43,7 @@ function Follow({ label, text, held, onScrolled, onJump }: { label: string; text
 
 // A build reply lists its files as they are written; the Raw reply switch shows the reply as received instead. Mix,
 // fix and review replies are shown as received. Plain text only, never markup.
-function LiveText({ sending }: { sending: Sending }) {
+export function LiveText({ sending }: { sending: Sending }) {
   const [raw, setRaw] = React.useState(false)
   // What a person who scrolled up is reading: the reply as received or one file, kept even as files appear after it.
   const [held, setHeld] = React.useState<"raw" | number | null>(null)
@@ -57,7 +57,7 @@ function LiveText({ sending }: { sending: Sending }) {
       {sending.thinking ? (
         <details>
           <summary className="cursor-pointer text-xs text-muted-foreground">Thinking</summary>
-          <pre aria-label="Live thinking" className="mt-1.5 max-h-40 overflow-auto rounded-md bg-muted px-3 py-2 font-mono text-[11px] whitespace-pre-wrap">{sending.thinking}</pre>
+          <pre aria-label="Live thinking" className="mt-1.5 max-h-40 overflow-auto rounded-md bg-muted px-3 py-2 font-mono text-xs whitespace-pre-wrap">{sending.thinking}</pre>
         </details>
       ) : null}
       {files !== null && files.length > 0 ? (
@@ -101,7 +101,7 @@ function Permission({ asked, onAnswer }: { asked: NonNullable<Sending["permissio
   return (
     <div role="group" aria-label="Antigravity permission" className="flex flex-col gap-2 rounded-md border bg-card px-3 py-2.5 text-xs">
       <b role="status" className="font-semibold [overflow-wrap:anywhere]">{`Antigravity asks: ${asked.title}`}</b>
-      {asked.detail ? <pre aria-label="What it asks to do" tabIndex={0} className="max-h-[240px] overflow-auto rounded-md bg-muted px-3 py-2 font-mono text-[11px] whitespace-pre-wrap [overflow-wrap:anywhere]">{asked.detail}</pre> : null}
+      {asked.detail ? <pre aria-label="What it asks to do" tabIndex={0} className="max-h-[240px] overflow-auto rounded-md bg-muted px-3 py-2 font-mono text-xs whitespace-pre-wrap [overflow-wrap:anywhere]">{asked.detail}</pre> : null}
       <div className="flex flex-wrap gap-2">
         {asked.options.map((option) => (
           <Button key={option.id} variant="outline" size="sm" disabled={answered === asked.number} onClick={() => { setAnswered(asked.number); onAnswer(option.id) }}>{option.name}</Button>

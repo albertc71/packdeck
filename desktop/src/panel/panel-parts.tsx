@@ -49,7 +49,7 @@ export type Tone = keyof typeof TONE
 
 export function StateBox({ title, detail, tone = "plain", testId, children }: { title: React.ReactNode; detail?: React.ReactNode; tone?: Tone; testId?: string; children?: React.ReactNode }) {
   return (
-    <div data-testid={testId} className="mt-4 flex items-center gap-3">
+    <div role={tone === "bad" ? "alert" : undefined} data-testid={testId} className="mt-4 flex items-center gap-3">
       <div className="min-w-0 flex-1 [overflow-wrap:anywhere]">
         <b className={`block text-sm ${TONE[tone]}`}>{title}</b>
         {detail ? <span className="block text-[13px] text-muted-foreground">{detail}</span> : null}

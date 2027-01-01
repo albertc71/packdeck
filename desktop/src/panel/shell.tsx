@@ -1,10 +1,9 @@
-// The frame around the screens: the sidebar, and the heading every screen but Home, a profile's page and the Library takes.
+// The frame around the screens: the sidebar, and the heading every screen but Home, a profile's page, the Library, Create and Settings takes.
 import * as React from "react"
 
 import { HarnessIcon } from "@/components/harness-icons"
-import { ActivityIcon, CpuIcon, HouseIcon, LibraryIcon, MessageSquareIcon, RotateCcwIcon, SearchIcon, ShieldCheckIcon, SlidersHorizontalIcon, SparklesIcon } from "@/components/icons"
+import { ActivityIcon, CpuIcon, HouseIcon, LibraryIcon, RotateCcwIcon, SearchIcon, ShieldCheckIcon, SlidersHorizontalIcon, SparklesIcon } from "@/components/icons"
 import { PackdeckBrand } from "@/components/packdeck-brand"
-import { Button } from "@/components/ui/button"
 import {
   Sidebar,
   SidebarContent,
@@ -70,7 +69,7 @@ export function PanelSidebar() {
       <SidebarHeader className="gap-0 px-2 pt-3.5 pb-0.5">
         <PackdeckBrand className="mb-3 h-[30px]" />
         {viewOn(state.data, "command-palette") ? (
-          <SidebarMenuButton aria-label="Search or ask" tooltip={full(`Search skills, profiles and commands (${searchShortcut})`)} data-focus-key="open-palette" onClick={() => set({ paletteOpen: true })}>
+          <SidebarMenuButton aria-label="Search or ask" tooltip={full(`Search or ask (${searchShortcut})`)} data-focus-key="open-palette" onClick={() => set({ paletteOpen: true })}>
             <SearchIcon /><SidebarMenuName>Search</SidebarMenuName>
           </SidebarMenuButton>
         ) : null}
@@ -117,7 +116,7 @@ export function PanelSidebar() {
               <SidebarMenuButton
                 aria-label={agentsLabel}
                 tooltip={full(agentsLabel)}
-                onClick={() => set({ view: "settings", reader: null, confirmPack: "", focusConnections: false, focusAgents: true })}
+                onClick={() => actions.openSettingsPage("agents", { focusAgents: true })}
               >
                 <span className="relative">
                   <HarnessIcon harness={leftOut[0].those[0].id} className="size-[18px]" />
@@ -144,18 +143,12 @@ export function PanelSidebar() {
 }
 
 export function ViewHead() {
-  const { state, actions } = usePanel()
+  const { state } = usePanel()
   const view = shownView(state)
-  if (view === "profiles" || view === "skills") return null
+  if (view === "profiles" || view === "skills" || view === "studio" || view === "settings") return null
   return (
     <header id="top" className={`flex shrink-0 flex-wrap items-start gap-2 pt-[26px] pb-3 max-[900px]:pt-5 ${EDGE}`}>
       <h1 className="mr-auto text-2xl font-semibold tracking-[-.015em]">{VIEW_NAMES[view]}</h1>
-      {view === "studio" && viewOn(state.data, "ask-packdeck") ? (
-        <Button variant="outline" title="Ask Packdeck (Ctrl+J)" data-focus-key="ask-packdeck"
-          aria-pressed={state.data?.askPanel !== "studio" ? state.askDock : undefined} onClick={actions.toggleAskPackdeck}>
-          <MessageSquareIcon data-icon="inline-start" />Ask Packdeck
-        </Button>
-      ) : null}
     </header>
   )
 }

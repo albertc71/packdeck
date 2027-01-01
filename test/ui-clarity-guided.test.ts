@@ -44,10 +44,9 @@ test('direct switches record receipts beside Plugins Change set history and fail
 
   // Plugins view (opened via Settings Advanced) surfaces both Change set history and Direct switch receipts.
   nav('settings');
-  const advanced = doc.querySelector<HTMLDetailsElement>('details')!;
-  assert.ok(advanced, 'Settings has an Advanced section');
-  assert.equal(advanced.open, false, 'Advanced starts collapsed');
-  advanced.open = true;
+  await until('Settings Advanced button renders', () => doc.querySelector('[data-testid="settings-open-advanced"]'));
+  doc.querySelector<HTMLButtonElement>('[data-testid="settings-open-advanced"]')!.click();
+  await until('Advanced sub-page opens', () => [...doc.querySelectorAll('button')].some(b => b.textContent?.trim() === 'Open Plugins and History'));
   button('Open Plugins and History').click();
   await until('Plugins history and receipts render', () =>
     doc.querySelector('[data-testid="plugin-history"] [data-set]') &&
@@ -121,13 +120,9 @@ test('profile lifecycle, guided pack removal, per-pack update, and Browse folder
   button('Browse folder').click();
   await until('picked folder fills input', () => doc.querySelector<HTMLInputElement>('[role="dialog"] #input-source')?.value === pickedFolder);
   button('Stage for review').click();
-  await until('staged review ready', () => [...doc.querySelectorAll('button')].some(b => b.textContent?.trim() === 'Save to library'));
-  const checkChoices = [...doc.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent?.trim() === 'Check choices');
-  if (checkChoices) {
-    checkChoices.click();
-    await until('choices checked', () => !button('Save to library').disabled);
-  }
-  button('Save to library').click();
+  await until('staged review ready', () => [...doc.querySelectorAll('button')].some(b => b.textContent?.trim() === 'Save to Library'));
+  await until('choices ready', () => !button('Save to Library').disabled);
+  button('Save to Library').click();
   await until('saved card offers Create profile with this pack', () => [...doc.querySelectorAll('button')].some(b => b.textContent?.trim() === 'Create profile with this pack'));
   button('Create profile with this pack').click();
   await until('new profile opens', () => doc.querySelector('#app[aria-busy=false]') && profileTitle(doc) === 'picked-pack' && !doc.querySelector('[role="dialog"]'));
@@ -170,8 +165,10 @@ test('profile lifecycle, guided pack removal, per-pack update, and Browse folder
   button('Open Daily').click();
   await until('jumps back to holding profile', () => profileTitle(doc) === 'Daily');
 
-  // Turning pack updates on enables per-pack Update pack button, and Browse folder works in Custom skill folders.
+  // Turning pack updates on enables per-pack Update pack button, and Browse folder works in Packs and folders.
   nav('settings');
+  await until('Settings Packs and folders row renders', () => doc.querySelector('[data-testid="settings-open-packs"]'));
+  doc.querySelector<HTMLButtonElement>('[data-testid="settings-open-packs"]')!.click();
   await until('settings renders Browse folder', () => doc.querySelector('#input-custom-root'));
   button('Browse folder').click();
   await until('custom root input filled by picker', () => doc.querySelector<HTMLInputElement>('#input-custom-root')?.value === pickedFolder);

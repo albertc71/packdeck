@@ -25,7 +25,7 @@ Hooks, yes prompts and restore paths stay visible to every person and are never 
 
 ## Nothing leaves the computer unless the person chooses it
 
-Packdeck sends a request to an agent only when a person presses Send on the request they can read, or, for the safety check alone, when the person has turned that automatic check on in settings.
+Packdeck sends a request to an agent only when a person sends a request they can read, by pressing Enter in the chat or Send anywhere else, or, for the safety check alone, when the person has turned that automatic check on in settings.
 An agent that has tools is run as itself, on the person's own sign-in, and its permission questions go to the person.
 A person may sync profiles to a second computer; approvals and history stay on each computer and are never synced.
 
@@ -44,7 +44,7 @@ The packdeck command and the desktop app share one engine and one library, so a 
 
 Packdeck is not a marketplace or an installer for agent plugins, and it bundles no curated packs.
 It runs Claude Code's and Codex's own plugin commands only to install, and on Restore to uninstall, the plugins it makes from a person's profiles, and never another agent's install or enable command, such as `grok plugin install`.
-It runs `agy` only when the person presses Send (as `agy acp`, unchanged) or launches a test in their native terminal (as `agy -i`, unchanged), and never to sign in or to switch or install anything.
+It runs `agy` only when the person sends a request that way (as `agy acp`, unchanged) or launches a test in their native terminal (as `agy -i`, unchanged), and never to sign in or to switch or install anything.
 It is not a sandbox: a program running as the same account can still edit what Packdeck wrote, and a yes does not stop that.
 Each pack is added by a person, from a link or a folder, and Packdeck updates it from its source only when the person turns that setting on, showing each update it takes.
 

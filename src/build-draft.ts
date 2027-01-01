@@ -273,6 +273,22 @@ export function buildRequest(home: string, id: string): DraftRequest {
   return finishRequest(home, id, "build", promptFor(draft.buildKind), { request: draft.request, agents: agentLabels(draft.agents) }, [], [], replyHint(id));
 }
 
+// Read-only rendering of a build request before staging, so typing or inspecting what leaves writes no draft to disk.
+export function previewBuildRequest(home: string, text: string, agents: string[], kind: string): DraftRequest {
+  if (typeof text !== "string" || !text.trim()) throw new PackdeckError("say what the skill or plugin should do");
+  if (text.length > REQUEST_CHARS) throw new PackdeckError("request is too long");
+  assertNoCredential(text, "the request");
+  if (ambiguousPathIn(text)) throw new PackdeckError(`the request ${AMBIGUOUS_PATH}`);
+  if (kind !== "skill" && kind !== "plugin") throw new PackdeckError("--kind needs skill or plugin");
+  if (!Array.isArray(agents) || agents.some((agent) => typeof agent !== "string")) throw new PackdeckError("agents must be a list of agent names");
+  const known = AGENTS.map((agent) => agent.id);
+  const chosen = agents.length === 0 ? known : agents;
+  const unknown = chosen.find((agent) => !known.includes(agent as AgentId));
+  if (unknown !== undefined) throw new PackdeckError(`unknown agent ${unknown}; agents: ${known.join(", ")}`);
+  const ordered = known.filter((agent) => chosen.includes(agent));
+  return finishRequest(home, "preview", "build", promptFor(kind), { request: text, agents: agentLabels(ordered) }, [], [], "");
+}
+
 // A fix request carries the skill files only, as the file-sharing answer allows, with the findings about them. A
 // plugin's other parts, such as its manifest, hooks, commands and subagents, stay on this computer, and validate
 // keeps them as they are when the fix reply comes back.

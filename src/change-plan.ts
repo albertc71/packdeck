@@ -58,7 +58,7 @@ export async function changePlanRequest(files: PrivateFiles, home: string, input
   if (id === null) await files.read([], signal);
   const kept = id === null ? null : await readConversation(files, id, signal);
   if (id !== null && !kept) throw new AskRequestChanged("no such conversation; open another conversation or start a new one");
-  if (kept && kept.kind !== "plan") throw new AskRequestChanged("this conversation belongs to Ask in AI Studio; open it there or start a new one");
+  if (kept && kept.kind !== "plan") throw new AskRequestChanged("this conversation belongs to Ask in Create; open it there or start a new one");
   const available = kept ? kept.messages.slice(kept.leftOut ?? 0) : [];
   const earlier = available.slice(-CONVERSATION_LIMITS.keptMessages);
   const clean = (value: string) => {
@@ -149,7 +149,7 @@ export async function keepPlanExchange(files: PrivateFiles, id: string | null, q
   const now = Date.now();
   let found = id === null ? null : await readConversation(files, id, signal);
   if (id !== null && !found) throw new PackdeckError("no such conversation");
-  if (found && found.kind !== "plan") throw new PackdeckError("this conversation belongs to Ask in AI Studio");
+  if (found && found.kind !== "plan") throw new PackdeckError("this conversation belongs to Ask in Create");
   if (!found) {
     await requireConversationSpace(files, signal);
     found = { v: 1, id: randomUUID(), title: question.trim().split(/\r?\n/)[0].slice(0, 80), createdAt: now, updatedAt: now, kind: "plan", messages: [] };

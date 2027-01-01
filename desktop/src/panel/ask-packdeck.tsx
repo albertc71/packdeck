@@ -50,7 +50,7 @@ function ChangeCard({ conversation, index, message, plan }: { conversation: stri
       {message.reply !== undefined ? (
         <details className="text-xs">
           <summary className="cursor-pointer">Raw reply</summary>
-          <pre aria-label="Raw reply" tabIndex={0} className="mt-1 max-h-60 overflow-auto rounded-md bg-muted px-2.5 py-2 font-mono text-[11px] whitespace-pre-wrap [overflow-wrap:anywhere]">{message.reply}</pre>
+          <pre aria-label="Raw reply" tabIndex={0} className="mt-1 max-h-60 overflow-auto rounded-md bg-muted px-2.5 py-2 font-mono text-xs whitespace-pre-wrap [overflow-wrap:anywhere]">{message.reply}</pre>
         </details>
       ) : null}
       {open ? (
@@ -139,7 +139,7 @@ export function AskPackdeck({ docked = false }: { docked?: boolean }) {
         <Card size="sm" aria-label="Request" className="gap-2.5 px-3.5 py-3">
           <div className="flex flex-wrap items-center gap-2">
             <Cap>Request</Cap>
-            <Badge variant="secondary" className="font-mono text-[10.5px]">{`${asked.prompt.id} v${asked.prompt.version}`}</Badge>
+            <Badge variant="secondary" className="font-mono text-xs">{`${asked.prompt.id} v${asked.prompt.version}`}</Badge>
             <span className="text-xs text-muted-foreground">{`${asked.bytes} bytes · ${count(asked.history, "earlier message")}${asked.dropped ? ` · ${asked.dropped} older left out by the history limit` : ""} · ${count(asked.plugins, "plugin")} listed${asked.leftOut ? ` · ${asked.leftOut} more not listed` : ""}`}</span>
             <div className="ml-auto flex flex-wrap items-center gap-2">
               <SendControls message={{ ask: {}, sendable: asked.sendable }} routes={state.routes} routesError={state.routesError} recentRoutes={recentRoutes}
@@ -147,13 +147,13 @@ export function AskPackdeck({ docked = false }: { docked?: boolean }) {
             </div>
           </div>
           {sending ? <SendProgress sending={sending} onCancel={() => actions.cancelSend("plan")} /> : null}
-          <div className="font-mono text-[11px] break-all text-muted-foreground">{`sha256 ${asked.sha256}`}</div>
+          <div className="font-mono text-xs break-all text-muted-foreground">{`sha256 ${asked.sha256}`}</div>
           <div className="text-xs"><b>What leaves: </b>This text only: your message, the conversation so far, each plugin's id, kind, state and description, and the change-set format. No skill files.</div>
-          {asked.sendSystem ? <details open><summary>{`Send also includes your system prompt v${asked.sendSystem.version}`}</summary><pre className="max-h-60 overflow-auto font-mono text-[11px] whitespace-pre-wrap">{asked.sendSystem.text}</pre></details> : null}
-          <pre aria-label="Request text" tabIndex={0} className="max-h-[260px] overflow-auto rounded-md bg-muted px-3 py-2.5 font-mono text-[11px] whitespace-pre-wrap [overflow-wrap:anywhere]">{asked.prompt.text}</pre>
+          {asked.sendSystem ? <details open><summary>{`Send also includes your system prompt v${asked.sendSystem.version}`}</summary><pre className="max-h-60 overflow-auto font-mono text-xs whitespace-pre-wrap">{asked.sendSystem.text}</pre></details> : null}
+          <pre aria-label="Request text" tabIndex={0} className="max-h-[260px] overflow-auto rounded-md bg-muted px-3 py-2.5 font-mono text-xs whitespace-pre-wrap [overflow-wrap:anywhere]">{asked.prompt.text}</pre>
           <label className="flex flex-col gap-1.5 text-xs font-medium">
             Paste the reply
-            <Textarea rows={4} value={pasted} disabled={locked} onChange={(e) => updatePlan({ pasted: e.target.value })} placeholder="The AI's whole reply, unchanged" className="font-mono text-[11px]" />
+            <Textarea rows={4} value={pasted} disabled={locked} onChange={(e) => updatePlan({ pasted: e.target.value })} placeholder="The AI's whole reply, unchanged" className="font-mono text-xs" />
           </label>
           <div><Button size="sm" disabled={locked} onClick={addReply}>Keep reply</Button></div>
         </Card>

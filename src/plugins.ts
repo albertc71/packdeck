@@ -96,7 +96,7 @@ const ROUTES: Array<[string, string]> = [
 const VIEWS: Array<[string, string]> = [
   ["profiles", "Profiles"],
   ["skills", "Skills"],
-  ["studio", "AI Studio"],
+  ["studio", "Create"],
   ["settings", "Settings"],
   ["mix-with-ai", "Mix with AI"],
   ["command-palette", "Command palette"],

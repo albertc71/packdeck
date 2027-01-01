@@ -830,7 +830,7 @@ export interface PackdeckSettings {
   // Whether a change set refuses to remove a pack whose yes for hooks or tool servers still stands. "on", the default,
   // is not written; "off" lets Apply take the yes back as it removes the pack.
   withdrawBeforeRemoval?: "off" | "on";
-  // Where Ask Packdeck opens: "dock", the default, is not written; "studio" opens it as a thread in AI Studio.
+  // Where Ask Packdeck opens: "dock", the default, is not written; "studio" opens it as a thread in Create.
   askPanel?: "dock" | "studio";
   // Where the desktop app shows a reply while a Send writes it: under its request in the thread (the default) or in
   // the Live tab.

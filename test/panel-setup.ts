@@ -171,7 +171,7 @@ export async function setup(t: import('node:test').TestContext, answer: Answer =
     await until('Add pack dialog opens', () => doc.querySelector<HTMLInputElement>('[role="dialog"] #input-source'));
     type(doc.querySelector<HTMLInputElement>('[role="dialog"] #input-source')!, source);
     button('Stage for review').click();
-    await until('the staged folder shows its review', () => [...doc.querySelectorAll('button')].some(node => node.textContent?.trim() === 'Save to library'));
+    await until('the staged folder shows its review', () => [...doc.querySelectorAll('button')].some(node => node.textContent?.trim() === 'Save to Library'));
   };
   return { dir, service, requests, doc, dom, button, nav, row, refresh, tick, holdSnapshot, type, until, stage };
 }

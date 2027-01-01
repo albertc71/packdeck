@@ -22,11 +22,13 @@ import {
   RotateCcwIcon,
   SparklesIcon,
   Table2Icon,
+  TagIcon,
   WebhookIcon,
 } from "@/components/icons"
 import { Badge } from "@/components/ui/badge"
 
 import { agentName, HARNESSES, oldAgentNames } from "../../../src/harness-registry"
+import { paletteAskAction } from "./create-rules"
 import { agentStatusLabel, agentTagKey, commandStatusLabel, commandTagKey, formerStateWords, furtherStateLabels, hookStatusLabel, hookTagKey, hookTitle, mcpStatusLabel, mcpTagKey, omissionLabel, verifiedCommandAgents } from "./hub-shared"
 import { agentList, count, fuzzyScoreLowercase, installedPackInfo, packTitle, skillSwitchText, type Snapshot } from "./model"
 import { NOT_PICKING, usePanel, viewOn, type Panel } from "./panel-state"
@@ -160,13 +162,22 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
       run: () => { close(); latestActions.current.studio("mix") },
     },
     {
+      id: "action:ai-tidy",
+      kind: "action",
+      title: "Tidy my skills",
+      subtitle: "Suggest tags and check for duplicates or drift",
+      badge: "Create",
+      icon: <TagIcon className="size-4 text-muted-foreground" />,
+      run: () => { close(); latestActions.current.studio("organize") },
+    },
+    {
       id: "action:connections",
       kind: "action",
       title: "AI connections",
       subtitle: "Sign in or check which agents can receive requests",
       badge: "Settings",
       icon: <SlidersHorizontalIcon className="size-4 text-muted-foreground" />,
-      run: () => { close(); set({ view: "settings", reader: null, confirmPack: "", focusConnections: true }) },
+      run: () => { close(); latestActions.current.openSettingsPage("connections", { focusConnections: true }) },
     },
     {
       id: "action:restore",
@@ -486,7 +497,25 @@ export function PaletteResults({ id: resultsId, query, activeIndex, highlighted,
   }, [data, set, profiles, bindings, packs, hooks, subagents, mcpServers, commands, tags, labels, getCatalog, latestActions])
   const list = React.useRef<HTMLUListElement>(null)
   const deferred = React.useDeferredValue(query)
-  const results = React.useMemo(() => rank(items, deferred), [items, deferred])
+  const createOn = viewOn(data, "studio")
+  const withAsk = React.useCallback((ranked: ReturnType<typeof rank>, rawQuery: string): ReturnType<typeof rank> => {
+    const ask = paletteAskAction(rawQuery, createOn)
+    if (!ask) return ranked
+    const entry: ReturnType<typeof rank>[number] = {
+      id: ask.id,
+      kind: "action",
+      title: ask.title,
+      subtitle: ask.subtitle,
+      badge: "Create",
+      icon: <SparklesIcon className="size-4 text-brand-foreground" />,
+      run: () => { set({ paletteOpen: false }); latestActions.current.openCreateWithAsk(ask.query) },
+      lowerTitle: ask.title.toLowerCase(),
+      lowerText: `${ask.title} ${ask.subtitle}`.toLowerCase(),
+      lowerWords: "",
+    }
+    return [...ranked, entry]
+  }, [createOn, set, latestActions])
+  const results = React.useMemo(() => withAsk(rank(items, deferred), deferred), [items, deferred, withAsk])
   const clampedIndex = activeIndex >= results.length ? 0 : activeIndex
 
   React.useLayoutEffect(() => {
@@ -522,7 +551,7 @@ export function PaletteResults({ id: resultsId, query, activeIndex, highlighted,
     if (event.key !== "ArrowDown" && event.key !== "ArrowUp" && event.key !== "Enter") return
     event.preventDefault()
     const typed = event.currentTarget.value
-    const current = typed === deferred ? results : rank(items, typed)
+    const current = typed === deferred ? results : withAsk(rank(items, typed), typed)
     const index = highlighted.current < current.length ? highlighted.current : 0
     if (event.key === "Enter") {
       const picked = current[index]

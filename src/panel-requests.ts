@@ -183,7 +183,7 @@ function replyText(reply: unknown): string {
 
 // What a draft's thread keeps of a request: the text exactly as shown, with its digest and what it shares, what it
 // was made with and the agents a Send may take it to.
-function requestMessage(request: unknown, ask: RequestAsk, draft: string | undefined, copied = false, revision?: string) {
+function requestMessage(request: unknown, ask: RequestAsk, draft: string | undefined, copied = false, revision?: string, notes?: { sendNote?: { version: number; text: string }; sendAgentNote?: { version: number; text: string } }) {
   const shown = request as { kind?: string; prompt?: { id: string; version: number; text: string }; sendSystem?: { version: number; text: string }; sendAgent?: { version: number; text: string }; sha256?: string; shared?: { path: string; bytes: number }[]; omitted?: { path: string; reason: string }[] };
   if (!shown?.prompt || typeof shown.sha256 !== "string") return null;
   return {
@@ -196,6 +196,8 @@ function requestMessage(request: unknown, ask: RequestAsk, draft: string | undef
     text: shown.prompt.text,
     ...(shown.sendSystem ? { sendSystem: { version: shown.sendSystem.version, text: shown.sendSystem.text } } : {}),
     ...(shown.sendAgent ? { sendAgent: { version: shown.sendAgent.version, text: shown.sendAgent.text } } : {}),
+    ...(notes?.sendNote ? { sendNote: notes.sendNote } : {}),
+    ...(notes?.sendAgentNote ? { sendAgentNote: notes.sendAgentNote } : {}),
     shared: shown.shared ?? [],
     omitted: shown.omitted ?? [],
     ask,
@@ -444,6 +446,16 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     }
   };
   const { reads, snapshots } = options.memory ?? createSnapshotMemory();
+  // The fixed five-line note added at sending, using the person's own copy when edited in Plugins.
+  const sendNotes = (promptId: string, draft: string, copied = false) => {
+    const sendPrompt = engine.prompts("send") as { version: number; text: string };
+    const allowed = sendableAgents({ prompt: promptId, draft, copied });
+    const sendAgentPrompt = allowed.includes("antigravity") ? (engine.prompts("send-agent") as { version: number; text: string }) : undefined;
+    return {
+      sendNote: { version: sendPrompt.version, text: sendPrompt.text },
+      ...(sendAgentPrompt ? { sendAgentNote: { version: sendAgentPrompt.version, text: sendAgentPrompt.text } } : {}),
+    };
+  };
   const readSnapshot = () => {
     const emptied = engine.emptiedAgentFolders();
     const closed = [...engine.closedAgentFolders(), ...emptied];
@@ -905,9 +917,18 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       return draft;
     },
     "packdeck.draft.diff": ({ id, hash }: { id: string; hash?: string }) => engine.improveDiff(id, hash),
+    // Read-only build request preview for Create, so opening the request writes no draft to disk.
+    "packdeck.create.preview": ({ text, agents, kind }: { text: string; agents?: string[]; kind: "skill" | "plugin" }) => {
+      const request = engine.previewBuildRequest(text, agents ?? [], kind);
+      return {
+        ...request,
+        sendable: sendableAgents({ prompt: request.prompt.id, draft: "build", copied: false }),
+        ...sendNotes(request.prompt.id, "build", false),
+      };
+    },
     // The Library Organizer: one request of names, short descriptions, tags and fingerprints, shown whole before it
     // is copied or sent. Nothing changes until the person applies the tags they pick.
-    "packdeck.organize.request": async ({ page }: { page?: number } = {}) => { const request = await engine.organizerRequest(page ?? 0); return { ...request, sendable: request.skills === 0 ? [] : sendableAgents({ prompt: "organize", draft: "organize" }) }; },
+    "packdeck.organize.request": async ({ page }: { page?: number } = {}) => { const request = await engine.organizerRequest(page ?? 0); return { ...request, sendable: request.skills === 0 ? [] : sendableAgents({ prompt: "organize", draft: "organize" }), ...sendNotes("organize", "organize") }; },
     "packdeck.organize.check": ({ reply, request, page, snapshot }: { reply: unknown; request: string; page?: number; snapshot: string }) => engine.organizerCheck(reply, request, page ?? 0, needSnapshot(snapshot)),
     "packdeck.organize.send": async ({ agent, request, page, snapshot, model, send }: { agent: string; request: string; page?: number; snapshot: string; model?: string; send?: string }) => {
       const checkedSnapshot = needSnapshot(snapshot);
@@ -938,7 +959,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     "packdeck.ask.delete": ({ id }: { id: string }) => engine.conversations.remove(id),
     "packdeck.ask.request": async (input: AskInput) => {
       const { targets: _, ...shown } = await engine.converseRequest(askInput(input));
-      return { ...shown, sendable: sendableAgents({ prompt: "converse", draft: "converse" }) };
+      return { ...shown, sendable: sendableAgents({ prompt: "converse", draft: "converse" }), ...sendNotes("converse", "converse") };
     },
     "packdeck.ask.suggestion": (input: Parameters<typeof engine.converseSuggestion>[0]) => engine.converseSuggestion(input),
     "packdeck.ask.reply": ({ request, reply, ...input }: AskInput & { request: string; reply: unknown }) =>
@@ -965,7 +986,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     // changes nothing until the person presses Apply on the check they were shown.
     "packdeck.plan.request": async (input: { conversation?: string | null; text: string }) => {
       const shown = await engine.changePlanRequest(planInput(input));
-      return { ...shown, sendable: sendableAgents({ prompt: "change-plan", draft: "change-plan" }) };
+      return { ...shown, sendable: sendableAgents({ prompt: "change-plan", draft: "change-plan" }), ...sendNotes("change-plan", "change-plan") };
     },
     "packdeck.plan.reply": ({ request, reply, ...input }: { conversation?: string | null; text: string; request: string; reply: unknown }) =>
       checkAskPreview(() => engine.changePlanReply({ ...planInput(input), sha256: request, reply })),
@@ -1021,9 +1042,11 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       const ask: RequestAsk = { ...(text === undefined ? {} : { text }), ...(fix ? { fix } : {}), ...(revise ? { revise } : {}), ...(review ? { review } : {}) };
       const kind = engine.threads.get(id)?.kind;
       const copied = kind === "build" && (engine.inspectDraft(id) as { improvedFrom?: unknown }).improvedFrom !== undefined;
-      const message = requestMessage(request, ask, kind, copied, (request as { revision?: string }).revision);
+      const promptId = (request as { prompt?: { id?: string } })?.prompt?.id;
+      const notes = promptId && kind ? sendNotes(promptId, kind, copied) : undefined;
+      const message = requestMessage(request, ask, kind, copied, (request as { revision?: string }).revision, notes);
       if (message) engine.threads.add(id, message);
-      return request;
+      return notes && request && typeof request === "object" ? { ...request, ...notes } : request;
     },
     "packdeck.draft.validate": ({ id, reply, revise, request, revision, text }: { id: string; reply: unknown; revise?: boolean; request?: string; revision?: string; text?: string }) => keepReply(id, "reply", reply, () => {
       return revise === true ? engine.validateDraft(id, reply, { marked: true }, { request, revision, ...(text === undefined ? {} : { text }) }) : engine.validateDraft(id, reply, {});

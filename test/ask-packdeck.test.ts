@@ -373,7 +373,7 @@ test("Ask and Ask Packdeck keep their own conversations apart in the private sto
   await assert.rejects(engine.converseRequest({ conversation: plan.id, text: "And now?", library: false }), /belongs to Ask Packdeck/);
   const asked = await engine.converseRequest({ conversation: null, text: "What is a pack?", library: false });
   const conversation = await engine.converseReply({ conversation: null, text: "What is a pack?", library: false, sha256: asked.sha256, reply: { answer: "A folder of skills." } });
-  await assert.rejects(engine.changePlanRequest({ conversation: conversation.id, text: "Switch it off" }), /belongs to Ask in AI Studio/);
+  await assert.rejects(engine.changePlanRequest({ conversation: conversation.id, text: "Switch it off" }), /belongs to Ask in Create/);
   // The next request carries the earlier answer, and what became of a set.
   const next = await engine.changePlanRequest({ conversation: plan.id, text: "Then switch it off" });
   assert.match(next.prompt.text, /Person: Stop sending through Grok Build\nAssistant: No change is needed\.\nNewest message: Then switch it off/);

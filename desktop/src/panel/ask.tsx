@@ -112,7 +112,7 @@ export function Ask() {
         <Card size="sm" aria-label="Request" className="gap-2.5 px-3.5 py-3">
           <div className="flex flex-wrap items-center gap-2">
             <Cap>Request</Cap>
-            <Badge variant="secondary" className="font-mono text-[10.5px]">{`${asked.prompt.id} v${asked.prompt.version}`}</Badge>
+            <Badge variant="secondary" className="font-mono text-xs">{`${asked.prompt.id} v${asked.prompt.version}`}</Badge>
             <span className="text-xs text-muted-foreground">{`${asked.bytes} bytes · ${asked.history} earlier messages${asked.dropped ? ` · ${asked.dropped} older messages left out by the history limit` : ""} · ${asked.library} skills listed`}</span>
             <div className="ml-auto flex flex-wrap items-center gap-2">
               <SendControls message={{ ask: {}, sendable: asked.sendable }} routes={state.routes} routesError={state.routesError} recentRoutes={recentRoutes}
@@ -120,17 +120,17 @@ export function Ask() {
             </div>
           </div>
           {sending ? <SendProgress sending={sending} onCancel={() => actions.cancelSend("ask")} /> : null}
-          <div className="font-mono text-[11px] break-all text-muted-foreground">{`sha256 ${asked.sha256}`}</div>
+          <div className="font-mono text-xs break-all text-muted-foreground">{`sha256 ${asked.sha256}`}</div>
           <div className="text-xs">
             <b>What leaves: </b>{asked.shared.length ? "This text includes the attached files below." : "This text only; no attached files."}
-            {asked.shared.length ? <ul className="mt-1 ml-4 list-disc font-mono text-[11px]">{asked.shared.map((file, i) => <li key={i}>{`${file.path} · ${file.bytes} bytes`}</li>)}</ul> : null}
+            {asked.shared.length ? <ul className="mt-1 ml-4 list-disc font-mono text-xs">{asked.shared.map((file, i) => <li key={i}>{`${file.path} · ${file.bytes} bytes`}</li>)}</ul> : null}
             {asked.omitted.length ? <details><summary className="cursor-pointer">Files left out</summary><ul className="ml-4 list-disc">{asked.omitted.map((file, i) => <li key={i}>{`${file.path}: ${file.reason}`}</li>)}</ul></details> : null}
           </div>
-          {asked.sendSystem ? <details open><summary>{`Send also includes your system prompt v${asked.sendSystem.version}`}</summary><pre className="max-h-60 overflow-auto font-mono text-[11px] whitespace-pre-wrap">{asked.sendSystem.text}</pre></details> : null}
-          <pre aria-label="Request text" tabIndex={0} className="max-h-[260px] overflow-auto rounded-md bg-muted px-3 py-2.5 font-mono text-[11px] whitespace-pre-wrap">{asked.prompt.text}</pre>
+          {asked.sendSystem ? <details open><summary>{`Send also includes your system prompt v${asked.sendSystem.version}`}</summary><pre className="max-h-60 overflow-auto font-mono text-xs whitespace-pre-wrap">{asked.sendSystem.text}</pre></details> : null}
+          <pre aria-label="Request text" tabIndex={0} className="max-h-[260px] overflow-auto rounded-md bg-muted px-3 py-2.5 font-mono text-xs whitespace-pre-wrap">{asked.prompt.text}</pre>
           <label className="flex flex-col gap-1.5 text-xs font-medium">
             Paste the reply
-            <Textarea rows={4} value={pasted} disabled={state.busy || Boolean(sending)} onChange={(e) => updateAsk({ pasted: e.target.value })} placeholder="The AI's whole reply, unchanged" className="font-mono text-[11px]" />
+            <Textarea rows={4} value={pasted} disabled={state.busy || Boolean(sending)} onChange={(e) => updateAsk({ pasted: e.target.value })} placeholder="The AI's whole reply, unchanged" className="font-mono text-xs" />
           </label>
           <div><Button size="sm" disabled={state.busy || Boolean(sending)} onClick={addReply}>Keep reply</Button></div>
         </Card>

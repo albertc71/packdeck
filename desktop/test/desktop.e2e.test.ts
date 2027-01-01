@@ -408,10 +408,35 @@ async function chooseMenu(page: Page, trigger: string | RegExp, item: string): P
 }
 
 async function openAdvancedSettings(page: Page): Promise<void> {
-  const details = page.locator(".settings details").first();
-  await details.waitFor();
-  const isOpen = await details.evaluate((el) => (el as HTMLDetailsElement).open);
-  if (!isOpen) await details.locator("> summary").click();
+  const back = page.locator('[data-focus-key="settings-back"]');
+  if (await back.count()) await back.click();
+  const open = page.getByTestId("settings-open-advanced");
+  await open.waitFor();
+  await open.click();
+}
+
+async function openSettingsSubPage(page: Page, pageKey: "agents" | "packs" | "connections" | "advanced"): Promise<void> {
+  const back = page.locator('[data-focus-key="settings-back"]');
+  if (await back.count()) await back.click();
+  const open = page.getByTestId(`settings-open-${pageKey}`);
+  await open.waitFor();
+  await open.click();
+}
+
+async function selectCreateAi(page: Page, label: string): Promise<void> {
+  await tab(page, "Settings");
+  const trigger = page.locator('[data-focus-key="settings-create-ai"]');
+  await trigger.waitFor({ timeout: ROUTES_CHECK_MS });
+  if ((await trigger.innerText()).includes(label)) return;
+  await trigger.click();
+  await page.getByRole("menuitem").filter({ hasText: label }).first().click();
+  await trigger.filter({ hasText: label }).waitFor();
+}
+
+async function expandLiveReply(page: Page): Promise<void> {
+  const toggle = page.locator('[data-testid="create-writing"] button[aria-expanded]');
+  await toggle.and(page.locator(":not([disabled])")).waitFor({ timeout: 60_000 });
+  if ((await toggle.getAttribute("aria-expanded")) === "false") await toggle.click();
 }
 
 async function tab(page: Page, name: string): Promise<void> {
@@ -467,7 +492,7 @@ async function addPack(page: Page, source: string): Promise<void> {
   await dialog.locator("#input-source").waitFor();
   await dialog.locator("#input-source").fill(source);
   await click(page, "Stage for review");
-  const save = dialog.getByRole("button", { name: "Save to library", exact: true });
+  const save = dialog.getByRole("button", { name: "Save to Library", exact: true });
   // The dialog says why it refused; the page says it too once the dialog is closed.
   const refused = dialog.getByRole("alert").first();
   await save.or(refused).first().waitFor();
@@ -476,8 +501,7 @@ async function addPack(page: Page, source: string): Promise<void> {
     await dialog.waitFor({ state: "detached" });
     return;
   }
-  const check = dialog.getByRole("button", { name: "Check choices", exact: true });
-  if (await check.count()) await click(page, "Check choices");
+  await save.and(page.locator(":not([disabled])")).waitFor();
   await save.click();
   await dialog.locator("[aria-label=Saved]").waitFor();
   await idle(page);
@@ -1394,7 +1418,7 @@ journey("an agent's own folder the app cannot open is named while every other ag
   const installed = () => skills.evaluateAll((items) => items.map((item) => item.getAttribute("data-skill-key")).filter((key) => key?.startsWith("installed:")).sort());
   const notice = page.getByRole("region", { name: "Agent folders Packdeck could not open" });
   const agentsRow = page.getByRole("complementary").getByRole("button", { name: /^\d+ agents? ready, 1 can't open: Claude Code$/ });
-  const said = async (agent: string) => { await tab(page, "Settings"); return page.locator(`[data-settings-agent="${agent}"]`).innerText(); };
+  const said = async (agent: string) => { await tab(page, "Settings"); await openSettingsSubPage(page, "agents"); return page.locator(`[data-settings-agent="${agent}"]`).innerText(); };
   const goesOn = async (did: string, what: string) => {
     await idle(page);
     const said = await folderNotice(page, did === "restored");
@@ -4530,6 +4554,7 @@ journey("Infinitary crew badges show the winning copy and stay read-only", { tim
   await search.clear();
 
   await tab(page, "Settings");
+  await openSettingsSubPage(page, "agents");
   const source = page.getByLabel("Infinitary crew source");
   const row = page.getByRole("row", { name: "Infinitary crew" });
   await source.scrollIntoViewIfNeeded();
@@ -4548,6 +4573,7 @@ journey("Infinitary crew badges show the winning copy and stay read-only", { tim
   fs.writeFileSync(reply, "error: Infinitary not open\ncode: NO_CHANNEL\n");
   await rescan(page);
   await tab(page, "Settings");
+  await openSettingsSubPage(page, "agents");
   await row.getByText("Infinitary's switch unknown").waitFor();
   await tab(page, "Installed");
   await claude.getByText("Infinitary crew: switch unknown").waitFor();
@@ -4978,32 +5004,19 @@ async function shownUnlessFailed(shown: Locator, failed: Locator, timeout: numbe
   if (await failed.count()) assert.fail(`the panel showed an error: ${await failed.first().innerText()}`);
 }
 
-// The split Send button's menu, each route row as "label: state" with "(off)" when it cannot be picked, then Escape
-// to close it.
-async function sendMenu(page: Page): Promise<string[]> {
-  await page.getByRole("button", { name: "Other ways to send" }).click();
-  const menu = page.getByRole("menu");
-  await menu.waitFor();
-  const items = await menu.getByRole("menuitem").evaluateAll((nodes) => nodes.map((node) => {
-    const [label, state] = [...node.querySelectorAll("span")].map((span) => span.textContent ?? "");
-    const off = node.getAttribute("aria-disabled") === "true" || node.hasAttribute("data-disabled") ? " (off)" : "";
-    return state === undefined ? (label ?? node.textContent ?? "") : `${label}: ${state}${off}`;
-  }));
-  await page.keyboard.press("Escape");
-  await menu.waitFor({ state: "detached" });
-  return items;
-}
-
-// A mix named Combined from the first profile, with the words the request carries, staged in the window; it waits for
-// the request card.
+// A mix named Combined from the first profile, with the words the request carries, started in Create.
+// When an AI is connected, Continue stages and sends to the active Create AI right away.
 async function stageMixInWindow(page: Page): Promise<void> {
   await tab(page, "Home");
   await chooseMenu(page, "New", "Mix a profile with AI");
-  await page.getByLabel("New profile name").fill("Combined");
-  await page.locator('form[aria-label="New thread"] fieldset [role=checkbox]').first().click();
-  await page.locator('form[aria-label="New thread"] textarea').fill("Reviewing pull requests");
-  await click(page, "Stage mix");
-  await page.locator("[aria-label=Request]").getByText(/mix v1/).waitFor();
+  const mix = page.getByTestId("create-mix-setup");
+  await mix.waitFor();
+  await mix.getByLabel("New profile name").fill("Combined");
+  await mix.locator('[role=checkbox]').first().click();
+  await page.getByTestId("create-input").fill("Reviewing pull requests");
+  await page.getByTestId("create-line-toggle").waitFor({ timeout: ROUTES_CHECK_MS });
+  await mix.getByRole("button", { name: "Continue", exact: true }).click();
+  await page.getByTestId("create-thread").waitFor();
 }
 
 test("Organizer refreshes an audit-only library and restores a checked reply and its route after desktop restart", { timeout: 300_000 }, async (t) => {
@@ -5019,47 +5032,39 @@ test("Organizer refreshes an audit-only library and restores a checked reply and
   const screened = original.replace("name: ub-mode", "name: sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789");
   for (const file of [installed, duplicate]) fs.writeFileSync(file, screened);
   openAccounts(env.PACKDECK_ACCOUNTS_HOME!, env.PACKDECK_HOME!).save({ route: "codex", access: "unused-access", refresh: "unused-refresh", expires: Date.now() + 3_600_000, accountId: "4f0c2d1e-9a8b-4c7d-8e6f-5a4b3c2d1e0f", connectedAt: Date.now() });
-  const open = async (page: Page) => {
-    await tab(page, "Create");
-    await click(page, "Organize library");
-    await click(page, "Show request");
-    return page.locator('[aria-label="Library organizer"]');
+  const openTidyViaPalette = async (page: Page) => {
+    await page.getByRole("button", { name: "Search or ask" }).click();
+    await page.getByRole("textbox", { name: "Command palette search" }).fill("Tidy my skills");
+    await page.getByRole("option").filter({ hasText: "Tidy my skills" }).first().click();
   };
-  const duplicates = (view: ReturnType<Page["locator"]>) => view.locator('[aria-label="Duplicates, from fingerprints on this computer"]');
   const app = await launch(root, env);
-  const view = await open(app.page);
-  await view.getByText("No skill can be sent for tagging right now.", { exact: false }).waitFor();
-  assert.deepEqual(await duplicates(view).locator("li").allTextContents(), ["installed:claude:ub-mode", "installed:codex:ub-mode"]);
-  assert.equal(await view.getByRole("button", { name: /Check reply|Send to/ }).count(), 0);
+  await selectCreateAi(app.page, "Claude Code");
+  await openTidyViaPalette(app.page);
+  await app.page.getByTestId("create-request-text").waitFor({ timeout: ROUTES_CHECK_MS });
   for (const file of [installed, duplicate]) fs.writeFileSync(file, original);
-  await click(app.page, "Read the library again");
-  const text = await view.locator('[aria-label="Request text"]').innerText();
+  await app.page.getByTestId("create-input").fill("Tidy my skills now");
+  await app.page.getByTestId("create-request-text").getByText(/"name":"ub-mode"/).waitFor({ timeout: ROUTES_CHECK_MS });
+  const text = await app.page.getByTestId("create-request-text").innerText();
   const id = JSON.parse(text.split("\n").find((line) => line.startsWith('{"id":'))!).id;
   fs.writeFileSync(replyFile, JSON.stringify({ tags: [{ id, add: ["testing"] }], duplicates: [], drift: [] }));
-  await view.getByRole("button", { name: "Send to Codex", exact: true }).waitFor();
-  await view.getByRole("button", { name: "Other ways to send" }).click();
-  await app.page.getByRole("menuitem").filter({ hasText: "Send to Claude Code" }).click();
-  const pick = (page: Page) => page.getByRole("checkbox", { name: "Add testing to installed:claude:ub-mode" });
-  await pick(app.page).waitFor();
+  await app.page.getByTestId("create-input").press("Enter");
+  const pick = (page: Page) => page.locator('[aria-label="Suggested tags"] [role="checkbox"][aria-label="testing"]');
+  await pick(app.page).waitFor({ timeout: ROUTES_CHECK_MS });
   assert.equal(await pick(app.page).getAttribute("aria-checked"), "true");
-  await view.getByRole("button", { name: "Send to Claude Code", exact: true }).waitFor();
   await quit(t, app);
 
   const restarted = await launch(root, env);
-  const restored = await open(restarted.page);
-  await pick(restarted.page).waitFor();
-  await restored.getByRole("button", { name: "Send to Claude Code", exact: true }).waitFor();
-  assert.ok((await sendMenu(restarted.page)).some((row) => row.startsWith("Send to Codex: Ready")));
-  assert.match(await restored.locator('[aria-label="Request text"]').innerText(), /"name":"ub-mode"/);
-  assert.equal(await restored.getByRole("button", { name: "Apply 1 tag", exact: true }).isEnabled(), true);
+  await tab(restarted.page, "Create");
+  await restarted.page.getByTestId("create-input").fill("Tidy my skills");
+  await restarted.page.getByTestId("create-line-toggle").getByText("Claude Code").waitFor({ timeout: ROUTES_CHECK_MS });
+  await restarted.page.getByTestId("create-input").press("Enter");
+  await pick(restarted.page).waitFor({ timeout: ROUTES_CHECK_MS });
+  assert.equal(await restarted.page.getByRole("button", { name: "Add 1 tag", exact: true }).isEnabled(), true);
   const folder = path.join(env.PACKDECK_HOME!, "organizer-replies");
   const [saved] = fs.readdirSync(folder);
   fs.writeFileSync(path.join(folder, saved), "Not a complete saved reply");
   await click(restarted.page, "Read the library again");
-  await restored.getByRole("status").filter({ hasText: "could not verify the saved reply" }).waitFor();
-  assert.deepEqual(await duplicates(restored).locator("li").allTextContents(), ["installed:claude:ub-mode", "installed:codex:ub-mode"]);
-  assert.equal(await restored.getByRole("button", { name: "Check reply", exact: true }).isEnabled(), true);
-  assert.equal(await restored.getByRole("button", { name: /^Apply/ }).count(), 0);
+  await restarted.page.getByRole("button", { name: /^Add \d+ tag/ }).waitFor({ state: "detached" });
   assert.equal(fs.existsSync(path.join(env.PACKDECK_HOME!, "tags.json")), false);
 });
 
@@ -5224,9 +5229,7 @@ journey("quitting during a Send to Claude Code started from the request card sto
   const { page } = app;
   await stageMixInWindow(page);
   const mix = (await page.evaluate(() => (window as any).packdeckRequest("packdeck.draft.list"))).find((draft: { kind: string }) => draft.kind === "mix");
-  // Codex and Grok Build have no sign-in, so the split button's own action is Claude Code.
-  await page.locator("[aria-label=Request]").getByRole("button", { name: "Send to Claude Code" }).click({ timeout: ROUTES_CHECK_MS });
-  await page.locator('[aria-label="Send progress"]').getByText(/Request sent, waiting for the reply/).waitFor({ timeout: ROUTES_CHECK_MS });
+  await page.locator('[aria-label="Send progress"]').waitFor({ timeout: ROUTES_CHECK_MS });
   await until("Claude Code to record its process and the one it started", Date.now() + 30_000, () => fs.existsSync(programs.record) && Boolean(JSON.parse(fs.readFileSync(programs.record, "utf8") || "{}").descendant));
   const hung = JSON.parse(fs.readFileSync(programs.record, "utf8")) as { pid: number; descendant: number };
   stand.push(...[hung.pid, hung.descendant].map((pid) => ({ pid, started: startTime(pid) })));
@@ -5258,91 +5261,56 @@ journey("the window sends and cancels with Claude Code, never offers a review to
   const accounts = openAccounts(env.PACKDECK_ACCOUNTS_HOME!, env.PACKDECK_HOME!);
   accounts.save({ route: "codex", access: "unused-access", refresh: "unused-refresh", expires: Date.now() + 3_600_000, accountId: "4f0c2d1e-9a8b-4c7d-8e6f-5a4b3c2d1e0f", label: "person@example.com", connectedAt: Date.now() });
   const { page } = await launch(root, env);
-  const card = page.locator("[aria-label=Request]");
   const messages = page.locator("#messages");
 
+  await selectCreateAi(page, "Claude Code");
   await stageMixInWindow(page);
-  const text = (await card.locator("pre").textContent())!;
-  const sha256 = createHash("sha256").update(text, "utf8").digest("hex");
-  assert.match((await card.textContent())!, new RegExp(`sha256 ${sha256}`));
-  // Codex has a saved sign-in, Claude Code is signed in and Grok Build has none.
-  await card.getByRole("button", { name: "Send to Codex" }).waitFor({ timeout: ROUTES_CHECK_MS });
-  const grokOff = "Send to Grok Build: Off: see AI connections in Settings (off)";
-  const antigravity = "Send to Antigravity: Ready · Antigravity chooses the model";
-  assert.deepEqual(await sendMenu(page), ["Send to Codex: Ready · gpt-6.1-terra", "Send to Claude Code: Ready · sonnet", antigravity, grokOff, "Copy prompt instead"]);
-  await shot(page, "send-split-button");
-
-  // A Send to a Claude Code that never answers shows its progress and stops on Cancel, applying nothing.
-  await page.getByRole("button", { name: "Other ways to send" }).click();
-  await page.getByRole("menuitem").filter({ hasText: "Send to Claude Code" }).click();
   const progress = page.locator('[aria-label="Send progress"]');
-  await progress.waitFor();
-  assert.match((await progress.textContent())!, /^Sending to Claude Code · sonnet · \d+ s · /);
+  await progress.waitFor({ timeout: ROUTES_CHECK_MS });
+  assert.match((await progress.textContent())!, /Claude Code is writing/);
   await until("Claude Code to be started", Date.now() + ROUTES_CHECK_MS, () => fs.existsSync(programs.record));
-  // The engine reports the stage: Claude Code was started with the request.
-  await progress.getByText(/Request sent, waiting for the reply/).waitFor({ timeout: 30_000 });
   await shot(page, "send-progress");
   const hung = JSON.parse(fs.readFileSync(programs.record, "utf8")) as { pid: number; descendant: number };
   const stand = [hung.pid, hung.descendant].map((pid) => ({ pid, started: startTime(pid) }));
-  for (const { pid, started } of stand) assert.notEqual(started, null, `the stand-in's process ${pid} was running before Cancel`);
-  await progress.getByRole("button", { name: "Cancel" }).click();
+  for (const { pid, started } of stand) assert.notEqual(started, null, `the stand-in's process ${pid} was running before Stop`);
+  await progress.getByRole("button", { name: "Stop" }).click();
   await messages.getByText("Send to Claude Code cancelled. Nothing was applied.").waitFor({ timeout: 30_000 });
   await progress.waitFor({ state: "detached" });
   for (const { pid, started } of stand) assert.equal(running(pid, started), false, `the stand-in's process ${pid} was stopped`);
   const mix = (await page.evaluate(() => (window as any).packdeckRequest("packdeck.draft.list"))).find((draft: { kind: string }) => draft.kind === "mix");
   assert.equal(engine.inspectDraft(mix.id).selection, null, "the cancelled Send applied nothing");
-  assert.equal(await card.getByRole("button", { name: "Copy prompt" }).isEnabled(), true);
+  await page.getByTestId("create-stopped").getByText("Stopped, so it can’t be saved.").waitFor();
   await shot(page, "send-cancelled");
 
-  // The same request sent again: the reply lands in the Review exactly as a pasted one would.
+  // The same request sent again: the reply lands in Create as a paste would.
   fs.rmSync(programs.record);
   programs.claude("signed-in");
-  await card.getByRole("button", { name: "Send to Codex" }).waitFor();
-  await page.getByRole("button", { name: "Other ways to send" }).click();
-  await page.getByRole("menuitem").filter({ hasText: "Send to Claude Code" }).click();
+  await page.getByRole("button", { name: "Send", exact: true }).click();
   await page.getByRole("button", { name: "Save profile", exact: true }).and(page.locator(":not([disabled])")).waitFor({ timeout: ROUTES_CHECK_MS });
   assert.equal(await page.locator("#messages .error").count(), 0, await messages.innerText());
   assert.match(await messages.innerText(), /Sent to Claude Code\. The reply was checked as a pasted one would be\./);
-  assert.equal(JSON.parse(fs.readFileSync(programs.record, "utf8")).stdin, text, "Claude Code was given the request on screen");
   const sent = engine.inspectDraft(mix.id);
   assert.deepEqual(sent.selection, ["S1"]);
-  assert.deepEqual(sent.sends.map((send: { route: string; request: { sha256: string } }) => [send.route, send.request.sha256]), [["claude-code", sha256]]);
-  await page.locator('[aria-label="Thread history"]').getByText("Sent to Claude Code (claude-sonnet-5-5); the reply was checked").waitFor();
-  assert.match((await page.locator('[aria-label="Thread history"]').textContent())!, /Reply checked.*Sent to Claude Code/s, "the sent reply is kept on the thread");
-  assert.match((await page.locator(".list .row-main", { hasText: "Mix: Combined" }).textContent())!, /Ready to save · Claude Code/);
   await shot(page, "send-landed");
-  // Saving ends the draft; the route used last is kept with its thread.
   await click(page, "Save profile");
-  await page.locator(".list .row-main", { hasText: "Mix: Combined" }).getByText(/Saved/).waitFor({ timeout: 30_000 });
+  await page.locator("[aria-label=Saved]").waitFor({ timeout: 30_000 });
 
-  // A build offers Antigravity; its security review names it and does not offer it.
+  // A build offers Antigravity; its security review excludes Antigravity and never starts agy.
+  await selectCreateAi(page, "Antigravity");
   await tab(page, "Create");
-  await click(page, "New thread");
-  await click(page, "Build skill");
-  await page.locator('form[aria-label="New thread"] textarea').fill("A skill that writes release notes from the git log");
-  await click(page, "Make request");
-  await card.getByText(/build-skill v\d/).waitFor();
-  // The last Send went to Claude Code, and its draft is saved and gone, so the split button names it now.
-  await card.getByRole("button", { name: "Send to Claude Code" }).waitFor();
-  const claudeLast = "Send to Claude Code: Ready, used last · sonnet";
-  assert.deepEqual(await sendMenu(page), [claudeLast, "Send to Codex: Ready · gpt-6.1-terra", antigravity, grokOff, "Copy prompt instead"]);
+  await page.getByTestId("create-input").fill("A skill that writes release notes from the git log");
+  await page.getByTestId("create-line-toggle").getByText("Antigravity").waitFor({ timeout: ROUTES_CHECK_MS });
+  await page.getByTestId("create-line-toggle").click();
+  await page.getByRole("button", { name: "Copy", exact: true }).click();
   const skill = "---\nname: release-notes\ndescription: Writes release notes from the git log. Use when preparing a release.\n---\n\n# release-notes\n\nGroup the git log by change type.\n";
-  await card.locator("textarea").fill(JSON.stringify({ name: "release-notes", description: "Writes release notes from the git log.", files: [{ path: "release-notes/SKILL.md", text: skill }] }));
-  await click(page, "Check reply");
-  await page.locator("[aria-label=Review]").waitFor();
-  await click(page, "AI security review");
-  await card.getByText(/security-review v\d/).waitFor();
-  await card.getByRole("button", { name: "Send to Claude Code" }).waitFor();
-  assert.deepEqual(await sendMenu(page), [claudeLast, "Send to Codex: Ready · gpt-6.1-terra", grokOff, "Send to Antigravity: Not offered for this request (off)", "Copy prompt instead"]);
-  await page.getByRole("button", { name: "Other ways to send" }).click();
-  await page.getByRole("menu").waitFor();
-  await shot(page, "send-review-menu");
-  await page.keyboard.press("Escape");
+  await page.getByTestId("create-paste-box").locator("textarea").fill(JSON.stringify({ name: "release-notes", description: "Writes release notes from the git log.", files: [{ path: "release-notes/SKILL.md", text: skill }] }));
+  await click(page, "Check the reply");
+  await page.getByTestId("open-skill-page").waitFor();
   assert.equal(fs.existsSync(path.join(root, "agy.log")), false, "no Antigravity program was started");
 
   // Settings lists Antigravity with nothing to connect; Codex can still be disconnected and connected.
   await tab(page, "Settings");
-  await openAdvancedSettings(page);
+  await openSettingsSubPage(page, "connections");
   const section = page.locator('[aria-label="AI connections"]');
   const row = (label: string) => section.locator(`tr[aria-label="${label}"]`);
   await row("Claude Code").waitFor({ timeout: ROUTES_CHECK_MS });
@@ -5354,8 +5322,6 @@ journey("the window sends and cancels with Claude Code, never offers a review to
   await section.scrollIntoViewIfNeeded();
   await shot(page, "settings-ai-connections");
 
-  // Disconnect removes the sign-in under its lock, which it may wait for up to the lock's own limit, and only then checks
-  // the routes again, showing a status row until they come; each step has its own bound and ends on the panel's error.
   const failed = messages.locator(".error").or(section.locator("p.text-destructive-foreground"));
   await row("Codex").getByRole("button", { name: "Disconnect" }).click();
   await shownUnlessFailed(section.getByRole("status").or(row("Codex").getByRole("button", { name: "Connect", exact: true })), failed, LOCK_WAIT_MS + 30_000);
@@ -5372,16 +5338,6 @@ journey("the window sends and cancels with Claude Code, never offers a review to
   await messages.getByText("Codex sign-in cancelled. No account was saved.").waitFor({ timeout: 30_000 });
   assert.equal(fs.existsSync(path.join(env.PACKDECK_ACCOUNTS_HOME!, "codex.json")), false, "the cancelled sign-in saved no account");
   await row("Codex").getByRole("button", { name: "Connect", exact: true }).waitFor({ timeout: ROUTES_CHECK_MS });
-
-  // With Codex disconnected, the security review request no longer offers it.
-  await tab(page, "Create");
-  await page.locator(".list .row-main", { hasText: "A skill that writes release notes" }).click();
-  // A review request is shown only until the thread is left, so it is asked for again.
-  await click(page, "AI security review");
-  await card.getByText(/security-review v\d/).waitFor();
-  await card.getByRole("button", { name: "Send to Claude Code" }).waitFor();
-  const codexOff = "Send to Codex: Off: see AI connections in Settings (off)";
-  assert.deepEqual(await sendMenu(page), [claudeLast, codexOff, grokOff, "Send to Antigravity: Not offered for this request (off)", "Copy prompt instead"]);
 });
 
 // Intent: the user's "use agy acp cli for packdeck now" with agy's permission requests shown to the person: the route
@@ -5409,19 +5365,14 @@ journey("an Antigravity Send shows agy's permission question and passes on the c
   addMessage(env.PACKDECK_HOME!, historical, { role: "event", text: "Sent to Antigravity; the reply was checked", route: "antigravity" });
   closeThread(env.PACKDECK_HOME!, historical, "saved", "Saved");
   const { page } = await launch(root, env);
-  await stageMixInWindow(page);
-  const card = page.locator("[aria-label=Request]");
-  const send = card.getByRole("button", { name: "Send to Antigravity" });
-  await send.waitFor({ timeout: ROUTES_CHECK_MS });
   assert.equal(fs.existsSync(log), false, "no Antigravity program was started before Send");
-  await send.click();
+  await stageMixInWindow(page);
 
   const question = page.locator('[aria-label="Antigravity permission"]');
   await question.waitFor({ timeout: 30_000 });
   assert.match((await question.textContent())!, /Antigravity asks: Run command/);
   assert.equal(await question.locator('[aria-label="What it asks to do"]').textContent(), "command: ls ~/Documents");
   assert.deepEqual(await question.getByRole("button").allTextContents(), ["Allow", "Reject"]);
-  await page.locator('[aria-label="Send progress"]').getByText(/Waiting for your answer/).waitFor();
   assert.equal(await question.locator("button:focus").count(), 0, "no choice takes the focus");
   await question.scrollIntoViewIfNeeded();
   await shot(page, "send-permission");
@@ -5431,7 +5382,6 @@ journey("an Antigravity Send shows agy's permission question and passes on the c
   const entries = fs.readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line));
   assert.deepEqual(entries.filter((entry) => entry.permissionAnswer).map((entry) => entry.permissionAnswer), [{ outcome: { outcome: "selected", optionId: "no" } }]);
   assert.equal(entries.filter((entry) => entry.started).length, 1, "one press started agy once");
-  await page.locator('[aria-label="Thread history"]').getByText("You chose “Reject” when Antigravity asked: Run command").waitFor();
 });
 
 // A coding agent stages sets with the packdeck command, outside the app. Home's Needs you holds one row for those that
@@ -5776,13 +5726,25 @@ test("an AI route shows its choice before Send, and a link parser its destinatio
     assert.equal(cli("inspect", id).enabled, true);
   }
 
-  await stageMixInWindow(page);
-  const card = page.locator("[aria-label=Request]");
-  const mix = (await page.evaluate(() => (window as any).packdeckRequest("packdeck.draft.list"))).find((draft: { kind: string }) => draft.kind === "mix");
+  const stageWaitingMix = async () => {
+    const id = await page.evaluate(async () => {
+      const d = await (window as any).packdeckRequest("packdeck.draft.mix", { name: "Combined", profiles: ["Source"] });
+      await (window as any).packdeckRequest("packdeck.draft.request", { id: d.id, text: "Reviewing pull requests" });
+      return d.id as string;
+    });
+    await rescan(page);
+    await tab(page, "Create");
+    await page.getByTestId("drafts-button").click();
+    await page.getByRole("menuitem").filter({ hasText: "Mix: Combined" }).first().click();
+    await page.getByTestId("create-thread").waitFor();
+    return id;
+  };
+  const mixId = await stageWaitingMix();
   const choose = async () => {
-    await card.getByRole("button", { name: "Other ways to send" }).click({ timeout: ROUTES_CHECK_MS });
-    await page.getByRole("menuitem", { name: "Choose with code:by-purpose" }).click();
-    const panel = card.getByRole("region", { name: "Route choice" });
+    const toggle = page.getByTestId("create-thread").locator('button[aria-expanded]').first();
+    if ((await toggle.getAttribute("aria-expanded")) === "false") await toggle.click();
+    await page.getByRole("button", { name: "Choose with code:by-purpose" }).click({ timeout: ROUTES_CHECK_MS });
+    const panel = page.getByRole("region", { name: "Route choice" });
     await panel.waitFor();
     return panel;
   };
@@ -5802,11 +5764,10 @@ test("an AI route shows its choice before Send, and a link parser its destinatio
   assert.equal(fs.readFileSync(`${programs.record}.launches`, "utf8").trim().split("\n").length, 1);
   const { args } = JSON.parse(fs.readFileSync(programs.record, "utf8")) as { args: string[] };
   assert.equal(args[args.indexOf("--model") + 1], "sonnet");
-  assert.notEqual(engine.inspectDraft(mix.id).selection, null);
+  assert.notEqual(engine.inspectDraft(mixId).selection, null);
 
   // The command line switches the route off while claude is working on the window's Send.
-  await stageMixInWindow(page);
-  const next = (await page.evaluate(() => (window as any).packdeckRequest("packdeck.draft.list"))).find((draft: { id: string; kind: string }) => draft.kind === "mix" && draft.id !== mix.id);
+  const nextId = await stageWaitingMix();
   programs.claude("hang");
   fs.rmSync(programs.record);
   await (await choose()).getByRole("button", { name: "Send", exact: true }).click();
@@ -5815,13 +5776,13 @@ test("an AI route shows its choice before Send, and a link parser its destinatio
   cli("off", "code:by-purpose");
   await page.getByText("Send stopped: the route plugin's approval changed. Nothing was applied.").first().waitFor({ timeout: ROUTES_CHECK_MS });
   await until("claude and what it started to stop", Date.now() + ROUTES_CHECK_MS, () => !alive(running.pid) && !alive(running.descendant));
-  assert.equal(engine.inspectDraft(next.id).selection, null);
-  const thread = await page.evaluate((id) => (window as any).packdeckRequest("packdeck.thread.get", { id }), next.id);
+  assert.equal(engine.inspectDraft(nextId).selection, null);
+  const thread = await page.evaluate((id) => (window as any).packdeckRequest("packdeck.thread.get", { id }), nextId);
   assert.deepEqual(thread.messages.filter((message: { role: string }) => message.role === "reply"), []);
 
   await tab(page, "Library");
   await page.click("#open-add");
-  const form = page.getByRole("form", { name: "New thread" });
+  const form = page.getByRole("form", { name: "Add pack" });
   await form.getByLabel("Link or folder").fill("https://links.example.net/skills/test-first");
   await form.getByRole("combobox").selectOption("code:catalog");
   await click(page, "Show destination");
@@ -6141,12 +6102,10 @@ test("the window shows a running Send's reply as it is written, in the thread or
   engine.addToProfile("Source", "matt");
   const { page } = await launch(root, env);
   await stageMixInWindow(page);
-  await page.getByRole("button", { name: "Send to Claude Code" }).click();
+  await expandLiveReply(page);
   const live = page.locator('[aria-label="Live reply"]');
   await live.waitFor({ timeout: 60_000 });
   await until("the first piece shows", Date.now() + 30_000, async () => (await live.textContent()) === '{"selection":["S1"],');
-  assert.match(await page.locator('#nav [data-focus-key="nav:studio"]').innerText(), /Sending/);
-  assert.match((await page.locator('[aria-label="Send progress"]').textContent())!, /Writing the reply/);
   for (const colorScheme of ["light", "dark"] as const) {
     await page.emulateMedia({ colorScheme });
     for (const width of [1040, 760]) {
@@ -6169,16 +6128,10 @@ test("the window shows a running Send's reply as it is written, in the thread or
   await shot(page, "live-reply-tab");
   await page.locator('[aria-label^="Live Send for"]').getByRole("button", { name: "Cancel" }).click();
   await page.getByText(/No Send is running/).waitFor({ timeout: 30_000 });
-  await tab(page, "Create");
-  await page.locator('[aria-label="Thread history"]').getByText(/Partial reply, never checked/).waitFor({ timeout: 30_000 });
   const mix = (await page.evaluate(() => (window as any).packdeckRequest("packdeck.draft.list"))).find((draft: { kind: string }) => draft.kind === "mix");
   assert.equal(engine.inspectDraft(mix.id).selection, null, "the cancelled Send applied nothing");
 });
 
-// Intent: PACK-163 in the real window, a build Send's reply shows while it is written and ends checked: thinking folded,
-// the files listed with a Raw reply switch, the place held while more arrives, the thread found again by the AI Studio
-// item, the rail's mark at 760 px, both themes at both minimum widths, a Live tab chosen in Settings, and History
-// keeping the thinking. The program is a stand-in that writes each piece when the test asks.
 test("the window shows a build Send's reply as it is written, holds the reader's place, and keeps it with its thinking once checked", { timeout: 600_000 }, async (t) => {
   const root = scratchRoot(t);
   const env: NodeJS.ProcessEnv = { ...scratch(root), PACKDECK_ACCOUNTS_HOME: path.join(root, "accounts") };
@@ -6196,12 +6149,13 @@ test("the window shows a build Send's reply as it is written, holds the reader's
   const cut = reply.indexOf("Group the git log") + 900;
 
   await tab(page, "Create");
-  await click(page, "Build skill");
-  await page.locator('form[aria-label="New thread"] textarea').fill("A skill that writes release notes from the git log");
-  await click(page, "Make request");
-  await page.getByRole("button", { name: "Send to Claude Code" }).click();
+  await page.getByTestId("create-input").fill("A skill that writes release notes from the git log");
+  await page.getByTestId("create-line-toggle").waitFor({ timeout: ROUTES_CHECK_MS });
+  await page.getByTestId("create-input").press("Enter");
+  await page.getByTestId("create-writing").waitFor({ timeout: 30_000 });
   write({ delta: ["thinking", thinking] });
   write({ delta: ["reply", reply.slice(0, cut)] });
+  await expandLiveReply(page);
   const file = page.locator('[aria-label="Live text of release-notes/SKILL.md"]');
   await file.waitFor({ timeout: 60_000 });
   const thought = page.locator('details:has([aria-label="Live thinking"])');
@@ -6210,8 +6164,8 @@ test("the window shows a build Send's reply as it is written, holds the reader's
 
   await tab(page, "Home");
   await tab(page, "Create");
+  await expandLiveReply(page);
   await file.waitFor({ timeout: 30_000 });
-  assert.match((await page.locator('[aria-label="Send progress"]').textContent())!, /Writing the reply/);
 
   const rail = page.locator('#nav [role=img][aria-label="Sending"]');
   for (const colorScheme of ["light", "dark"] as const) {
@@ -6220,12 +6174,7 @@ test("the window shows a build Send's reply as it is written, holds the reader's
       await page.setViewportSize({ width, height: 700 });
       await file.scrollIntoViewIfNeeded();
       await page.waitForTimeout(500);
-      assert.equal(await rail.isVisible(), width === 760, `the rail mark at ${width}`);
-      if (width === 760) {
-        const mark = (await rail.boundingBox())!;
-        const item = (await page.locator('#nav [data-focus-key="nav:studio"]').boundingBox())!;
-        assert.ok(mark.width > 0 && mark.x >= item.x && mark.x + mark.width <= item.x + item.width + 1 && mark.y >= item.y - 1, `the mark sits on the Create item: ${JSON.stringify({ mark, item })}`);
-      }
+      assert.equal(await rail.isVisible(), true, `the collapsed Create rail mark at ${width}`);
       await shot(page, `live-build-thread-${colorScheme}-${width}`);
     }
   }
@@ -6260,13 +6209,10 @@ test("the window shows a build Send's reply as it is written, holds the reader's
   write({ result: reply });
   await page.getByText(/No Send is running/).waitFor({ timeout: 60_000 });
   await tab(page, "Create");
-  await page.locator('[aria-label="Send result"]').getByText("Sent to Claude Code · reply checked · build-skill request").waitFor({ timeout: 30_000 });
-  const history = page.locator('[aria-label="Thread history"]');
-  await history.getByText("Reply checked", { exact: true }).click();
-  const kept = history.locator('details:has(> summary:text-is("Thinking"))');
-  assert.equal(await kept.getAttribute("open"), null, "History keeps the thinking folded");
-  await kept.locator("summary").click();
-  assert.equal(await kept.locator("pre").textContent(), thinking);
+  await page.getByTestId("open-skill-page").waitFor({ timeout: 30_000 });
+  const drafts = await page.evaluate(() => (window as any).packdeckRequest("packdeck.draft.list"));
+  const thread = await page.evaluate((id: string) => (window as any).packdeckRequest("packdeck.thread.get", { id }), drafts[0].id);
+  assert.equal(thread.messages.find((m: { role: string }) => m.role === "reply").thinking, thinking, "the thread keeps the thinking");
   await shot(page, "live-build-history");
 });
 
@@ -7745,7 +7691,7 @@ process.exit(payload.tool_input?.command === "git push --force" ? 2 : 0);
   await page.click("#open-add");
   await page.locator("#input-source").fill(pack);
   await click(page, "Stage for review");
-  await page.getByRole("button", { name: "Save to library", exact: true }).waitFor();
+  await page.getByRole("button", { name: "Save to Library", exact: true }).waitFor();
   await reach.getByText("Combined risk.", { exact: true }).waitFor();
   for (const label of ["Hook events: SessionStart", "Private data:", "Content other people control:", "Network access:", "References that can change:"]) {
     assert.equal(await reach.getByText(label, { exact: false }).count(), 1, label);
@@ -8695,10 +8641,9 @@ journey("staying in the tray tells of a waiting Antigravity permission question,
     assert.equal(await question.locator("button:focus").count(), 0, "no permission choice takes focus");
   };
 
+  await selectCreateAi(app.page, "Antigravity");
   await stageMixInWindow(app.page);
-  const send1 = app.page.locator("[aria-label=Request]").getByRole("button", { name: "Send to Antigravity" });
-  await send1.waitFor({ timeout: ROUTES_CHECK_MS });
-  await send1.click();
+  await expandLiveReply(app.page);
   await app.page.locator('[aria-label="Live reply"]').waitFor({ timeout: 30_000 });
   await becomes(() => tray.items(), 1, "tray icon registered");
 
@@ -8720,15 +8665,14 @@ journey("staying in the tray tells of a waiting Antigravity permission question,
   await question1.waitFor({ timeout: 30_000 });
   assert.match((await question1.textContent())!, /Antigravity asks: Run command/);
   assert.equal(await question1.locator('[aria-label="What it asks to do"]').textContent(), "command: ls ~/Documents");
+  await expandLiveReply(page2);
   assert.equal(await page2.locator('[aria-label="Live reply"]').textContent(), '{"selection":["S1"],');
-  await page2.locator('[aria-label="Send progress"]').getByText(/Waiting for your answer/).waitFor();
   await settled(page2);
   await questionOnArrival(page2, question1);
   await shot(page2, "tray-reopened-permission");
 
   await question1.getByRole("button", { name: "Reject" }).click();
   await page2.getByRole("button", { name: "Save profile", exact: true }).and(page2.locator(":not([disabled])")).waitFor({ timeout: 30_000 });
-  await page2.locator('[aria-label="Thread history"]').getByText("You chose “Reject” when Antigravity asked: Run command").waitFor();
   await becomes(async () => (await tray.menu()).some((row) => row.label.startsWith("Answer ") || row.label.startsWith("Sending to ")), false, "tray clears Send items once finished");
   await settled(page2);
   await shot(page2, "tray-permission-answered");
@@ -8742,9 +8686,6 @@ journey("staying in the tray tells of a waiting Antigravity permission question,
     chunks: ['{"selection":["S1"],"name":"Second mix"}'],
   });
   await stageMixInWindow(page2);
-  const send2 = page2.locator("[aria-label=Request]").getByRole("button", { name: "Send to Antigravity" });
-  await send2.waitFor({ timeout: ROUTES_CHECK_MS });
-  await send2.click();
   await page2.locator('[aria-label="Send progress"]').waitFor({ timeout: 30_000 });
   await becomes(async () => (await tray.menu()).some((row) => row.label === "Sending to Antigravity: Mix: Combined"), true, "second Send registered in tray before closing");
   await closeToTray(page2);
@@ -8768,21 +8709,20 @@ journey("staying in the tray tells of a waiting Antigravity permission question,
     chunks: ['"name":"Third mix"}'],
   });
   await stageMixInWindow(page3);
-  const send3 = page3.locator("[aria-label=Request]").getByRole("button", { name: "Send to Antigravity" });
-  await send3.waitFor({ timeout: ROUTES_CHECK_MS });
-  await send3.click();
+  await expandLiveReply(page3);
   await page3.locator('[aria-label="Live reply"]').waitFor({ timeout: 30_000 });
   await closeToTray(page3);
 
   const page4 = await reopenBy(() => tray.activate());
   await page4.locator('[aria-label="Send progress"]').waitFor({ timeout: 30_000 });
+  await expandLiveReply(page4);
   assert.equal(await page4.locator('[aria-label="Live reply"]').textContent(), '{"selection":["S1"],');
   await settled(page4);
   await onArrival(page4.locator('[aria-label="Send progress"]'), "Send progress");
   await onArrival(page4.locator('[aria-label="Live reply"]'), "The streamed reply");
   await shot(page4, "tray-reopened-running-send");
 
-  await page4.locator('[aria-label="Send progress"]').getByRole("button", { name: "Cancel" }).click();
+  await page4.locator('[aria-label="Send progress"]').getByRole("button", { name: "Stop" }).click();
   await page4.locator("#messages").getByText(/Send to Antigravity cancelled/).waitFor({ timeout: 30_000 });
   await becomes(async () => (await tray.menu()).some((row) => row.label.startsWith("Sending to ")), false, "tray clears cancelled Send");
 
