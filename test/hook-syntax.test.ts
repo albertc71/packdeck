@@ -51,6 +51,9 @@ test("a hook's source is colored by its interpreter, else by its ending", () => 
   assert.equal(languageOf("guard", "#!/usr/bin/env -S SOME_DIR=\"/some path/python\" perl\n"), "perl");
   assert.equal(languageOf("guard", "#!/usr/bin/env -S -a python --argv0 python perl -w\n"), "perl");
   assert.equal(languageOf("guard", "#!/usr/bin/env -S --unknown python perl\n"), null);
+  assert.equal(languageOf("guard", "#!/usr/bin/env -S -- python3\n"), "python");
+  // A first line that runs past what a system reads of it is not guessed at.
+  assert.equal(languageOf("guard", `#!/usr/bin/env -S python3 ${"x".repeat(300)}\n`), null);
 });
 
 // One embedded data string could exhaust the regexp stack before the first element count check.

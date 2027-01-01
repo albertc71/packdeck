@@ -123,6 +123,8 @@ test("Compared files full of hidden characters are shown whole, each side a page
       fs.mkdirSync(homes.codex, { recursive: true });
       fs.writeFileSync(path.join(homes.claude, "CLAUDE.md"), full);
       fs.writeFileSync(path.join(homes.codex, "AGENTS.md"), "# Rules\nUse loose types.\n");
+      fs.mkdirSync(homes.gemini, { recursive: true });
+      fs.writeFileSync(path.join(homes.gemini, "GEMINI.md"), `# Rules\n${"\u200b".repeat(6_000)}\n`);
       return { homes };
     },
   );
@@ -150,6 +152,16 @@ test("Compared files full of hidden characters are shown whole, each side a page
   }
   assert.deepEqual(numbers, [["1", "2"], ["3"], [""], ["", "4"]]);
   assert.ok(read === full, `${read.length} of ${full.length} characters read back`);
+
+  // Another pair is read from its first page, whatever page the last one was on.
+  const picker = [...doc.querySelectorAll("select")].find((select) => [...select.options].some((option) => option.value.includes("::")))!;
+  const other = [...picker.options].map((option) => option.value).find((value) => value !== picker.value && value.startsWith("global:claude:"))!;
+  picker.value = other;
+  picker.dispatchEvent(new doc.defaultView!.Event("change", { bubbles: true }));
+  const swapped = () => doc.querySelector(`[data-drift-panel="${other}"]`);
+  await waitForDom(doc, "the other pair", swapped);
+  assert.match(swapped()!.querySelector('[data-page="left"]')!.textContent!, /^Page 1 of /);
+  assert.ok(swapped()!.querySelector("pre.code-box .code-line"));
 });
 
 test("Plugins says so when the only ones there were made by Packdeck", async (t) => {

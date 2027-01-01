@@ -92,7 +92,7 @@ function EntryControl({ entry, tile, latestActions }: { entry: LibraryEntry; til
 
 type ItemProps = Shared & { entry: LibraryEntry; tile: boolean; selected: boolean; open: boolean; position: number; size: number }
 
-// A tile's bottom line has room for its icons, Test and switch alone, so what is wrong takes its description's second line.
+// A tile's bottom line has no room for what is wrong, so that takes its description's second line.
 const tileNote = (entry: LibraryEntry) => [entry.control.type === "waits" ? entry.control.text : "", entry.trouble?.text].filter(Boolean).join(" · ")
 
 function Line({ entry, id, tile }: { entry: LibraryEntry; id: string; tile: boolean }) {

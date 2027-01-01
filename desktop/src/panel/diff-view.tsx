@@ -30,6 +30,22 @@ const ENDINGS = { LF: "\n", CRLF: "\r\n", CR: "\r", "no line break": "" }
 // A comparison ends a line at a lone carriage return too, and boxes every return.
 const wholePages = (text: string) => pagesOf(text, { lines: PAGE, lineEnds: /\r\n|\r|\n/g, marks: HIDDEN_OR_RETURN })
 
+// The checks end a line at a line feed, and a comparison at a lone carriage return too. A side is asked about as it is,
+// and each mark goes to every comparison line of the line it was found on.
+function useComparisonFlags(file: string | null | undefined, text: string) {
+  const asked = useFlags(file, text)
+  const flags = React.useMemo(() => {
+    if (!asked.flags.length) return asked.flags
+    const rows: number[][] = [[]]
+    splitLines(text).forEach((line, at) => {
+      rows[rows.length - 1].push(at + 1)
+      if (line.endsWith("\n")) rows.push([])
+    })
+    return asked.flags.flatMap((flag) => (rows[flag.line - 1] ?? []).map((line) => ({ ...flag, line })))
+  }, [asked.flags, text])
+  return { flags, failed: asked.failed }
+}
+
 export function SideBySideWhole({
   leftLabel,
   rightLabel,
@@ -54,12 +70,14 @@ export function SideBySideWhole({
   // The right side is a text the checks read under this name, so its flagged lines are marked.
   checkFile?: string
 }) {
-  // Each side keeps its own page: after an inserted or removed line, matching lines can sit on different pages.
-  const [at, setAt] = React.useState({ left: 0, right: 0 })
+  // Each side keeps its own page: after an inserted or removed line, matching lines can sit on different pages. Another
+  // pair of texts starts from its first ones.
+  const first = { left: 0, right: 0 }
+  const [turned, setTurned] = React.useState({ leftText, rightText, ...first })
+  const pagesFor = (state: typeof turned) => state.leftText === leftText && state.rightText === rightText ? state : first
+  const at = pagesFor(turned)
   const paged = React.useMemo(() => ({ left: wholePages(leftText), right: wholePages(rightText) }), [leftText, rightText])
-  // Asked under the comparison's own line numbers, which a lone carriage return also moves.
-  const asked = React.useMemo(() => checkFile ? splitLines(rightText).map((line) => line.replace(/[\r\n]+$/, "")).join("\n") : "", [checkFile, rightText])
-  const { flags, failed } = useFlags(checkFile, asked)
+  const { flags, failed } = useComparisonFlags(checkFile, rightText)
   const flagged = new Set(flags.map((flag) => flag.line))
   const sides = ([["left", leftKey, leftLabel, leftText, leftAriaLabel], ["right", rightKey, rightLabel, rightText, rightAriaLabel]] as const).map(
     ([side, key, label, text, ariaLabel]) => ({ side, key, label, text, ariaLabel, all: paged[side] }),
@@ -71,7 +89,10 @@ export function SideBySideWhole({
         {sides.map(({ side, key, label, text, ariaLabel, all }) => {
           const page = at[side]
           const pages = Math.max(1, all.length)
-          const turn = (by: number) => setAt((now) => ({ ...now, [side]: now[side] + by }))
+          const turn = (by: number) => setTurned((now) => {
+            const from = pagesFor(now)
+            return { leftText, rightText, left: from.left, right: from.right, [side]: from[side] + by }
+          })
           const shown = all[page]
           const lines = shown ? splitLines(text.slice(shown.from, shown.to)) : []
           return (
@@ -128,7 +149,7 @@ export function SideBySideTable(props: TableProps) {
   return full ? (
     <SideBySideWhole why="So much here is hidden characters" leftLabel={leftHeader ?? `original ${leftFile}`} rightLabel={rightHeader ?? `copy ${rightFile}`}
       leftText={texts.left} rightText={texts.right} checkFile={checked ? rightFile : undefined} />
-  ) : <AlignedTable {...props} />
+  ) : <AlignedTable {...props} rightSource={texts.right} />
 }
 
 function AlignedTable({
@@ -140,9 +161,10 @@ function AlignedTable({
   leftFile,
   rightFile,
   checked,
-}: TableProps) {
+  rightSource,
+}: TableProps & { rightSource: string }) {
   const sides = React.useMemo(() => ({ left: sideOf(rows, "left", leftFile), right: sideOf(rows, "right", rightFile) }), [rows, leftFile, rightFile])
-  const { flags, failed } = useFlags(checked ? rightFile : null, sides.right.text)
+  const { flags, failed } = useComparisonFlags(checked ? rightFile : null, rightSource)
   const flagged = new Set(flags.map((flag) => flag.line))
   return (
     <>

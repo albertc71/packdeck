@@ -22,19 +22,25 @@ const BY_EXTENSION: Record<string, Lang> = {
 const BY_SHEBANG: Record<string, Lang> = { sh: "bash", bash: "bash", zsh: "bash", dash: "bash", ksh: "bash", fish: "bash", node: "javascript", deno: "typescript", python: "python", ruby: "ruby", perl: "perl", pwsh: "powershell" }
 // env's options that take the next word as their value, and those that take none.
 const ENV_VALUE = /^(-[uCa]|--unset|--chdir|--argv0)$/
-const ENV_FLAG = /^(-[i0vS]*|--ignore-environment|--null|--debug|--list-signal-handling|--(default|ignore|block)-signal(=.*)?)$/
+const ENV_FLAG = /^(-[i0vS]*|--|--ignore-environment|--null|--debug|--list-signal-handling|--(default|ignore|block)-signal(=.*)?)$/
+
+// A system reads only the start of a first line.
+const SHEBANG_CHARS = 256
 
 // The program a shebang line runs, by its own name without a version: the first word, or the one env is given after
 // its options and settings. A later word is an argument, whatever it is called. Where env's words cannot be told
-// apart, as with an escape or an option not named above, there is no program.
+// apart, as with an escape or an option not named above, or the line does not end where it is read, there is no program.
 function programOf(text: string): string {
-  const line = /^#!(.*)/.exec(text)?.[1] ?? ""
+  const prefix = text.slice(0, SHEBANG_CHARS)
+  if (!prefix.includes("\n") && text.length > SHEBANG_CHARS) return ""
+  const line = /^#!(.*)/.exec(prefix)?.[1] ?? ""
   // A quoted stretch stays in its word, as env -S reads it.
   const words = Array.from(line.matchAll(/(?:[^\s"']|"[^"]*"?|'[^']*'?)+/g), ([word]) => word.replace(/["']/g, ""))
   let program = words[0] ?? ""
   if (/(^|\/)env$/.test(program)) {
     program = ""
-    for (let at = 1; at < words.length && !line.includes("\\"); at++) {
+    const escaped = line.includes("\\")
+    for (let at = 1; !escaped && at < words.length; at++) {
       const word = words[at].replace(/^(-S|--split-string=?)/, "")
       if (ENV_VALUE.test(word)) at++
       else if (!word || ENV_FLAG.test(word) || (!word.startsWith("-") && word.includes("="))) continue
@@ -293,11 +299,12 @@ function marked(pieces: Piece[], text: string, showReturns?: boolean): Piece[] {
 // A run of prose with its hidden characters named, and nothing colored.
 export const hiddenPieces = (text: string): Piece[] => marked(text ? [{ text }] : [], text)
 
-// Each line's pieces, its ending included, so the lines read back as the text.
-export function codeLines(text: string, lang: Lang | null, showReturns?: boolean): Piece[][] {
+// Each line's pieces, its ending included, so the lines read back as the text. plain leaves even an address uncolored.
+export function codeLines(text: string, lang: Lang | null, showReturns?: boolean, plain?: boolean): Piece[][] {
   const lines: Piece[][] = []
   let line: Piece[] = []
-  for (const piece of marked(linked(colored(text, lang)), text, showReturns)) {
+  const pieces = plain ? (text ? [{ text }] : []) : linked(colored(text, lang))
+  for (const piece of marked(pieces, text, showReturns)) {
     if (piece.hidden !== undefined || !piece.text.includes("\n")) {
       line.push(piece)
       continue

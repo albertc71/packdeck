@@ -172,7 +172,7 @@ export function CodeView({ text, file, lang, checkAs = file ?? null, checked = t
   const rows = React.useMemo(() => {
     if (!page) return []
     if (all) return all.slice(page.line - 1, page.line - 1 + PAGE_LINES)
-    return codeLines(text.slice(page.from, page.to), null, showReturns)
+    return codeLines(text.slice(page.from, page.to), null, showReturns, true)
   }, [all, page, text, showReturns])
   const asked = useFlags(given ? null : checkAs, checked)
   const flags = given ?? asked.flags
