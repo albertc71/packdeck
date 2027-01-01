@@ -61,13 +61,14 @@ Read the project's instructions first.
   return {
     at, reports: (): Record<string, DedupeReport> => ({ check: engine.dedupe(), app: requests["packdeck.snapshot"]().dedupe }),
     // Copies of what the plugin does hold for each agent, which that agent then loads twice. Codex has its own changed-files.sh
-    // and Claude Code its own code-review already, and the plugin holds neither for them.
+    // and Claude Code its own code-review already, and the plugin holds neither for them. Claude Code and the Grok Build terminal
+    // load the command standup itself, not the skill made from it in command-skills/, so their own skill standup is no duplicate.
     addDuplicates: () => {
       for (const [folder, skills] of [
-        [".claude/skills", ["skills/sprint-notes", "claude-skills/deploy-checks"]],
+        [".claude/skills", ["skills/sprint-notes", "claude-skills/deploy-checks", "command-skills/standup"]],
         [".codex/skills", ["skills/sprint-notes", "codex-skills/code-review", "command-skills/standup"]],
         [".gemini/config/skills", ["skills/sprint-notes", "antigravity-skills/code-review", "antigravity-skills/deploy-checks", "command-skills/standup"]],
-        [".grok/skills", ["grok-skills/deploy-checks"]],
+        [".grok/skills", ["grok-skills/deploy-checks", "command-skills/standup"]],
       ] as const) for (const from of skills) fs.cpSync(at(`${OWN}/${from}`), at(`${folder}/${path.basename(from)}`), { recursive: true });
       write(".claude/settings.json", JSON.stringify({ hooks: { ...hooks(team), PreToolUse: on("Bash", team, "check-branch.sh") } }));
       write(".codex/hooks.json", JSON.stringify({ hooks: hooks(team) }));
@@ -81,6 +82,7 @@ const DUPLICATES = [
   "claude hook changed-files.sh", "claude hook check-branch.sh", "claude hook check-types.sh", "claude skill deploy-checks", "claude skill sprint-notes",
   "codex hook check-types.sh", "codex skill code-review", "codex skill sprint-notes", "codex skill standup",
   "cursor skill code-review", "cursor skill deploy-checks", "cursor skill deploy-checks", "cursor skill sprint-notes",
+  "cursor skill standup", "cursor skill standup",
   "grok agent tester", "grok hook changed-files.sh", "grok hook check-types.sh", "grok skill deploy-checks", "grok skill sprint-notes",
 ];
 const duplicatesIn = (report: DedupeReport) => report.activeDuplicates.map((item) => `${item.harness} ${item.kind} ${item.kind === "hook" ? /[^/"]+(?="?$)/.exec(item.name)![0] : item.name}`).sort();
