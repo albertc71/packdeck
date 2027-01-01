@@ -95,7 +95,7 @@ test("bounded check: a subagent's panel offers Deduplicate only for a warning th
 });
 
 // One refusal stops the whole fix, so what Home and every panel offer is checked against the real fix in the same state.
-function refusalBox(t: TestContext) {
+function refusalBox(t: TestContext, profilesOff = false) {
   const root = scratchFolder(t, "pd-fix-refused-");
   const homes = defaultHomes(root);
   for (const folder of [homes.claude, homes.grok, homes.cursor!, homes.codex, homes.gemini]) fs.mkdirSync(path.join(folder, "agents"), { recursive: true });
@@ -118,6 +118,11 @@ function refusalBox(t: TestContext) {
     fs.mkdirSync(path.join(folder, "skills/notes"), { recursive: true });
     fs.writeFileSync(path.join(folder, "skills/notes/SKILL.md"), "---\nname: notes\ndescription: Compares notes.\n---\n");
   }
+  if (profilesOff) {
+    engine.on("Other");
+    // Packdeck keeps its record of a plugin it could not take away, so the fix does not look for it in the closed folder.
+    closed([path.join(homes.grok, "plugins")], () => engine.allProfilesOff());
+  }
   saveSettings(homes.packdeck, { ...loadSettings(homes.packdeck), grokDedupeMode: "disable-compat" });
   return { root, homes, open, settings, id, pack: packDir(homes.packdeck, id), generated: path.join(homes.packdeck, "generated/marketplace") };
 }
@@ -134,7 +139,7 @@ test("bounded check: neither Home nor any panel offers Deduplicate where a check
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, "{ nope");
   };
-  type State = { name: string; refusal?: RegExp; commands?: true; arrange?: (box: RefusalBox) => void; shut?: (box: RefusalBox) => string; deny?: typeof denyRead; withoutGrok?: true };
+  type State = { name: string; refusal?: RegExp; commands?: true; arrange?: (box: RefusalBox) => void; shut?: (box: RefusalBox) => string; deny?: typeof denyRead; withoutGrok?: true; profilesOff?: true };
   const states: State[] = [
     { name: "nothing in the way" },
     { name: "Packdeck's own folder behind a link", arrange: ({ root, homes }) => moveBehindLink(homes.packdeck, root, "junction") },
@@ -166,8 +171,16 @@ test("bounded check: neither Home nor any panel offers Deduplicate where a check
     ] : []),
     ...(readsEverything || passesThrough ? [] : [
       { name: "Grok Build's plugins folder closed", shut: ({ homes }: RefusalBox) => path.join(homes.grok, "plugins"), refusal: /and changed nothing/ },
-      { name: "a profile's plugin closed in Antigravity", arrange: ({ homes, generated }: RefusalBox) => fs.cpSync(path.join(generated, "plugins/pd-work"), path.join(homes.gemini, "plugins/pd-work"), { recursive: true }),
-        shut: ({ homes }: RefusalBox) => path.join(homes.gemini, "plugins/pd-work"), refusal: /and changed nothing/ },
+      { name: "Grok Build's plugins folder closed, with every profile off", profilesOff: true, shut: ({ homes }: RefusalBox) => path.join(homes.grok, "plugins") },
+      { name: "a profile's plugin closed in Antigravity", arrange: antigravityCopy, shut: ({ homes }: RefusalBox) => path.join(homes.gemini, "plugins/pd-work"), refusal: /and changed nothing/ },
+      { name: "a folder that hides which manifest Antigravity follows", arrange: (box: RefusalBox) => {
+        antigravityCopy(box);
+        fs.mkdirSync(path.join(box.homes.gemini, "plugins/pd-work/.antigravity-plugin"));
+      }, shut: ({ homes }: RefusalBox) => path.join(homes.gemini, "plugins/pd-work/.antigravity-plugin"), refusal: /and changed nothing/ },
+      { name: "a closed plugin Antigravity has off until the fix makes its settings too large to read", arrange: (box: RefusalBox) => {
+        antigravityCopy(box);
+        fs.writeFileSync(path.join(box.homes.gemini, "config.json"), JSON.stringify({ plugins: { "pd-work": { enabled: false } } }).padEnd(256 * 1024));
+      }, shut: ({ homes }: RefusalBox) => path.join(homes.gemini, "plugins/pd-work"), refusal: /and changed nothing/ },
       { name: "Codex's config closed", shut: ({ homes }: RefusalBox) => path.join(homes.codex, "config.toml"), refusal: /config\.toml could not be read/ },
       { name: "agent command records closed", arrange: ({ homes }: RefusalBox) => fs.mkdirSync(path.join(homes.packdeck, "commands"), { recursive: true }), shut: ({ homes }: RefusalBox) => path.join(homes.packdeck, "commands"), refusal: /one may still be running/ },
       { name: "Grok Build's folder read-only", shut: ({ homes }: RefusalBox) => homes.grok, deny: readOnly, refusal: /EACCES|EPERM/ },
@@ -179,8 +192,8 @@ test("bounded check: neither Home nor any panel offers Deduplicate where a check
       { name: "Antigravity's folder closed, which the fix leaves out", shut: ({ homes }: RefusalBox) => homes.gemini },
     ]),
   ];
-  for (const { name, refusal, commands, arrange, shut, deny, withoutGrok } of states) {
-    const box = refusalBox(t);
+  for (const { name, refusal, commands, arrange, shut, deny, withoutGrok, profilesOff } of states) {
+    const box = refusalBox(t, profilesOff);
     arrange?.(box);
     closed(shut ? [shut(box)] : [], () => {
       const { subagents, hooks, dedupe } = createPanelRequests(box.open(commands))["packdeck.snapshot"]();
@@ -191,7 +204,8 @@ test("bounded check: neither Home nor any panel offers Deduplicate where a check
         home: [...dedupe.activeDuplicates, ...dedupe.grokFallbacks, ...dedupe.warnings].some(({ fixable }) => fixable),
         skills: [...dedupe.activeDuplicates, ...dedupe.shadowed].filter(({ harness, kind }) => harness === "grok" && kind === "skill").map(({ removable }) => Boolean(removable)),
       };
-      assert.deepEqual(offered, { subagents: withoutGrok ? [] : [!refusal, !refusal], hooks: !refusal, home: !refusal, skills: withoutGrok ? [] : [!refusal] }, name);
+      // A skill's offer also plans Grok Build's copies, which a closed folder hides even when the fix passes it over.
+      assert.deepEqual(offered, { subagents: withoutGrok ? [] : [!refusal, !refusal], hooks: !refusal && !profilesOff, home: !refusal && !profilesOff, skills: withoutGrok ? [] : [!refusal && !profilesOff] }, name);
       const config = path.join(box.homes.grok, "config.toml");
       const text = () => fs.existsSync(config) ? fs.readFileSync(config, "utf8") : "";
       const waiting = text();
@@ -226,6 +240,10 @@ test("a skill's panel still names a duplicate but offers no Deduplicate while th
     await closePanel(doc);
   }
 });
+
+function antigravityCopy({ homes, generated }: RefusalBox): void {
+  fs.cpSync(path.join(generated, "plugins/pd-work"), path.join(homes.gemini, "plugins/pd-work"), { recursive: true });
+}
 
 function unverifiedCopy({ homes, generated }: RefusalBox): void {
   fs.cpSync(path.join(generated, "plugins/pd-work"), path.join(homes.codex, "plugins/cache/packdeck/pd-work/0.0.0"), { recursive: true });

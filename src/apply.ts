@@ -14,7 +14,7 @@ import { blockedByPlainFile, configHarnessesForRoot, entityAllowRoots, insideRoo
 import { HARNESSES, reloadLine, type HarnessSpec } from "./harness-registry.ts";
 import { closedBy, couldNotOpen, emptiedAgentFolders, foldersToLeaveOut, isLeftOut, leavingOut, leftOutAt, placesBesideJournals, refuseLeftOut, unopenedParent, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { absentAgents, blockedSettingsAgents, isFolder, readersOfRoot, withPresentAgents } from "./harnesses.ts";
-import { antigravityConfigFaults, antigravityRepeatedKeyLabels, normalizePath, readAntigravitySettings, readGrokDisabled, type SettingsReader } from "./harness-state.ts";
+import { antigravityConfigFaults, antigravityRepeatedKeyLabels, normalizePath, parseAntigravityConfig, readAntigravitySettings, readGrokDisabled, type SettingsReader } from "./harness-state.ts";
 import { modLeftOut, modsBesideParts } from "./mods.ts";
 import { antigravityHookGrouped, byName, COMMANDS_RECORD, commandSkill, literal, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, lostWith, packParts, PART_WORDS, PARTS_RECORD, readPayload, targetEntry, toolsAsList, unexpectedPayload, unreadMayBe, unreadMayHold, unsearchedFolders, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
 import { discoverSkills, frontmatter, isGone, listSkillFiles, readSkillText, skillTextFile } from "./skills.ts";
@@ -23,7 +23,7 @@ import { claudeInstalls, forgetInstall, forgetInstalls, installsDone, rememberIn
 import { afterPluginCommit, changeForUndo, checkWriteRoute, ensurePluginDirectory, heldFile, heldFolder, isPluginTracked, keepWithWrite, leavePluginCopy, pluginExpectedDigest, pluginWriteActive, preparePluginCopy, refuseWaiting, replacePluginPath, writeDigest, writeNode } from "./plugin-writes.ts";
 import { ownFileText } from "./profile-previews.ts";
 import { PATH_REFUSED, profileOwnFile } from "./quarantine.ts";
-import { skillsKeptByPlugins } from "./native-plugins.ts";
+import { antigravityPluginStates, MAX_JSON_BYTES, skillsKeptByPlugins, type AntigravityPluginInspection } from "./native-plugins.ts";
 import { assertPlainWritableSettingsTarget, type SettingsAccess } from "./settings-access.ts";
 import { whileLinksSettle } from "./settings-staging.ts";
 import { atomicRemoveSettings, atomicWrite, atomicWriteSettings } from "./transaction.ts";
@@ -1896,7 +1896,7 @@ export function draftDedupeFix(configured: string, base: ApplyOptions) {
   const singleSkillSwitch = settings.singleSkillSwitch === "on";
   const before = loadState(home);
   const state = structuredClone(before);
-  assertPluginsOpen(configured, base.homes);
+  assertPluginsOpen(configured, base.homes, antigravitySwitchPreview);
   assertCommandsStopped(home, { readOnly: true });
   checkProfileOwnership(home, options, profiles, state);
   assertPlainGeneratedMarketplace(home, profiles);
@@ -2145,10 +2145,15 @@ export function previewDedupeApply(configured: string, base: ApplyOptions, fix: 
     };
 
     const agyConfigPath = path.join(options.homes.gemini, "config.json");
-    let agySettingsAfter: ReturnType<typeof readAntigravitySettings> | undefined;
-    const antigravityEnabledAfter = (slug: string): boolean => {
-      agySettingsAfter ??= readAntigravitySettings(agyConfigPath, read);
-      return antigravityPluginEnabled(agySettingsAfter.plugins, slug);
+    let agyAfter: AntigravityPluginInspection["states"] | undefined;
+    // A copy that cannot be checked under the new settings may still load, so only one known to be off counts as gone.
+    const antigravityMayLoad = (slug: string): boolean => {
+      if (!agyAfter) {
+        const agy = antigravityPluginStates(options.homes.gemini, resolveHarnessHomes(options.homes).userHome);
+        const text = read(agyConfigPath);
+        agyAfter = text === (agy.configText ?? "") ? agy.states : antigravityStatesWith(agy, text);
+      }
+      return agyAfter.get(slug)?.state !== "off";
     };
 
     const grokPhysicalFiles = (slug: string): ReadonlyMap<string, PlannedFile> => {
@@ -2195,7 +2200,7 @@ export function previewDedupeApply(configured: string, base: ApplyOptions, fix: 
         });
       }
     }
-    return { nextSettings: read, antigravityEnabledAfter, folders: withPlannedPlugins(plans), leftOut: closed };
+    return { nextSettings: read, antigravityMayLoad, folders: withPlannedPlugins(plans), leftOut: closed };
   }));
 }
 
@@ -7421,6 +7426,8 @@ function confirmGrokFolders(options: ApplyOptions, state: StateFile, enabled: Ma
 function draftGrokEnabled(options: ApplyOptions, state: StateFile, profiles: Profile[], claudePdSlugs: ReadonlySet<string> = new Set()): Map<string, boolean> {
   const checked = grokPluginsFolder(options);
   if ("refusal" in checked) return new Map();
+  // With every profile off, syncGrokPlugins passes a closed folder by instead of stopping there.
+  if (!profiles.some((profile) => profile.on) && outermostClosed(checked.folder)) return new Map();
   const foreignSlugs: string[] = [];
   const recordedSlugs: string[] = [];
   for (const recorded of Object.keys(state.grokPlugins ?? {})) {
@@ -7539,13 +7546,7 @@ function writeAgentSettings(
       const changed: string[] = [];
       let ignored: string | undefined;
       edit(path.join(options.homes.gemini, "config.json"), (text, place) => {
-        let next = text.trim() === "" ? "{}\n" : text;
-        for (const [id, enabled] of desiredPlugins("antigravity", profiles, takeovers, singleSkillSwitch)) {
-          const slug = id.split("@")[0];
-          if (!mayChange(slug)) continue;
-          changed.push(slug);
-          next = rememberJsonKey(state, place, next, ["plugins"], slug, { enabled });
-        }
+        const next = antigravitySettings(text, place, state, desiredPlugins("antigravity", profiles, takeovers, singleSkillSwitch), mayChange, changed);
         const wrote = next !== text;
         // Check the text being written so fixing the only refused entry clears the warning. Only changed text claims
         // Packdeck wrote config.json; repeated profile switches keep a neutral warning, and unchanged reconciliations skip it.
@@ -7668,21 +7669,56 @@ function takeoverPack(packs: PackRecord[], pluginId: string): PackRecord | undef
   return matches.find((item) => item.id === name || item.id.endsWith(`/${name}`)) ?? matches[0];
 }
 
-// Only a verified copy follows a profile switch. Check its identity and contents once, not once per preview.
-export function antigravitySwitchPreview(home: string, gemini: string, packs: PackRecord[], plugins: Record<string, unknown>, installed: Set<string>) {
-  const { state, error } = readState(home);
-  if (error) return () => new Map<string, boolean | undefined>();
-  const place = placeKey(gemini);
-  const managed = [...installed].filter((slug) => foreignAntigravityCopy(gemini, place, state, slug) === null);
+function antigravitySettings(text: string, place: string, state: StateFile, desired: Map<string, boolean>, mayChange: (slug: string) => boolean, changed: string[] = []): string {
+  let next = text.trim() === "" ? "{}\n" : text;
+  for (const [id, enabled] of desired) {
+    const slug = id.split("@")[0];
+    if (!mayChange(slug)) continue;
+    changed.push(slug);
+    next = rememberJsonKey(state, place, next, ["plugins"], slug, { enabled });
+  }
+  return next;
+}
+
+function antigravityStatesWith(agy: AntigravityPluginInspection, text: string): AntigravityPluginInspection["states"] {
+  if (Buffer.byteLength(text) > MAX_JSON_BYTES) return agy.catalog.resolve(null, true).states;
+  return agy.catalog.resolve(parseAntigravityConfig(text), false).states;
+}
+
+// A sibling edit can move the whole file across the native size limit. Draft every write against the original text:
+// replacing a key leaves surrounding whitespace and any later occurrence of that key intact.
+export function antigravitySwitchPreview(home: string, gemini: string, packs: PackRecord[], agy: AntigravityPluginInspection) {
+  const file = placeIf(path.join(gemini, "config.json"), [gemini]);
+  if (!file) return () => agy.states;
+  const text = agy.configText ?? "";
+  const plugins = agy.config?.settings.plugins ?? {};
+  if ((!agy.config && text.trim()) || !isRecord(plugins)) return () => agy.states;
   const takeovers: StateFile["takeovers"] = [];
   for (const pluginId of Object.keys(plugins)) {
     const pack = takeoverPack(packs, pluginId);
     if (pack) takeovers.push({ agent: "antigravity", pluginId, packId: pack.id });
   }
+  const { state, error } = readState(home);
+  // Apply refuses every settings write while state.json cannot be read.
+  if (error) return () => agy.states;
+  const place = path.dirname(file);
   const single = loadSettings(home).singleSkillSwitch === "on";
+  // Loadout tries one flip per profile. Check each destination's identity and contents only once across all flips.
+  const managed = new Map<string, boolean>();
+  const mayChange = (slug: string) => {
+    if (!managed.has(slug)) managed.set(slug, foreignAntigravityCopy(gemini, place, state, slug) === null);
+    return managed.get(slug)!;
+  };
   return (profiles: Profile[]) => {
     const desired = desiredPlugins("antigravity", profiles, takeovers, single);
-    return new Map(managed.map((slug) => [slug, desired.get(slug)]));
+    let next: string;
+    try {
+      next = antigravitySettings(text, file, { ...state, files: {} }, desired, mayChange);
+    } catch {
+      // A repeated plugins key can parse as an object but refuse the edit at its first occurrence. Apply then rolls back.
+      return agy.states;
+    }
+    return antigravityStatesWith(agy, next);
   };
 }
 

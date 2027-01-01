@@ -968,7 +968,13 @@ for (const prefix of [".", "z-"]) {
     writeJson(path.join(root, folder, "plugin.json"), { name: "live", version: "1.0.0" });
     fs.symlinkSync(path.join(root, folder), path.join(root, link), process.platform === "win32" ? "junction" : "dir");
     writeText(path.join(root, file), "");
-    if (prefix === "z-") for (let i = 0; i < 500; i++) writeText(path.join(root, `a${i}`), "");
+    if (prefix === "z-") {
+      for (let i = 0; i < 500; i++) writeText(path.join(root, `a${i}`), "");
+      const beforeLimit = scanNativePlugins(homes);
+      assert.ok(!beforeLimit.incomplete);
+      assert.equal(beforeLimit.plugins.filter((entry) => entry.state === "on").length, 1, "ordinary files do not hide the winner");
+      for (let i = 0; i < 500; i++) fs.mkdirSync(path.join(root, `b${i}`));
+    }
     for (const enabled of [true, false]) {
       writeJson(path.join(homes.gemini, "config.json"), { plugins: {
         [folder]: { enabled }, [link]: { enabled }, [file]: { enabled: true }, missing: { enabled: true },
