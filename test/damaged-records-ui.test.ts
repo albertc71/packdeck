@@ -151,6 +151,8 @@ test("Off still finds disabled hooks, subagents and library skills without attri
   }
 });
 
+const PICKED = ["installed:cursor:api-changelog", "installed:cursor:incident-report", "team:skills/test-first"];
+
 // The Library with these skills picked, over the engine's real answers.
 async function pickSkills(t: TestContext, requests: ReturnType<typeof hookedLibrary>["requests"], ...picked: string[]) {
   const { dom, mount } = panelWindow(t);
@@ -229,6 +231,34 @@ test("Turn off or Turn on that a damaged state.json stops half way names the ski
   fs.writeFileSync(file, saved);
   assert.equal(await press("Turn off"), "");
   assert.deepEqual([on(other), on(own), on(library)], [false, false, false]);
+});
+
+// Undo sends the same two requests, so a second half refused then must name what the first put back and leave that an Undo.
+test("Undo of a mixed batch that a damaged state.json stops half way names the skills it put back and offers to undo just those", async (t) => {
+  const { engine, requests, homes, at } = hookedLibrary(t);
+  fs.rmSync(homes.grok, { recursive: true });
+  const cursorSkills = path.join(homes.cursor, "skills");
+  for (const skill of ["api-changelog", "incident-report"]) {
+    fs.mkdirSync(path.join(cursorSkills, skill), { recursive: true });
+    fs.writeFileSync(path.join(cursorSkills, skill, "SKILL.md"), `---\nname: ${skill}\ndescription: Project notes\n---\n\nRead the project's instructions first.\n`);
+  }
+  engine.scan();
+  const { doc, on, press } = await pickSkills(t, requests, ...PICKED);
+  const said = () => doc.querySelector('[data-testid="undo-message"]')?.textContent ?? "";
+  const undo = async () => {
+    doc.querySelector<HTMLButtonElement>('[data-focus-key="undo"]')!.click();
+    await waitForDom(doc, "Undo ends", () => doc.querySelector("#app[aria-busy=false]"));
+    return doc.querySelector("#messages .error")?.textContent ?? "";
+  };
+  assert.equal(await press("Turn off"), "");
+  assert.match(said(), /^Switched off 3 skills/);
+
+  fs.writeFileSync(at("state.json"), "{}\n");
+  assert.equal(await undo(), "api-changelog, incident-report are now on, but the selected library skills did not switch: state.json is not a record of changed agent settings; fix it or put back a working copy in the Packdeck folder");
+  assert.deepEqual(PICKED.map(on), [true, true, false]);
+  assert.match(said(), /^Switched on 2 skills/);
+  assert.equal(await undo(), "");
+  assert.deepEqual(PICKED.map(on), [false, false, false]);
 });
 
 // The same sentence of VISION.md, for a folder two agents read: Claude Code switches its skills in its own settings, and

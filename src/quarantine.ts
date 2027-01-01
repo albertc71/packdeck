@@ -9,8 +9,8 @@ import { removeLink, removeTree } from "./remove-tree.ts";
 import { spellOut } from "./resolve-links.ts";
 import { isGone, linkedInsideDetail, linkedParentDetail, listSkillFiles, unopenedInsideDetail, unreadableDetail } from "./skills.ts";
 import { loadEntityQuarantine, loadQuarantine, PackdeckError, saveEntityQuarantine, saveQuarantine } from "./store.ts";
-import type { EntityQuarantineEntry, HarnessId, Homes, QuarantineEntry, SkillRecord } from "./types.ts";
-import type { RestoreRun } from "./restore-plan.ts";
+import type { EntityQuarantineEntry, HarnessId, Homes, QuarantineEntry, SkillRecord, SkillRoot } from "./types.ts";
+import { exclusiveOwner, quarantineOwnerAgent, type RestoreRun } from "./restore-plan.ts";
 
 // Directory times and link counts change when a sibling is switched. Keep identity, not contents, for
 // this switch only: a fresh scan of a replacement at the same spelling must not authorize moving it.
@@ -660,8 +660,11 @@ export function restoreAllQuarantined(
   home: string,
   allowRoots: string[],
   run?: RestoreRun,
+  roots: SkillRoot[] = [],
 ): { restored: QuarantineEntry[]; failed: Array<{ entry: QuarantineEntry; error: string }> } {
-  const entries = orderQuarantineRestores([...loadQuarantine(home)].reverse());
+  const scopedAgent = run?.scope.kind === "agent" ? run.scope.agent : null;
+  const entries = orderQuarantineRestores([...loadQuarantine(home)].reverse())
+    .filter((entry) => scopedAgent === null || quarantineOwnerAgent(entry, roots) === scopedAgent);
   const restored: QuarantineEntry[] = [];
   const failed: Array<{ entry: QuarantineEntry; error: string }> = [];
   for (const entry of entries) {
@@ -1098,9 +1101,12 @@ export function runAllOrNone(steps: SwitchStep[]): void {
 export function restoreAllQuarantinedEntities(
   home: string,
   allowRoots: string[],
-  run?: RestoreRun,
+  run: RestoreRun | undefined,
+  readers: (entry: EntityQuarantineEntry) => Set<HarnessId>,
 ): { restored: EntityQuarantineEntry[]; failed: Array<{ entry: EntityQuarantineEntry; error: string }> } {
-  const entries = [...loadEntityQuarantine(home)].reverse();
+  const scopedAgent = run?.scope.kind === "agent" ? run.scope.agent : null;
+  const entries = [...loadEntityQuarantine(home)].reverse()
+    .filter((entry) => scopedAgent === null || exclusiveOwner(entry, readers(entry)) === scopedAgent);
   const restored: EntityQuarantineEntry[] = [];
   const failed: Array<{ entry: EntityQuarantineEntry; error: string }> = [];
   for (const entry of entries) {

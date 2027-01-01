@@ -59,7 +59,7 @@ const FORMS: Record<string, string[]> = {
   "hooks off": ["--harness"], "agents off": ["--harness"], "mcp off": ["--harness"], "commands off": [], "pack off": [], off: [],
   "hooks read": [], "agents read": [], "mcp read": [], "commands read": [],
   "profile add": ["--pack", "--skill", "--hook", "--agent", "--mcp", "--command", "--kind", "--member"],
-  restore: ["--dry-run", "--hash"], pack: [],
+  restore: ["--dry-run", "--hash", "--agent", "--switched-off"], pack: [],
 };
 const UNKNOWN = ["--dry-run", "--help", "-harness", "--harness=codex"];
 
@@ -119,7 +119,7 @@ test("a switch command refuses an unknown flag, or one without its value, before
     ["off work --dry-run", "off does not take --dry-run; its only flag is --json"],
     ["off work --anyway", "off does not take --anyway; its only flag is --json"],
     ["profile add work --pack team-pack --skil alpha", "profile add does not take --skil; use --pack, --skill, --hook, --agent, --mcp, --command, --kind or --member"],
-    ["restore --dry-runs", "restore does not take --dry-runs; use --dry-run or --hash"],
+    ["restore --dry-runs", "restore does not take --dry-runs; use --dry-run, --hash, --agent or --switched-off"],
     ["restore --hash", "--hash needs a value"],
     ["hooks off some-hook --harness", "--harness needs a value"],
     ["agents off reviewer --harness ", "--harness needs a value"],

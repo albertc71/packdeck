@@ -63,6 +63,13 @@ async function subagents(t: TestContext, more: Record<string, string> = {}) {
     await openItem(doc, doc.querySelector(`[data-focus-key="agent-inspect:${id}"]`));
     await openPart(doc, "agents");
   };
+  const undo = async (what: string) => {
+    const message = () => doc.querySelector('[data-testid="undo-message"]');
+    assert.equal(message()?.textContent, `${what}Undo`);
+    message()!.querySelector("button")!.click();
+    await waitForDom(doc, "the undone switch", () => !message() && doc.querySelector("#app[aria-busy=false]"));
+    assert.ok(!question(), "Undo asks nothing again");
+  };
   const batch = async (choice: "Turn on" | "Turn off") => {
     const button = () => [...doc.querySelectorAll<HTMLButtonElement>(".batch-toolbar button")].find((item) => item.textContent === choice);
     await waitForDom(doc, `${choice} in the selection bar`, button);
@@ -71,7 +78,7 @@ async function subagents(t: TestContext, more: Record<string, string> = {}) {
   press('#nav [data-focus-key="nav:skills"]');
   press('[data-focus-key="hub-tab:agents"]');
   await waitForDom(doc, "the subagents", () => doc.querySelector('[data-focus-key="agent-switch:claude:agent:agents/reviewer.md"]'));
-  return { ...world, at, press, idle, question, said, named, listed, confirm, answer, agentSwitches, batch, present };
+  return { ...world, at, press, idle, question, said, named, listed, confirm, answer, agentSwitches, batch, undo, present };
 }
 
 const REVIEWER = "claude:agent:agents/reviewer.md", PLANNER = "claude:agent:agents/planner.md", CODER = "codex:agent:agents/coder.md";
@@ -169,7 +176,7 @@ test("a selection says which file a shared subagent comes from when the one agen
 // the subagent in that folder.
 test("a selection's question counts only the subagents that will switch and names a closed folder that keeps one out", { skip: readsEverything || passesThrough }, async (t) => {
   const team = ".agents/agents/release-notes.md", shared = "agents:agent:agents/release-notes.md";
-  const { doc, at, press, idle, said, answer, batch } = await subagents(t, { [team]: md("release-notes", "Drafts release notes from merged changes") });
+  const { doc, at, press, said, answer, batch, undo } = await subagents(t, { [team]: md("release-notes", "Drafts release notes from merged changes") });
   await chooseFilter(doc, "Filter by agent", "codex");
   for (const id of [CODER, shared]) {
     await waitForDom(doc, id, () => doc.querySelector(`[data-focus-key="agent-select:${id}"]`));
@@ -185,12 +192,37 @@ test("a selection's question counts only the subagents that will switch and name
     assert.doesNotMatch(text, /The other \d+ selected/);
     assert.ok(text.includes("Switch 1 subagent off"), text);
     await answer("Switch");
-    await idle();
+    assert.ok(!fs.existsSync(at(team)));
+    // Undo covers what was switched, while the closed folder is still closed.
+    await undo("Switched off 1 subagent");
   } finally {
     reopen();
   }
-  assert.ok(!fs.existsSync(at(team)));
+  assert.ok(fs.existsSync(at(team)));
   assert.equal(fs.readFileSync(at(".codex/agents/coder.md"), "utf8"), FILES[".codex/agents/coder.md"]);
+});
+
+// Intent: the Undo message covers subagent and batch switches (asked for with scoped Restore), and VISION.md, no
+// surprises: it reverses the whole switch the person confirmed, and names no single agent for it.
+test("Undo after a confirmed shared switch puts each subagent back for every agent that reads it", async (t) => {
+  const { doc, press, said, answer, agentSwitches, batch, undo, present } = await subagents(t);
+  await agentSwitches(REVIEWER);
+  press(forClaude);
+  await said("Switch subagent off for all 2 agents?");
+  assert.equal(doc.querySelector('[data-testid="undo-message"]'), null, "nothing to undo before the answer");
+  await answer("Switch");
+  assert.deepEqual(present(), { ...ALL_ON, reviewer: false });
+  await undo("Switched off reviewer");
+  assert.deepEqual(present(), ALL_ON);
+
+  await chooseFilter(doc, "Filter by agent", "claude");
+  await waitForDom(doc, "only its subagents", () => !doc.querySelector(`[data-focus-key="agent-switch:${CODER}"]`));
+  for (const id of [REVIEWER, PLANNER]) press(`[data-focus-key="agent-select:${id}"]`);
+  await batch("Turn off");
+  await said("Switch 2 shared subagents off for every reading agent?");
+  await answer("Switch");
+  await undo("Switched off 2 subagents");
+  assert.deepEqual(present(), ALL_ON);
 });
 
 test("a selection with no agent filter is for every agent, so it goes at once", async (t) => {

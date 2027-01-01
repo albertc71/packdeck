@@ -132,12 +132,31 @@ function noteDirReaders(
   }
 }
 
-function agentReaders(homes: Homes): AgentReaders[] {
+export function agentReaders(homes: Homes): AgentReaders[] {
   const readBy: AgentReaders[] = [];
   for (const spec of installedAgentDirs(homes, { includeLeftOut: true }).dirs) {
     noteDirReaders(readBy, spec.dir, spec.harnesses, spec);
   }
   return readBy;
+}
+
+export function agentReadersAt(readBy: AgentReaders[], target: string, isDir: boolean): Set<HarnessId> {
+  const name = path.basename(target);
+  const lower = name.toLowerCase();
+  const targetParent = sameSpelling(linkPlaces(path.dirname(target)).at(-1)!);
+  const place = path.join(targetParent, sameSpelling(name));
+  return new Set(readBy.filter((reader) => {
+    if (reader.folder !== undefined) {
+      if (sameSpelling(reader.folder) === targetParent) {
+        return isDir ? Boolean(reader.allowNestedAgentMd) : (lower.endsWith(".md") || (Boolean(reader.acceptToml) && lower.endsWith(".toml")));
+      }
+      return isDir && reader.steps.some(({ place: at }) => insideRoot(sameSpelling(at), [place]));
+    }
+    return reader.steps.some(({ place: at, asFolder }) => {
+      const spelled = sameSpelling(at);
+      return isDir ? (asFolder && insideRoot(spelled, [place])) : (!asFolder && spelled === place);
+    });
+  }).flatMap(({ agents }) => agents));
 }
 
 const agentHarnessList = new Intl.ListFormat("en-GB");
@@ -152,22 +171,7 @@ function sharedAgentReaders(readBy: AgentReaders[], agent: AgentRecord, enabled:
   if (enabled !== Boolean(agent.quarantined)) return [];
   const target = agent.quarantineTarget ?? agent.sourceFile;
   const isDir = path.resolve(agent.sourceFile) !== path.resolve(target);
-  const name = path.basename(target);
-  const lower = name.toLowerCase();
-  const targetParent = sameSpelling(linkPlaces(path.dirname(target)).at(-1)!);
-  const place = path.join(targetParent, sameSpelling(name));
-  const readers = new Set(readBy.filter((reader) => {
-    if (reader.folder !== undefined) {
-      if (sameSpelling(reader.folder) === targetParent) {
-        return isDir ? Boolean(reader.allowNestedAgentMd) : (lower.endsWith(".md") || (Boolean(reader.acceptToml) && lower.endsWith(".toml")));
-      }
-      return isDir && reader.steps.some(({ place: at }) => insideRoot(sameSpelling(at), [place]));
-    }
-    return reader.steps.some(({ place: at, asFolder }) => {
-      const spelled = sameSpelling(at);
-      return isDir ? (asFolder && insideRoot(spelled, [place])) : (!asFolder && spelled === place);
-    });
-  }).flatMap(({ agents }) => agents));
+  const readers = agentReadersAt(readBy, target, isDir);
   return [...readers].every((reader) => reader === harness) ? [] : [...readers];
 }
 
@@ -720,6 +724,7 @@ export interface SharedAgentSwitch {
 
 export interface AgentToggleResult {
   agent: AgentRecord;
+  undoHarness?: HarnessId;
   changed: boolean;
   // Set when nothing was switched, because the person has not been told of every agent the switch would reach.
   shared?: SharedAgentSwitch[];
@@ -845,7 +850,10 @@ function switchAgent(
   }
 
   const refreshed = scanAgents(options.homes, home).find((item) => item.id === id) ?? agent;
-  return { agent: refreshed, changed, effects, notices, moved };
+  // A quarantined Claude Code file can be returned from its Grok switch. Once live, that same switch
+  // edits Grok settings, so only a reader whose switch still moves the file can reverse the move.
+  const undoHarness = moved ? refreshed.states.find((state) => state.mode === "quarantine" && state.canToggle)?.harness : targetState.harness;
+  return { agent: refreshed, changed, effects, notices, moved, undoHarness };
 }
 
 // told names the agents the person was shown this switch reaches. Without it, nobody is asked.
@@ -953,7 +961,7 @@ export function toggleAgentsMany(
   options: ApplyOptions,
   items: AgentSwitch[],
   mode?: "named",
-): { agents: AgentRecord[]; changed: boolean; effects: string[]; notices: string[]; commands: ApplyReport["commands"]; shared?: SharedAgentSwitch[]; leftOut?: HookLeftOut[] } {
+): { agents: AgentRecord[]; changed: boolean; changedTargets?: AgentSwitch[]; effects: string[]; notices: string[]; commands: ApplyReport["commands"]; shared?: SharedAgentSwitch[]; leftOut?: HookLeftOut[] } {
   if (mode === "named") return switchNamedAgents(home, options, items);
   const untold = untoldAgents(home, options, items);
   if (untold) return { ...untold, changed: false, effects: [], notices: [], commands: [] };
@@ -964,9 +972,10 @@ export function toggleAgentsMany(
     const last = new Map(done.filter((item) => item.moved).map((item) => [item.agent.id, item.agent]));
     return withProfiles(home, options, effects, [...last.values()]);
   };
+  const open = items.filter((item) => !leftOutSwitch(options.homes, item.id, item.harness));
+  const switched = open.length ? open : items;
   try {
-    const open = items.filter((item) => !leftOutSwitch(options.homes, item.id, item.harness));
-    for (const item of open.length ? open : items) done.push(switchAgent(home, options, item.id, item.enabled, item.harness));
+    for (const item of switched) done.push(switchAgent(home, options, item.id, item.enabled, item.harness));
   } catch (error) {
     // The subagents switched before this one stay switched, so the profiles must match them.
     const { unwritten } = settle();
@@ -977,6 +986,7 @@ export function toggleAgentsMany(
   return {
     agents: scanAgents(options.homes, home),
     changed: done.some((item) => item.changed),
+    changedTargets: done.flatMap(({ changed, undoHarness }, index) => changed && undoHarness ? [{ id: switched[index].id, enabled: switched[index].enabled, harness: undoHarness }] : []),
     effects,
     notices: [...new Set(done.flatMap((item) => item.notices))],
     commands,

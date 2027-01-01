@@ -1,16 +1,63 @@
 // The dialogs any screen can open: a new profile, and putting the agents' settings back.
 import * as React from "react"
 
-import { RESTORE_GROUPS, type RestoreChange, type RestoreGroup, type RestorePlan } from "../../../src/restore-groups"
+import { HARNESSES } from "../../../src/harness-registry"
+import {
+  RESTORE_GROUPS,
+  parseRestoreScopeKey,
+  restoreScopeKey,
+  restoreStatusLabel,
+  restoreUntouchedSentence,
+  type RestoreChange,
+  type RestoreGroup,
+  type RestorePlan,
+  type RestoreScope,
+} from "../../../src/restore-groups"
 import { isRestoreLeftoverDetail, type RestoreLeftoverDetail, type RestoreLeftoverFolder } from "../../../src/restore-leftovers"
 
+import { HarnessIcon } from "@/components/harness-icons"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
+import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 
 import { Fold, MEDIUM, Refusal, Sheet, SheetEnd, useRefusalShown } from "./home-parts"
 import { request, requestWithDetail } from "./model"
 import { acting, usePanel } from "./panel-state"
+import { StateWord } from "./parts"
+
+const COPY_AGENTS = new Set(["claude", "codex", "antigravity", "grok"])
+
+type AgentLabels = Record<string, string>
+
+// A sentence gives a built-in agent its full name. An agent the person added has one name, which only the labels hold.
+function agentName(id: string, labels: AgentLabels): string {
+  return HARNESSES.find((spec) => spec.id === id)?.display ?? labels[id] ?? id
+}
+
+function restoreDescription(scope: RestoreScope, labels: AgentLabels): string {
+  if (scope.kind === "switched-off") return "Returns items Packdeck switched off. Your skills stay on this computer."
+  if (scope.kind === "agent") return `Puts back what Packdeck changed in ${agentName(scope.agent, labels)}. Your skills stay on this computer.`
+  return "Puts back every setting Packdeck changed in your agents. Your skills stay on this computer."
+}
+
+function restoreActionLabel(scope: RestoreScope, labels: AgentLabels): string {
+  if (scope.kind === "switched-off") return "Return items"
+  if (scope.kind === "agent") return `Restore ${labels[scope.agent] ?? scope.agent}`
+  return "Restore"
+}
+
+function restoreDoneText(scope: RestoreScope, labels: AgentLabels): string {
+  if (scope.kind === "switched-off") return "Switched-off items are back"
+  if (scope.kind === "agent") return `${agentName(scope.agent, labels)} settings are back to before Packdeck`
+  return "Agent settings are back to before Packdeck"
+}
+
+function emptyScopeText(scope: RestoreScope, labels: AgentLabels): string {
+  if (scope.kind === "switched-off") return "No switched-off items to put back."
+  if (scope.kind === "agent") return `Restore has nothing to put back for ${agentName(scope.agent, labels)}.`
+  return "Restore has nothing to put back."
+}
 
 export function CreateProfileDialog() {
   const { state, set, run, actions } = usePanel()
@@ -43,28 +90,37 @@ function byFile(changes: RestoreChange[]): Array<{ file?: string; items: Restore
   return [...files].map(([file, items]) => ({ file, items }))
 }
 
-function RestoreList({ plan }: { plan: RestorePlan }) {
-  if (plan.changes.length === 0) return <p className="mt-3.5 text-sm text-muted-foreground">Restore has nothing to put back.</p>
+function StatusText({ group }: { group: RestoreGroup }) {
+  const label = restoreStatusLabel(group)
+  return <StateWord tone={label === "Left alone" ? "warn" : "plain"}>{label}</StateWord>
+}
+
+function RestoreList({ plan, scope, labels }: { plan: RestorePlan; scope: RestoreScope; labels: AgentLabels }) {
+  if (plan.changes.length === 0) return <p className="mt-3.5 text-sm text-muted-foreground">{emptyScopeText(scope, labels)}</p>
   return (
     <div role="region" aria-label="What Restore will do" tabIndex={0} data-testid="restore-list"
-      className="mt-3.5 grid gap-3 rounded-lg bg-muted p-3 text-[13px] [overflow-wrap:anywhere]">
+      className="mt-4 grid gap-3.5 text-[13px] [overflow-wrap:anywhere]">
       {(Object.keys(RESTORE_GROUPS) as RestoreGroup[]).map((group) => {
         const changes = plan.changes.filter((change) => change.group === group)
         return changes.length === 0 ? null : (
           <section key={group} className="grid gap-1">
-            <h3 className="font-semibold">{RESTORE_GROUPS[group]}</h3>
-            <ul className="grid gap-1.5">
+            <h3 className="text-xs font-medium text-muted-foreground">{RESTORE_GROUPS[group]}</h3>
+            <ul className="grid gap-2">
               {byFile(changes).map(({ file, items }) => (
                 <li key={file ?? ""}>
-                  <ul>
+                  <ul className="grid gap-1">
                     {items.map((item) => (
-                      <li key={`${item.name}\n${item.reason ?? ""}`}>
-                        {item.name}
-                        {item.reason ? <span className="block text-muted-foreground">{item.reason}</span> : null}
+                      <li key={`${item.name}\n${item.reason ?? ""}`} className="flex items-baseline justify-between gap-4">
+                        <div className="min-w-0">
+                          <span className="font-medium text-foreground">{item.name}</span>
+                          {item.reason ? <span className="block text-xs text-muted-foreground">{item.reason}</span> : null}
+                          {file && items.length === 1 ? <span className="block font-mono text-xs leading-snug text-muted-foreground">{file}</span> : null}
+                        </div>
+                        <StatusText group={group} />
                       </li>
                     ))}
                   </ul>
-                  {file ? <span className="block font-mono text-xs leading-snug text-muted-foreground">{file}</span> : null}
+                  {file && items.length > 1 ? <span className="mt-0.5 block font-mono text-xs leading-snug text-muted-foreground">{file}</span> : null}
                 </li>
               ))}
             </ul>
@@ -167,27 +223,54 @@ function RestoreLeftoversAlert({ message, detail, variant }: { message?: string;
 }
 
 export function RestoreDialog() {
-  const { state, set, run } = usePanel()
+  const { state, set, run, labels } = usePanel()
+  const [scope, setScope] = React.useState<RestoreScope>({ kind: "all" })
+  const [agentChoices, setAgentChoices] = React.useState<string[]>([])
   const [outcome, setOutcome] = React.useState<{ message?: string; detail?: RestoreLeftoverDetail; variant: "destructive" | "warning" } | null>(null)
   const body = React.useRef<HTMLDivElement>(null)
   React.useLayoutEffect(() => {
     // The previous list may be scrolled to its end. A refresh or opening Full details must not move the reader again.
     if (outcome && body.current) body.current.scrollTop = 0
   }, [outcome])
-  // null while the list is read; why is set when it could not be, and Restore then runs without one.
+  // Only All agents can run without a list, so a read failure cannot enable a scoped retry.
   const [listed, setListed] = React.useState<{ plan?: RestorePlan; why?: string } | null>(null)
-  const list = React.useCallback(async () => {
+  const listSeq = React.useRef(0)
+  const list = React.useCallback(async (targetScope: RestoreScope) => {
+    const seq = ++listSeq.current
     try {
-      setListed({ plan: await request("packdeck.restore.plan") as RestorePlan })
+      const plan = await request("packdeck.restore.plan", targetScope.kind === "all" ? undefined : { scope: targetScope }) as RestorePlan
+      if (seq !== listSeq.current) return
+      // A second writer can empty the chosen scope. Keep its option selected until the person chooses another;
+      // removing it would make the native select show All agents on a retry.
+      const choices = plan.agents ?? []
+      setAgentChoices(targetScope.kind === "agent" && !choices.includes(targetScope.agent) ? [...choices, targetScope.agent] : choices)
+      setListed({ plan })
     } catch (error) {
+      if (seq !== listSeq.current) return
       setListed({ why: (error as Error)?.message || String(error) })
     }
   }, [])
-  React.useEffect(() => { void list() }, [list])
+  React.useEffect(() => {
+    setListed(null)
+    void list(scope)
+  }, [list, scope])
   const close = () => set({ restoreOpen: false })
+  const changeScope = (value: string) => {
+    setOutcome(null)
+    setListed(null)
+    setScope(parseRestoreScopeKey(value))
+  }
+  // Never pair a newly selected scope with a plan that was fetched for the previous scope.
+  const currentListed = listed && (!listed.plan || restoreScopeKey(listed.plan.scope ?? { kind: "all" }) === restoreScopeKey(scope))
+    ? listed
+    : null
   const restore = () => void run(async () => {
     setOutcome(null)
-    const result = await requestWithDetail("packdeck.restore", listed?.plan ? { expect: listed.plan.sha256 } : undefined).catch(async (error: unknown) => {
+    const payload = {
+      ...(scope.kind === "all" ? {} : { scope }),
+      ...(currentListed?.plan ? { expect: currentListed.plan.sha256 } : {}),
+    }
+    const result = await requestWithDetail("packdeck.restore", Object.keys(payload).length ? payload : undefined).catch(async (error: unknown) => {
       const original = (error as Error)?.message || String(error)
       const raw = error && typeof error === "object" && "detail" in error ? (error as { detail?: unknown }).detail : undefined
       const detail = isRestoreLeftoverDetail(raw) ? raw : undefined
@@ -195,35 +278,69 @@ export function RestoreDialog() {
       const message = detail?.superseded?.reduce((text, line) => text.replaceAll(line, () => `${withdrawnAdvice} “${line}”`), original) ?? original
       setOutcome({ message, detail, variant: "destructive" })
       // A refusal may be that the list no longer holds, so it is read again for the next press.
-      await list()
+      await list(scope)
       throw message === original ? error : new Error(message, { cause: error })
     })
     const leftovers = result && typeof result === "object" && "leftovers" in result ? (result as { leftovers?: unknown }).leftovers : undefined
     if (isRestoreLeftoverDetail(leftovers)) {
       setOutcome({ detail: leftovers, variant: "warning" })
       set({ firstDone: null })
-      await list()
+      await list(scope)
       return result
     }
     set({ restoreOpen: false, firstDone: null })
     return result
-  }, "Restoring settings", { text: "Agent settings are back to before Packdeck" })
+  }, scope.kind === "switched-off" ? "Returning switched-off items" : scope.kind === "agent" ? `Restoring ${labels[scope.agent] ?? scope.agent}` : "Restoring settings", { text: restoreDoneText(scope, labels) })
+  const untouched = currentListed?.plan ? restoreUntouchedSentence(currentListed.plan) : ""
+  const showCopyNote = Boolean(currentListed?.plan) && (scope.kind === "all" || (scope.kind === "agent" && COPY_AGENTS.has(scope.agent)))
+  const actionDisabled = state.busy || currentListed === null || (scope.kind !== "all" && !currentListed.plan?.changes.length)
   const footer = (
     <>
       <Button variant="outline" className={MEDIUM} disabled={acting(state)} onClick={close}>Cancel</Button>
-      <Button variant="brand" className={MEDIUM} data-focus-key="confirm-restore" disabled={state.busy || listed === null} onClick={restore}>Restore</Button>
+      <Button variant="brand" className={MEDIUM} data-focus-key="confirm-restore" disabled={actionDisabled} onClick={restore}>{restoreActionLabel(scope, labels)}</Button>
     </>
   )
   return (
-    <Sheet wide title="Restore agent settings?" description="Puts back every setting Packdeck changed in your agents. Your skills stay on this computer." busy={acting(state)} onClose={close} footer={footer} bodyRef={body}>
+    <Sheet wide title="Restore agent settings?" description={restoreDescription(scope, labels)} busy={acting(state)} onClose={close} footer={footer} bodyRef={body}>
+      <div className="mt-4 flex items-center justify-between gap-4">
+        <label htmlFor="restore-scope" className="text-[13px] font-medium text-foreground">Restore scope</label>
+        <div className="relative flex items-center">
+          {scope.kind === "agent" ? <HarnessIcon harness={scope.agent} className="pointer-events-none absolute left-2.5 z-10 size-4" /> : null}
+          <NativeSelect
+            id="restore-scope"
+            aria-label="Restore scope"
+            value={restoreScopeKey(scope)}
+            disabled={acting(state)}
+            className={scope.kind === "agent" ? "[&_select]:pl-8" : undefined}
+            onChange={(event) => changeScope(event.target.value)}
+          >
+            <NativeSelectOption value="all">All agents</NativeSelectOption>
+            <NativeSelectOption value="switched-off">Return switched-off items</NativeSelectOption>
+            {agentChoices.map((id) => (
+              <NativeSelectOption key={id} value={`agent:${id}`}>{`${labels[id] ?? id} only`}</NativeSelectOption>
+            ))}
+          </NativeSelect>
+        </div>
+      </div>
       {outcome ? (outcome.detail ? <RestoreLeftoversAlert message={outcome.message} detail={outcome.detail} variant={outcome.variant} /> : <Refusal>{outcome.message ?? ""}</Refusal>) : null}
-      {listed === null ? <p role="status" className="mt-3.5 text-sm text-muted-foreground">Reading what Restore would change…</p> : null}
-      {listed?.plan ? <RestoreList plan={listed.plan} /> : null}
-      {listed?.plan ? <p className="mt-2 text-xs text-muted-foreground">Agent copies that still hold a hook or tool server are named after Restore runs.</p> : null}
-      {listed?.why ? <Refusal>{`Packdeck could not list what Restore would change. ${listed.why}`}</Refusal> : null}
+      {currentListed === null ? <p role="status" className="mt-3.5 text-sm text-muted-foreground">Reading what Restore would change…</p> : null}
+      {currentListed?.plan ? <RestoreList plan={currentListed.plan} scope={scope} labels={labels} /> : null}
+      {untouched ? <p className="mt-3 text-xs text-muted-foreground" data-testid="restore-untouched">{untouched}</p> : null}
+      {showCopyNote ? <p className="mt-2 text-xs text-muted-foreground">Agent copies that still hold a hook or tool server are named after Restore runs.</p> : null}
+      {currentListed?.why ? <Refusal>{`Packdeck could not list what Restore would change. ${currentListed.why}`}</Refusal> : null}
       <Fold title="How Restore works">
-        <p>Restore releases skill switches that changed agent settings. It keeps the local enablement choices for saved Create copies. Packdeck turns off profiles, returns quarantined folders and puts back the settings it changed.</p>
-        <p>It also returns quarantined commands, restores installed MCP server entries, removes hooks and tool servers from generated plugins and clears their approvals.</p>
+        {scope.kind === "switched-off" ? (
+          <p>Packdeck returns quarantined folders, subagents and commands, and puts back stashed hooks and installed MCP servers. It keeps your profiles, approvals and other settings.</p>
+        ) : (
+          <>
+            <p>Restore releases skill switches that changed agent settings. It keeps the local enablement choices for saved Create copies.</p>
+            {scope.kind === "all" ? (
+              <p>Restoring all agents turns off profiles, returns quarantined folders and commands, and puts back settings and installed MCP servers. It withdraws local code permissions, removes hooks and tool servers from generated plugins and clears their approvals.</p>
+            ) : (
+              <p>Only this agent’s settings, copies and stashes are restored. Profiles and approvals stay in place. To put back a shared folder, choose Return switched-off items or All agents.</p>
+            )}
+          </>
+        )}
         <p>If a config file was changed by hand after Packdeck edited it, Restore reports the conflict and leaves that stash for you to review. Your library stays intact.</p>
       </Fold>
     </Sheet>

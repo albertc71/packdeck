@@ -1,7 +1,7 @@
 import { updatePack } from "./update-pack.ts";
 import { codeViews, viewsAllowed, withdrawViews, type CodeRun } from "./code-views.ts";
 import { answersAs, binding, chooseRoute, chooseSource, packagedWorker, purposeOf, type Invoke } from "./code-contracts.ts";
-import { restoreSwitches } from "./harness-switch.ts";
+import { readRecords, restoreSwitches, switchOwner } from "./harness-switch.ts";
 import { spawn, spawnSync, type SpawnSyncReturns, type SpawnSyncOptionsWithStringEncoding } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
@@ -14,6 +14,7 @@ import { GROK_EFFECT, publicationHome, publicationPacks, profileOmissions, saved
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { jobLauncher, launcherEnv, POWERSHELL_LIMITED, powershellLimitedNote } from "./windows-job.ts";
 import { isSavedCopy } from "./copy-switches.ts";
+import { changedSkills, checkSkillUndo, installedStates, libraryStates, skillUndoKey } from "./skill-batch-undo.ts";
 import { assertPluginsOpen, closedSubagentFolders, runDedupeCheck, type DedupeReport, type DedupeWarning, type UnopenedPlugin } from "./dedupe.ts";
 import {
   listBindingViews,
@@ -32,23 +33,23 @@ import { computeTriggerTest } from "./trigger-test.ts";
 import { computeBlindSpots, type BlindSpotOptions } from "./blind-spots.ts";
 import { closedAgentFolders, closedWhileShowing, couldNotOpen, emptiedAgentFolders, foldersToLeaveOut, insideClosed, isLeftOut, isShowing, leavingOut, leftOutAt, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { computeLoadout, type LoadoutReport } from "./loadout.ts";
-import { configHarnessesForRoot, defaultHomes, entityAllowRoots, envValue, harnessRootForInstalledPack, harnessesForRoot, homesFromEnv, libraryRoot, packDir, packFilesRoot, pathsOverlap, pluginSlug, readPlain, resolveInstalledAgentFile, resolveInstalledCommandFile, routeLeaf, sameEntry, skillLinkName, skillNameKey, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
+import { configHarnessesForRoot, defaultHomes, entityAllowRoots, envValue, harnessRootForInstalledPack, harnessesForRoot, homesFromEnv, libraryRoot, linkPlaces, packDir, packFilesRoot, pathsOverlap, pluginSlug, readPlain, resolveInstalledAgentFile, resolveInstalledCommandFile, routeLeaf, sameEntry, skillLinkName, skillNameKey, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
 import { antigravityExcludes, buildInstalledInventory, normalizePath, type InstalledSkillView } from "./harness-state.ts";
 import { agentRegistry, prepareLogos } from "./agent-plugins.ts";
-import { reloadLine } from "./harness-registry.ts";
-import { HARNESSES, absentAgents, harnessReports, unreadableGeminiCliFiles, withPresentAgents } from "./harnesses.ts";
+import { HARNESSES, agentName, reloadLine } from "./harness-registry.ts";
+import { absentAgents, harnessReports, unreadableGeminiCliFiles, withPresentAgents } from "./harnesses.ts";
 import { crewBadge, crewScanner, crewSource, crewState, infinitaryDataFolder, readCrewSkills } from "./infinitary-crew.ts";
 import { CREW_ID, CREW_LABEL, CREW_RELOAD, CREW_ROOTS, type CrewBadge, type CrewConfig, type CrewCopy } from "./crew-reader-contract.ts";
 import { checkQuarantineRestore, isStrictDescendant, orderQuarantineRestores, pruneQuarantinedAncestors, quarantineSkill, restoreAllQuarantined, restoreAllQuarantinedEntities, restoreQuarantinedSkill, skillQuarantinePaths, SkillStaysOnError, switchRoutes, undoMergedRestore, type MergeRestoreUndo } from "./quarantine.ts";
 import { publicHookRecord } from "./hook-env.ts";
-import { isCodexConfigTomlHook, legacyHookRefOf, LIBRARY_HOOK_HARNESSES, readHooks, readHookSource, restoreAllStashedHooks, scanHooks, switchNamedHooks, toggleHook, toggleHooksMany, type HookBatchItem, type HookSourceRead, type HookSwitchMode, type HookToggleResult, type HooksToggleManyResult, type UnopenedHookPlugin } from "./hooks.ts";
+import { hookReaders, hookReadersAt, isCodexConfigTomlHook, legacyHookRefOf, LIBRARY_HOOK_HARNESSES, loadStashedHooks, readHooks, readHookSource, restoreAllStashedHooks, scanHooks, switchNamedHooks, toggleHook, toggleHooksMany, type HookBatchItem, type HookSourceRead, type HookSwitchMode, type HookToggleResult, type HooksToggleManyResult, type UnopenedHookPlugin } from "./hooks.ts";
 import { hookGuardrails, previewHookGuardrails, previewHookTest, removeHookGuardrail, runHookTest, saveHookGuardrail, verifyHookGuardrails, type HookGuardrailInput, type HookRunOptions, type HookTestOptions, type HookTestPreview, type HookTestResult } from "./hook-runner.ts";
-import { LIBRARY_AGENT_HARNESSES, markRemovableAgentLoads, readAgentSource, scanAgents, toggleAgent, toggleAgentsMany, type AgentSourceRead, type AgentSwitch, type AgentToggleResult } from "./agents.ts";
+import { agentReaders, agentReadersAt, LIBRARY_AGENT_HARNESSES, markRemovableAgentLoads, readAgentSource, scanAgents, toggleAgent, toggleAgentsMany, type AgentSourceRead, type AgentSwitch, type AgentToggleResult } from "./agents.ts";
 import { scanNativePlugins, skillsKeptByPlugins, type NativePluginReport } from "./native-plugins.ts";
 import { scanInstructionsAndRules, type InstructionsDriftReport } from "./instructions-drift.ts";
-import { LIBRARY_SERVER_HARNESSES, createMcpAuditContext, readMcpServerSource, restoreAllStashedMcpServers, scanMcpAndPartSummaries, scanMcpServers, toggleMcpServer, toggleMcpServersMany, type McpSourceRead, type McpToggleResult } from "./mcp.ts";
-import { applyMcpTranslation, previewMcpTranslation, restoreMcpTranslations } from "./mcp-translate.ts";
-import { LIBRARY_COMMAND_HARNESSES, libraryCommandId, readCommandSource, scanCommands, toggleCommand, toggleCommandsMany, type CommandSourceRead, type CommandToggleResult } from "./commands.ts";
+import { LIBRARY_SERVER_HARNESSES, createMcpAuditContext, loadStashedMcp, mcpReaders, readMcpServerSource, restoreAllStashedMcpServers, scanMcpAndPartSummaries, scanMcpServers, toggleMcpServer, toggleMcpServersMany, type McpSourceRead, type McpToggleResult } from "./mcp.ts";
+import { applyMcpTranslation, previewMcpTranslation, restoreMcpTranslations, translatedAgents } from "./mcp-translate.ts";
+import { commandReaders, LIBRARY_COMMAND_HARNESSES, libraryCommandId, readCommandSource, scanCommands, toggleCommand, toggleCommandsMany, type CommandSourceRead, type CommandToggleResult } from "./commands.ts";
 import {
   buildTerminalLaunchPreview,
   executeTerminalLaunch,
@@ -101,6 +102,7 @@ import {
   loadProfilesFile,
   readProfiles,
   profilesVersion,
+  loadEntityQuarantine,
   loadQuarantine,
   loadSettings,
   loadState,
@@ -138,7 +140,7 @@ import {
   type PackdeckSettings,
   type SwitchReceiptKind,
 } from "./store.ts";
-import type { AgentId, AgentKind, AgentRecord, AntigravityHookFileRejection, ApplyReport, AskPerson, Clash, GrokDedupeMode, OnText, HarnessId, HarnessSkillState, Homes, HookRecord, KeptByPlugin, McpServerRecord, PackRecord, Profile, ProfileMember, ProfileMemberKind, QuarantineEntry, SkillRecord, SkillSwitch, SlashCommandRecord, UnreadPackFile } from "./types.ts";
+import type { AgentId, AgentKind, AgentRecord, AntigravityHookFileRejection, ApplyReport, AskPerson, Clash, GrokDedupeMode, OnText, HarnessId, HarnessSkillState, Homes, HookRecord, KeptByPlugin, McpServerRecord, PackRecord, Profile, ProfileMember, ProfileMemberKind, EntityQuarantineEntry, QuarantineEntry, SkillRecord, SkillSwitch, SlashCommandRecord, UnreadPackFile } from "./types.ts";
 import { atomicWrite, LOCK_WARNING, withWriteLock, withWriteLockYielding } from "./transaction.ts";
 import { assertMixCurrent, cancelMix, checkMix, confirmMix, inspectMix, stageMix, validateMix } from "./mix-draft.ts";
 import { cancelImport, checkImport, confirmImport, inspectImport, listTree, previewImport, reviewFilesOfImport, stageFolder, stageImport, validateImport } from "./import-draft.ts";
@@ -156,7 +158,7 @@ import { createRunner } from "./ai-runner.ts";
 import { applyChangeSet, checkChangeSet, describeHistory, isOff, linkSourceId, listAll, loadPlugins, mutedReport, parseChangeSet, pluginEffects, undoNewest, type Applied, type ChangeSet, type Checked, type Host, type Library, type Operation, type Plugin } from "./plugins.ts";
 import { createShownChecks } from "./shown-checks.ts";
 import { assertPersonApply, assertStageRoom, closeStaged, decideStaged, listStaged, readStaged, stageSet, undoStaged } from "./staged-sets.ts";
-import { onChangedWhileWaiting, onWithdrawnRecovery, readDigest, releasePluginRecovery, peekRecoveryNotes, takeRecoveryNotes, pluginRecoveryPending, waitingRecord } from "./plugin-writes.ts";
+import { onChangedWhileWaiting, onWithdrawnRecovery, readDigest, writeDigest, releasePluginRecovery, peekRecoveryNotes, takeRecoveryNotes, pluginRecoveryPending, waitingRecord } from "./plugin-writes.ts";
 import { digest, type Target } from "./snapshot.ts";
 import { parseLink } from "./link-source.ts";
 import { ANTIGRAVITY_SENDS, findAgy, type AgyProgram, type BuildFolder, type SendPurpose } from "./antigravity.ts";
@@ -165,7 +167,8 @@ import { FILES_REPLY_LIMITS, parseReplyText, PASTED_DRAFT_BYTES, REVIEW_REPLY_LI
 import { guardedNetwork, type NetworkOptions } from "./net-guard.ts";
 import { addMessage, closeThread, createThread, deleteThread, ensureThread, listDrafts, readThread } from "./threads.ts";
 import { applyPortableProfileImport, exportPortableProfiles, previewPortableProfileImport, type ExportProfilesResult, type ImportMode, type ImportProfilesResult, type ProfileImportPreview } from "./profile-sync.ts";
-import { appendRestoreOther, RestoreChanged, RestoreRun, withRestoreDetail, type RestoreLeftoverDetail, type RestorePlan } from "./restore-plan.ts";
+import { appendRestoreOther, exclusiveOwner, journalAgents, normalizeRestoreScope, pathOwnerAgent, quarantineOwnerAgent, RestoreChanged, RestoreRun, withRestoreDetail, type RestoreLeftoverDetail, type RestorePlan, type RestoreScope, type RestoreUntouched } from "./restore-plan.ts";
+import { RESTORED_SETTINGS } from "./restore-leftovers.ts";
 
 export interface EngineOptions extends ApplyOptions {
   home: string;
@@ -352,6 +355,7 @@ export function openEngine(options: EngineOptions) {
     options.allowRoots = current.allowRoots;
   };
   refreshAgents();
+  const nameOf = (id: HarnessId): string => registry().specs.find((spec) => spec.id === id)?.display ?? agentName(id);
   // An agent's own closed folder already covers the subagents and Gemini CLI marker files in it, so it alone is named.
   const closedFolders = (homes: Homes = registry().homes, restoring = false) => {
     const agents = foldersToLeaveOut(options.home, homes, restoring);
@@ -361,21 +365,171 @@ export function openEngine(options: EngineOptions) {
       geminiCliFiles: unreadableGeminiCliFiles(homes).filter((file) => !insideClosed(agents, file.path)),
     };
   };
-  // What Restore knows before its first step: the yes for code views it takes back, and the folders it leaves out.
+  const restoredWhat = (scope: RestoreScope): string => scope.kind === "switched-off"
+    ? "Returned switched-off items"
+    : scope.kind === "agent" ? `Restored ${nameOf(scope.agent)}` : RESTORED_SETTINGS;
+  const relevantFolder = (scope: RestoreScope, folder: ClosedFolder) => scope.kind === "all" ||
+    (scope.kind === "agent" && pathOwnerAgent(folder.path, options.homes) === scope.agent);
+  // Only All agents takes back the yes for local code views.
   const noteBefore = (run: RestoreRun, views: boolean, closed: ClosedFolder[]) => {
-    if (views) run.note("permission", "your yes for local code views");
-    for (const folder of closed) run.note("kept", "agent folder", folder.path, couldNotOpen(folder));
+    if (run.scope.kind === "all" && views) run.note("permission", "your yes for local code views");
+    if (run.scope.kind === "switched-off") return;
+    for (const folder of closed) {
+      if (relevantFolder(run.scope, folder)) {
+        run.note("kept", "agent folder", folder.path, couldNotOpen(folder));
+      }
+    }
   };
-  // Restore's own steps with every write left out, so it needs no write lock. views is passed in because Restore takes
-  // that yes back before it reads anything else.
-  const listRestore = (views: boolean): RestorePlan => {
-    refreshAgents();
-    const run = new RestoreRun(true);
+  const runRestoreDry = (views: boolean, scope: RestoreScope): RestoreRun => {
+    const run = new RestoreRun(true, scope);
     leavingClosed((closed) => {
       noteBefore(run, views, closed);
       return engine.restore(false, run);
-    }, (notices) => notices);
-    return run.plan();
+    }, (notices) => notices, undefined, undefined, closedFolders(options.homes, true));
+    return run;
+  };
+  const entityReaders = (homes: Homes) => {
+    let commands: ReturnType<typeof commandReaders> | undefined;
+    let hooks: ReturnType<typeof hookReaders> | undefined;
+    let agents: ReturnType<typeof agentReaders> | undefined;
+    return ({ entityKind, originalPath, isDirectory }: Pick<EntityQuarantineEntry, "entityKind" | "originalPath" | "isDirectory">) => {
+      if (entityKind === "hook") return hookReadersAt(hooks ??= hookReaders(homes, options.home), originalPath);
+      if (entityKind === "agent") return agentReadersAt(agents ??= agentReaders(homes), originalPath, isDirectory);
+      return (commands ??= commandReaders(homes))(originalPath);
+    };
+  };
+  // Undo goes through the batch switch even for one row. Check the whole selection before the first write:
+  // several switches can edit one file, and a later inverse may depend on an earlier one in that file.
+  // The keys are worked out inside the switch too, which leaves out the folders Packdeck cannot open. Outside it, one
+  // closed folder would leave every item without an Undo.
+  type Entity = HookRecord | AgentRecord | McpServerRecord | SlashCommandRecord;
+  type EntityKind = EntityQuarantineEntry["entityKind"] | "mcp";
+  const undoKeys = (kind: EntityKind, rows: Entity[]) => {
+    const keys: Record<string, string> = {};
+    if (!rows.length) return keys;
+    const readers = entityReaders(options.homes);
+    let servers: ReturnType<typeof mcpReaders> | undefined;
+    const sources = new Map<string, string>();
+    for (const row of rows) {
+      if (row.sourceKind !== "installed") continue;
+      const file = ("quarantineTarget" in row && row.quarantineTarget) || row.sourceFile;
+      const folder = file !== row.sourceFile;
+      try {
+        const current = kind === "mcp" ? (servers ??= mcpReaders(options.homes))(file) : readers({ entityKind: kind, originalPath: file, isDirectory: folder });
+        const states = row.states.map(({ harness, status, mode, canToggle }) => [harness, status, mode, canToggle]);
+        // A hook's command fingerprint omits settings such as its timeout. A subagent can move as a
+        // whole folder, including files beside agent.md. Neither may take newer contents with it.
+        if (!row.sha256) continue;
+        if ((folder || kind === "hook") && !("quarantined" in row && row.quarantined) && !sources.has(file)) {
+          sources.set(file, writeDigest(file));
+        }
+        const identity = [linkPlaces(file), row.sha256, sources.get(file), states, [...current].sort()];
+        keys[row.id] = createHash("sha256").update(JSON.stringify(identity)).digest("hex");
+      } catch {
+        // An unreadable target cannot be offered or accepted for Undo, but the original switch still stands.
+        continue;
+      }
+    }
+    return keys;
+  };
+  const changedRows = <T extends { id: string }>(rows: T[], targets: { id: string }[] = []) => {
+    const changed = new Set(targets.map(({ id }) => id));
+    return rows.filter((row) => changed.has(row.id));
+  };
+  const checkUndo = (kind: EntityKind, items: { id: string; expect?: string }[], scan: () => Entity[]) => {
+    const held = items.filter((item) => item.expect !== undefined);
+    if (!held.length) return;
+    const ids = new Set(held.map((item) => item.id));
+    const keys = undoKeys(kind, scan().filter((row) => ids.has(row.id)));
+    for (const { id, expect } of held) {
+      if (keys[id] !== expect) throw new PackdeckError(`Cannot undo ${id}: the item or its readers changed since the switch`);
+    }
+  };
+  const candidateRestoreAgents = (homes: Homes): HarnessId[] => {
+    const found = new Set<HarnessId>();
+    const { all } = registry();
+    const add = (id: HarnessId | null | undefined) => { if (id && id !== "custom") found.add(id); };
+    try {
+      const state = loadState(options.home);
+      for (const journal of Object.values(state.files)) journalAgents(journal, homes, state).forEach(add);
+      if (Object.keys(state.grokPlugins ?? {}).length > 0) add("grok");
+      if (Object.keys(state.antigravityCopies ?? {}).length > 0) add("antigravity");
+      for (const claude of new Set([homes.claude, ...(state.agentHomes?.claude ?? [])])) {
+        if (fs.existsSync(path.join(claude, "plugins", "installed_plugins.json")) || fs.existsSync(path.join(claude, "plugins", "known_marketplaces.json"))) {
+          add("claude");
+        }
+      }
+    } catch { /* reported by the plan itself if unreadable */ }
+    try {
+      for (const entry of loadQuarantine(options.home)) add(quarantineOwnerAgent(entry, all));
+    } catch { /* ignore */ }
+    try {
+      const readers = entityReaders(homes);
+      for (const entry of loadEntityQuarantine(options.home)) add(exclusiveOwner(entry, readers(entry)));
+    } catch { /* The quarantine step reports an unreadable record. */ }
+    try {
+      const entries = loadStashedHooks(options.home);
+      const readers = entries.length ? hookReaders(homes, options.home) : [];
+      for (const entry of entries) add(exclusiveOwner(entry, hookReadersAt(readers, entry.sourceFile)));
+    } catch { /* The hook step reports an unreadable record. */ }
+    let servers: ReturnType<typeof mcpReaders> | undefined;
+    const serverReaders = (file: string) => (servers ??= mcpReaders(homes))(file);
+    try {
+      for (const entry of loadStashedMcp(options.home)) add(exclusiveOwner(entry, serverReaders(entry.sourceFile)));
+    } catch { /* The server step reports an unreadable record. */ }
+    try {
+      translatedAgents(options.home, homes, serverReaders).forEach(add);
+    } catch { /* The translation step names an unreadable journal. */ }
+    try {
+      for (const entry of readRecords(options.home)) add(switchOwner(entry, baseHomes));
+    } catch { /* The settings switch step names an unreadable journal. */ }
+    try {
+      for (const entry of loadSwitches(options.home)) switchReaders(entry).forEach(add);
+    } catch { /* Restore refuses an unreadable switch record. */ }
+    try {
+      for (const folder of foldersToLeaveOut(options.home, homes, true)) add(pathOwnerAgent(folder.path, homes));
+    } catch { /* ignore */ }
+    const ids = new Set([...HARNESSES.map((spec) => spec.id), ...(homes.agentNames?.keys() ?? [])]);
+    return [...ids].filter((id) => found.has(id));
+  };
+  const untouchedSummary = (scope: RestoreScope, views: boolean, agents: HarnessId[]): RestoreUntouched | undefined => {
+    if (scope.kind === "all") return undefined;
+    let activeProfiles: string[] = [];
+    let approvals = 0;
+    let otherSettings = false;
+    try { activeProfiles = loadProfiles(options.home).filter((profile) => profile.on).map((profile) => profile.name); } catch { /* ignore */ }
+    try { approvals = loadApprovals(options.home).length; } catch { /* ignore */ }
+    if (scope.kind === "switched-off") {
+      try { if (Object.keys(loadState(options.home).files).length > 0) otherSettings = true; } catch { /* ignore */ }
+      try {
+        if (translatedAgents(options.home, options.homes).length || readRecords(options.home).length || loadSwitches(options.home).length) otherSettings = true;
+      } catch { otherSettings = true; }
+    }
+    return {
+      otherAgents: scope.kind === "agent" && agents.some((id) => id !== scope.agent),
+      otherSettings,
+      activeProfiles,
+      approvals,
+      codeViews: views,
+    };
+  };
+  // The chooser and untouched summary are display only. Neither belongs in the two locked freshness checks.
+  const selectedRestore = (views: boolean, scope?: RestoreScope) => {
+    refreshAgents();
+    return runRestoreDry(views, normalizeRestoreScope(scope, options.homes.agentNames));
+  };
+  const listRestore = (views: boolean, scope?: RestoreScope): RestorePlan => {
+    const run = selectedRestore(views, scope);
+    const normalized = run.scope;
+    const agents = candidateRestoreAgents(options.homes).filter((agent) => {
+      if (normalized.kind === "agent" && agent === normalized.agent) return run.changes.length > 0;
+      try {
+        return runRestoreDry(views, { kind: "agent", agent }).changes.length > 0;
+      } catch {
+        return false;
+      }
+    });
+    return run.plan({ agents, untouched: untouchedSummary(normalized, views, agents) });
   };
   onWithdrawnRecovery(options.home, (withheld) => {
     const { agents, subagents, geminiCliFiles } = closedFolders(options.homes);
@@ -1006,6 +1160,9 @@ export function openEngine(options: EngineOptions) {
     if (!active.length) throw new PackdeckError("no Agent is switched on for library skills");
     return { active, paused: readers.filter((id) => !active.includes(id)) };
   };
+  const switchReaders = (item: SkillSwitch) => item.harness ? [item.harness] : configHarnessesForRoot(item.packId);
+  const otherReaders = (item: SkillSwitch, released: Set<string>) => switchReaders(item)
+    .filter((id) => !released.has(id)).map((harness) => ({ ...item, harness }));
   // What stays of a saved off that a switch on or Restore takes back: one for each agent whose folder is left out, as its
   // settings still hold it. A library switch is saved for every reader, so one made while the folder was closed is on record
   // though it never reached those settings, and goes.
@@ -1113,13 +1270,15 @@ export function openEngine(options: EngineOptions) {
   // For what asking again would not repeat: a second press of one switch turns it back, and a second Undo takes back the
   // set before.
   const nextSwitch: Outcome = (once) => `${kept} ${once}, your next profile switch brings it up to date.`;
+  type Skip = { folder: ClosedFolder; line: string };
   const leavingClosed = <T,>(
-    run: (closed: ClosedFolder[], lines: string[]) => T,
+    run: (closed: ClosedFolder[], skips: Skip[]) => T,
     name: (result: T, lines: string[]) => T,
     outcome = switchAgain,
     subagentOutcome = outcome,
     { agents, subagents, geminiCliFiles } = closedFolders(),
     fileOutcome = "it changed nothing for Gemini CLI.",
+    report: (folder: ClosedFolder) => boolean = () => true,
   ) => {
     const closed = [...agents, ...subagents];
     if (!closed.length && !geminiCliFiles.length) return run(closed, []);
@@ -1128,12 +1287,14 @@ export function openEngine(options: EngineOptions) {
       if (folder.missing) return `${couldNotOpen(folder)}, so ${said("Once that folder is back")} If you removed it yourself, make it again with any file in it first.`;
       return `${couldNotOpen(folder)}, so ${said("Once you can open that folder")}${folder.record ? ` If it will not come back, move ${folder.record} elsewhere, and Packdeck goes on without it.` : ""}`;
     };
-    const lines = [
-      ...agents.map((folder) => line(folder, outcome)),
-      ...subagents.map((folder) => line(folder, subagentOutcome)),
-      ...geminiCliFiles.map((file) => `${couldNotOpen(file)}, so ${fileOutcome}`),
+    const skips: Skip[] = [
+      ...agents.map((folder) => ({ folder, line: line(folder, outcome) })),
+      ...subagents.map((folder) => ({ folder, line: line(folder, subagentOutcome) })),
+      ...geminiCliFiles.map((folder) => ({ folder, line: `${couldNotOpen(folder)}, so ${fileOutcome}` })),
     ];
-    return name(leavingOut(closed, () => run(closed, lines), geminiCliFiles), lines);
+    const result = leavingOut(closed, () => run(closed, skips), geminiCliFiles);
+    // A scoped Restore learns only while it runs whether it needed a folder it skipped.
+    return name(result, skips.filter(({ folder }) => report(folder)).map(({ line }) => line));
   };
   const named = <T extends { effects: string[] },>(report: T, lines: string[]): T => ({ ...report, effects: [...report.effects, ...lines] });
   const switching = <T extends { effects: string[] },>(run: () => T, outcome?: Outcome): T => leavingClosed(run, named, outcome);
@@ -2783,7 +2944,7 @@ export function openEngine(options: EngineOptions) {
         commands: [...installedReport.commands, ...report.commands],
       };
     },
-    skillSwitchMany(targets: Array<{ packId: string; relativePath?: string; name: string; harness?: HarnessId; enabled: boolean; anyway?: boolean }>, lookup = switchLookup()): ApplyReport {
+    skillSwitchMany(targets: Array<{ expect?: string; packId: string; relativePath?: string; name: string; harness?: HarnessId; enabled: boolean; anyway?: boolean }>, lookup = switchLookup()): ApplyReport {
       const { skills: allSkills, routes } = lookup;
       const packs = loadPacks(options.home);
       const allPackSkills = packs.flatMap((pack) => pack.skills);
@@ -2957,9 +3118,7 @@ export function openEngine(options: EngineOptions) {
             }
             if (!item.harness && !item.enabled && matched.some((op) => op.enabled && op.harness)) {
               const enabledHarnesses = new Set(matched.filter((op) => op.enabled && op.harness).map((op) => op.harness!));
-              for (const other of configHarnessesForRoot(item.packId)) {
-                if (!enabledHarnesses.has(other)) remaining.push({ ...item, harness: other });
-              }
+              remaining.push(...otherReaders(item, enabledHarnesses));
             }
             remaining.push(...kept(item).filter(({ harness }) => matched.some((op) => op.enabled && (!op.harness || op.harness === harness))));
           }
@@ -3167,7 +3326,7 @@ export function openEngine(options: EngineOptions) {
       return { ...report, effects: [...new Set([...report.effects, ...left])] };
     },
     toggleInstalledMany(input:
-      | { items: Array<{ packId: string; relativePath: string; harness?: HarnessId | "all" }>; enabled: boolean; anyway?: boolean }
+      | { items: Array<{ expect?: string; packId: string; relativePath: string; harness?: HarnessId | "all" }>; enabled: boolean; anyway?: boolean }
       | { names: string[]; pack?: string; path?: string; harness?: HarnessId | "all"; enabled: boolean; anyway?: boolean },
       lookup = switchLookup(),
       singleName?: string,
@@ -3626,7 +3785,7 @@ export function openEngine(options: EngineOptions) {
         ...(approvalHash ? { approvalHash } : {}),
       }, mode);
     },
-    toggleHooksMany(items: HookBatchItem[], mode?: { askShared: true }): HooksToggleManyResult {
+    toggleHooksMany(items: (HookBatchItem & { expect?: string })[], mode?: { askShared: true }): HooksToggleManyResult {
       return toggleHooksMany(options.home, options, items, {
         allowPart: (partId, hash) => engine.allowPart(partId, hash),
         denyPart: (partId) => engine.denyPart(partId),
@@ -3660,7 +3819,7 @@ export function openEngine(options: EngineOptions) {
     toggleAgent(id: string, enabled: boolean, harness?: HarnessId, mode?: "named", told?: HarnessId[]): AgentToggleResult {
       return toggleAgent(options.home, options, id, enabled, harness, mode, told);
     },
-    toggleAgentsMany(items: AgentSwitch[], mode?: "named") {
+    toggleAgentsMany(items: Array<AgentSwitch & { expect?: string }>, mode?: "named") {
       return toggleAgentsMany(options.home, options, items, mode);
     },
     skillsKeptByPlugins(): KeptByPlugin[] {
@@ -3710,7 +3869,7 @@ export function openEngine(options: EngineOptions) {
         ...(approvalHash ? { approvalHash } : {}),
       });
     },
-    toggleMcpServersMany(items: Array<{ id: string; enabled: boolean; harness?: HarnessId; approvalHash?: string }>) {
+    toggleMcpServersMany(items: Array<{ id: string; expect?: string; enabled: boolean; harness?: HarnessId; approvalHash?: string }>) {
       return toggleMcpServersMany(options.home, options, items, {
         allowPart: (partId, hash) => engine.allowPart(partId, hash),
         denyPart: (partId) => engine.denyPart(partId),
@@ -3741,7 +3900,7 @@ export function openEngine(options: EngineOptions) {
     toggleCommand(id: string, enabled: boolean): CommandToggleResult {
       return toggleCommand(options.home, options, id, enabled);
     },
-    toggleCommandsMany(items: Array<{ id: string; enabled: boolean }>) {
+    toggleCommandsMany(items: Array<{ id: string; expect?: string; enabled: boolean }>) {
       return toggleCommandsMany(options.home, options, items);
     },
     terminalEnvironment(detectOpts: TerminalDetectOptions = {}): TerminalEnvironment {
@@ -3993,13 +4152,14 @@ export function openEngine(options: EngineOptions) {
     // With run.dry this changes nothing and only tells run what it would do.
     restore(includeReloads = false, run?: RestoreRun, reloadsOut?: string[]): string[] {
       const dry = run?.dry === true;
+      const scope = run?.scope ?? { kind: "all" as const };
       const reloads: string[] = [];
       const switchedAgents = new Set<string>();
       // An engine opened from settings takes its homes and the places it may write from the settings Restore reads
       // under the lock; one opened with its own homes keeps exactly those.
       let current: ApplyOptions = options;
       // Harness switches are put back first: they depend on nothing else here, so a later refusal cannot strand them.
-      const switched = restoreSwitches(options.home, switchedAgents, run);
+      const switched = scope.kind === "switched-off" ? [] : restoreSwitches(options.home, switchedAgents, run, baseHomes);
       const cleaned = restored(() => restore(options.home, (settings) => {
         if (options.settingsRoots) {
           const base = options.settingsRoots(settings);
@@ -4012,27 +4172,41 @@ export function openEngine(options: EngineOptions) {
       const notices = [...switched, ...cleaned.notices];
       const failedLines: string[] = [];
       try {
-        // The profiles are switched off only while the file still holds the very profiles Restore checked and cleaned
-        // from; otherwise the cleanup above stands and the rest is said to be undone. The check runs once the switched-off
-        // profiles are written aside, just before they replace the file, so only an edit landing between that read and
-        // the replacement itself can still be lost.
-        const partial = (why: string) => new PackdeckError(`every yes for hooks and tool servers was taken back, but Restore did not switch the profiles off or put quarantined folders back: ${why}`);
-        if (!dry) saveProfiles(options.home, profiles.map((profile) => ({ ...profile, on: false })), () => {
-          // The file itself is compared, not what it reads as, so a profiles file removed since is not written back.
-          let now: string | null;
-          try {
-            now = profilesVersion(options.home);
-          } catch (error) {
-            throw partial(`Packdeck could not read its profiles again (${(error as NodeJS.ErrnoException).code ?? (error instanceof Error ? error.message : String(error))})`);
-          }
-          if (now !== version) throw partial("its profiles changed while Restore ran");
-        });
-        for (const profile of profiles) if (profile.on) run?.note("profile", profile.name);
-        const packs = loadPacks(options.home);
-        const isCopy = copySwitch(packs);
-        const kept = stillOff(packs);
-        if (!dry) saveSwitches(options.home, loadSwitches(options.home).flatMap((item) => (isCopy(item) ? [item] : kept(item))));
-        const result = restoreAllQuarantined(options.home, current.allowRoots, run);
+        if (scope.kind === "all") {
+          // The profiles are switched off only while the file still holds the very profiles Restore checked and cleaned
+          // from; otherwise the cleanup above stands and the rest is said to be undone. The check runs once the switched-off
+          // profiles are written aside, just before they replace the file, so only an edit landing between that read and
+          // the replacement itself can still be lost.
+          const partial = (why: string) => new PackdeckError(`every yes for hooks and tool servers was taken back, but Restore did not switch the profiles off or put quarantined folders back: ${why}`);
+          if (!dry) saveProfiles(options.home, profiles.map((profile) => ({ ...profile, on: false })), () => {
+            // The file itself is compared, not what it reads as, so a profiles file removed since is not written back.
+            let now: string | null;
+            try {
+              now = profilesVersion(options.home);
+            } catch (error) {
+              throw partial(`Packdeck could not read its profiles again (${(error as NodeJS.ErrnoException).code ?? (error instanceof Error ? error.message : String(error))})`);
+            }
+            if (now !== version) throw partial("its profiles changed while Restore ran");
+          });
+          for (const profile of profiles) if (profile.on) run?.note("profile", profile.name);
+        }
+        if (scope.kind !== "switched-off") {
+          const packs = loadPacks(options.home);
+          const isCopy = copySwitch(packs);
+          const kept = stillOff(packs);
+          const existing = loadSwitches(options.home);
+          const next = existing.flatMap((item) => {
+            if (isCopy(item)) return [item];
+            const readers = switchReaders(item);
+            const held = kept(item);
+            const released = new Set(readers.filter((id) => (scope.kind === "all" || scope.agent === id) && !held.some((off) => off.harness === id)));
+            if (!released.size) return scope.kind === "all" ? held : [item];
+            for (const id of released) run?.note("switch", `${item.relativePath ?? item.name} in ${item.packId} for ${nameOf(id)}`);
+            return scope.kind === "all" ? held : otherReaders(item, released);
+          });
+          if (!dry && (scope.kind === "all" || JSON.stringify(next) !== JSON.stringify(existing))) saveSwitches(options.home, next);
+        }
+        const result = restoreAllQuarantined(options.home, current.allowRoots, run, scope.kind === "agent" ? registry().all : undefined);
         // A later step can fail before the final blocked-skill error is built.
         for (const { entry, error } of result.failed) {
           const waiting = isLeftOut(entry.originalPath);
@@ -4068,21 +4242,23 @@ export function openEngine(options: EngineOptions) {
           run?.note("kept", "switched-off tool servers", undefined, (err as Error).message);
           notices.push(`Packdeck could not restore stashed MCP servers: ${err instanceof Error ? err.message : String(err)}`);
         }
-        try {
-          const translated = restoreMcpTranslations({ ...current, home: options.home }, run);
-          notices.push(...translated.notices);
-          if (includeReloads) reloads.push(...translated.effects);
-        } catch (err) {
-          run?.note("kept", "translated tool servers", undefined, (err as Error).message);
-          notices.push(`Packdeck could not restore translated MCP servers: ${err instanceof Error ? err.message : String(err)}`);
+        if (scope.kind !== "switched-off") {
+          try {
+            const translated = restoreMcpTranslations({ ...current, home: options.home }, run);
+            notices.push(...translated.notices);
+            if (includeReloads) reloads.push(...translated.effects);
+          } catch (err) {
+            run?.note("kept", "translated tool servers", undefined, (err as Error).message);
+            notices.push(`Packdeck could not restore translated MCP servers: ${err instanceof Error ? err.message : String(err)}`);
+          }
+          try {
+            finishRestore(options.home, current, run);
+          } catch (err) {
+            run?.note("kept", "the last bytes of your agents' settings", undefined, (err as Error).message);
+            notices.push(`Packdeck could not put back the last bytes of your agents' settings: ${err instanceof Error ? err.message : String(err)}`);
+          }
         }
-        try {
-          finishRestore(options.home, current, run);
-        } catch (err) {
-          run?.note("kept", "the last bytes of your agents' settings", undefined, (err as Error).message);
-          notices.push(`Packdeck could not put back the last bytes of your agents' settings: ${err instanceof Error ? err.message : String(err)}`);
-        }
-        const entityResult = restoreAllQuarantinedEntities(options.home, current.allowRoots, run);
+        const entityResult = restoreAllQuarantinedEntities(options.home, current.allowRoots, run, entityReaders(current.homes));
         if (includeReloads && entityResult.restored.length > 0) {
           for (const spec of registry(current.homes).specs) {
             if (entityResult.restored.some((item) => item.harnesses?.includes(spec.id) || item.harness === spec.id || spec.reads.includes(item.rootId))) {
@@ -4105,7 +4281,7 @@ export function openEngine(options: EngineOptions) {
         }
         if (includeReloads && (result.restored.length || switchedAgents.size)) {
           for (const spec of registry(current.homes).specs) {
-            if ((spec.manifest && switchedAgents.has(spec.display)) || result.restored.some(({ rootId }) => spec.reads.includes(rootId))) reloads.push(reloadLine(spec));
+            if ((spec.manifest && (switchedAgents.has(`agent:${spec.id}`) || switchedAgents.has(spec.display))) || result.restored.some(({ rootId }) => spec.reads.includes(rootId))) reloads.push(reloadLine(spec));
           }
         }
       } catch (error) {
@@ -4119,7 +4295,7 @@ export function openEngine(options: EngineOptions) {
         throw error;
       }
       if (failedLines.length > 0 && !dry) {
-        const error = new PackdeckError(`Restored settings, but ${failedLines.length} quarantined folder(s) stayed in disabled: ${failedLines.join("; ")}${notices.length > 0 ? `; ${notices.join("; ")}` : ""}`);
+        const error = new PackdeckError(`${restoredWhat(scope)}, but ${failedLines.length} quarantined folder(s) stayed in disabled: ${failedLines.join("; ")}${notices.length > 0 ? `; ${notices.join("; ")}` : ""}`);
         throw withRestoreDetail(error, run?.leftovers([...failedLines, ...notices], undefined, new Set([GROK_EFFECT])));
       }
       if (reloadsOut) reloadsOut.push(...reloads);
@@ -4168,7 +4344,7 @@ export function openEngine(options: EngineOptions) {
   };
   const switchOn = (name: string): ApplyReport => {
     const report = switching(() => engine.on(name));
-    recordDirectReceipt(options.home, "profile", `Switch profile ${name} on`, report.effects, `Switch ${name} off to reverse, or use Restore agent settings (also clears approvals).`);
+    recordDirectReceipt(options.home, "profile", `Switch profile ${name} on`, report.effects, `Switch ${name} off to reverse, or use Restore agent settings (All agents also clears approvals).`);
     return report;
   };
   const switchOff = (name: string): ApplyReport => {
@@ -4252,8 +4428,22 @@ export function openEngine(options: EngineOptions) {
       recordDirectReceipt(options.home, "skill", `Switch skill ${name}${scope ? ` ${scope}` : ""} ${on ? "on" : "off"}`, report.effects, `Switch ${name} ${on ? "off" : "on"} to reverse, or use Restore agent settings.`);
       return report;
     }),
-    skillSwitchMany: (input: Parameters<typeof engine.skillSwitchMany>[0]) => locked(() => {
-      const report = switching(() => engine.skillSwitchMany(input));
+    skillSwitchMany: (input: Parameters<typeof engine.skillSwitchMany>[0], forUndo = false) => locked(() => {
+      const report = switching(() => {
+        if (!forUndo && !input.some((item) => item.expect !== undefined)) return engine.skillSwitchMany(input);
+        const packs = loadPacks(options.home);
+        const read = () => libraryStates(packs, loadSwitches(options.home), options.homes.inactiveAgents);
+        const before = read();
+        const skills = packs.flatMap((pack) => pack.skills);
+        checkSkillUndo(input, before, skills);
+        const result = engine.skillSwitchMany(input);
+        const after = read();
+        const changed = changedSkills<typeof input[number]>(input, (item) => item.enabled, before, after);
+        return { ...result, changedSkills: changed.flatMap((item) => {
+          const expect = skillUndoKey(item, after(item), skills);
+          return expect ? [{ ...item, expect }] : [];
+        }) };
+      });
       const action = input.length === 1
         ? `Switch skill ${input[0].name}${input[0].harness ? ` for ${input[0].harness}` : ""} ${input[0].enabled ? "on" : "off"}`
         : `Switch ${input.length} skills`;
@@ -4268,8 +4458,22 @@ export function openEngine(options: EngineOptions) {
       recordDirectReceipt(options.home, "skill", `Switch installed skill ${input.relativePath}${target} ${input.enabled ? "on" : "off"}`, report.effects, "Toggle the skill back, or use Restore agent settings.");
       return report;
     }),
-    toggleInstalledMany: (input: Parameters<typeof engine.toggleInstalledMany>[0]) => locked(() => {
-      const report = switching(() => engine.toggleInstalledMany(input));
+    toggleInstalledMany: (input: Parameters<typeof engine.toggleInstalledMany>[0], forUndo = false) => locked(() => {
+      const report = switching(() => {
+        if (!("items" in input) || (!forUndo && !input.items.some((item) => item.expect !== undefined))) return engine.toggleInstalledMany(input);
+        const lookup = switchLookup();
+        const inventory = lookup.inventory();
+        const before = installedStates(inventory);
+        checkSkillUndo(input.items, before, inventory);
+        const result = engine.toggleInstalledMany(input, lookup);
+        const now = engine.installed();
+        const after = installedStates(now);
+        const changed = changedSkills(input.items, () => input.enabled, before, after);
+        return { ...result, changedSkills: changed.flatMap((item) => {
+          const expect = skillUndoKey(item, after(item), now);
+          return expect ? [{ ...item, expect }] : [];
+        }) };
+      });
       const count = "items" in input ? input.items.length : input.names.length;
       recordDirectReceipt(options.home, "skill", `Switch ${count} installed skill${count === 1 ? "" : "s"} ${input.enabled ? "on" : "off"}`, report.effects, "Toggle those skills back, or use Restore agent settings.");
       return report;
@@ -4280,19 +4484,24 @@ export function openEngine(options: EngineOptions) {
     setBatchLibrarySwitch: (...args: Parameters<typeof engine.setBatchLibrarySwitch>) => locked(() => engine.setBatchLibrarySwitch(...args)),
     setPackageRunners: (...args: Parameters<typeof engine.setPackageRunners>) => locked(() => engine.setPackageRunners(...args)),
     setAskPanel: (...args: Parameters<typeof engine.setAskPanel>) => locked(() => engine.setAskPanel(...args)),
-    restorePlan: (): RestorePlan => listRestore(viewsAllowed(options.home)),
+    agentName: nameOf,
+    restorePlan: (scope?: RestoreScope): RestorePlan => listRestore(viewsAllowed(options.home), scope),
     // expect is the sha256 of a list the person was shown: when Restore would now do anything else, it puts nothing back and names what it had already done.
     // done is told what this Restore did, in the list's words; leftovers receives any leftover folders or files on normal completion.
-    restore: (includeReloads = false, held: { expect?: string; done?: (plan: RestorePlan) => void; leftovers?: (detail: RestoreLeftoverDetail) => void } = {}) => {
+    restore: (includeReloads = false, held: { expect?: string; scope?: RestoreScope; done?: (plan: RestorePlan) => void; leftovers?: (detail: RestoreLeftoverDetail) => void } = {}) => {
+      const scope = normalizeRestoreScope(held.scope, held.scope?.kind === "agent" ? registry().homes.agentNames : undefined);
+      const full = scope.kind === "all";
       let trouble: string | null = null;
       let stopping = "";
       let withdrawal = "";
       let notices: string[];
-      const run = new RestoreRun(false);
+      const run = new RestoreRun(false, scope, restoredWhat(scope));
+      const report = (folder: ClosedFolder) => relevantFolder(scope, folder) ||
+        run.changes.some((change) => change.group === "kept" && change.file && insideClosed([folder], change.file));
       const reloadsOut: string[] = [];
       let views = false;
       const asListed = (done: () => string[] = () => []) => {
-        if (held.expect !== undefined && listRestore(views).sha256 !== held.expect) throw new RestoreChanged(done());
+        if (held.expect !== undefined && selectedRestore(views, scope).plan().sha256 !== held.expect) throw new RestoreChanged(done());
       };
       // What an interrupted write still owes, which finishing it changes. A record that cannot be read is left to the
       // recovery that follows to report.
@@ -4308,19 +4517,30 @@ export function openEngine(options: EngineOptions) {
         notices = locked(() => {
           // Finishing an interrupted write may have changed what Restore finds.
           asListed(() => [
-            ...(views && !withdrawal ? ["took back your yes for local code views"] : []),
+            ...(full && views && !withdrawal ? ["took back your yes for local code views"] : []),
             ...(before.pending || owed().waiting !== before.waiting ? [trouble === null ? "finished an interrupted plugin write" : "tried to finish an interrupted plugin write"] : []),
           ]);
-          const result = leavingClosed((closed, lines) => {
+          const result = leavingClosed((closed, skips) => {
             noteBefore(run, views, closed);
-            for (const [index, folder] of closed.entries()) {
-              run.leftover({ kind: "kept", folder: folder.path, reason: "Restore skipped this folder. See Full details for how to try again." }, lines[index]);
-            }
+            const recorded = new Set<ClosedFolder>();
+            const recordSkipped = () => {
+              for (const { folder, line } of skips) {
+                if (recorded.has(folder) || !closed.includes(folder) || !report(folder)) continue;
+                recorded.add(folder);
+                run.leftover({ kind: "kept", folder: folder.path, reason: "Restore skipped this folder. See Full details for how to try again." }, line);
+              }
+            };
+            // The first reason recorded for a folder is the one shown, so this goes before Restore names what is inside it.
+            recordSkipped();
             try {
-              return engine.restore(includeReloads, run, reloadsOut);
+              const notices = engine.restore(includeReloads, run, reloadsOut);
+              recordSkipped();
+              return notices;
             } catch (error) {
-              if (closed.length && error instanceof Error) {
+              recordSkipped();
+              if (recorded.size && error instanceof Error) {
                 const prior = (error as { detail?: RestoreLeftoverDetail }).detail;
+                const lines = skips.filter(({ folder }) => report(folder)).map(({ line }) => line);
                 withRestoreDetail(error, run.leftovers([...(prior?.details ?? []), ...lines], prior ? (prior.customHeadline ? prior.headline : undefined) : error.message, new Set([GROK_EFFECT])));
               }
               throw error;
@@ -4328,17 +4548,28 @@ export function openEngine(options: EngineOptions) {
           }, (notices, lines) => [...notices, ...lines],
             (once) => `it restored nothing there and kept its record of what it wrote there; hooks and tool servers there may still run. ${once}, run Restore again.`,
             (once) => `it restored nothing there and kept its record of what it wrote there. ${once}, run Restore again.`,
-            closedFolders(registry().homes, true),
-            "it restored nothing for Gemini CLI.");
-          recordDirectReceipt(options.home, "restore", "Restore agent settings", result, "Your library stays intact; turn profiles back on and re-approve any hooks or MCP servers you want active.");
+            closedFolders(options.homes, true),
+            "it restored nothing for Gemini CLI.",
+            report);
+          const receiptLabel = scope.kind === "switched-off"
+            ? "Return switched-off items"
+            : scope.kind === "agent"
+              ? `Restore ${nameOf(scope.agent)}`
+              : "Restore agent settings";
+          const receiptRecovery = scope.kind === "all"
+            ? "Your library stays intact; turn profiles back on and re-approve any hooks or MCP servers you want active."
+            : "Your library, active profiles, and SHA-256 approvals stay intact.";
+          recordDirectReceipt(options.home, "restore", receiptLabel, result, receiptRecovery);
           return result;
         }, (error) => { trouble = error instanceof Error ? error.message : String(error); }, () => {
           views = viewsAllowed(options.home);
-          // Checked before the first thing Restore changes, the yes for code views.
+          // Check before recovery, including before All agents takes back the yes for code views.
           asListed();
           before = owed();
-          try { stopping = withdrawViews(options.home); }
-          catch (error) { withdrawal = (error as Error).message; }
+          if (full) {
+            try { stopping = withdrawViews(options.home); }
+            catch (error) { withdrawal = (error as Error).message; }
+          }
         });
       } catch (error) {
         if (withdrawal) {
@@ -4391,35 +4622,49 @@ export function openEngine(options: EngineOptions) {
     },
     toggleHook: (...args: Parameters<typeof engine.toggleHook>) => locked(() => {
       const { base } = publicationHome(options.home);
-      const result = switching(() => engine.toggleHook(...args), nextSwitch);
+      const result = switching(() => {
+        const done = engine.toggleHook(...args);
+        return { ...done, undoKeys: undoKeys("hook", done.changed && done.undoHarness ? [done.hook] : []) };
+      }, nextSwitch);
       if (result.needsConfirmation) return { ...result, effects: [] };
       const [id, on, harness] = args;
       const action = result.notices.length ? "Restore shared hook" : `Switch hook ${id}${harness ? ` for ${harness}` : ""} ${on ? "on" : "off"}`;
-      recordHookSwitchReceipt(base, action, result, "Toggle the hook back, or use Restore agent settings (also clears approvals).");
+      recordHookSwitchReceipt(base, action, result, "Toggle the hook back, or use Restore agent settings (All agents also clears approvals).");
       return result;
     }),
     toggleHooksMany: (...args: Parameters<typeof engine.toggleHooksMany>) => locked(() => {
       const { base } = publicationHome(options.home);
-      const result = switching(() => engine.toggleHooksMany(...args));
+      const result = switching(() => {
+        checkUndo("hook", args[0], () => engine.hooks());
+        const done = engine.toggleHooksMany(...args);
+        return { ...done, undoKeys: undoKeys("hook", changedRows(done.hooks, done.changedTargets)) };
+      });
       if (result.needsConfirmation) return { ...result, effects: [] };
-      recordHookSwitchReceipt(base, `Switch ${args[0].length} hook${args[0].length === 1 ? "" : "s"}`, result, "Toggle those hooks back, or use Restore agent settings (also clears approvals).");
+      recordHookSwitchReceipt(base, `Switch ${args[0].length} hook${args[0].length === 1 ? "" : "s"}`, result, "Toggle those hooks back, or use Restore agent settings (All agents also clears approvals).");
       return result;
     }),
     switchNamedHooks: (...args: Parameters<typeof engine.switchNamedHooks>) => locked(() => {
       const { base } = publicationHome(options.home);
       const result = switching(() => engine.switchNamedHooks(...args));
-      recordHookSwitchReceipt(base, `Switch ${args[0].length} hooks`, result, "Toggle those hooks back, or use Restore agent settings (also clears approvals).");
+      recordHookSwitchReceipt(base, `Switch ${args[0].length} hooks`, result, "Toggle those hooks back, or use Restore agent settings (All agents also clears approvals).");
       return result;
     }),
     toggleAgent: (...args: Parameters<typeof engine.toggleAgent>) => locked(() => {
-      const result = switching(() => engine.toggleAgent(...args), nextSwitch);
+      const result = switching(() => {
+        const done = engine.toggleAgent(...args);
+        return { ...done, undoKeys: undoKeys("agent", done.changed && done.undoHarness ? [done.agent] : []) };
+      }, nextSwitch);
       if (result.shared) return { ...result, effects: [] };
       const [id, on, harness, , told = harness ? [harness] : []] = args;
       recordDirectReceipt(options.home, "subagent", `Switch subagent ${id}${told.length ? ` for ${told.join(", ")}` : ""} ${on ? "on" : "off"}`, result.effects, "Toggle the subagent back, or use Restore agent settings.");
       return result;
     }),
     toggleAgentsMany: (...args: Parameters<typeof engine.toggleAgentsMany>) => locked(() => {
-      const result = switching(() => engine.toggleAgentsMany(...args));
+      const result = switching(() => {
+        checkUndo("agent", args[0], () => engine.agents());
+        const done = engine.toggleAgentsMany(...args);
+        return { ...done, undoKeys: undoKeys("agent", changedRows(done.agents, done.changedTargets)) };
+      });
       if (result.shared) return { ...result, effects: [] };
       recordDirectReceipt(options.home, "subagent", `Switch ${args[0].length} subagent${args[0].length === 1 ? "" : "s"}`, result.effects, "Toggle those subagents back, or use Restore agent settings.");
       return result;
@@ -4427,25 +4672,39 @@ export function openEngine(options: EngineOptions) {
     applyMcpTranslation: (...args: Parameters<typeof engine.applyMcpTranslation>) => locked(() => engine.applyMcpTranslation(...args)),
     toggleMcpServer: (...args: Parameters<typeof engine.toggleMcpServer>) => locked(() => {
       const { base } = publicationHome(options.home);
-      const result = switching(() => engine.toggleMcpServer(...args), nextSwitch);
+      const result = switching(() => {
+        const done = engine.toggleMcpServer(...args);
+        return { ...done, undoKeys: undoKeys("mcp", done.changed ? [done.mcp] : []) };
+      }, nextSwitch);
       const [id, on, harness] = args;
-      recordDirectReceipt(base, "mcp", `Switch MCP server ${id}${harness ? ` for ${harness}` : ""} ${on ? "on" : "off"}`, result.effects, "Toggle the MCP server back, or use Restore agent settings (also clears approvals).");
+      recordDirectReceipt(base, "mcp", `Switch MCP server ${id}${harness ? ` for ${harness}` : ""} ${on ? "on" : "off"}`, result.effects, "Toggle the MCP server back, or use Restore agent settings (All agents also clears approvals).");
       return result;
     }),
     toggleMcpServersMany: (...args: Parameters<typeof engine.toggleMcpServersMany>) => locked(() => {
       const { base } = publicationHome(options.home);
-      const result = switching(() => engine.toggleMcpServersMany(...args));
-      recordDirectReceipt(base, "mcp", `Switch ${args[0].length} MCP server${args[0].length === 1 ? "" : "s"}`, result.effects, "Toggle those MCP servers back, or use Restore agent settings (also clears approvals).");
+      const result = switching(() => {
+        checkUndo("mcp", args[0], () => engine.mcpServers());
+        const done = engine.toggleMcpServersMany(...args);
+        return { ...done, undoKeys: undoKeys("mcp", done.results.filter((item) => item.changed).map((item) => item.mcp)) };
+      });
+      recordDirectReceipt(base, "mcp", `Switch ${args[0].length} MCP server${args[0].length === 1 ? "" : "s"}`, result.effects, "Toggle those MCP servers back, or use Restore agent settings (All agents also clears approvals).");
       return result;
     }),
     toggleCommand: (...args: Parameters<typeof engine.toggleCommand>) => locked(() => {
-      const result = switching(() => engine.toggleCommand(...args), nextSwitch);
+      const result = switching(() => {
+        const done = engine.toggleCommand(...args);
+        return { ...done, undoKeys: undoKeys("command", done.changed ? [done.command] : []) };
+      }, nextSwitch);
       const [id, on] = args;
       recordDirectReceipt(options.home, "command", `Switch command ${id} ${on ? "on" : "off"}`, result.effects, "Toggle the command back, or use Restore agent settings.");
       return result;
     }),
     toggleCommandsMany: (...args: Parameters<typeof engine.toggleCommandsMany>) => locked(() => {
-      const result = switching(() => engine.toggleCommandsMany(...args));
+      const result = switching(() => {
+        checkUndo("command", args[0], () => engine.commands());
+        const done = engine.toggleCommandsMany(...args);
+        return { ...done, undoKeys: undoKeys("command", done.results.filter((item) => item.changed).map((item) => item.command)) };
+      });
       recordDirectReceipt(options.home, "command", `Switch ${args[0].length} command${args[0].length === 1 ? "" : "s"}`, result.effects, "Toggle those commands back, or use Restore agent settings.");
       return result;
     }),
@@ -4626,8 +4885,8 @@ export function envOptions(env: NodeJS.ProcessEnv, baseHomes: Homes, settings: P
 }
 
 // Settings that cannot be read are never taken as defaults: without them Packdeck cannot know every folder it may
-// have changed. Each step stops on the read error, except Restore, which goes the one way every Restore goes: under
-// the write lock and once no agent command Packdeck started is running, it takes back every yes, then reads the
+// have changed. Each step stops on the read error, except Restore: under the write lock and once no agent
+// command Packdeck started is running, it takes back every yes for All agents only, then reads the
 // settings and either cleans within the folders they name or says what it did not do. Each other step reads the
 // settings again, so once the file is repaired the next step opens Packdeck as usual without a restart.
 // Packdeck opened that way is kept: work it started, such as an import and its thread notes, Cancel and the quit's
@@ -4643,7 +4902,7 @@ function settingsUnread(env: NodeJS.ProcessEnv, home: string, network: NetworkOp
   // Opened with no skill folders of the settings' own: Restore takes the ones it may write from its own read.
   const forRestore = () => engine ?? openEngine(envOptions(env, homesFromEnv(env, undefined, platform), { singleSkillSwitch: "off" }, network, worker, platform));
   const restore: ReturnType<typeof openEngine>["restore"] = (includeReloads, held) => forRestore().restore(includeReloads, held);
-  const restorePlan = () => forRestore().restorePlan();
+  const restorePlan: ReturnType<typeof openEngine>["restorePlan"] = (scope) => forRestore().restorePlan(scope);
   // A member that is an object, such as threads, is the opened engine's own, so its methods keep their shape.
   const member = (key: PropertyKey) => {
     const found = opened();

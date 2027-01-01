@@ -57,17 +57,18 @@ function files(root: string): Record<string, string> {
 }
 
 function oneAtATime(engine: Engine, items: Item[]) {
-  const effects = new Set<string>(), errors: Array<{ id: string; error: string }> = [], results: Array<{ id: string; changed: boolean }> = [];
+  const effects = new Set<string>(), errors: Array<{ id: string; error: string }> = [], results: Array<{ id: string; changed: boolean }> = [], undoable = new Set<string>();
   for (const { id, enabled, approvalHash } of items) {
     try {
       const done = engine.toggleMcpServer(id, enabled, undefined, approvalHash);
       results.push({ id: done.mcp.id, changed: done.changed });
       for (const effect of done.effects) effects.add(effect);
+      for (const key of Object.keys(done.undoKeys)) undoable.add(key);
     } catch (error) {
       errors.push({ id, error: (error as Error).message });
     }
   }
-  return { results, effects: [...effects], errors };
+  return { results, effects: [...effects], errors, undoable: [...undoable].sort() };
 }
 
 test("bounded check: a set of servers switched together leaves what switching them one at a time leaves", (t) => {
@@ -109,10 +110,11 @@ test("bounded check: a set of servers switched together leaves what switching th
     roots.forEach(reset);
     const one = oneAtATime(open(roots[0]), items);
     const engine = open(roots[1]);
-    const set = engine.toggleMcpServersMany(items);
+    // Each key holds its own root's paths, so the two sides share only which servers Undo can take back.
+    const { undoKeys, ...set } = engine.toggleMcpServersMany(items);
     const what = JSON.stringify(items.map(({ id, enabled }) => [id, enabled]));
     const plain = (value: unknown) => JSON.stringify(value).replaceAll(JSON.stringify(roots[0]).slice(1, -1), "ROOT").replaceAll(JSON.stringify(roots[1]).slice(1, -1), "ROOT");
-    assert.equal(plain({ ...set, results: set.results.map(({ mcp, changed }) => ({ id: mcp.id, changed })) }), plain(one), what);
+    assert.equal(plain({ ...set, results: set.results.map(({ mcp, changed }) => ({ id: mcp.id, changed })), undoable: Object.keys(undoKeys).sort() }), plain(one), what);
     assert.deepEqual(files(roots[1]), files(roots[0]), what);
     // Every changed server is described as the library lists it after the set.
     const now = engine.mcpServers();

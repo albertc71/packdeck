@@ -10,7 +10,7 @@ import { frontMatterText } from "./front-matter.ts";
 import { agentName, HARNESSES, reloadLine } from "./harness-registry.ts";
 import { buildInstalledInventory, codexPluginSkillFile, codexPluginSkillName } from "./harness-state.ts";
 import type { LoadoutWarning } from "./loadout.ts";
-import { entityAllowRoots, harnessesForRoot, installedCommandRoots, packFilesRoot, pluginSlug, resolveInstalledCommandFile, safeReadPlainBytes } from "./paths.ts";
+import { entityAllowRoots, harnessesForRoot, insideRoot, installedCommandRoots, linkPlaces, packFilesRoot, pluginSlug, resolveInstalledCommandFile, safeReadPlainBytes, sameSpelling } from "./paths.ts";
 import { COMMAND_SKILL_FILE_RE, COMMANDS_RECORD, gateFrontMatter, isSafeRelativeCommandPath, packParts, readCommandRecord, type Inventory } from "./plugin-parts.ts";
 import { assertEntityRestoreRoute, quarantineEntity, restoreQuarantinedEntity } from "./quarantine.ts";
 import { resolveLinks } from "./resolve-links.ts";
@@ -129,6 +129,21 @@ function walkCommandFiles(dir: string, base: string, out: Array<{ full: string; 
       out.push({ full, rel: path.relative(base, full).split(path.sep).join("/"), isSymlink: false });
     }
   }
+}
+
+// A link in another agent's command folder can be dangling only because this file is in quarantine.
+export function commandReaders(homes: Homes) {
+  const place = (file: string) => sameSpelling(linkPlaces(file).at(-1)!);
+  const roots = installedCommandRoots(homes).map(({ harness, folder }) => {
+    const files: Parameters<typeof walkCommandFiles>[2] = [];
+    walkCommandFiles(folder, folder, files, undefined);
+    const aliases = new Set(files.filter((entry) => entry.isSymlink).map((entry) => place(entry.full)));
+    return { harness, folder: place(folder), aliases };
+  });
+  return (file: string) => {
+    const target = place(file);
+    return new Set(roots.filter(({ folder, aliases }) => insideRoot(target, [folder]) || aliases.has(target)).map(({ harness }) => harness));
+  };
 }
 
 function collectSkillsForCollisions(homes: Homes, home: string): Array<{ name: string; packId: string; harnesses: HarnessId[] }> {

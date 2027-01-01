@@ -47,7 +47,11 @@ export interface RestoreLeftoverDetail {
   superseded?: string[];
   // True when headline names a failure rather than the auto-generated leftover count.
   customHeadline?: boolean;
+  // How a counted headline opens, such as Restored Codex.
+  restored?: string;
 }
+
+export const RESTORED_SETTINGS = "Restored settings";
 
 const REMOVABLE_KINDS: ReadonlySet<RestoreLeftoverKind> = new Set(["claude-cache", "removable-copy"]);
 
@@ -104,14 +108,14 @@ function uniqueStrings(values: readonly string[]): string[] {
   return [...new Set(values)];
 }
 
-export function restoreLeftoverHeadline(folders: readonly RestoreLeftoverFolder[], otherCount: number): string {
+export function restoreLeftoverHeadline(folders: readonly RestoreLeftoverFolder[], otherCount: number, restored = RESTORED_SETTINGS): string {
   const folderCount = folders.filter((item) => !item.isFile).length;
   const fileCount = folders.filter((item) => item.isFile).length;
   const parts: string[] = [];
   if (folderCount > 0) parts.push(plural(folderCount, "leftover folder"));
   if (fileCount > 0) parts.push(plural(fileCount, "leftover file"));
   if (otherCount > 0) parts.push(plural(otherCount, folderCount + fileCount > 0 ? "other notice" : "notice"));
-  return parts.length > 0 ? `Restored settings, with ${joinWords(parts)}.` : "Restored settings, with leftovers.";
+  return `${restored}, with ${parts.length > 0 ? joinWords(parts) : "leftovers"}.`;
 }
 
 export function appendRestoreOther(detail: RestoreLeftoverDetail, extra: readonly string[]): RestoreLeftoverDetail {
@@ -120,7 +124,7 @@ export function appendRestoreOther(detail: RestoreLeftoverDetail, extra: readonl
   if (added.length === 0) return detail;
   const other = uniqueStrings([...detail.other, ...added]);
   const details = uniqueStrings([...detail.details, ...added]);
-  const headline = detail.customHeadline ? detail.headline : restoreLeftoverHeadline(detail.folders, other.length);
+  const headline = detail.customHeadline ? detail.headline : restoreLeftoverHeadline(detail.folders, other.length, detail.restored);
   return { ...detail, headline, other, details };
 }
 
@@ -156,11 +160,15 @@ export function summarizeRestoreLeftovers(input: {
   other?: readonly string[];
   details: readonly string[];
   baseHeadline?: string;
+  restored?: string;
+  // Only a full Restore takes back the yes for hooks and tool servers.
+  yesKept?: boolean;
   auditFailed?: boolean;
   sep?: "/" | "\\";
 }): RestoreLeftoverDetail {
   const sep: "/" | "\\" = input.sep ?? "/";
   const auditFailed = input.auditFailed === true;
+  const noYes = input.yesKept ? "" : " without a current yes";
   type Group = { key: string; folder: string; isFile: boolean; entries: RestoreLeftoverEntry[] };
   const groups = new Map<string, Group>();
   for (const entry of input.entries) {
@@ -212,14 +220,15 @@ export function summarizeRestoreLeftovers(input: {
     const unsafe = auditFailed || unsafeKeys.has(group.key);
     if (unsafe) for (const entry of group.entries) if (entry.advice) superseded.add(entry.advice);
     const removable = !unsafe && (kinds.has("claude-cache") || kinds.has("removable-copy"));
-    const observed = observedPhrase(new Set(group.entries.map((entry) => entry.observed).filter((item): item is RestoreLeftoverObserved => item !== undefined)));
+    const seen = observedPhrase(new Set(group.entries.map((entry) => entry.observed).filter((item): item is RestoreLeftoverObserved => item !== undefined)));
+    const observed = seen === "files" && input.yesKept ? "none" : seen;
     const cacheParent = removable ? parentOfChild.get(group.key) : undefined;
 
     let summary: string;
     if (removable) {
       if (kinds.has("claude-cache")) {
         summary = observed === "parts"
-          ? "Claude Code kept Packdeck's old plugin copies here, still holding hooks or tool servers without a current yes; you can delete this folder."
+          ? `Claude Code kept Packdeck's old plugin copies here, still holding hooks or tool servers${noYes}; you can delete this folder.`
           : observed === "manifest"
             ? "Claude Code kept Packdeck's old plugin copies here with an unexpected plugin manifest; you can delete this folder."
             : observed === "files"
@@ -227,7 +236,7 @@ export function summarizeRestoreLeftovers(input: {
               : "Claude Code kept Packdeck's old plugin copies here; you can delete this folder.";
       } else if (cacheParent) {
         summary = observed === "parts"
-          ? "Claude Code kept this old plugin copy, still holding hooks or tool servers without a current yes; you can remove this folder or delete the cache folder."
+          ? `Claude Code kept this old plugin copy, still holding hooks or tool servers${noYes}; you can remove this folder or delete the cache folder.`
           : observed === "manifest"
             ? "Claude Code kept this old plugin copy with an unexpected plugin manifest; you can remove this folder or delete the cache folder."
             : observed === "files"
@@ -235,7 +244,7 @@ export function summarizeRestoreLeftovers(input: {
               : "Claude Code kept this old plugin copy; you can remove this folder or delete the cache folder.";
       } else {
         summary = observed === "parts"
-          ? "Still holds hooks or tool servers without a current yes; remove this folder to take them out."
+          ? `Still holds hooks or tool servers${noYes}; remove this folder to take them out.`
           : observed === "manifest"
             ? "Plugin manifest does not match what Packdeck writes; remove this folder to take it out."
             : observed === "files"
@@ -301,8 +310,8 @@ export function summarizeRestoreLeftovers(input: {
   const other = uniqueStrings(input.other ?? []);
   const details = uniqueStrings(input.details);
   const customHeadline = input.baseHeadline !== undefined;
-  const headline = customHeadline ? input.baseHeadline! : restoreLeftoverHeadline(folders, other.length);
-  return { headline, folders, other, details, ...(superseded.size ? { superseded: [...superseded] } : {}), ...(customHeadline ? { customHeadline: true } : {}) };
+  const headline = customHeadline ? input.baseHeadline! : restoreLeftoverHeadline(folders, other.length, input.restored);
+  return { headline, folders, other, details, ...(input.restored === undefined ? {} : { restored: input.restored }), ...(superseded.size ? { superseded: [...superseded] } : {}), ...(customHeadline ? { customHeadline: true } : {}) };
 }
 
 export function isRestoreLeftoverDetail(value: unknown): value is RestoreLeftoverDetail {
@@ -310,6 +319,7 @@ export function isRestoreLeftoverDetail(value: unknown): value is RestoreLeftove
   const candidate = value as Record<string, unknown>;
   return typeof candidate.headline === "string"
     && (candidate.customHeadline === undefined || typeof candidate.customHeadline === "boolean")
+    && (candidate.restored === undefined || typeof candidate.restored === "string")
     && Array.isArray(candidate.folders)
     && candidate.folders.every((item) => {
       if (!item || typeof item !== "object") return false;
