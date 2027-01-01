@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { settingsPlace } from "./apply.ts";
 import { isLeftOut } from "./closed-folders.ts";
+import type { RestoreRun } from "./restore-plan.ts";
 import { PackdeckError } from "./store.ts";
 import { codexPluginIds, readTomlTopLevel, tableBlocks, tomlPaths } from "./toml-edit.ts";
 import { atomicRemoveSettings, atomicWrite, atomicWriteSettings } from "./transaction.ts";
@@ -164,17 +165,19 @@ export function writeProfileFile(home: string, roots: string[], file: string, pr
 }
 
 // Removes each profile file Packdeck wrote. Lines added to one since stay in it, and one whose own lines were changed is
-// left whole; both are named.
-export function removeProfileFiles(home: string, roots: string[]): string[] {
+// left whole; both are named. With run.dry this changes nothing and only tells run what it would do.
+export function removeProfileFiles(home: string, roots: string[], run?: RestoreRun): string[] {
   const notices: string[] = [];
   let files: ProfileFiles;
   try {
     files = load(home);
   } catch (error) {
+    run?.note("kept", "Codex profile files", record(home), (error as Error).message);
     return [`${(error as Error).message}, so it left the Codex profile files it wrote`];
   }
   if (Object.keys(files).length === 0) return notices;
-  for (const [file, { texts }] of Object.entries(files)) {
+  for (const [file, { profile, texts }] of Object.entries(files)) {
+    const listed = `Codex profile file for ${profile}`;
     // A file in a folder left out reads as gone, and its record is what removes it once the folder is back.
     if (isLeftOut(file)) continue;
     try {
@@ -184,20 +187,24 @@ export function removeProfileFiles(home: string, roots: string[]): string[] {
         const rest = texts.includes(current) ? "" : texts.map((written) => withoutOwnTables(current, written)).find((value) => value !== null);
         if (rest === undefined) {
           notices.push(`Packdeck left ${file}: a line it wrote there was changed`);
+          run?.note("kept", listed, file, "a line Packdeck wrote there was changed");
           continue;
         }
         const confirm = unchanged(file, roots, current);
-        if (holdsNothing(rest)) atomicRemoveSettings(file, { confirm, expected: current });
-        else {
-          atomicWriteSettings(file, rest, { confirm });
-          notices.push(`Packdeck took its own lines out of ${file} and kept the lines added since`);
+        const whole = holdsNothing(rest);
+        if (!run?.dry) {
+          if (whole) atomicRemoveSettings(file, { confirm, expected: current });
+          else atomicWriteSettings(file, rest, { confirm });
         }
+        if (!whole) notices.push(`Packdeck took its own lines out of ${file} and kept the lines added since`);
+        run?.note("removed", whole ? listed : `Packdeck's lines in the ${listed}`, file);
       }
       delete files[file];
     } catch (error) {
       notices.push(`Packdeck could not remove its lines from ${file}: ${(error as Error).message}`);
+      run?.note("kept", listed, file, (error as Error).message);
     }
   }
-  save(home, files);
+  if (!run?.dry) save(home, files);
   return notices;
 }

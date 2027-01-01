@@ -96,8 +96,13 @@ test("packdeck opens a profile in Codex through a profile file it owns, and Rest
   assert.ok(written.includes(`[[skills.config]]\npath = '${path.join(home, ".codex", "skills", "notes", "SKILL.md")}'\nenabled = false\n`), written);
   assert.deepEqual(settings(), before);
 
+  // The list Restore gives before it runs names the file and leaves it and Packdeck's record of it in place.
+  const plan = engine.restorePlan();
+  assert.ok(plan.changes.some((change) => change.group === "removed" && change.file === codexFile), JSON.stringify(plan.changes));
+  assert.equal(fs.readFileSync(codexFile, "utf8"), written);
+
   // Restore removes installed Codex plugins with the agent's own commands, which only this engine has stand-ins for.
-  engine.restore();
+  engine.restore(false, { expect: plan.sha256 });
   assert.equal(fs.existsSync(codexFile), false);
 });
 

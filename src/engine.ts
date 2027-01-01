@@ -4197,7 +4197,7 @@ export function openEngine(options: EngineOptions) {
       // under the lock; one opened with its own homes keeps exactly those.
       let current: ApplyOptions = options;
       // Harness switches are put back first: they depend on nothing else here, so a later refusal cannot strand them.
-      const switched = [...(scope.kind === "switched-off" ? [] : restoreSwitches(options.home, switchedAgents, run, baseHomes)), ...removeProfileFiles(options.home, options.allowRoots)];
+      const switched = [...(scope.kind === "switched-off" ? [] : restoreSwitches(options.home, switchedAgents, run, baseHomes)), ...removeProfileFiles(options.home, options.allowRoots, run)];
       const cleaned = restored(() => restore(options.home, (settings) => {
         if (options.settingsRoots) {
           const base = options.settingsRoots(settings);
