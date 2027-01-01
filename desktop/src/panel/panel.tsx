@@ -253,7 +253,7 @@ function Panel() {
       <PanelSidebar />
       {/* Not SidebarInset, which is a main element: a view's heading is the page's banner and only the screen is its main
           content. */}
-      <div data-testid="sheet" className="relative mt-[calc(var(--window-titlebar-inset)+var(--spacing)*2)] mr-2 mb-2 flex w-full min-w-0 flex-1 flex-col overflow-hidden rounded-xl bg-background ring-1 ring-border [-webkit-app-region:no-drag]">
+      <div data-testid="sheet" className="relative mt-[calc(var(--window-sheet-inset)+var(--spacing)*2)] mr-2 mb-2 flex w-full min-w-0 flex-1 flex-col overflow-hidden rounded-xl bg-background ring-1 ring-border [-webkit-app-region:no-drag]">
         <ViewHead />
         <Notices />
         <div className="relative flex min-h-0 flex-1">

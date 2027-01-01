@@ -4211,11 +4211,13 @@ test("the packaged app carries every configured fuse", { skip: (!packaged || pac
 journey("native titlebar geometry leaves the Packdeck mark, sheet and keyboard focus clear", { timeout: 120_000 + QUIT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t, "packdeck-desktop-titlebar-");
   const { page } = await launch(root, scratch(root));
-  const integrated = process.platform === "darwin" || windows;
+  const mac = process.platform === "darwin";
+  const integrated = mac || windows;
   const drag = page.locator(".window-drag-surface");
   assert.equal(await drag.count(), integrated ? 1 : 0, "only macOS and Windows integrate the native titlebar");
   if (integrated) {
     await page.waitForFunction(() => (navigator as Navigator & { windowControlsOverlay: { visible: boolean } }).windowControlsOverlay?.visible);
+    assert.equal(await drag.evaluate((element) => getComputedStyle(element).getPropertyValue("-webkit-app-region")), "drag", "the empty titlebar can drag the window");
   }
   for (const colorScheme of ["light", "dark"] as const) {
     await page.emulateMedia({ colorScheme, reducedMotion: "reduce" });
@@ -4228,14 +4230,21 @@ journey("native titlebar geometry leaves the Packdeck mark, sheet and keyboard f
           for (let i = 0; i < Math.abs(step); i++) factor = await bridge.set(step < 0 ? "out" : "in");
           return factor;
         }, step);
+        if (mac) {
+          await page.waitForFunction((width) => {
+            const rail = document.querySelector('[data-slot="sidebar-gap"]')!;
+            const narrow = matchMedia("(max-width: 900px)").matches;
+            const measured = rail.getBoundingClientRect().width;
+            return (width === null || (narrow ? width === 760 : width === 1180))
+              && measured === (narrow ? 60 : 76)
+              && parseFloat(getComputedStyle(document.querySelector("#app")!).getPropertyValue("--window-sidebar-width")) === measured;
+          }, zoom === 1 ? width : null);
+        }
         if (integrated) {
           await page.waitForFunction(() => {
             const overlay = (navigator as Navigator & { windowControlsOverlay: { getTitlebarAreaRect(): DOMRect } }).windowControlsOverlay.getTitlebarAreaRect();
             const drag = document.querySelector(".window-drag-surface")!.getBoundingClientRect();
-            return overlay.width > 0 && ["left", "top", "right", "bottom"].every((side) => {
-              const edge = side as "left" | "top" | "right" | "bottom";
-              return Math.abs(drag[edge] - overlay[edge]) <= 1;
-            });
+            return overlay.width > 0 && (["left", "top", "right"] as const).every((edge) => Math.abs(drag[edge] - overlay[edge]) <= 1);
           }, undefined, { timeout: 3000 });
         }
         const sizes = await page.evaluate(() => {
@@ -4251,11 +4260,16 @@ journey("native titlebar geometry leaves the Packdeck mark, sheet and keyboard f
         const label = `${colorScheme}, ${width}px, zoom ${zoom}`;
         if (integrated) {
           assert.ok(sizes.overlay.width > 0 && sizes.overlay.height > 0, label);
-          for (const side of ["left", "top", "right", "bottom"]) {
-            assert.ok(Math.abs(sizes.drag[side] - sizes.overlay[side]) <= 1, `${label}: drag ${side} ${sizes.drag[side]} should match the native overlay's ${sizes.overlay[side]}`);
-          }
+          assert.ok(sizes.drag.height > 0 && sizes.drag.bottom <= sizes.overlay.bottom + 1, `${label}: drag stays in the native titlebar area`);
           assert.ok(sizes.brand.top > sizes.overlay.bottom, `${label}: mark clears native controls`);
-          assert.ok(sizes.sheet.top > sizes.overlay.bottom, `${label}: sheet clears native controls`);
+          const beside = mac && sizes.overlay.left > 0 && sizes.overlay.left <= sizes.sheet.left;
+          if (beside) {
+            assert.equal(sizes.sheet.top, 8, `${label}: the sheet reclaims the top beside the traffic lights`);
+            assert.ok(sizes.drag.height <= 16, `${label}: only the empty top edge can drag over the sheet`);
+          } else {
+            assert.ok(sizes.sheet.top > sizes.overlay.bottom, `${label}: sheet clears overhanging native controls`);
+          }
+          if (mac && zoom === 1) assert.equal(beside, width === 1180, `${label}: native control boundary ${sizes.overlay.left}px vs. rail edge ${sizes.sheet.left}px`);
         } else {
           assert.ok(!sizes.overlay?.height, `${label}: Linux has no app overlay`);
           assert.equal(sizes.sheet.top, 8, `${label}: Linux's standard sheet margin is unchanged`);
@@ -4268,6 +4282,8 @@ journey("native titlebar geometry leaves the Packdeck mark, sheet and keyboard f
     assert.equal(await search.evaluate((button) => button === document.activeElement), true);
     await page.keyboard.press("Enter");
     await page.getByRole("listbox", { name: "Command palette results" }).waitFor();
+    const dialog = page.getByRole("dialog", { name: "Command palette" });
+    assert.equal(await dialog.evaluate((element) => getComputedStyle(element).getPropertyValue("-webkit-app-region")), "no-drag", "open dialogs override the titlebar drag area");
     await page.keyboard.press("Escape");
   }
 });

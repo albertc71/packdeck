@@ -28,7 +28,19 @@ export const windowChrome = navigator.platform.startsWith("Mac") ? "mac" : navig
 const searchShortcut = windowChrome === "mac" ? "⌘K" : "Ctrl K"
 
 export function WindowDragSurface() {
-  return windowChrome ? <div aria-hidden="true" className="window-drag-surface" /> : null
+  const surface = React.useRef<HTMLDivElement>(null)
+  React.useLayoutEffect(() => {
+    if (windowChrome !== "mac") return
+    const app = surface.current?.parentElement
+    const rail = app?.querySelector('[data-slot="sidebar-gap"]')
+    if (!app || !rail) return
+    const measure = () => app.style.setProperty("--window-sidebar-width", `${rail.getBoundingClientRect().width}px`)
+    const observer = new ResizeObserver(measure)
+    measure()
+    observer.observe(rail)
+    return () => observer.disconnect()
+  }, [])
+  return windowChrome ? <div ref={surface} aria-hidden="true" className="window-drag-surface" /> : null
 }
 
 export const VIEW_NAMES: Record<View, string> = {

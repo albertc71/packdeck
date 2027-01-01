@@ -157,16 +157,19 @@
 
 #app {
   --window-titlebar-inset: 0px;
+  --window-sheet-inset: var(--window-titlebar-inset);
 }
 
 #app[data-window-chrome] {
-  --window-titlebar-inset: calc(env(titlebar-area-y, 0px) + env(titlebar-area-height, var(--fullscreen-titlebar-inset, 0px)));
+  --window-titlebar-inset: calc(env(titlebar-area-y, 0px) + env(titlebar-area-height, 0px));
 }
 
 #app[data-window-chrome="mac"] {
-  /* AppKit can slide its menu and traffic lights over the web view in fullscreen,
-     where Electron stops reporting the overlay rectangle. */
-  --fullscreen-titlebar-inset: 64px;
+  /* A zero overlay x can mean controls on the right. Only reclaim the sheet's top edge
+     when the native controls fit to its left, including while the rail is resizing. */
+  --window-overlay-x: env(titlebar-area-x, 0px);
+  --window-controls-overhang: max(0, sign(1px - var(--window-overlay-x)), sign(var(--window-overlay-x) - var(--window-sidebar-width, 0px)));
+  --window-sheet-inset: calc(var(--window-titlebar-inset) * var(--window-controls-overhang));
 }
 
 .window-drag-surface {
@@ -175,7 +178,7 @@
   top: env(titlebar-area-y, 0px);
   left: env(titlebar-area-x, 0px);
   width: env(titlebar-area-width, 0px);
-  height: env(titlebar-area-height, 0px);
+  height: min(env(titlebar-area-height, 0px), calc(var(--window-sheet-inset) + var(--spacing) * 4));
   -webkit-app-region: drag;
 }
 

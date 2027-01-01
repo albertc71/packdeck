@@ -212,7 +212,11 @@ function createWindow(): void {
   currentZoom = loadZoomFactor();
   const colors = windowColors();
   const created = window = new BrowserWindow({
-    ...(process.platform === "darwin" ? { titleBarStyle: "hiddenInset" as const, titleBarOverlay: true }
+    ...(process.platform === "darwin" ? {
+      titleBarStyle: "hiddenInset" as const,
+      titleBarOverlay: true,
+      trafficLightPosition: { x: 8, y: 11 },
+    }
       : process.platform === "win32" ? { titleBarStyle: "hidden" as const, titleBarOverlay: colors }
       : {}),
     width: 1180,
