@@ -1,6 +1,7 @@
 // Intent: a report that packdeck dedupe called a subagent a duplicate load after the plugin.json of a profile's plugin could
 // not be read, although Packdeck had left that subagent out of the plugin there. The check must name the file, count nothing
-// the file may have left out, and still report every real duplicate. VISION.md: "Failures are named, never guessed."
+// the file may have left out, and still report the other real duplicates, except the two kinds the rule below names.
+// VISION.md: "Failures are named, never guessed."
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -61,8 +62,9 @@ Read the project's instructions first.
   return {
     at, reports: (): Record<string, DedupeReport> => ({ check: engine.dedupe(), app: requests["packdeck.snapshot"]().dedupe }),
     // Copies of what the plugin does hold for each agent, which that agent then loads twice. Codex has its own changed-files.sh
-    // and Claude Code its own code-review already, and the plugin holds neither for them. Claude Code and the Grok Build terminal
-    // load the command standup itself, not the skill made from it in command-skills/, so their own skill standup is no duplicate.
+    // and Claude Code its own code-review already, and the plugin holds neither for them. Claude Code loads the command standup
+    // itself, never the skill made from it in command-skills/. The Grok Build terminal's plugin.json leaves that folder out in
+    // this plugin, because the plugin has skills for only some agents. So neither loads its own skill standup twice.
     addDuplicates: () => {
       for (const [folder, skills] of [
         [".claude/skills", ["skills/sprint-notes", "claude-skills/deploy-checks", "command-skills/standup"]],
@@ -109,7 +111,9 @@ const UNREAD: Record<string, (file: string) => () => void> = {
 
 // Bounded check of one rule on the real engine: while the plugin.json that tells an agent what a profile's plugin holds cannot
 // be used, the check and the app name that file once, report nothing the file left out, and report the same other duplicates
-// as before. Every agent's copy is tried with every way a manifest can be unusable, with and without real duplicates.
+// as before, with two exceptions. Real duplicates go unlisted among the plugin's subagents for Claude Code and Antigravity, and
+// among its commands written as skills for the Grok Build terminal, because the plugin does not show whether the file listed
+// them. Every agent's copy is tried with every way a manifest can be unusable, with and without real duplicates of other kinds.
 for (const [what, file, codexInstalled] of [
   ["Claude Code's", `${OWN}/.claude-plugin/plugin.json`, false],
   ["Codex's", `${OWN}/.codex-plugin/plugin.json`, false],
