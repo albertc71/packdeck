@@ -953,7 +953,7 @@ test("real two-process concurrent reads during plugins.apply and plugins.undo ob
 
   const marketplace = path.join(homes.packdeck, "generated", "marketplace");
   const claudeOn = `{\n  "enabledPlugins": {"pd-daily@packdeck": true},\n  "extraKnownMarketplaces": {"packdeck": {"source":{"source":"directory","path":${JSON.stringify(marketplace)}}}},"theme":"dark"}\n`;
-  const codexOn = `model = "gpt-5"\n\n[marketplaces.packdeck]\nsource_type = "local"\nsource = ${JSON.stringify(marketplace)}\n\n[plugins."pd-daily@packdeck"]\nenabled = true\n`;
+  const codexOn = `model = "gpt-5"\n\n[marketplaces.packdeck]\nsource_type = "local"\nsource = ${JSON.stringify(marketplace.split(path.sep).join("/"))}\n\n[plugins."pd-daily@packdeck"]\nenabled = true\n`;
 
   const stopFlag = path.join(root, "stop");
   const readerScript = `
