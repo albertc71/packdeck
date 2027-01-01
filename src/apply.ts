@@ -335,7 +335,7 @@ export function windowPlugin(home: string, rawOptions: ApplyOptions, name: strin
     const book = place === null ? undefined : state.files[bookKey(place)];
     // Codex's copy is current only when the published plugin is what a write would make now: an edit to a profile that
     // is off, or to a pack's files, publishes nothing.
-    installed = !!book && codexInstallCurrent(base, place!, book, id, marketplace, () => preview?.unchangedManifest);
+    installed = !!book && codexCopyCurrent(place!, book, id, marketplace, () => preview?.unchangedManifest);
   }
   return { slug, marketplace, profile, packs, enabled, omissions: dedupePlan.omissions.filter((item) => item.slug === slug), installed, notices };
 }
@@ -8869,7 +8869,12 @@ function installedCodexCopy(book: FileJournal | undefined, codex: string, id: st
 }
 
 function codexInstallCurrent(home: string, place: string, book: FileJournal, id: string, marketplace: string, preview?: () => string | undefined): boolean {
-  if (!installsDone(home, place).has(id) || installedCodexCopy(book, path.dirname(place), id) === null) return false;
+  return installsDone(home, place).has(id) && codexCopyCurrent(place, book, id, marketplace, preview);
+}
+
+// Whether Codex's cache holds that version, whatever a later switch would install again.
+function codexCopyCurrent(place: string, book: FileJournal, id: string, marketplace: string, preview?: () => string | undefined): boolean {
+  if (installedCodexCopy(book, path.dirname(place), id) === null) return false;
   const manifest = preview?.();
   if (preview && !manifest) return false;
   try {
