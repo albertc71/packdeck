@@ -4219,6 +4219,35 @@ journey("native titlebar geometry leaves the Packdeck mark, sheet and keyboard f
     await page.waitForFunction(() => (navigator as Navigator & { windowControlsOverlay: { visible: boolean } }).windowControlsOverlay?.visible);
     assert.equal(await drag.evaluate((element) => getComputedStyle(element).getPropertyValue("-webkit-app-region")), "drag", "the empty titlebar can drag the window");
   }
+  if (mac) {
+    for (const reducedMotion of ["reduce", "no-preference"] as const) {
+      await page.emulateMedia({ reducedMotion });
+      await page.setViewportSize({ width: 1180, height: 560 });
+      await page.waitForFunction(() => document.querySelector('[data-testid="sheet"]')!.getBoundingClientRect().top === 8);
+      await page.evaluate(() => {
+        const sidebar = document.querySelector('[data-slot="sidebar"]')!;
+        (window as any).titlebarCollapse = new Promise((resolve) => {
+          const observer = new MutationObserver(async () => {
+            if (sidebar.getAttribute("data-state") !== "collapsed") return;
+            observer.disconnect();
+            const frames = [];
+            for (let i = 0; i < 8; i++) {
+              await new Promise((paint) => requestAnimationFrame(paint));
+              const sheet = document.querySelector('[data-testid="sheet"]')!.getBoundingClientRect();
+              const overlay = (navigator as any).windowControlsOverlay.getTitlebarAreaRect();
+              if (sheet.left < overlay.left) frames.push({ sheetTop: sheet.top, nativeBottom: overlay.bottom });
+            }
+            resolve(frames);
+          });
+          observer.observe(sidebar, { attributes: true, attributeFilter: ["data-state"] });
+        });
+      });
+      await page.setViewportSize({ width: 760, height: 560 });
+      const frames: Array<{ sheetTop: number; nativeBottom: number }> = await page.evaluate(() => (window as any).titlebarCollapse);
+      assert.ok(frames.length > 0, `${reducedMotion}: a frame reached the overhang`);
+      assert.ok(frames.every(({ sheetTop, nativeBottom }) => sheetTop > nativeBottom), `${reducedMotion}: drawn rail widths leave the sheet clear during collapse: ${JSON.stringify(frames)}`);
+    }
+  }
   for (const colorScheme of ["light", "dark"] as const) {
     await page.emulateMedia({ colorScheme, reducedMotion: "reduce" });
     for (const width of [760, 1180]) {
@@ -4230,33 +4259,30 @@ journey("native titlebar geometry leaves the Packdeck mark, sheet and keyboard f
           for (let i = 0; i < Math.abs(step); i++) factor = await bridge.set(step < 0 ? "out" : "in");
           return factor;
         }, step);
-        if (mac) {
-          await page.waitForFunction((width) => {
-            const rail = document.querySelector('[data-slot="sidebar-gap"]')!;
-            const narrow = matchMedia("(max-width: 900px)").matches;
-            const measured = rail.getBoundingClientRect().width;
-            return (width === null || (narrow ? width === 760 : width === 1180))
-              && measured === (narrow ? 60 : 76)
-              && parseFloat(getComputedStyle(document.querySelector("#app")!).getPropertyValue("--window-sidebar-width")) === measured;
-          }, zoom === 1 ? width : null);
-        }
-        if (integrated) {
-          await page.waitForFunction(() => {
-            const overlay = (navigator as Navigator & { windowControlsOverlay: { getTitlebarAreaRect(): DOMRect } }).windowControlsOverlay.getTitlebarAreaRect();
-            const drag = document.querySelector(".window-drag-surface")!.getBoundingClientRect();
-            return overlay.width > 0 && (["left", "top", "right"] as const).every((edge) => Math.abs(drag[edge] - overlay[edge]) <= 1);
-          }, undefined, { timeout: 3000 });
-        }
-        const sizes = await page.evaluate(() => {
+        const sizes = await (await page.waitForFunction(({ mac, integrated, width, zoom }) => {
           const rect = (selector: string) => document.querySelector(selector)?.getBoundingClientRect().toJSON();
-          const overlay = (navigator as Navigator & { windowControlsOverlay: { getTitlebarAreaRect(): DOMRect } }).windowControlsOverlay;
-          return {
-            overlay: overlay?.getTitlebarAreaRect().toJSON(),
-            drag: rect(".window-drag-surface"),
-            brand: rect('[data-slot="packdeck-brand"]'),
-            sheet: rect('[data-testid="sheet"]'),
-          };
-        });
+          const overlay = (navigator as any).windowControlsOverlay?.getTitlebarAreaRect().toJSON();
+          const drag = rect(".window-drag-surface");
+          const sheet = rect('[data-testid="sheet"]');
+          if (mac) {
+            const narrow = matchMedia("(max-width: 900px)").matches;
+            const measured = rect('[data-slot="sidebar-gap"]').width;
+            const stored = parseFloat(getComputedStyle(document.querySelector("#app")!).getPropertyValue("--window-sidebar-width"));
+            if ((zoom === 1 && narrow !== (width === 760)) || Math.abs(measured - (narrow ? 60 : 76)) > 0.01 || stored !== measured) return false;
+          }
+          if (integrated && (!overlay?.width || !(["left", "top", "right"] as const).every((edge) => Math.abs(drag[edge] - overlay[edge]) <= 1))) return false;
+          return { overlay, drag, sheet, brand: rect('[data-slot="packdeck-brand"]') };
+        }, { mac, integrated, width, zoom }, { timeout: 3000 }).catch(async (cause) => {
+          const snapshot = await page.evaluate(() => {
+            const app = document.querySelector("#app")!;
+            const rail = document.querySelector('[data-slot="sidebar-gap"]')!.getBoundingClientRect();
+            const drag = document.querySelector(".window-drag-surface")?.getBoundingClientRect().toJSON();
+            return { viewport: innerWidth, narrow: matchMedia("(max-width: 900px)").matches, rail: rail.width,
+              stored: getComputedStyle(app).getPropertyValue("--window-sidebar-width"), drag,
+              overlay: (navigator as any).windowControlsOverlay?.getTitlebarAreaRect().toJSON() };
+          });
+          throw new Error(`${colorScheme}, ${width}px, zoom ${zoom}: layout did not settle: ${JSON.stringify(snapshot)}`, { cause });
+        })).jsonValue();
         const label = `${colorScheme}, ${width}px, zoom ${zoom}`;
         if (integrated) {
           assert.ok(sizes.overlay.width > 0 && sizes.overlay.height > 0, label);
