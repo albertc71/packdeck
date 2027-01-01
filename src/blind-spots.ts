@@ -145,7 +145,8 @@ function findSkippedFolders(agents: AgentLoadout[], homes: Homes): SkippedSkillF
   const detected = new Map(agents.filter((agent) => agent.folderFound && !agent.paused).map((agent) => [agent.harness, agent.display]));
   for (const agent of agents) {
     for (const entry of skillEntries(agent)) {
-      if (entry.scope !== "installed" && entry.scope !== "workspace") continue;
+      // Only registered skill roots and workspace folders can be skipped by another agent, never a plugin copy's folder.
+      if (entry.scope === "installed" ? !rootPaths.has(entry.rootId) : entry.scope !== "workspace") continue;
       const key = `${entry.rootId}\0${entry.sourcePath}`;
       const found = sources.get(key) ?? { entry, readers: new Set<HarnessId>(), enabledFor: new Set<HarnessId>() };
       found.readers.add(agent.harness);

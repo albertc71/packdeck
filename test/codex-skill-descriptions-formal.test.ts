@@ -129,9 +129,11 @@ test("rule: Codex shows skill descriptions iff config.toml sets [features] omit_
         );
         assert.equal(codex.profileImpacts[0].deltaDescriptionTokens, tokens("pd-release:ship", shipPath, expectedShown ? "Tag and publish a release" : ""), `loadout preview: ${label}`);
         for (const { harness, totals, profileImpacts } of agents.filter((agent) => agent !== codex)) {
+          // Release has no installed Antigravity copy, so only its personal skills contribute tokens there.
+          const previewTokens = harness === "antigravity" ? 0 : tokens("ship: Tag and publish a release");
           assert.deepEqual(
             [totals.descriptionTokens, ...profileImpacts.map((impact) => impact.deltaDescriptionTokens)],
-            [sharedReaders.includes(harness) ? sharedTokens : 0, ...profileImpacts.map(() => tokens("ship: Tag and publish a release"))],
+            [sharedReaders.includes(harness) ? sharedTokens : 0, ...profileImpacts.map(() => previewTokens)],
             `loadout total and preview for ${harness}: ${label}`,
           );
         }

@@ -293,12 +293,10 @@ test("previewed profile switches name a bad Gemini CLI link, non-switch sets ref
   const editSet = { operations: [{ op: "add-member", profile: "profile:Daily", pack: "pack:installed:claude", skill: "code-review" }] };
   const checkedEdit = engine.plugins.check(editSet);
   assert.equal(checkedEdit.ok, false);
-  assert.ok(
-    checkedEdit.refusals.some(
-      (refusal) => refusal.text.includes("settings.json could not be read:") && refusal.text.includes(badSettings) && refusal.text.includes("ELOOP"),
-    ),
-    JSON.stringify(checkedEdit.refusals),
-  );
+  const namesMarker = (text: string) => text.includes("settings.json could not be read:") && text.includes(badSettings) && text.includes("ELOOP");
+  assert.ok(checkedEdit.refusals.some((refusal) => namesMarker(refusal.text)), JSON.stringify(checkedEdit.refusals));
+  // Apply can be asked for directly, without a preview that would have stopped at the unreadable marker.
+  assert.throws(() => engine.plugins.apply(editSet), (error: Error) => error instanceof PackdeckError && namesMarker(error.message));
 
   // Redirecting ~/.gemini/settings.json at ~/.claude/settings.json (also a loop) must never leave out Claude's file:
   // Restore checks isLeftOut(journal.path) before restoreTrouble, so a resolved target would hide Claude's notice.

@@ -526,13 +526,27 @@ test("a yes for a hook that is refused because an agent's folder closed or empti
     const before = filesOf(home);
     const at = path.join(home, folder);
     const label = `~/${folder} ${how} before ${moment} is written`;
-    // No settings of Cursor's are written, so its folder is closed before the yes instead.
-    let reopen = folder === ".cursor" ? denyRead(at) : undefined;
-    const { refused, said } = watching(t, { home, beforeWrites: (hook) => { onWrite = hook; } }, () => allow().effects, ({ place }) => {
-      if (place === moment) reopen ??= ways[how](at);
-    });
-    const put = how === "cannot be opened" ? [] : [...filesOf(home).keys()].filter((file) => inside(file, [folder]));
-    reopen?.();
+    let reopen: (() => void) | undefined;
+    // Cursor has no settings file Packdeck writes, so close its folder as soon as the yes is saved instead.
+    const rename = fs.renameSync;
+    const renameMock = folder !== ".cursor" ? undefined : t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+      rename(from, to);
+      if (!reopen && path.basename(String(to)) === "approvals.json") reopen = denyRead(at);
+    }).mock;
+    let refused: boolean;
+    let said: string;
+    let put: string[] = [];
+    try {
+      ({ refused, said } = watching(t, { home, beforeWrites: (hook) => { onWrite = hook; } }, () => allow().effects, ({ place }) => {
+        if (place === moment) reopen ??= ways[how](at);
+      }));
+      put = how === "cannot be opened" ? [] : [...filesOf(home).keys()].filter((file) => inside(file, [folder]));
+    } finally {
+      renameMock?.restore();
+      renameMock?.resetCalls();
+      reopen?.();
+    }
+    assert.ok(reopen, `${label}: folder closed during the yes`);
     assert.ok(refused && said.includes(at), `${label}: ${said}`);
     assert.deepEqual(put, [], `${label}, nothing is written there: ${said}`);
     const files = filesOf(home);

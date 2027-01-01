@@ -121,21 +121,27 @@ test("folders that were empty before Packdeck are set up, emptied again by Resto
   }
 });
 
-test("a change to a profile that is on is refused by name while an agent's folder is emptied, and goes through once its files are back", (t) => {
-  const { home, engine, original, snapshot } = prepared(t);
-  const at = path.join(home, ".grok");
-  const { packId } = snapshot().profiles.find((profile) => profile.name === "Release")!.members[0];
-  const before = agentFiles(home);
-  const putBack = dropOut(at);
-  const refusal = (error: Error) => error.message.startsWith(`Packdeck found ${at} empty, so it stopped and kept its record`);
-  assert.throws(() => engine.addToProfile("Daily", packId), refusal);
-  const set = { operations: [{ op: "add-member", profile: "profile:Daily", pack: `pack:${packId}` }] };
-  assert.throws(() => engine.plugins.apply(structuredClone(set)), refusal);
-  putBack();
-  assert.deepEqual(agentFiles(home), before);
-  engine.addToProfile("Daily", packId);
-  engine.restore();
-  assert.deepEqual(agentFiles(home), original);
+test("a change to a profile that is on names the emptied folder and reaches it on the next switch once its files are back", (t) => {
+  for (const route of ["direct", "change set"]) {
+    const { home, engine, original, snapshot } = prepared(t);
+    const at = path.join(home, ".grok");
+    const { packId } = snapshot().profiles.find((profile) => profile.name === "Release")!.members[0];
+    const triage = "plugins/pd-daily/skills/triage/SKILL.md";
+    const shared = path.join(home, ".packdeck/generated/marketplace", triage);
+    assert.equal(fs.existsSync(shared), false, route);
+    const putBack = dropOut(at);
+    const effects = route === "direct" ? engine.addToProfile("Daily", packId).report!.effects
+      : engine.plugins.apply({ operations: [{ op: "add-member", profile: "profile:Daily", pack: `pack:${packId}` }] }).effects;
+    assert.ok(saidEmpty(effects).some((line) => line.includes(at)), route);
+    assert.deepEqual(fs.readdirSync(at), [], route);
+    assert.equal(fs.existsSync(shared), true, route);
+    putBack();
+    assert.equal(fs.existsSync(path.join(at, triage)), false, route);
+    engine.on("Daily");
+    assert.equal(fs.readFileSync(path.join(at, triage), "utf8"), fs.readFileSync(shared, "utf8"), route);
+    engine.restore();
+    assert.deepEqual(agentFiles(home), original, route);
+  }
 });
 
 // README.md: while an agent's folder cannot be opened, or one Packdeck wrote in is empty, it "goes by the skills and subagents it

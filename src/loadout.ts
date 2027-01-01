@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { AGENT_PLUGIN_MCP_FILE, agentPluginMcpSchema } from "./agent-plugin-format.ts";
 import { scanAgents } from "./agents.ts";
 import { antigravitySwitchPreview, profileFilePreview } from "./apply.ts";
 import { approvedNow, loadApprovals, type Approval } from "./approvals.ts";
@@ -9,14 +10,15 @@ import { givenHarnesses } from "./copy-switches.ts";
 import { AGENT_ROOTS, antigravityCopyHooks, antigravityPluginSetting, antigravityRuns, buildApplyDedupePlan, codexRuns, comparableHookIdentity, formerAntigravityCopies, homeWrittenOut, HOOK_ROOTS, isInterpreterName, normalizeLauncher, qualifyPackHookWords, type DedupeWarning } from "./dedupe.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { agentName, HARNESSES, harnessSpec, isAgentNamed, loadsSkillAt, reloadLine } from "./harness-registry.ts";
-import { auditSettingsReader, buildInstalledInventory, CODEX_DESCRIPTION_CHARS, CODEX_OMITS_DESCRIPTIONS, codexPluginSkillFile, codexPluginSkillName, profileCopiesHeldOff, readCodexSkillDescriptions } from "./harness-state.ts";
+import { antigravityExcludes, antigravityRefusedEntries, auditSettingsReader, buildInstalledInventory, CODEX_DESCRIPTION_CHARS, CODEX_OMITS_DESCRIPTIONS, codexPluginSkillFile, codexPluginSkillName, isExactExcludeMatch, parseAntigravityConfig, profileCopiesHeldOff, readCodexSkillDescriptions } from "./harness-state.ts";
 import { readHookHome, type HomeReading, type HookHome } from "./hook-home.ts";
 import { installedCommandFiles } from "./commands.ts";
-import { closedAgentFolders, emptiedAgentFolders, insideClosed, whileShowing, type ClosedFolder } from "./closed-folders.ts";
+import { closedAgentFolders, closedBy, emptiedAgentFolders, insideClosed, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { harnessReports } from "./harnesses.ts";
 import { antigravityGroupHooks, parseJsonOrJsonc, scanLoadoutHooks } from "./hooks.ts";
-import { insideSource, packFilesRoot, pluginSlug, reachedThroughLink } from "./paths.ts";
-import { antigravityHookGrouped, antigravityMatcher, askedProgram, isPackInterpreter, packParts, targetEntry, type ExecPart, type Inventory, type PluginParts, type Target } from "./plugin-parts.ts";
+import { ANTIGRAVITY_MANIFEST_ORDER, antigravityLoadKey, antigravityManifestFault, antigravityPluginsRefusalMessage, antigravityPluginState, parseAntigravityJsonText, type AntigravityManifestStatus } from "./native-plugins.ts";
+import { insideSource, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, routeLeaf } from "./paths.ts";
+import { antigravityHookGrouped, antigravityMatcher, askedProgram, folderSource, gateFrontMatter, isPackInterpreter, packParts, targetEntry, type ExecPart, type Inventory, type PayloadSource, type PluginParts, type Target } from "./plugin-parts.ts";
 import { resolveLinks } from "./resolve-links.ts";
 import { isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, profileSkills, readSwitches, recordedName, rootSkills, SWITCHES_FILE } from "./store.ts";
 import { skillTextFile } from "./skills.ts";
@@ -679,6 +681,38 @@ interface SkillCostInfo {
   unreadable?: boolean;
 }
 
+function skillCostInfo(read: { text: string; size: number } | null, fallbackName: string): SkillCostInfo {
+  if (!read) {
+    const desc = textCost(fallbackName);
+    return {
+      name: fallbackName,
+      description: null,
+      contentHash: sha256Text(fallbackName),
+      descriptionBytes: desc.bytes,
+      descriptionTokens: desc.tokens,
+      totalFileBytes: desc.bytes,
+      totalFileTokens: desc.tokens,
+      costSource: "name only (SKILL.md unreadable)",
+      unreadable: true,
+    };
+  }
+  const matter = readFrontMatter(read.text);
+  const name = frontMatterText(matter, "name") ?? fallbackName;
+  const description = frontMatterText(matter, "description");
+  const descText = description ? `${name}: ${description}` : name;
+  const desc = textCost(descText);
+  return {
+    name,
+    description,
+    contentHash: sha256Text(read.text),
+    descriptionBytes: desc.bytes,
+    descriptionTokens: desc.tokens,
+    totalFileBytes: read.size,
+    totalFileTokens: estimateTokens(read.size),
+    costSource: description ? "name + description" : "name only",
+  };
+}
+
 function makeSkillCostReader(warnings: LoadoutWarning[]) {
   const cache = new Map<string, SkillCostInfo>();
   return (skillFile: string, fallbackName: string, scope: LoadoutWarning["scope"]): SkillCostInfo => {
@@ -686,37 +720,7 @@ function makeSkillCostReader(warnings: LoadoutWarning[]) {
     const cached = cache.get(key);
     if (cached) return cached;
     const read = safeReadUtf8(key, SKILL_MD_BYTES, warnings, scope);
-    let info: SkillCostInfo;
-    if (!read) {
-      const desc = textCost(fallbackName);
-      info = {
-        name: fallbackName,
-        description: null,
-        contentHash: sha256Text(fallbackName),
-        descriptionBytes: desc.bytes,
-        descriptionTokens: desc.tokens,
-        totalFileBytes: desc.bytes,
-        totalFileTokens: desc.tokens,
-        costSource: "name only (SKILL.md unreadable)",
-        unreadable: true,
-      };
-    } else {
-      const matter = readFrontMatter(read.text);
-      const name = frontMatterText(matter, "name") ?? fallbackName;
-      const description = frontMatterText(matter, "description");
-      const descText = description ? `${name}: ${description}` : name;
-      const desc = textCost(descText);
-      info = {
-        name,
-        description,
-        contentHash: sha256Text(read.text),
-        descriptionBytes: desc.bytes,
-        descriptionTokens: desc.tokens,
-        totalFileBytes: read.size,
-        totalFileTokens: estimateTokens(read.size),
-        costSource: description ? "name + description" : "name only",
-      };
-    }
+    const info = skillCostInfo(read, fallbackName);
     cache.set(key, info);
     return info;
   };
@@ -783,6 +787,39 @@ function redactUrlOrigin(raw: string): string {
   }
 }
 
+const SAFE_MCP_EXECUTABLE = /^[A-Za-z0-9_][A-Za-z0-9._+-]{0,63}$/;
+
+// MCP configs can put inline flags, credentials or env assignments into command; take only an unambiguous executable
+// token before extracting a basename, and hide option-only, URL-like or ambiguous spaced inputs behind "command".
+function safeMcpCommandName(command: string): string {
+  let rest = command.trim();
+  while (ENV_ASSIGN_PREFIX.test(rest)) rest = rest.replace(ENV_ASSIGN_PREFIX, "");
+  if (!rest) return "command";
+  let token: string;
+  if (rest[0] === '"' || rest[0] === "'") {
+    const match = rest.match(/^(?:"([^"]+)"|'([^']+)')(?:\s|$)/);
+    if (!match) return "command";
+    token = match[1] ?? match[2] ?? "";
+  } else if (!/\s/.test(rest)) {
+    token = rest;
+  } else {
+    const match = rest.match(/^(\S+)\s+([\s\S]*)$/);
+    if (!match) return "command";
+    const [, first, tail] = match;
+    // Unquoted whitespace is unambiguous only when the first token is a known interpreter or what follows clearly
+    // opens an option or quoted argument; otherwise a spaced path is indistinguishable from a path plus argument.
+    const firstBase = path.win32.basename(first);
+    if (!isInterpreterName(firstBase) && !/^(?:--?[A-Za-z0-9]|["'])/.test(tail)) return "command";
+    token = first;
+  }
+  if (!token || token.startsWith("-") || /[\\/]$/.test(token) || /[=?#@"'`\r\n\t]/.test(token)) return "command";
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(token)) return "command";
+  // Allow a colon only in a Windows drive prefix (such as C:\...); reject host:port, credentials or key:value forms.
+  if (token.replace(/^[A-Za-z]:(?=[\\/])/, "").includes(":")) return "command";
+  const base = path.win32.basename(token);
+  return SAFE_MCP_EXECUTABLE.test(base) ? base : "command";
+}
+
 function redactMcpMetadata(
   name: string,
   entry: Record<string, unknown>,
@@ -793,6 +830,7 @@ function redactMcpMetadata(
     : typeof entry.httpUrl === "string" ? entry.httpUrl
     : null;
   const hasCommand = typeof entry.command === "string" && entry.command.trim().length > 0;
+  const safeCommand = hasCommand ? safeMcpCommandName(String(entry.command)) : null;
   const transport = typeof entry.type === "string" && entry.type.trim()
     ? entry.type.trim()
     : hasCommand ? "stdio" : urlRaw || fallbackHost ? "http" : "unknown";
@@ -800,10 +838,9 @@ function redactMcpMetadata(
   const headerObj = entry.headers ?? entry.http_headers;
   const headerCount = headerObj && typeof headerObj === "object" && !Array.isArray(headerObj) ? Object.keys(headerObj).length : 0;
   const details: string[] = [];
-  if (hasCommand) {
-    const base = path.basename(String(entry.command).trim());
+  if (safeCommand) {
     const argCount = Array.isArray(entry.args) ? entry.args.length : 0;
-    details.push(argCount > 0 ? `${base} (${argCount} args)` : base);
+    details.push(argCount > 0 ? `${safeCommand} (${argCount} args)` : safeCommand);
   } else if (urlRaw) {
     details.push(redactUrlOrigin(urlRaw));
   } else if (fallbackHost) {
@@ -815,7 +852,7 @@ function redactMcpMetadata(
   const safeObj = {
     name,
     transport,
-    ...(hasCommand ? { command: path.basename(String(entry.command).trim()), argCount: Array.isArray(entry.args) ? entry.args.length : 0 } : {}),
+    ...(safeCommand ? { command: safeCommand, argCount: Array.isArray(entry.args) ? entry.args.length : 0 } : {}),
     ...(urlRaw ? { origin: redactUrlOrigin(urlRaw) } : {}),
     ...(envCount > 0 ? { envVars: envCount } : {}),
     ...(headerCount > 0 ? { headers: headerCount } : {}),
@@ -911,20 +948,172 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-// An absent config means no explicit disable. An unreadable one cannot establish that the plugin is enabled.
-function antigravityJson(file: string, warnings: LoadoutWarning[]): Record<string, unknown> | null {
+type AntigravityConfig = NonNullable<ReturnType<typeof parseAntigravityConfig>>;
+
+// Only a missing settings file establishes the default. The hook reader also accepts JSONC, which cannot establish
+// the native plugin state for skills, subagents and servers.
+function readAntigravityCopyConfig(file: string, warnings: LoadoutWarning[]): (AntigravityConfig & { hooksOnly?: boolean }) | null {
   let missing = false;
   const read = safeReadUtf8(file, MAX_READ_BYTES, undefined, "user", () => { missing = true; });
-  if (missing) return {};
-  const value = read && read.size <= MAX_READ_BYTES ? parseJsonOrJsonc(read.text)?.value : null;
-  if (isRecord(value)) return value;
-  warnings.push({ scope: "user", path: file, message: "Could not check Antigravity plugin hooks" });
+  if (missing) return { settings: {} };
+  if (read && read.size <= MAX_READ_BYTES) {
+    try {
+      const parsed = parseAntigravityConfig(read.text);
+      if (parsed) return parsed;
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      const settings = parseJsonOrJsonc(read.text)?.value;
+      if (isRecord(settings)) {
+        warnings.push({ scope: "user", path: file, message: "Could not verify installed skills, subagents or tool servers: invalid JSON in config.json" });
+        return { settings, hooksOnly: true };
+      }
+    }
+  }
+  warnings.push({ scope: "user", path: file, message: "Could not check Antigravity plugin settings" });
   return null;
 }
 
-// The installed copy can outlive a switch, rename or deletion, or hold different hooks. Read it once outside profile
-// projections, even for an off, renamed or deleted profile, and never substitute the generated file or its part ids.
-function antigravityCopies(home: string, gemini: string, packs: PackRecord[], profiles: Profile[], reloadStatus: string, warnings: LoadoutWarning[], hookHome: HookHome) {
+function normalizeCopySubpath(rel: string): string | null {
+  const normalized = path.posix.normalize(rel.replaceAll("\\", "/")).replace(/(.)\/+$/, "$1");
+  if (!normalized || normalized === ".." || normalized.startsWith("../") || path.isAbsolute(normalized) || /^[A-Za-z]:/.test(normalized)) {
+    return null;
+  }
+  return normalized;
+}
+
+// Antigravity skips a subagent whose tools are not a YAML list (such as Claude Code's comma list) or whose
+// mcpServers names a tool server (docs/plugin-parts.md).
+function antigravityAgentSkipped(buf: Buffer, text: string): boolean {
+  const matter = readFrontMatter(text);
+  if (!matter.present) return false;
+  const tools = matter.fields.get("tools");
+  if (tools && tools.list === null && !(tools.value.trim() === "" && tools.text) && !/^(?:null|~)$/i.test(tools.value.trim())) {
+    return true;
+  }
+  const mcp = matter.fields.get("mcpServers");
+  if (mcp) {
+    if (mcp.list !== null) {
+      if (mcp.list.length > 0) return true;
+    } else {
+      const gated = gateFrontMatter(buf);
+      if (!gated) return true;
+      const val = gated.values.get("mcpServers");
+      if (val === undefined) return true;
+      if (Array.isArray(val) && val.length > 0) return true;
+      if (isRecord(val) && Object.keys(val).length > 0) return true;
+      if (typeof val === "string" && val.trim() !== "") return true;
+    }
+  }
+  return false;
+}
+
+// Antigravity reaches remote tool servers only as streamable HTTP, never SSE, and requires either a usable stdio
+// command or an HTTP(S) URL (docs/plugin-parts.md).
+function antigravityServerUsable(entry: Record<string, unknown>): boolean {
+  const rawType = entry.type;
+  if (rawType !== undefined && typeof rawType !== "string") return false;
+  const type = typeof rawType === "string" ? rawType.trim().toLowerCase() : undefined;
+  if (type === "sse") return false;
+  if (type !== undefined && type !== "stdio" && type !== "http" && type !== "streamable-http" && type !== "streamable_http") {
+    return false;
+  }
+  const hasCommand = typeof entry.command === "string" && entry.command.trim().length > 0;
+  if (hasCommand) {
+    if (type !== undefined && type !== "stdio") return false;
+    if (entry.args !== undefined && !(Array.isArray(entry.args) && entry.args.every((arg) => typeof arg === "string"))) return false;
+    return true;
+  }
+  if (type === "stdio") return false;
+  const urlRaw = typeof entry.url === "string" ? entry.url.trim()
+    : typeof entry.serverUrl === "string" ? entry.serverUrl.trim()
+    : typeof entry.httpUrl === "string" ? entry.httpUrl.trim()
+    : "";
+  if (!urlRaw) return false;
+  try {
+    const parsed = new URL(urlRaw);
+    return (parsed.protocol === "http:" || parsed.protocol === "https:") && parsed.host.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+interface InspectedAntigravityManifest {
+  manifest: Record<string, unknown> | null;
+  status: AntigravityManifestStatus;
+  fault: string | null;
+  relFile: string | null;
+  unreadableDirs: string[];
+  parseError?: boolean;
+  unreadable?: boolean;
+}
+
+// Uses the same manifest order, case-insensitive lookup, JSONC/null parser and field fault rules as native-plugins.ts,
+// bounded through the copy's shared folderSource.
+function inspectAntigravityManifestSource(source: PayloadSource): InspectedAntigravityManifest {
+  let settled: AntigravityManifestStatus | undefined;
+  const unreadableDirs: string[] = [];
+  for (const rel of ANTIGRAVITY_MANIFEST_ORDER) {
+    const slash = rel.indexOf("/");
+    const dir = slash >= 0 ? rel.slice(0, slash) : ".";
+    const entries = source.list(dir);
+    if (entries === null) continue;
+    if (entries === "unreadable") {
+      settled ??= "unknown";
+      unreadableDirs.push(dir);
+      continue;
+    }
+    const matches = entries.filter((entry) => entry.name.toLowerCase() === "plugin.json").sort((a, b) => cmpCode(a.name, b.name));
+    const chosen = matches[0];
+    if (!chosen) continue;
+    const relFile = dir === "." ? chosen.name : `${dir}/${chosen.name}`;
+    if (chosen.folder) return { manifest: null, status: settled ?? "rejected", fault: null, relFile, unreadableDirs };
+    const bytes = source.read(relFile);
+    if (bytes === null) continue;
+    if (bytes === "unreadable" || bytes.length > MAX_READ_BYTES) {
+      return { manifest: null, status: "unknown", fault: null, relFile, unreadableDirs, unreadable: true };
+    }
+    const manifest = parseAntigravityJsonText(bytes.toString("utf8"), true);
+    if (!manifest) return { manifest: null, status: settled ?? "rejected", fault: null, relFile, unreadableDirs, parseError: true };
+    const fault = antigravityManifestFault(manifest);
+    return { manifest, status: settled ?? (fault ? "rejected" : "checked"), fault, relFile, unreadableDirs };
+  }
+  return { manifest: null, status: settled ?? "checked", fault: null, relFile: null, unreadableDirs };
+}
+
+function readSourceJson(
+  source: PayloadSource,
+  rel: string,
+  displayPath: string,
+  warnings: LoadoutWarning[],
+  what: string,
+  limitHit: () => boolean,
+  parse: (text: string) => unknown = (text) => parseJsonOrJsonc(text)?.value,
+): Record<string, unknown> | null | "missing" {
+  const bytes = source.read(rel);
+  if (bytes === null) return "missing";
+  if (bytes === "unreadable" || bytes.length > MAX_READ_BYTES) {
+    if (!limitHit()) warnings.push({ scope: "user", path: displayPath, message: `Could not check ${what}` });
+    return null;
+  }
+  const value = parse(bytes.toString("utf8"));
+  if (isRecord(value)) return value;
+  warnings.push({ scope: "user", path: displayPath, message: `Could not check ${what}` });
+  return null;
+}
+
+// The installed copy can outlive a switch, rename or deletion, or hold different parts from the generated plugin. Read
+// its own files once outside profile projections, even for an off, renamed or deleted profile, and never substitute the
+// generated plugin.
+function antigravityCopies(
+  home: string,
+  gemini: string,
+  packs: PackRecord[],
+  profiles: Profile[],
+  reloadStatus: string,
+  warnings: LoadoutWarning[],
+  hookHome: HookHome,
+  excludedSkills: readonly string[],
+) {
   let state: StateFile | null = null;
   try {
     state = loadState(home);
@@ -935,9 +1124,52 @@ function antigravityCopies(home: string, gemini: string, packs: PackRecord[], pr
       message: `Could not read state.json: ${error instanceof Error ? error.message : String(error)}`,
     });
   }
+  const pushWarningOnce = (warning: LoadoutWarning) => {
+    if (warning.path && warnings.some((existing) => existing.path === warning.path)) return;
+    warnings.push(warning);
+  };
+
+  let realGemini: string;
+  try {
+    realGemini = fs.realpathSync.native(gemini);
+  } catch {
+    return () => [];
+  }
+  const pluginsDir = path.join(realGemini, "plugins");
+  const displayPluginsDir = path.join(gemini, "plugins");
+  let pluginsErr: unknown;
+  const pluginsStat = routeLeaf(pluginsDir, realGemini, undefined, (error) => { pluginsErr = error; });
+  if (!pluginsStat) {
+    const code = (pluginsErr as NodeJS.ErrnoException | undefined)?.code;
+    if ((code === "ENOENT" || code === "ENOTDIR") && missingPlainly(pluginsDir, realGemini)) return () => [];
+    if (!pluginsErr) {
+      pushWarningOnce({ scope: "user", path: displayPluginsDir, message: "Skipped Antigravity plugins folder reached through a link" });
+    } else {
+      pushWarningOnce({ scope: "user", path: displayPluginsDir, message: `Could not inspect plugins: ${code ?? String(pluginsErr)}` });
+    }
+    return () => [];
+  }
+  if (!pluginsStat.isDirectory()) return () => [];
+
+  const pluginsClosed = closedBy(pluginsDir);
+  if (pluginsClosed) {
+    pushWarningOnce({ scope: "user", path: displayPluginsDir, message: `Could not be listed (${pluginsClosed.code ?? "error"})` });
+    return () => [];
+  }
+  let dirNames: string[];
+  try {
+    dirNames = fs.readdirSync(pluginsDir);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT" && code !== "ENOTDIR") {
+      pushWarningOnce({ scope: "user", path: displayPluginsDir, message: `Could not be listed (${code ?? "error"})` });
+    }
+    return () => [];
+  }
+
   const current = new Set(profiles.map((profile) => pluginSlug(profile.name)));
   const copyWarnings: DedupeWarning[] = [];
-  const former = formerAntigravityCopies(home, gemini, current, Object.keys(state?.antigravityCopies ?? {}), copyWarnings);
+  const former = formerAntigravityCopies(home, gemini, current, Object.keys(state?.antigravityCopies ?? {}), copyWarnings, undefined, "plain");
   for (const warning of copyWarnings) {
     // scanHooks already names a tied, enabled closed former copy under its plugins-folder warning.
     if (warning.path && warnings.some((existing) => existing.path === warning.path)) continue;
@@ -949,55 +1181,414 @@ function antigravityCopies(home: string, gemini: string, packs: PackRecord[], pr
     const message = raw ? raw[0].toUpperCase() + raw.slice(1) : raw;
     warnings.push({ ...(warning.path ? { path: warning.path } : {}), scope, message });
   }
-  const hooks: { slug: string; enabled: boolean; entry: RawLoadoutEntry }[] = [];
+  const profileSlugs = new Set([...current, ...former.map(({ slug }) => slug)]);
+  if (!dirNames.some((slug) => profileSlugs.has(slug))) return () => [];
+
+  interface Contender {
+    slug: string;
+    manifest: Record<string, unknown> | null;
+    manifestStatus: AntigravityManifestStatus;
+  }
+  const contenders: Contender[] = [];
+  const items: { slug: string; isHook: boolean; hookEnabled?: boolean; entry: RawLoadoutEntry }[] = [];
   const configFile = path.join(gemini, "config.json");
   let plugins: Record<string, unknown> | undefined;
-  for (const slug of [...current, ...former.map(({ slug }) => slug)]) {
-    const relative = `plugins/${slug}/hooks.json`;
-    const file = path.join(gemini, relative);
-    const groups = antigravityJson(file, warnings);
-    if (!groups || !Object.keys(groups).length) continue;
+  let repeated: AntigravityConfig["repeated"];
+  let hooksOnly = false;
+  let refusal: string | undefined;
+
+  // Evaluate every folder in Antigravity's URL-escaped load order so earlier non-profile plugins claiming the same
+  // manifest name block later profile copies, and switch projections can recompute the winner.
+  const orderedFolders = [...dirNames]
+    .map((slug) => ({ slug, key: antigravityLoadKey(slug) }))
+    .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+
+  for (const { slug } of orderedFolders) {
+    const isProfileCopy = profileSlugs.has(slug);
+    const copyDir = path.join(pluginsDir, slug);
+    const displayCopyDir = path.join(gemini, "plugins", slug);
+    let copyErr: unknown;
+    const copyStat = routeLeaf(copyDir, pluginsDir, undefined, (error) => { copyErr = error; });
+    if (!copyStat) {
+      if (isProfileCopy) {
+        const code = (copyErr as NodeJS.ErrnoException | undefined)?.code;
+        if (!copyErr) {
+          pushWarningOnce({ scope: "user", path: displayCopyDir, message: "Skipped Antigravity plugin reached through a link" });
+        } else if (code !== "ENOENT" && code !== "ENOTDIR") {
+          pushWarningOnce({ scope: "user", path: displayCopyDir, message: `Could not inspect Antigravity plugin ${slug}: ${code ?? String(copyErr)}` });
+        }
+      }
+      continue;
+    }
+    if (!copyStat.isDirectory()) continue;
+
+    const copyClosed = closedBy(copyDir);
+    if (copyClosed && copyClosed.code !== "ELOOP") {
+      if (isProfileCopy) {
+        pushWarningOnce({ scope: "user", path: displayCopyDir, message: `Could not be read (${copyClosed.code ?? "error"})` });
+      }
+      continue;
+    }
+
     if (!plugins) {
-      const config = antigravityJson(configFile, warnings);
+      const config = readAntigravityCopyConfig(configFile, warnings);
       if (!config) break;
-      if (config.plugins !== undefined && !isRecord(config.plugins)) {
+      repeated = config.repeated;
+      hooksOnly = !!config.hooksOnly;
+      const entries = config.settings.plugins;
+      if (!repeated?.fields.has("plugins") && entries !== undefined && !isRecord(entries)) {
         warnings.push({ scope: "user", path: configFile, message: "Could not read Antigravity plugin settings" });
         break;
       }
-      plugins = config.plugins ?? {};
+      plugins = isRecord(entries) ? entries : {};
+      const refused = repeated?.fields.has("plugins") ? [] : antigravityRefusedEntries(plugins);
+      if (refused.length || repeated) refusal = antigravityPluginsRefusalMessage(refused, repeated);
     }
-    const enabled = antigravityPluginSetting(plugins[slug]);
-    if (enabled === undefined) {
-      warnings.push({ scope: "user", path: configFile, message: `Unknown Antigravity plugin setting for ${slug}` });
-      continue;
+    const rawSetting = Object.hasOwn(plugins, slug) ? plugins[slug] : undefined;
+    if (isProfileCopy && refusal) pushWarningOnce({ scope: "user", path: configFile, message: refusal });
+    let limitHit = false;
+    const source = folderSource(copyDir, () => {
+      if (limitHit) return;
+      limitHit = true;
+      if (isProfileCopy) {
+        warnings.push({ scope: "user", path: displayCopyDir, message: "Stopped reading Antigravity plugin copy at the 10,000-file or 100 MB limit" });
+      }
+    });
+    const manifestInfo = inspectAntigravityManifestSource(source);
+    if (isProfileCopy && !limitHit) {
+      for (const relDir of manifestInfo.unreadableDirs) {
+        const target = relDir === "." ? displayCopyDir : path.join(displayCopyDir, relDir);
+        pushWarningOnce({ scope: "user", path: target, message: "Could not read Antigravity plugin manifest directory" });
+      }
+      if (manifestInfo.relFile && (manifestInfo.parseError || manifestInfo.unreadable)) {
+        pushWarningOnce({ scope: "user", path: path.join(displayCopyDir, manifestInfo.relFile), message: "Could not check Antigravity plugin manifest" });
+      }
     }
-    const manifest = groups.$schema === undefined ? null : antigravityJson(path.join(gemini, "plugins", slug, "plugin.json"), warnings);
-    let index = 0;
-    for (const group of antigravityCopyHooks(groups, manifest)) {
-      const reason = group.enabled ? undefined : "Hook group disabled in hooks.json";
-      for (const { normEvent, matcher, details } of antigravityGroupHooks(group.events)) {
-        const entry: RawLoadoutEntry = {
-          ...installedHookFields({ ...details, event: normEvent, matcher }, file, hookHome({ ...details, sourceFile: file }).everywhere),
-          id: `hook:antigravity:plugin:${slug}:${index++}`,
+    contenders.push({
+      slug,
+      manifest: manifestInfo.manifest,
+      manifestStatus: manifestInfo.status,
+    });
+    if (!isProfileCopy) continue;
+
+    const labelFor = (relPath: string): string => (relPath === "." ? `gemini/plugins/${slug}` : `gemini/plugins/${slug}/${relPath}`);
+    const copyRootId = `gemini:plugin:${slug}`;
+
+    // Hook rows keep their existing manifest-independent and per-entry setting behavior while skills, subagents and
+    // servers below follow Antigravity's manifest and whole-map config.json rules.
+    const hooksDisplay = path.join(displayCopyDir, "hooks.json");
+    const groups = readSourceJson(source, "hooks.json", hooksDisplay, warnings, "Antigravity plugin hooks", () => limitHit);
+    if (groups && groups !== "missing") {
+      const hookEnabled = antigravityPluginSetting(rawSetting);
+      const hookGroups = antigravityCopyHooks(groups, manifestInfo.manifest);
+      if (hookEnabled === undefined) {
+        if (hookGroups.some(({ events }) => !antigravityGroupHooks(events).next().done)) {
+          warnings.push({ scope: "user", path: configFile, message: `Skipped hooks for ${slug}: unknown Antigravity plugin setting` });
+        }
+      } else {
+        let index = 0;
+        for (const group of hookGroups) {
+          const reason = group.enabled ? undefined : "Hook group disabled in hooks.json";
+          for (const { normEvent, matcher, details } of antigravityGroupHooks(group.events)) {
+            const entry: RawLoadoutEntry = {
+              ...installedHookFields({ ...details, event: normEvent, matcher }, hooksDisplay, hookHome({ ...details, sourceFile: hooksDisplay }).everywhere),
+              id: `hook:antigravity:plugin:${slug}:${index++}`,
+              scope: "installed",
+              sourceLabel: `gemini/plugins/${slug}/hooks.json`,
+              rootId: "gemini",
+              packId: "installed:gemini",
+              precedenceRank: 30,
+              eligible: !reason,
+              ...(reason ? { ineligibleResolution: "disabled" as const, statusDetail: reason } : {}),
+              reloadStatus,
+            };
+            items.push({ slug, isHook: true, hookEnabled, entry });
+          }
+        }
+      }
+    }
+
+    // Antigravity only loads skills, subagents and tool servers from a folder with an accepted manifest.
+    if (hooksOnly || manifestInfo.status !== "checked" || !manifestInfo.manifest || manifestInfo.fault || limitHit) continue;
+    const manifest = manifestInfo.manifest;
+
+    // Antigravity loads both skills and translated command skills from manifest.skills (default ./skills/), never commands/.
+    const rawSkillRoots = manifest.skills;
+    const skillRoots = typeof rawSkillRoots === "string"
+      ? [rawSkillRoots]
+      : Array.isArray(rawSkillRoots)
+        ? rawSkillRoots.filter((entry): entry is string => typeof entry === "string")
+        : ["./skills/"];
+    const seenSkillWalk = new Set<string>();
+    const walkCopySkills = (dirRel: string): void => {
+      if (limitHit) return;
+      const spelledDir = source.spell?.(dirRel) ?? dirRel;
+      if (source.unchecked?.(dirRel) || seenSkillWalk.has(spelledDir)) return;
+      seenSkillWalk.add(spelledDir);
+      const dirEntries = source.list(dirRel);
+      if (dirEntries === null) return;
+      if (dirEntries === "unreadable") {
+        if (!limitHit) {
+          const target = dirRel === "." ? displayCopyDir : path.join(displayCopyDir, dirRel);
+          pushWarningOnce({ scope: "user", path: target, message: "Could not read Antigravity plugin skills directory" });
+        }
+        return;
+      }
+      const skillEntry = dirEntries.find((entry) => !entry.folder && entry.name === "SKILL.md");
+      if (skillEntry) {
+        const skillRel = dirRel === "." ? "SKILL.md" : `${dirRel}/SKILL.md`;
+        const bytes = source.read(skillRel);
+        const skillDisplay = path.join(displayCopyDir, skillRel);
+        const folderName = dirRel === "." ? slug : path.posix.basename(dirRel);
+        let read: { text: string; size: number } | null = null;
+        if (bytes instanceof Buffer) {
+          read = { text: bytes.subarray(0, SKILL_MD_BYTES).toString("utf8"), size: bytes.length };
+        } else if (!limitHit && bytes !== null) {
+          pushWarningOnce({ scope: "user", path: skillDisplay, message: "Could not read SKILL.md" });
+        }
+        const costs = skillCostInfo(read, folderName);
+        const excluded = excludedSkills.some((pattern) => isExactExcludeMatch(pattern, folderName));
+        const reason = costs.unreadable ? "SKILL.md could not be read" : excluded ? "Excluded in Antigravity skills.json" : undefined;
+        items.push({
+          slug,
+          isHook: false,
+          entry: {
+            id: `installed:antigravity:plugin:${slug}:skill:${spelledDir}`,
+            identityKey: `skill:${costs.name.toLowerCase()}`,
+            kind: "skill",
+            name: costs.name,
+            scope: "installed",
+            sourceLabel: labelFor(spelledDir),
+            sourcePath: dirRel === "." ? displayCopyDir : path.join(displayCopyDir, dirRel),
+            rootId: copyRootId,
+            packId: "installed:gemini",
+            precedenceRank: 30,
+            eligible: !reason,
+            ...(reason ? { ineligibleResolution: "disabled" as const, statusDetail: reason } : {}),
+            contentHash: costs.contentHash,
+            costKind: "prompt-description",
+            descriptionBytes: costs.descriptionBytes,
+            descriptionTokens: costs.descriptionTokens,
+            totalFileBytes: costs.totalFileBytes,
+            totalFileTokens: costs.totalFileTokens,
+            costSource: costs.costSource,
+            reloadStatus,
+          },
+        });
+        return;
+      }
+      for (const child of dirEntries) {
+        if (limitHit) return;
+        if (!child.folder || child.name.startsWith(".") || SKIP_DIRS.has(child.name)) continue;
+        walkCopySkills(dirRel === "." ? child.name : `${dirRel}/${child.name}`);
+      }
+    };
+    for (const relRoot of skillRoots) {
+      if (limitHit) break;
+      const normalized = normalizeCopySubpath(relRoot);
+      if (normalized) walkCopySkills(normalized);
+    }
+
+    const rawAgents = manifest.agents;
+    const agentEntries = typeof rawAgents === "string"
+      ? [rawAgents]
+      : Array.isArray(rawAgents)
+        ? rawAgents.filter((entry): entry is string => typeof entry === "string")
+        : ["./agents/"];
+    const seenAgentFiles = new Set<string>();
+    const addCopyAgent = (fileRel: string, fallbackName: string): void => {
+      if (limitHit) return;
+      const spelled = source.spell?.(fileRel) ?? fileRel;
+      if (source.unchecked?.(fileRel) || seenAgentFiles.has(spelled)) return;
+      seenAgentFiles.add(spelled);
+      const bytes = source.read(fileRel);
+      if (bytes === null) return;
+      if (bytes === "unreadable" || bytes.length > MAX_READ_BYTES) {
+        if (!limitHit) {
+          pushWarningOnce({ scope: "user", path: path.join(displayCopyDir, fileRel), message: "Could not read Antigravity plugin subagent" });
+        }
+        return;
+      }
+      const text = bytes.toString("utf8");
+      if (antigravityAgentSkipped(bytes, text)) return;
+      const costs = markdownPartCosts(text, bytes.length, fallbackName);
+      items.push({
+        slug,
+        isHook: false,
+        entry: {
+          id: `installed:antigravity:plugin:${slug}:agent:${spelled}`,
+          identityKey: `agent:${costs.name.toLowerCase()}`,
+          kind: "agent",
+          name: costs.name,
           scope: "installed",
-          sourceLabel: `gemini/${relative}`,
-          rootId: "gemini",
+          sourceLabel: labelFor(spelled),
+          sourcePath: path.join(displayCopyDir, fileRel),
+          rootId: copyRootId,
           packId: "installed:gemini",
           precedenceRank: 30,
-          eligible: !reason,
-          ...(reason ? { ineligibleResolution: "disabled" as const, statusDetail: reason } : {}),
+          eligible: true,
+          contentHash: costs.contentHash,
+          agentKind: "agent",
+          costKind: "prompt-description",
+          descriptionBytes: costs.descriptionBytes,
+          descriptionTokens: costs.descriptionTokens,
+          totalFileBytes: costs.totalFileBytes,
+          totalFileTokens: costs.totalFileTokens,
+          costSource: costs.costSource,
           reloadStatus,
-        };
-        hooks.push({ slug, enabled, entry });
+        },
+      });
+    };
+    const seenAgentDirs = new Set<string>();
+    const scanCopyAgentDir = (dirRel: string): void => {
+      if (limitHit) return;
+      const spelledDir = source.spell?.(dirRel) ?? dirRel;
+      if (source.unchecked?.(dirRel) || seenAgentDirs.has(spelledDir)) return;
+      seenAgentDirs.add(spelledDir);
+      const dirEntries = source.list(dirRel);
+      if (dirEntries === null) return;
+      if (dirEntries === "unreadable") {
+        if (!limitHit) {
+          const target = dirRel === "." ? displayCopyDir : path.join(displayCopyDir, dirRel);
+          pushWarningOnce({ scope: "user", path: target, message: "Could not read Antigravity plugin subagents directory" });
+        }
+        return;
+      }
+      for (const child of dirEntries) {
+        if (limitHit) return;
+        if (child.name.startsWith(".") || SKIP_DIRS.has(child.name)) continue;
+        const childRel = dirRel === "." ? child.name : `${dirRel}/${child.name}`;
+        if (child.folder) {
+          addCopyAgent(`${childRel}/agent.md`, child.name);
+        } else if (child.name.toLowerCase().endsWith(".md")) {
+          addCopyAgent(childRel, child.name.replace(/\.md$/i, ""));
+        }
+      }
+    };
+    for (const relAgent of agentEntries) {
+      if (limitHit) break;
+      const normalized = normalizeCopySubpath(relAgent);
+      if (!normalized) continue;
+      if (normalized.toLowerCase().endsWith(".md")) {
+        const base = path.posix.basename(normalized);
+        const parent = path.posix.dirname(normalized);
+        const fallback = base.toLowerCase() === "agent.md" && parent !== "." ? path.posix.basename(parent) : base.replace(/\.md$/i, "");
+        addCopyAgent(normalized, fallback);
+      } else {
+        scanCopyAgentDir(normalized);
+      }
+    }
+
+    // Follow agy's validator boundary: a portable Agent Plugins manifest selects only mcp.json (no leading BOM),
+    // while a legacy manifest selects only mcp_config.json (leading BOM allowed). Never combine both files.
+    const portableMcpSchema = agentPluginMcpSchema(manifest);
+    const serverFile = portableMcpSchema ? AGENT_PLUGIN_MCP_FILE : "mcp_config.json";
+    if (!limitHit) {
+      const serverDisplay = path.join(displayCopyDir, serverFile);
+      const doc = readSourceJson(
+        source,
+        serverFile,
+        serverDisplay,
+        warnings,
+        "Antigravity plugin tool servers",
+        () => limitHit,
+        (text) => parseAntigravityJsonText(text, !portableMcpSchema),
+      );
+      if (doc && doc !== "missing" && (portableMcpSchema === null || doc.$schema === undefined || doc.$schema === portableMcpSchema)) {
+        const servers = isRecord(doc.mcpServers) ? doc.mcpServers : null;
+        if (servers) {
+          const seenServers = new Set<string>();
+          for (const [serverName, rawVal] of Object.entries(servers).sort(([a], [b]) => cmpCode(a, b))) {
+            if (!isRecord(rawVal) || !antigravityServerUsable(rawVal)) continue;
+            const key = serverName.toLowerCase();
+            const serverDisabled = rawVal.disabled === true || rawVal.enabled === false;
+            if (!serverDisabled) {
+              if (seenServers.has(key)) continue;
+              seenServers.add(key);
+            }
+            const meta = redactMcpMetadata(serverName, rawVal);
+            items.push({
+              slug,
+              isHook: false,
+              entry: {
+                id: `installed:antigravity:plugin:${slug}:mcp:${serverFile}:${serverName}`,
+                identityKey: `mcp:${key}`,
+                kind: "mcp",
+                name: serverName,
+                scope: "installed",
+                sourceLabel: labelFor(serverFile),
+                sourcePath: serverDisplay,
+                rootId: copyRootId,
+                packId: "installed:gemini",
+                precedenceRank: 30,
+                eligible: !serverDisabled,
+                ...(serverDisabled ? { ineligibleResolution: "disabled" as const, statusDetail: `Server disabled in ${serverFile}` } : {}),
+                transport: meta.transport,
+                commandSummary: meta.summary,
+                costKind: "config-metadata",
+                descriptionBytes: meta.redactedBytes,
+                descriptionTokens: estimateTokens(meta.redactedBytes),
+                totalFileBytes: meta.redactedBytes,
+                totalFileTokens: estimateTokens(meta.redactedBytes),
+                costSource: "config-only (env, headers, and URL path redacted)",
+                reloadStatus,
+              },
+            });
+          }
+        }
       }
     }
   }
-  if (!plugins || !hooks.length) return () => [];
-  const preview = state ? antigravitySwitchPreview(home, gemini, packs, plugins, new Set(hooks.map((hook) => hook.slug))) : null;
+
+  if (!plugins || !items.length) return () => [];
+  const previewSlugs = new Set([...contenders.map((contender) => contender.slug), ...Object.keys(plugins)]);
+  const preview = state && previewSlugs.size ? antigravitySwitchPreview(home, gemini, packs, plugins, previewSlugs) : null;
   return (flipped?: Profile[]): RawLoadoutEntry[] => {
     const desired = flipped && preview?.(flipped);
-    return hooks.map(({ slug, enabled, entry }) => (desired?.get(slug) ?? enabled) ? entry : {
-      ...entry, eligible: false, ineligibleResolution: "disabled", statusDetail: "Plugin disabled in config.json",
+    const effectivePlugins: Record<string, unknown> = desired ? { ...plugins } : plugins;
+    if (desired) {
+      for (const [slug, projected] of desired) {
+        if (projected !== undefined) effectivePlugins[slug] = { enabled: projected };
+      }
+    }
+    // A switch replaces an entire plugin entry. That can remove a repeated enabled key, but not a repeated
+    // plugin id, settings field or key in an entry that Packdeck leaves untouched.
+    const mapRepeated = repeated?.fields.has("plugins");
+    const stillRepeated = repeated && (repeated.fields.size || repeated.pluginIds.size
+      || [...repeated.enabledIn].some((id) => desired?.get(id) === undefined)) ? repeated : undefined;
+    const effectiveRefused = mapRepeated ? [] : antigravityRefusedEntries(effectivePlugins);
+    const ignored = effectiveRefused.length || stillRepeated ? antigravityPluginsRefusalMessage(effectiveRefused, stillRepeated) : undefined;
+    const loadedNames = new Set<string>();
+    const states = new Map<string, { state: "on" | "off" | "unknown"; detail: string }>();
+    for (const contender of contenders) {
+      const entry = Object.hasOwn(effectivePlugins, contender.slug) ? effectivePlugins[contender.slug] : undefined;
+      const evaluated = antigravityPluginState({
+        pluginId: contender.slug,
+        hasFolder: true,
+        manifest: contender.manifest,
+        manifestStatus: contender.manifestStatus,
+        entry,
+        ignored: entry !== undefined || mapRepeated ? ignored : undefined,
+        loadedNames,
+      });
+      states.set(contender.slug, {
+        state: evaluated.state,
+        detail: evaluated.detail === "Disabled in config.json plugins" ? "Plugin disabled in config.json" : evaluated.detail,
+      });
+    }
+    return items.map(({ slug, isHook, hookEnabled, entry }) => {
+      if (isHook) {
+        return (desired?.get(slug) ?? hookEnabled) ? entry : {
+          ...entry, eligible: false, ineligibleResolution: "disabled", statusDetail: "Plugin disabled in config.json",
+        };
+      }
+      const evaluated = states.get(slug);
+      return evaluated?.state === "on" ? entry : {
+        ...entry,
+        eligible: false,
+        ineligibleResolution: "disabled",
+        statusDetail: evaluated?.detail ?? "Plugin disabled in config.json",
+      };
     });
   };
 }
@@ -1460,7 +2051,7 @@ function harnessSupportsProfiles(harnessId: HarnessId): boolean {
 function partTargetsHarness(part: ExecPart, harness: HarnessId): boolean {
   if (part.inText) return harness === "claude";
   if (part.kind === "server") {
-    if (harness !== "claude" && harness !== "codex" && harness !== "antigravity") return false;
+    if (harness !== "claude" && harness !== "codex") return false;
     return !("reason" in targetEntry(part, harness as Target));
   }
   if (part.kind === "hook") {
@@ -1530,63 +2121,65 @@ function buildProfileEntriesForHarness(
   for (const profile of profiles) {
     if (!profile.on) continue;
 
-    for (const command of commands.get(profile.name) ?? []) out.push({ ...command, reloadStatus: reloadText });
+    if (harness !== "antigravity") {
+      for (const command of commands.get(profile.name) ?? []) out.push({ ...command, reloadStatus: reloadText });
 
-    // 1. Skills from profile members
-    let skills: SkillRecord[] = [];
-    try {
-      skills = profileSkills(profile, packs);
-    } catch (error) {
-      warnings.push({
-        scope: "library",
-        message: `Profile "${profile.name}": ${error instanceof Error ? error.message : String(error)}`,
-      });
-      for (const member of profile.members) {
-        if (!isSkillMember(member)) continue;
-        const pack = packsById.get(member.packId);
-        if (!pack || pack.libraryOnly) continue;
-        const matches = member.skillName
-          ? pack.skills.filter((s) => s.name === member.skillName && (!member.relativePath || s.relativePath === member.relativePath))
-          : pack.skills;
-        skills.push(...matches);
+      // 1. Skills from profile members. Packdeck delivers no profile plugin to Antigravity; installed copies count below.
+      let skills: SkillRecord[] = [];
+      try {
+        skills = profileSkills(profile, packs);
+      } catch (error) {
+        warnings.push({
+          scope: "library",
+          message: `Profile "${profile.name}": ${error instanceof Error ? error.message : String(error)}`,
+        });
+        for (const member of profile.members) {
+          if (!isSkillMember(member)) continue;
+          const pack = packsById.get(member.packId);
+          if (!pack || pack.libraryOnly) continue;
+          const matches = member.skillName
+            ? pack.skills.filter((s) => s.name === member.skillName && (!member.relativePath || s.relativePath === member.relativePath))
+            : pack.skills;
+          skills.push(...matches);
+        }
       }
-    }
-    const listedSkillDirs = new Set<string>();
-    for (const skill of skills) {
-      const dirKey = path.resolve(skill.directory);
-      if (listedSkillDirs.has(dirKey)) continue;
-      listedSkillDirs.add(dirKey);
-      const rel = skill.relativePath ?? path.basename(skill.directory);
-      const costs = readSkillCost(skillTextFile(skill), skill.name, "library");
-      const switchedOff = !(given(skill) as readonly HarnessId[]).includes(harness);
-      const heldBack = switchedOff ? "Switched off in Packdeck" : costs.unreadable ? "SKILL.md could not be read"
-        : heldOff(harness, skill.name) ? "Switched off in the agent's own settings" : null;
-      out.push({
-        id: `profile:${profile.name}:skill:${skill.packId}:${rel}`,
-        identityKey: `skill:${costs.name.toLowerCase()}`,
-        kind: "skill",
-        name: costs.name,
-        scope: "profile",
-        sourceLabel: `profile:${profile.name} (${skill.packId})`,
-        sourcePath: skill.directory,
-        ...(skill.textFile ? { textFile: skill.textFile } : {}),
-        rootId: `profile:${profile.name}`,
-        precedenceRank: 40,
-        profileOrder: listedSkillDirs.size,
-        eligible: !heldBack,
-        ...(heldBack ? { ineligibleResolution: "disabled" as const, statusDetail: heldBack } : {}),
-        contentHash: costs.contentHash,
-        profileName: profile.name,
-        packId: skill.packId,
-        costKind: "prompt-description",
-        descriptionBytes: costs.descriptionBytes,
-        descriptionTokens: costs.descriptionTokens,
-        totalFileBytes: costs.totalFileBytes,
-        totalFileTokens: costs.totalFileTokens,
-        costSource: costs.costSource,
-        ...(harness === "codex" ? codex.inProfile(costs, profile.name) : {}),
-        reloadStatus: reloadText,
-      });
+      const listedSkillDirs = new Set<string>();
+      for (const skill of skills) {
+        const dirKey = path.resolve(skill.directory);
+        if (listedSkillDirs.has(dirKey)) continue;
+        listedSkillDirs.add(dirKey);
+        const rel = skill.relativePath ?? path.basename(skill.directory);
+        const costs = readSkillCost(skillTextFile(skill), skill.name, "library");
+        const switchedOff = !(given(skill) as readonly HarnessId[]).includes(harness);
+        const heldBack = switchedOff ? "Switched off in Packdeck" : costs.unreadable ? "SKILL.md could not be read"
+          : heldOff(harness, skill.name) ? "Switched off in the agent's own settings" : null;
+        out.push({
+          id: `profile:${profile.name}:skill:${skill.packId}:${rel}`,
+          identityKey: `skill:${costs.name.toLowerCase()}`,
+          kind: "skill",
+          name: costs.name,
+          scope: "profile",
+          sourceLabel: `profile:${profile.name} (${skill.packId})`,
+          sourcePath: skill.directory,
+          ...(skill.textFile ? { textFile: skill.textFile } : {}),
+          rootId: `profile:${profile.name}`,
+          precedenceRank: 40,
+          profileOrder: listedSkillDirs.size,
+          eligible: !heldBack,
+          ...(heldBack ? { ineligibleResolution: "disabled" as const, statusDetail: heldBack } : {}),
+          contentHash: costs.contentHash,
+          profileName: profile.name,
+          packId: skill.packId,
+          costKind: "prompt-description",
+          descriptionBytes: costs.descriptionBytes,
+          descriptionTokens: costs.descriptionTokens,
+          totalFileBytes: costs.totalFileBytes,
+          totalFileTokens: costs.totalFileTokens,
+          costSource: costs.costSource,
+          ...(harness === "codex" ? codex.inProfile(costs, profile.name) : {}),
+          reloadStatus: reloadText,
+        });
+      }
     }
 
     // 2. Parts contributed by whole-pack members or explicit kind:"hook"/kind:"agent" members,
@@ -1621,7 +2214,7 @@ function buildProfileEntriesForHarness(
           else if (use) out.push({ ...row, identityKey: row.id, statusDetail: `Runs only if the agent cannot find ${use.standsBy}` });
           else out.push(row);
         }
-        if (harness === "claude" || harness === "antigravity" || harness === "grok") {
+        if (harness === "claude" || harness === "grok") {
           for (const agentPart of group.agents) {
             const text = agentPart.bytes.toString("utf8");
             const fallbackName = path.basename(agentPart.name).replace(/\.md$/i, "");
@@ -2046,8 +2639,8 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions,
         reloadStatus: reloadDetail,
       });
     }
-    const copyHooks = harness === "antigravity" && !report.folderClosed && !isPaused
-      ? antigravityCopies(home, homes.gemini, packs, profiles, reloadDetail, warnings, hookHome)
+    const copyEntries = harness === "antigravity" && !report.folderClosed && !isPaused
+      ? antigravityCopies(home, homes.gemini, packs, profiles, reloadDetail, warnings, hookHome, antigravityExcludes(homes, readSettings))
       : () => [];
 
     // Installed subagents / personas
@@ -2126,7 +2719,7 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions,
     const current = buildProfileEntriesForHarness(harness, profiles, commands, packsById, partsByPack, given, heldOff, approvals, reloadDetail, readSkillCost, codex, warnings, observedHook);
     // A closed folder holds the settings that decide what its agent loads, also from ~/.agents, a project or a profile that
     // is on, so nothing is listed for that agent.
-    const entries = report.folderClosed ? [] : resolveLoadoutEntries([...baseRaw, ...copyHooks(), ...unclaimedLibParts(current.claimedPartIds), ...current.entries]);
+    const entries = report.folderClosed ? [] : resolveLoadoutEntries([...baseRaw, ...copyEntries(), ...unclaimedLibParts(current.claimedPartIds), ...current.entries]);
     const totals = summarizeLoadoutEntries(entries);
 
     // What-if preview: flip one profile at a time and re-run resolution including library hooks.
@@ -2134,7 +2727,7 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions,
       ? profiles.map((profile) => {
           const flippedProfiles = profiles.map((p) => (p.name === profile.name ? { ...p, on: !p.on } : p));
           const flipped = buildProfileEntriesForHarness(harness, flippedProfiles, commands, packsById, partsByPack, given, heldOff, approvals, reloadDetail, readSkillCost, codex, [], projectedHook);
-          const projected = resolveLoadoutEntries([...baseRaw, ...copyHooks(flippedProfiles), ...unclaimedLibParts(flipped.claimedPartIds), ...flipped.entries]);
+          const projected = resolveLoadoutEntries([...baseRaw, ...copyEntries(flippedProfiles), ...unclaimedLibParts(flipped.claimedPartIds), ...flipped.entries]);
           const projectedTotals = summarizeLoadoutEntries(projected);
           return computeProfileImpact(profile.name, profile.on, entries, totals, projected, projectedTotals);
         })

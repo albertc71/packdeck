@@ -571,7 +571,7 @@ test("Grok switch previews share one folder check per Loadout read", (t) => {
 });
 
 // README: both audits name what they cannot read and still report the rest. A profile that is off must not stall them on
-// Codex settings, or lose what its switch would give each agent. Antigravity gets the profile's skill but no command.
+// Codex settings, or lose what its switch would give each agent. Antigravity has no installed copy of the profile.
 test("both audits preview an off profile's commands beside Codex settings they cannot use", (t) => {
   const { homes, engine } = notes(t);
   engine.off("Notes");
@@ -619,7 +619,7 @@ test("both audits preview an off profile's commands beside Codex settings they c
     }
     const { agents } = computeLoadout(homes, homes.packdeck, { readSettings: auditSettingsReader(homes) });
     const gains = agents.flatMap((a) => a.profileImpacts.filter((p) => p.deltaLoadedCount > 0).map((p) => `${a.harness}:${p.name}:${p.deltaLoadedCount}`));
-    assert.deepEqual(gains.sort(), ["antigravity:Notes:1", "claude:Notes:2", "codex:Notes:1", "grok:Notes:2"], kind);
+    assert.deepEqual(gains.sort(), ["claude:Notes:2", "codex:Notes:1", "grok:Notes:2"], kind);
   }
 });
 

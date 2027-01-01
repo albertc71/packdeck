@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { applyAfterMove, checkGrokSubagentToggle, editGrokSubagentToggles, grokConfigFile, journalHasPointer, settingsPlace, type ApplyOptions } from "./apply.ts";
-import { folderEntries, isLeftOut, reportClosedEntry } from "./closed-folders.ts";
+import { couldNotOpen, folderEntries, isLeftOut, leftOutItem, leftOutSwitch, reportClosedEntry } from "./closed-folders.ts";
 import {
   AGENT_ROOTS,
   readGrokCompatState,
@@ -13,7 +13,7 @@ import {
   type DedupeWarning,
 } from "./dedupe.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
-import { HARNESSES, reloadLine } from "./harness-registry.ts";
+import { HARNESSES, agentName, reloadLine } from "./harness-registry.ts";
 import { normalizePath } from "./harness-state.ts";
 import { isOpenFolder, sharedFolderAgents } from "./harnesses.ts";
 import { entityAllowRoots, insideRoot, linkPlaces, linkSteps, packFilesRoot, readBoundedFile, resolveHarnessHomes, sameSpelling } from "./paths.ts";
@@ -771,6 +771,8 @@ function switchAgent(
   // names its first agent and means all of them.
   mode?: "named",
 ): Omit<AgentToggleResult, "commands"> & { moved: boolean } {
+  const closed = leftOutSwitch(options.homes, id, harness);
+  if (closed) throw new PackdeckError(`${couldNotOpen(closed)}, so it cannot switch ${leftOutItem(options.homes, id) ? "the subagents in it" : `subagents for ${agentName("grok")}`}`);
   const agent = scanAgents(options.homes, home).find((item) => item.id === id);
   if (!agent) throw new PackdeckError(`no agent found with id ${id}`);
   const targetState = agentTarget(agent, harness);
@@ -828,6 +830,11 @@ function switchNamedAgents(home: string, options: ApplyOptions, items: AgentSwit
   const grokConfig = grokConfigFile(options);
   let grokText: string | undefined;
   for (const { id, enabled, harness } of new Map(items.map((item) => [item.id, item])).values()) {
+    const closed = leftOutSwitch(options.homes, id, harness);
+    if (closed) {
+      reasons.push(`${id} cannot be switched${harness ? ` for ${harness}` : ""}: ${couldNotOpen(closed)}`);
+      continue;
+    }
     const agent = agents.find((item) => item.id === id);
     if (!agent) {
       reasons.push(`no agent found with id ${id}`);
@@ -898,7 +905,8 @@ export function toggleAgentsMany(
     return withProfiles(home, options, effects, [...last.values()]);
   };
   try {
-    for (const item of items) done.push(switchAgent(home, options, item.id, item.enabled, item.harness));
+    const open = items.filter((item) => !leftOutSwitch(options.homes, item.id, item.harness));
+    for (const item of open.length ? open : items) done.push(switchAgent(home, options, item.id, item.enabled, item.harness));
   } catch (error) {
     // The subagents switched before this one stay switched, so the profiles must match them.
     const { unwritten } = settle();
