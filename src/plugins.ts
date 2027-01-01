@@ -1179,7 +1179,7 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
         if (!item.journal) return { ...item, after };
         const beforeJournal = journalView(savedCopy(path.join(folder, "before"), item, index));
         const afterJournal = journalView(item.path);
-        return { ...item, after, ...(beforeJournal?.digest === item.before ? { beforeJournal: beforeJournal.reversible } : {}),
+        return { ...item, after, journalValues: true, ...(beforeJournal?.digest === item.before ? { beforeJournal: beforeJournal.reversible } : {}),
           ...(afterJournal?.digest === after ? { afterJournal: afterJournal.reversible } : {}) };
       }),
       ...(checked.note ? { note: checked.note } : {}),
@@ -1298,9 +1298,10 @@ const CODEX_KEY = /^toml-key:\[(?:marketplaces\.packdeck\]|plugins\.")/;
 
 interface JournalView { digest: string; reversible: string; unnamed: string }
 
-// An earlier version named no value it wrote for a Codex key, and the next write adds one without changing a setting. A set
-// recorded then matches today's journal without those values. One recorded since names them, so it matches only the same ones.
-const journalStill = (view: JournalView, recorded: string | undefined) => view.reversible === recorded || view.unnamed === recorded;
+// An earlier version named no value it wrote for a Codex key, and the next write adds one without changing a setting. Only a
+// set made by such a version may also match the journal without those values.
+const journalStill = (item: Saved, view: { reversible?: string; unnamed?: string }) => item.afterJournal !== undefined &&
+  (view.reversible === item.afterJournal || (!item.journalValues && view.unnamed === item.afterJournal));
 
 // Registration after commit may change install ownership, but never grants Undo permission to replace other settings
 // journal entries. An ownership-only book can survive Undo even when the previous journal had no such book.
@@ -1369,7 +1370,7 @@ function undoTrouble(home: string, host: Host, entry: HistoryEntry): string | nu
     const found = digest(item.path);
     if (found !== item.after) {
       const view = item.afterJournal === undefined ? null : journalView(item.path);
-      if (!view || view.digest !== found || !journalStill(view, item.afterJournal)) return `${path.basename(item.path)} changed after this set (${item.path}); Undo would overwrite that change`;
+      if (!view || view.digest !== found || !journalStill(item, view)) return `${path.basename(item.path)} changed after this set (${item.path}); Undo would overwrite that change`;
       item.after = found;
     }
     if (item.before !== "-" && item.link === undefined && digest(copy) !== item.before) return `the saved copy of ${item.path} is gone or changed`;
@@ -1563,7 +1564,7 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
       let liveJournal = journal.after!;
       if (found !== liveJournal) {
         const view = journal.afterJournal === undefined ? null : journalView(journal.path);
-        if (!view || view.digest !== found || !journalStill(view, journal.afterJournal)) {
+        if (!view || view.digest !== found || !journalStill(journal, view)) {
           throw new PackdeckError(`${path.basename(journal.path)} changed after this set (${journal.path}); Undo would overwrite that change`);
         }
         liveJournal = found;
@@ -1696,8 +1697,7 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
             const one = active.get(target.path);
             if (!one) return target;
             // Rebasing a known safe adjustment must not bless edits that happened outside recorded sets.
-            const matches = one.before === target.after ||
-              (target.afterJournal !== undefined && (one.beforeJournal === target.afterJournal || one.beforeUnnamed === target.afterJournal));
+            const matches = one.before === target.after || journalStill(target, { reversible: one.beforeJournal, unnamed: one.beforeUnnamed });
             if (!matches) {
               active.delete(target.path);
               return target;

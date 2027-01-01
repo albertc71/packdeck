@@ -1690,22 +1690,28 @@ function codexSet(t: TestContext) {
   const keys = (state: ReturnType<typeof loadState>) => Object.values(state.files).flatMap(({ entries }) => entries).filter((entry) => entry.pointer.startsWith("toml-key:"));
   const named = () => keys(loadState(homes.packdeck)).filter((entry) => entry.wrote !== undefined).length;
   assert.ok(named() > 0);
-  return { homes, engine, set, config, original, stateFile, keys, named };
+  // The record as an earlier Packdeck left it, with no value it wrote for a Codex key.
+  const unname = () => {
+    const state = loadState(homes.packdeck);
+    for (const entry of keys(state)) delete entry.wrote;
+    const bytes = `${JSON.stringify(state, null, 2)}\n`;
+    fs.writeFileSync(stateFile, bytes);
+    return { state, bytes };
+  };
+  return { homes, engine, set, config, original, stateFile, keys, named, unname };
 }
 
-// An earlier Packdeck kept no value it wrote for a Codex key, and the next write adds it without changing a setting.
+// The next write adds the values an earlier Packdeck kept no record of, without changing a setting.
 for (const later of [false, true]) test(`Undo still takes back a change set an earlier Packdeck applied once a later write names what it wrote in Codex's config${later ? ", and after a later set is undone" : ""}`, (t) => {
-  const { homes, engine, set, config, original, stateFile, keys, named } = codexSet(t);
-  // The record and History as the earlier version left them.
+  const { homes, engine, set, config, original, named, unname } = codexSet(t);
   const codexKeys = named();
-  const state = loadState(homes.packdeck);
-  for (const entry of keys(state)) delete entry.wrote;
-  const bytes = `${JSON.stringify(state, null, 2)}\n`;
-  fs.writeFileSync(stateFile, bytes);
+  const { state, bytes } = unname();
+  // History as the earlier version left it.
   const sum = (text: string) => createHash("sha256").update(text).digest("hex");
   const history = readHistory(homes.packdeck);
   const target = history.sets.find((item) => item.id === set.id)!.targets.find((item) => item.path.endsWith("state.json"))!;
   const { antigravityCopies, installedCopies, files, ...rest } = state;
+  delete target.journalValues;
   Object.assign(target, { after: `f:${sum(bytes)}`, afterJournal: sum(JSON.stringify({ ...rest, files })) });
   writeJson(path.join(homes.packdeck, "plugin-history.json"), history);
 
@@ -1745,4 +1751,32 @@ test("Undo refuses a change set once a value Packdeck recorded for Codex's confi
   }
   engine.plugins.undo(set.id);
   assert.equal(fs.readFileSync(config, "utf8"), original);
+});
+
+// The closed folder keeps the earlier version's record of Codex as it was, so the new set's record names no value there either.
+for (const later of [false, true]) test(`Undo refuses a change set made beside a closed ~/.codex once a value is added to an earlier Packdeck's record of Codex${later ? ", and after a later set is undone" : ""}`, { skip: readsEverything }, (t) => {
+  const { homes, engine, config, stateFile, keys, named, unname } = codexSet(t);
+  unname();
+  const open = denyRead(homes.codex);
+  let set;
+  try { set = engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Daily", enabled: false }] }); } finally { open(); }
+  assert.equal(named(), 0);
+  const recorded = fs.readFileSync(stateFile, "utf8");
+  const applied = fs.readFileSync(config, "utf8");
+
+  const state = loadState(homes.packdeck);
+  keys(state)[0].wrote = "true";
+  const edited = `${JSON.stringify(state, null, 2)}\n`;
+  fs.writeFileSync(stateFile, edited);
+  if (later) engine.plugins.undo(engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Daily", enabled: true }] }).id);
+  const left = fs.readFileSync(stateFile, "utf8");
+  assert.equal(keys(loadState(homes.packdeck))[0].wrote, "true");
+  assert.throws(() => engine.plugins.undo(set.id), /state\.json changed after this set/);
+  assert.equal(fs.readFileSync(stateFile, "utf8"), left);
+  assert.equal(fs.readFileSync(config, "utf8"), applied);
+  assert.equal(loadProfiles(homes.packdeck)[0].on, false);
+
+  fs.writeFileSync(stateFile, recorded);
+  engine.plugins.undo(set.id);
+  assert.equal(loadProfiles(homes.packdeck)[0].on, true);
 });

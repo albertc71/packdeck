@@ -6,7 +6,10 @@ import test, { type TestContext } from "node:test";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { fileOnlyEnv } from "./agent-env.ts";
+import { denyRead, readsEverything } from "./deny-read.ts";
 import { scratchFolder } from "./scratch-folder.ts";
+
+type Journal = { takeovers: unknown[]; files: Record<string, { entries: { pointer: string; wrote?: string }[] }> };
 
 const posix = { skip: process.platform === "win32" && "Direct env scripts use POSIX executable lookup" };
 
@@ -261,8 +264,9 @@ test("successive Undos refresh an unchanged Grok Build folder twice while still 
 // docs/plugins.md: a set that leaves state.json unchanged during commit can still be followed by a Codex install
 // updating codexCopies in state.json. Undo must reconcile that journal view when refreshing an unchanged Grok Build
 // folder, propagate updated views through earlier unchanged History entries, and still refuse outside journal edits.
-test("Undo refreshes an unchanged Grok Build folder and rebases unchanged journal targets after post-commit Codex installs", posix, (t) => {
-  const setupCodexJournal = (tCtx: TestContext) => {
+test("Undo refreshes an unchanged Grok Build folder and rebases unchanged journal targets after post-commit Codex installs", posix, async (t) => {
+  // With `earlier`, the record of Codex is one an earlier Packdeck left, and the third set is made while ~/.codex is closed.
+  const setupCodexJournal = (tCtx: TestContext, earlier = false) => {
     const root = scratchFolder(tCtx, "packdeck-undo-codex-journal-");
     const homes = defaultHomes(root);
     const bin = path.join(root, "bin");
@@ -327,7 +331,15 @@ test("Undo refreshes an unchanged Grok Build folder and rebases unchanged journa
       ],
     });
     const second = engine.plugins.apply({ operations: [{ op: "add-member", profile: "profile:Other", pack: `pack:${extraPack.id}`, skill: "note-one" }] });
-    const third = engine.plugins.apply({ operations: [{ op: "add-member", profile: "profile:Other", pack: `pack:${extraPack.id}`, skill: "note-two" }] });
+    const stateFile = path.join(homes.packdeck, "state.json");
+    if (earlier) {
+      const state = JSON.parse(fs.readFileSync(stateFile, "utf8")) as Journal;
+      for (const entry of Object.values(state.files).flatMap(({ entries }) => entries)) if (entry.pointer.startsWith("toml-key:")) delete entry.wrote;
+      fs.writeFileSync(stateFile, JSON.stringify(state, null, 2) + "\n");
+    }
+    const open = earlier ? denyRead(homes.codex) : () => {};
+    let third;
+    try { third = engine.plugins.apply({ operations: [{ op: "add-member", profile: "profile:Other", pack: `pack:${extraPack.id}`, skill: "note-two" }] }); } finally { open(); }
     const historyFile = JSON.parse(fs.readFileSync(path.join(homes.packdeck, "plugin-history.json"), "utf8")) as {
       sets: { id: string; targets: { path: string; journal?: boolean; before: string; after?: string; beforeJournal?: string; afterJournal?: string }[] }[];
     };
@@ -338,7 +350,6 @@ test("Undo refreshes an unchanged Grok Build folder and rebases unchanged journa
     }
     const grokPlugin = path.join(homes.grok, "plugins/pd-work");
     const grokSettings = path.join(homes.grok, "hooks/mine.json");
-    const stateFile = path.join(homes.packdeck, "state.json");
     return { root, bin, engine, first, second, third, ownA, ownB, grokPlugin, grokSettings, stateFile, write };
   };
 
@@ -375,8 +386,7 @@ test("Undo refreshes an unchanged Grok Build folder and rebases unchanged journa
   const recorded = fs.readFileSync(tampered.stateFile, "utf8");
   const beforeHooks = fs.readFileSync(path.join(tampered.grokPlugin, "hooks/hooks.json"), "utf8");
   tampered.write(tampered.grokSettings, JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: `"${tampered.ownA}"` }] }] } }));
-  type Journal = { takeovers: unknown[]; files: Record<string, { entries: { pointer: string; wrote?: string }[] }> };
-  const codexKey = (state: Journal) => Object.values(state.files).flatMap(({ entries }) => entries).find((entry) => entry.pointer.startsWith('toml-key:[plugins."') && entry.wrote !== undefined)!;
+  const codexKey = (state: Journal) => Object.values(state.files).flatMap(({ entries }) => entries).find((entry) => entry.pointer.startsWith('toml-key:[plugins."'))!;
   for (const outside of [
     (state: Journal) => { state.takeovers.push({ harness: "grok", path: "outside-edit" }); },
     (state: Journal) => { codexKey(state).wrote = "false"; },
@@ -388,6 +398,19 @@ test("Undo refreshes an unchanged Grok Build folder and rebases unchanged journa
     assert.throws(() => tampered.engine.plugins.undo(tampered.third.id), /state\.json changed after this set/);
     assert.equal(fs.readFileSync(path.join(tampered.grokPlugin, "hooks/hooks.json"), "utf8"), beforeHooks);
   }
+
+  await t.test("a value added to an earlier Packdeck's record of Codex after a set made beside its closed folder", { skip: readsEverything }, (t) => {
+    const beside = setupCodexJournal(t, true);
+    beside.write(beside.grokSettings, JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: `"${beside.ownA}"` }] }] } }));
+    const left = fs.readFileSync(beside.stateFile, "utf8");
+    const state = JSON.parse(left) as Journal;
+    assert.equal(codexKey(state).wrote, undefined);
+    codexKey(state).wrote = "true";
+    fs.writeFileSync(beside.stateFile, JSON.stringify(state, null, 2) + "\n");
+    assert.throws(() => beside.engine.plugins.undo(beside.third.id), /state\.json changed after this set/);
+    fs.writeFileSync(beside.stateFile, left);
+    beside.engine.plugins.undo(beside.third.id);
+  });
 });
 
 // History and Undo: identical contents alone do not make a Grok Build folder Packdeck's to replace.

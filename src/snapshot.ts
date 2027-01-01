@@ -30,6 +30,8 @@ export interface Saved extends Target {
   after?: string;
   beforeJournal?: string;
   afterJournal?: string;
+  // On every set made since the settings journal keeps the value Packdeck wrote for each Codex key.
+  journalValues?: true;
   link?: string;
 }
 
