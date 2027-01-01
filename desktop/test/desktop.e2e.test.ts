@@ -2831,6 +2831,47 @@ journey("beside a closed folder of subagents, a skill switch, a profile switch, 
   assert.ok(fs.existsSync(planner), "Restore still knows what Packdeck moved out of the folder");
 });
 
+// Asked for: tiles stay even and calm however many agents an item reaches. A tile once listed every agent by name, so a
+// hook with seven agents grew and stretched the tile beside it.
+journey("hook and subagent tiles stay even however many agents an item reaches", { timeout: 90_000 }, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  const stop = { type: "command", command: "echo same-check" };
+  const agent = (name: string) => `---\nname: ${name}\ndescription: Looks up facts\n---\nReport what you find.\n`;
+  for (const [file, text] of [
+    [path.join(env.PACKDECK_CLAUDE_HOME!, "settings.json"), JSON.stringify({ hooks: { Stop: [{ hooks: [stop] }] } })],
+    [path.join(env.PACKDECK_GEMINI_HOME!, "hooks.json"), JSON.stringify({ "my-check": { Stop: [stop] } })],
+    [path.join(env.HOME!, ".agents", "agents", "researcher.md"), agent("researcher")],
+    [path.join(env.PACKDECK_CLAUDE_HOME!, "agents", "planner.md"), agent("planner")],
+  ]) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, text);
+  }
+  const { page } = await launch(root, env);
+  for (const [type, fewest, most] of [["hooks", 1, 2], ["agents", 2, 7]] as const) {
+    await click(page, "Library");
+    await hubTab(page, type).click();
+    await view(page, "Tiles");
+    await settled(page);
+    const tiles = await page.locator("[data-hook-id], [data-agent-id]").evaluateAll((nodes) => nodes.map((node) => {
+      const stack = node.querySelector('[role="img"]')!, agents = stack.getAttribute("aria-label")!.split(", ");
+      const [tile, icons, toggle] = [node, stack, node.querySelector('[role="switch"]')!].map((part) => part.getBoundingClientRect());
+      return {
+        agents: agents.length, icons: stack.querySelectorAll("svg, img").length, named: agents.filter((name) => node.textContent!.includes(name)),
+        shape: { tile: tile.height, icons: icons.height, iconsAt: icons.top - tile.top, switchAt: toggle.top - tile.top },
+        cut: node.scrollHeight > node.clientHeight + 1 || node.scrollWidth > node.clientWidth + 1,
+      };
+    }));
+    assert.equal(tiles.length, 2, type);
+    const [few, many] = tiles.sort((a, b) => a.agents - b.agents);
+    assert.ok(few.agents === fewest && many.agents >= most, `the ${type} reach ${few.agents} and ${many.agents} agents`);
+    assert.ok(few.icons === few.agents && many.icons > few.icons, `${few.icons} and ${many.icons} agent icons`);
+    assert.deepEqual(many.shape, few.shape, "both tiles have one height, with icons and switch on the same line");
+    assert.deepEqual(tiles.map(({ named, cut }) => ({ named, cut })), [{ named: [], cut: false }, { named: [], cut: false }]);
+    await shot(page, `tiles-${type}`);
+  }
+});
+
 // The approved plan for the Library: "one search box, one View button and one button for each type the person has, Hooks
 // always"; at most 45 things to press in a 1180 by 760 window with the demo library, where the approved calm look also
 // keeps at least 11 skills in view; a panel "beside the list, without dim or blur". The answer to its question about details: a switch in Settings that puts them on each row.
@@ -2839,11 +2880,6 @@ journey("the Library shows the demo library calmly, its panel leaves the list in
   const demo: Record<string, string> = createDemoHome(path.join(root, "demo"));
   seedLibrary(demo);
   const env = { ...scratch(root), ...Object.fromEntries(Object.entries(demo).filter(([name]) => /^(PACKDECK|GIT_CONFIG)_/.test(name))) };
-  // One command in two hooks: one in the folder several agents read, one only in Antigravity's own file.
-  const stop = [{ matcher: "*", hooks: [{ type: "command", command: "echo same-check" }] }];
-  fs.mkdirSync(path.join(env.HOME!, ".agents"), { recursive: true });
-  fs.writeFileSync(path.join(env.HOME!, ".agents", "hooks.json"), JSON.stringify({ hooks: { Stop: stop } }));
-  fs.writeFileSync(path.join(env.PACKDECK_GEMINI_HOME!, "hooks.json"), JSON.stringify({ "my-check": { Stop: stop } }));
   const app = await launch(root, env);
   const { page } = app;
   await page.setViewportSize({ width: 1180, height: 760 });
@@ -2907,28 +2943,6 @@ journey("the Library shows the demo library calmly, its panel leaves the list in
   assert.ok(outline, `the open tile has an outline: ${drawn.left}`);
   assert.deepEqual(Object.entries(drawn).filter(([, colors]) => !colors.includes(outline)).map(([name]) => name), [], "no side of the open tile's outline is cut off");
   await closeInspector(page);
-  // Asked for: hook tiles stay even and calm however many agents a hook reaches. A tile once listed every agent by name,
-  // so a hook with seven agents grew and stretched the tile beside it.
-  await page.locator('[data-focus-key="hub-tab:hooks"]').click();
-  await settled(page);
-  const hooks = await page.locator("[data-hook-id]").evaluateAll((nodes) => nodes.map((node) => {
-    const stack = node.querySelector('[role="img"]')!, agents = stack.getAttribute("aria-label")!.split(", ");
-    const [tile, icons, toggle] = [node, stack, node.querySelector('[role="switch"]')!].map((part) => part.getBoundingClientRect());
-    return {
-      agents: agents.length, icons: stack.querySelectorAll("svg, img").length, named: agents.filter((name) => node.textContent!.includes(name)),
-      shape: { tile: tile.height, icons: icons.height, iconsAt: icons.top - tile.top, switchAt: toggle.top - tile.top },
-      cut: node.scrollHeight > node.clientHeight + 1 || node.scrollWidth > node.clientWidth + 1,
-    };
-  }));
-  const [one, several] = hooks.sort((a, b) => a.agents - b.agents);
-  assert.equal(hooks.length, 2);
-  assert.ok(one.agents === 1 && several.agents >= 7, `the hooks reach ${one.agents} and ${several.agents} agents`);
-  assert.ok(one.icons === 1 && several.icons > 1, `${one.icons} and ${several.icons} agent icons`);
-  assert.deepEqual(several.shape, one.shape, "both tiles have one height, with icons and switch on the same line");
-  assert.deepEqual(hooks.map(({ named, cut }) => ({ named, cut })), [{ named: [], cut: false }, { named: [], cut: false }]);
-  await shot(page, "library-calm-hooks");
-  await page.locator('[data-focus-key="hub-tab:skills"]').click();
-  await idle(page);
   await view(page, "List");
   await page.setViewportSize({ width: 760, height: 760 });
   await limits("at 760 px");
