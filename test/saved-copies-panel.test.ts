@@ -106,3 +106,49 @@ test("a skill the desktop app cannot see is not said to be out of a profile's re
   assert.match(row()!.textContent!, /Grok Build desktop gets profiles through Claude Code, from the copy saved when each was installed\. Copy it into a folder it reads\./);
   assert.doesNotMatch(row()!.textContent!, /Profiles do not reach/);
 });
+
+// Intent (PACK-749, "a skill never shows as off for the desktop app while ... an enabled saved profile copy still holds
+// it"): profiles.json being unreadable changes nothing Claude Code saved, and what the other agents load is then unknown.
+test("with unreadable profiles, a saved copy's skill still names the desktop app and no notice guesses", async (t) => {
+  let pack = "";
+  let profilesFile = "";
+  const { doc, nav, refresh } = await setup(t, undefined, (dir) => {
+    const home = path.join(dir, "home");
+    const homes = { ...defaultHomes(home), packdeck: path.join(dir, "packdeck") };
+    for (const folder of [homes.claude, homes.cursor!]) fs.mkdirSync(folder, { recursive: true });
+    const notes = path.join(homes.claude, "skills", "meeting-notes");
+    fs.mkdirSync(notes, { recursive: true });
+    fs.writeFileSync(path.join(notes, "SKILL.md"), "---\nname: meeting-notes\ndescription: Meeting notes.\n---\nNotes.\n");
+
+    const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [dir], registerWithCli: false });
+    const matt = engine.add(path.join(fixtures, "matt"));
+    pack = matt.id;
+    engine.createProfile("Daily");
+    engine.addToProfile("Daily", matt.id, "tdd");
+    engine.on("Daily");
+    const copy = path.join(homes.claude, "plugins", "cache", "packdeck", "pd-daily", "0.0.0");
+    fs.cpSync(path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-daily"), copy, { recursive: true });
+    fs.writeFileSync(path.join(homes.claude, "plugins", "installed_plugins.json"), JSON.stringify({
+      version: 2, plugins: { "pd-daily@packdeck": [{ scope: "user", installPath: copy, version: "0.0.0" }] },
+    }));
+    engine.installed();
+    engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: "meeting-notes", harness: "claude", enabled: false });
+    profilesFile = path.join(homes.packdeck, "profiles.json");
+    return { homes };
+  });
+
+  await nav("installed");
+  const results = doc.querySelector<HTMLElement>(".library-list")!;
+  Object.defineProperties(results, { clientWidth: { value: 1000 }, clientHeight: { value: 1200 }, scrollTop: { value: 0, writable: true } });
+  results.dispatchEvent(new doc.defaultView!.Event("scroll"));
+  const key = `${pack}:skills/tdd`;
+  await waitForDom(doc, "the profile's skill", () => skillRow(doc, key));
+  const notice = () => doc.querySelector('section[aria-label="Skills still on in Grok Build desktop"]');
+  await waitForDom(doc, "the notice", notice);
+  // The file breaks while Packdeck is open, as a hand edit does.
+  fs.writeFileSync(profilesFile, "{");
+  await refresh();
+  await waitForDom(doc, "the row to name the app", () => skillRow(doc, key)?.textContent!.includes("Grok Build desktop kept on"));
+  assert.ok(!notice(), "no notice says what the other agents have off");
+  assert.match((await openItem(doc, skillRow(doc, key))).querySelector('[data-testid="skill-state"]')!.textContent!, /^Still on in Grok Build desktop/);
+});

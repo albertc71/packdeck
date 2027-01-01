@@ -73,14 +73,14 @@ function row(fields: Pick<CatalogSkill, "states" | "isOn" | "quarantined"> & Par
   };
 }
 
-test("bounded check: the desktop app is never shown off for a skill a folder or a saved copy gives it (672 cases)", () => {
+test("bounded check: the desktop app is never shown off for a skill a folder or a saved copy gives it (768 cases)", () => {
   // Whether each of up to two enabled saved copies holds the skill, and whether Claude Code's plugin still does.
   const COPIES = ["none", "lacks", "holds", "stale"] as const;
-  const library = product({ first: COPIES, second: COPIES, off: ["none", "claude", "all"], inProfile: [true, false] } as const).map((one) => ({ ...one, kind: "library" as const }));
+  const library = product({ first: COPIES, second: COPIES, off: ["none", "claude", "all"], inProfile: [true, false, "unread"] } as const).map((one) => ({ ...one, kind: "library" as const }));
   const installed = product({ first: COPIES, second: COPIES, folder: ["absent", "on", "quarantined", "on-elsewhere", "read-only"], claude: ["on", "off-packdeck", "quarantined"] } as const).map((one) => ({ ...one, kind: "installed" as const }));
   // The copy's folder can be written in another case than the skill's name.
   const cases = product({ folderName: ["alpha", "Alpha"] } as const).flatMap(({ folderName }) => [...library, ...installed].map((one) => ({ ...one, folderName })));
-  assert.equal(cases.length, 672);
+  assert.equal(cases.length, 768);
   for (const one of cases) {
     const copies = [one.first, one.second].flatMap((held, index) => held === "none" ? [] : [copy(index ? "Play" : "Work", held !== "lacks", held === "stale", one.folderName)]);
     let item: CatalogSkill;
@@ -88,7 +88,7 @@ test("bounded check: the desktop app is never shown off for a skill a folder or 
       const agents: HarnessId[] = ["claude", "codex", "antigravity", "grok"];
       const offFor = one.off === "all" ? agents : one.off === "claude" ? ["claude"] : [];
       const isOn = one.off !== "all";
-      item = row({ states: agents.map((agent) => state(agent, offFor.includes(agent) ? "off-packdeck" : "on")), isOn, quarantined: false, activeInProfile: isOn && one.inProfile }, false);
+      item = row({ states: agents.map((agent) => state(agent, offFor.includes(agent) ? "off-packdeck" : "on")), isOn, quarantined: false, activeInProfile: one.inProfile === "unread" ? undefined : isOn && one.inProfile }, false);
     } else {
       const states = [state("claude", one.claude), ...(one.folder === "absent" ? [] : [state(DESKTOP, one.folder, one.folder !== "read-only")])];
       const quarantined = one.claude === "quarantined" || one.folder === "quarantined";
@@ -116,16 +116,16 @@ test("bounded check: the desktop app is never shown off for a skill a folder or 
   }
 });
 
-test("bounded check: the notice counts exactly the skills every other agent has off and the app reads from a folder (2,048 cases)", () => {
+test("bounded check: the notice counts exactly the skills every other agent has off and the app reads from a folder (4,096 cases)", () => {
   const OFF: HarnessSkillStateKind[] = ["off-packdeck", "off-external", "quarantined"];
   const cases = product({
     desktop: ["switchable", "locked", "quarantined", "absent"],
     claude: ["absent", "on", "custom-external", "off-packdeck", "off-external", "quarantined", "on-elsewhere", "read-only"],
     // Grok Build terminal's installed record says on even when its settings stop it reading the folder.
     grok: ["absent", "read", "not-read", "off-packdeck"],
-    system: [false, true], moved: [false, true], elsewhere: [false, true], app: [true, false],
+    system: [false, true], moved: [false, true], elsewhere: [false, true], app: [true, false], listed: [true, false],
   } as const);
-  assert.equal(cases.length, 2048);
+  assert.equal(cases.length, 4096);
   for (const one of cases) {
     const states = [
       ...(one.desktop === "absent" ? [] : [state(DESKTOP, one.desktop === "quarantined" ? "quarantined" : "on", one.desktop !== "locked")]),
@@ -134,13 +134,14 @@ test("bounded check: the notice counts exactly the skills every other agent has 
     ];
     const item = { key: "a", packId: "installed:claude", relativePath: "alpha", name: "alpha", directory: "/x/alpha", harnesses: states.map((s) => s.harness), states, system: one.system, quarantined: one.moved } as InstalledSkill;
     // Another agent has it from a profile's plugin, which no installed record shows.
-    const loaded = { grok: one.grok === "read" ? ["alpha"] : [], codex: one.elsewhere ? ["alpha"] : [] };
+    // With the profiles unreadable there is no list at all.
+    const loaded = one.listed ? { grok: one.grok === "read" ? ["alpha"] : [], codex: one.elsewhere ? ["alpha"] : [] } : undefined;
     const agents = one.app ? [{ id: DESKTOP, display: "Grok Build desktop", folderFound: true }] as Parameters<typeof desktopLeftovers>[2] : [];
     const others = [
       ...(one.claude === "absent" ? [] : [OFF.includes(one.claude as HarnessSkillStateKind)]),
       ...(one.grok === "absent" ? [] : [one.grok !== "read"]),
     ];
-    const counted = one.app && !one.system && !one.moved && one.desktop === "switchable" && others.length > 0 && others.every(Boolean) && !one.elsewhere;
+    const counted = one.listed && one.app && !one.system && !one.moved && one.desktop === "switchable" && others.length > 0 && others.every(Boolean) && !one.elsewhere;
     assert.deepEqual(desktopLeftovers([item], loaded, agents).map((skill) => skill.name), counted ? ["alpha"] : [], JSON.stringify(one));
   }
 });

@@ -871,7 +871,7 @@ export function withSavedCopies<T extends Omit<CatalogSkill, "signature" | "sear
   const folder = own && (own.status === "on" || own.status === "custom-external" || own.status === "on-elsewhere") ? own : undefined
   const state: HarnessSkillState = folder ?? { harness: desktop, status: "on", detail: `On ${through}`, canToggle: false, mode: "config" }
   // A row that reads as off says that the desktop app still has the skill.
-  const reads = item.isOn && (Boolean(item.installed) || item.activeInProfile !== false)
+  const reads = item.isOn && (Boolean(item.installed) || Boolean(item.activeInProfile))
   return {
     ...item,
     states: own ? item.states.map((s) => s === own ? state : s) : [...item.states, state],

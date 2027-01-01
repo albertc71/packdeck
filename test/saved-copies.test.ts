@@ -104,17 +104,24 @@ test("without the desktop app's folder, no saved copy is read", (t) => {
   assert.deepEqual(snapshot().savedCopies, []);
 });
 
-test("profiles that cannot be read leave the saved copy's skills shown", (t) => {
-  const { homes, engine, snapshot, install } = library(t);
+test("profiles that cannot be read leave the saved copy's skills shown, and nothing is guessed to be off", (t) => {
+  const { root, homes, engine, snapshot, install } = library(t);
+  const notes = path.join(root, ".claude", "skills", "meeting-notes");
+  fs.mkdirSync(notes, { recursive: true });
+  fs.writeFileSync(path.join(notes, "SKILL.md"), "---\nname: meeting-notes\ndescription: Meeting notes.\n---\nNotes.\n");
   const pack = engine.add(matt);
   engine.createProfile("Daily");
   engine.addToProfile("Daily", pack.id, "tdd");
   engine.on("Daily");
+  engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: "meeting-notes", harness: "claude", enabled: false });
   install();
   fs.writeFileSync(path.join(homes.packdeck, "profiles.json"), "{");
   const shown = snapshot();
   assert.ok(shown.profilesError);
   assert.deepEqual(shown.savedCopies.map((copy) => copy.skills), [["tdd"]], "Claude Code's files still say what the app loads");
+
+  // What the profiles give each agent is unknown, so the notice offers to move nothing.
+  assert.deepEqual(desktopLeftovers(shown.installed, shown.skillsLoaded, shown.agents), []);
 });
 
 test("the notice's press moves aside only the folders of skills every other agent has off", (t) => {

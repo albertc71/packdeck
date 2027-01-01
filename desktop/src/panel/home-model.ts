@@ -215,7 +215,8 @@ export function loadedCoverage(names: string[], loaded: Snapshot["skillsLoaded"]
 // The installed skills that every other agent has off and the Grok Build desktop app still reads from a folder. The app
 // has no switch for one skill, so switching one off there moves its folder.
 export function desktopLeftovers(installed: InstalledSkill[], loaded: Snapshot["skillsLoaded"], agents: AgentIdentity[]): InstalledSkill[] {
-  if (!agents.some((agent) => agent.id === "cursor" && !agent.paused && harnessCapabilities(agent).detected)) return []
+  // With no list of what agents load, as when the profiles cannot be read, no skill is known to be off everywhere else.
+  if (!loaded || !agents.some((agent) => agent.id === "cursor" && !agent.paused && harnessCapabilities(agent).detected)) return []
   // An installed record lists the Grok Build terminal as on even when its own settings stop it reading the folder.
   const off = (name: string, { harness, status }: InstalledSkill["states"][number]) =>
     status === "off-packdeck" || status === "off-external" || status === "quarantined" || (harness === "grok" && status === "on" && loaded?.grok?.includes(name) === false)
