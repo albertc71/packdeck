@@ -9,7 +9,7 @@ import { agentName } from "../../../src/harness-registry"
 import { AgentInspector } from "./agent-inspector"
 import { CommandInspector } from "./command-inspector"
 import { clashEffect, type ClashNeed } from "./home-model"
-import { MEDIUM, SMALL } from "./home-parts"
+import { MEDIUM, Refusal, SMALL } from "./home-parts"
 import { HookInspector } from "./hook-inspector"
 import { movesSharedFolder, omissionLabel, omissionReason } from "./hub-shared"
 import { keptOn, skillEntry } from "./library-model"
@@ -97,7 +97,7 @@ function SkillReader({ r }: { r: SkillReaderTarget }) {
       {renaming ? <NameTheCopy busy={busy} onName={(name) => copy(renaming.mode, name)} /> : null}
       {item ? <SkillAgents r={r} item={item} /> : null}
       <SkillProfiles r={r} />
-      <Part id="says" title="What it says">
+      <Part id="says" title="What it says" note={state.readerError ? "Can't be read" : undefined}>
         <ReadText text={state.text} error={state.readerError}>{(text) => isMarkdown(state.file) ? <Markdown text={text} /> : <Code>{text}</Code>}</ReadText>
       </Part>
       <Part id="check" title="Safety check" note={details ? reachNote(details.reach) : undefined}>
@@ -289,8 +289,9 @@ function SkillFiles({ r }: { r: SkillReaderTarget }) {
 }
 
 function RawFile({ file, text, error }: { file: string; text: string | null; error: string }) {
+  if (error) return <div>{file ? <Path>{file}</Path> : null}<Refusal>{error}</Refusal></div>
   return (
-    <ReadText text={text} error={error}>{(shown) => (
+    <ReadText text={text}>{(shown) => (
       <>
         <div className="flex items-center justify-between gap-2"><Path>{file || "No file"}</Path><CopyButton key={shown} text={shown} /></div>
         <Code testId="raw-text">{shown}</Code>
