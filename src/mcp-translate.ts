@@ -166,7 +166,7 @@ function read(file: string, limit: number): Snapshot {
 export function readPlainFile(file: string, limit: number): string | null {
   const checked = statPlainFile(file, limit, false);
   if (!checked?.stat) return null;
-  return readText(file, checked.stat).text;
+  return whileLinksSettle([file], [checked.stat], ([seen]) => readText(file, seen!).text);
 }
 
 function readText(file: string, stat: fs.BigIntStats): { text: string; sha256: string } {
