@@ -4268,7 +4268,9 @@ journey("native titlebar geometry leaves the Packdeck mark, sheet and keyboard f
             const narrow = matchMedia("(max-width: 900px)").matches;
             const measured = rect('[data-slot="sidebar-gap"]').width;
             const stored = parseFloat(getComputedStyle(document.querySelector("#app")!).getPropertyValue("--window-sidebar-width"));
-            if ((zoom === 1 && narrow !== (width === 760)) || Math.abs(measured - (narrow ? 60 : 76)) > 0.01 || stored !== measured) return false;
+            // Compare the layout units that Chromium uses for resize observation.
+            const layoutUnits = (px: number) => Math.trunc(px * 64);
+            if ((zoom === 1 && narrow !== (width === 760)) || layoutUnits(measured) !== layoutUnits(narrow ? 60 : 76) || layoutUnits(stored) !== layoutUnits(measured)) return false;
           }
           if (integrated && (!overlay?.width || !(["left", "top", "right"] as const).every((edge) => Math.abs(drag[edge] - overlay[edge]) <= 1))) return false;
           return { overlay, drag, sheet, brand: rect('[data-slot="packdeck-brand"]') };
