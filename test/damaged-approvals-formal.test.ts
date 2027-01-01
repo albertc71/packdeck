@@ -115,7 +115,7 @@ for (const { name, field, damaged, readable } of both) {
         approvalsError, stashedHooksError, rest, hooks: hooks.map((item) => item.id).sort(), servers: mcpServers.map((item) => item.id),
         parts: partSummaries.map(({ id, kind }) => [id, kind]),
         states: [...new Set([...parts.flatMap((item) => [item.approvalStatus!, ...item.states.map((state) => state.status)]), ...partSummaries.map((item) => item.status!), ...engine.parts().flatMap((item) => "status" in item ? [item.status] : [])])].sort(),
-        said: dedupe.warnings.filter((warning) => warning.path === file).map((warning) => warning.message),
+        said: dedupe.warnings.filter((warning) => warning.path === file).map((warning) => warning.message), fixRefused: dedupe.fixRefused,
       };
     };
     // The loadout of the pack's hooks and tool servers: what became of them, how many the agents' counts say need a yes or
@@ -127,7 +127,7 @@ for (const { name, field, damaged, readable } of both) {
       return { resolutions: [...new Set(entries.map((entry) => entry.resolution))].sort(), all: entries.length, needs: count("needsApproval"), unread: count("approvalUnread"), tags: [...new Set(tags)] };
     };
     const saved = read(), loads = gated(engine.loadout());
-    assert.deepEqual([saved.approvalsError, saved.stashedHooksError, saved.states, saved.said], [undefined, undefined, ["allowed", "needs-yes"], []]);
+    assert.deepEqual([saved.approvalsError, saved.stashedHooksError, saved.states, saved.said, saved.fixRefused], [undefined, undefined, ["allowed", "needs-yes"], [], false]);
     assert.deepEqual([loads.resolutions, loads.needs > 0, loads.unread, loads.tags], [["active", "comparison", "needs-approval"], true, 0, ["[NEEDS-APPROVAL]"]]);
     assert.ok(saved.hooks.includes(lint) && saved.servers.includes(tickets) && saved.rest.installed.length === 2 && saved.rest.packs.length > 1);
 
@@ -151,6 +151,7 @@ for (const { name, field, damaged, readable } of both) {
       assert.deepEqual(shown.hooks, ledger ? saved.hooks : saved.hooks.filter((id) => id !== lint), what);
       assert.deepEqual(shown.states, ledger ? ["unread"] : saved.states, what);
       assert.deepEqual(shown.said, ledger ? [error] : [], what);
+      assert.equal(shown.fixRefused, ledger, `${what}: the window offers to fix duplicates only where the fix goes through`);
       const loadout = engine.loadout();
       assert.deepEqual(loadout.warnings.filter((warning) => warning.path === file), [{ path: file, scope: "library", message: error }], what);
       assert.deepEqual(gated(loadout), ledger ? { resolutions: ["approval-unread"], all: loads.all, needs: 0, unread: loads.all, tags: ["[APPROVAL-UNREAD]"] } : loads, what);

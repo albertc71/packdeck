@@ -2069,6 +2069,7 @@ export function draftDedupeFix(configured: string, base: ApplyOptions) {
   const settings = loadSettings(home);
   const grokMode: GrokDedupeMode = settings.grokDedupeMode ?? "smart-omission";
   const singleSkillSwitch = settings.singleSkillSwitch === "on";
+  const approvals = loadApprovals(home);
   const before = loadState(home);
   const state = structuredClone(before);
   assertPluginsOpen(configured, base.homes, antigravitySwitchPreview);
@@ -2113,7 +2114,7 @@ export function draftDedupeFix(configured: string, base: ApplyOptions) {
     undefined, [], undefined, grokMode, undefined, undefined, (place, id) => switched.add(`${place}\0${id}`));
   const antigravityPlugins: unknown = homes.inactiveAgents?.includes("antigravity") ? undefined
     : readAntigravitySettings(path.join(homes.gemini, "config.json"), read).plugins;
-  return { home, options, before, state, profiles, storedPacks, packs, switches, grokMode, singleSkillSwitch, marketplace, mayChange, read, switched, codexPlace, antigravityPlugins };
+  return { home, options, before, state, profiles, storedPacks, packs, switches, approvals, grokMode, singleSkillSwitch, marketplace, mayChange, read, switched, codexPlace, antigravityPlugins };
 }
 
 // Read-only preview of the files the drafted fix would leave, used by the panel snapshot to decide which skill duplicate
@@ -2125,9 +2126,8 @@ export function previewDedupeApply(configured: string, base: ApplyOptions, fix: 
   return collectingSettingsErrors(undefined, () => leavingOut(closed, () => {
     const homes = whileShowing(() => withPresentAgents(base.homes));
     const options: ApplyOptions = { ...base, homes };
-    const { home, before, state, profiles, packs, switches, grokMode, singleSkillSwitch, marketplace, switched, codexPlace } = fix;
+    const { home, before, state, profiles, packs, switches, approvals, grokMode, singleSkillSwitch, marketplace, switched, codexPlace } = fix;
     const destination = publicationHome(configured);
-    const approvals = loadApprovals(home);
     const read: SettingsReader = (file) => isLeftOut(file) ? "" : fix.read(file);
     if (emptiedAgentFolders(home, homes).some((folder) => !isLeftOut(folder.path))) return null;
     // The draft looks up the packs of skills only. writeProfilePlugin also stops at an active profile's hook, subagent,

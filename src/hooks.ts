@@ -6082,7 +6082,7 @@ export function toggleHooksMany(
     const found = new Map(scanHooks(options.homes, home).map((hook) => [hook.id, hook]));
     for (const { id, harness, enabled } of items) {
       const hook = found.get(id);
-      if (!hook) throw noSuchHook(home, id);
+      if (!hook) throw noSuchHook(home, id, [...found.values()]);
       if (hook.sourceKind === "library") loadApprovals(home);
       // A hook already as asked is passed over below, so it needs no record.
       else if (enabled === Boolean(hook.stashed) && (harness ? hook.states.find((state) => state.harness === harness) : hook.states[0])?.mode === "stash") loadStashedHooks(home);

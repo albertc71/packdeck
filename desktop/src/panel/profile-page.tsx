@@ -11,7 +11,7 @@ import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 
 import { MOD_LEFT_OUT } from "../../../src/mod-words"
 import { agentReach, hookNames, nameList, versionsText } from "./home-model"
-import { hookTitle, omissionFor, omissionReason } from "./hub-shared"
+import { APPROVAL_UNREAD, hookTitle, omissionFor, omissionReason } from "./hub-shared"
 import { AgentStack, BACK, Fold, MEDIUM, MENU, MENU_ITEM, PAGE, Refusal, ScreenHeading, Sheet, SheetEnd, SMALL, useContents, useLoaded, useMenuFocus } from "./home-parts"
 import { agentList, count, isSkillMember, isWholePackMember, keptByLink, packSwitchState, packTitle, request, type CatalogSkill, type Member, type PartItem, type Profile, type SkillOmission } from "./model"
 import { ModsUnread } from "./mod-inspector"
@@ -260,9 +260,10 @@ function CodeRow({ name, off, detail, part, status, clash, onOpen, menu }: { nam
   const now = part?.status ?? status
   const waits = now === "needs-yes" || now === "changed"
   return (
-    <ItemRow name={name} active={!off && now === "allowed"} detail={part?.refused ?? detail} clash={clash} onOpen={onOpen} menu={menu}>
+    <ItemRow name={name} active={!off && (now === "allowed" || now === "unread")} detail={part?.refused ?? detail} clash={clash} onOpen={onOpen} menu={menu}>
       {now === "refused" ? <StateWord tone="bad">Refused</StateWord>
         : waits ? <><StateWord tone="warn">{now === "changed" ? "Changed" : "Needs your yes"}</StateWord><Button variant="outline" className={SMALL} aria-label={`Review ${name}`} onClick={onOpen}>Review</Button></>
+        : now === "unread" ? <StateWord tone="warn">{APPROVAL_UNREAD}</StateWord>
         : now === "allowed" ? <StateWord tone="ok">Allowed</StateWord> : null}
     </ItemRow>
   )

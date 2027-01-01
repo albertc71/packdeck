@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button"
 import { switchClashes } from "../../../src/profile-preview-rule"
 import { clashEffect, desktopServer, impactSwitches, nameList } from "./home-model"
 import { Fold, MEDIUM, Refusal, Sheet, SheetEnd, SheetRow, SMALL, useContents } from "./home-parts"
+import { APPROVAL_UNREAD } from "./hub-shared"
 import { count, request } from "./model"
 import { markProfileImpactSeen, usePanel, viewOn } from "./panel-state"
 import { useFreshCheck } from "./set-checks"
@@ -98,7 +99,7 @@ export function ProfileImpact() {
         <ul aria-label="Parts that run code" className="mt-3 list-none p-0">
           {code.map((part, index) => (
             <SheetRow key={part.id ?? index} title={`${part.kind === "hook" ? "Hook" : "Tool server"}: ${partName(part)}`}
-              detail={part.status === "allowed" ? "Allowed by you" : part.status === "refused" ? part.refused ?? "Refused, it stays off" : part.status === "changed" ? "Changed since you allowed it. Off until you say yes." : "Off until you say yes"}>
+              detail={part.status === "allowed" ? "Allowed by you" : part.status === "refused" ? part.refused ?? "Refused, it stays off" : part.status === "changed" ? "Changed since you allowed it. Off until you say yes." : part.status === "unread" ? `${APPROVAL_UNREAD}. Packdeck cannot tell whether you allowed it.` : "Off until you say yes"}>
               {part.status !== "allowed" ? <Button variant="outline" className={SMALL} aria-label={`Review ${partName(part)}`} onClick={() => review(part)}>Review</Button> : null}
             </SheetRow>
           ))}
