@@ -35,11 +35,12 @@ test("Hooks, Plugins, the pack review and a profile each show a mod, and nothing
     const cache = path.join(root, "claude", "plugins", "cache", "local");
     const installed = Object.fromEntries([["session-note", ["./register.js"]], ["two-notes", ["./register.js", "../../outside.js"]]].map(([name, modules]) =>
       [`${name}@local`, [{ scope: "user", installPath: plugin(path.join(cache, name as string), name as string, modules as string[]), version: "1.0.0" }]]));
-    // Of two-notes, a hooks file its manifest lists cannot be read, which the card's warnings leave out. Of session-note, one
-    // project has a second copy and another a copy whose hooks file cannot be read.
+    // Of two-notes, a hooks file its manifest lists cannot be read, which the card's warnings leave out, and neither can a tool
+    // server file whose name ends the same, which they name. Of session-note, one project has a second copy and another a
+    // copy whose hooks file cannot be read.
     const [{ installPath: twoNotes }] = installed["two-notes@local"];
-    fs.writeFileSync(path.join(twoNotes, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "two-notes", version: "1.0.0", hooks: ["./more.json"] }));
-    fs.writeFileSync(path.join(twoNotes, "more.json"), "{");
+    fs.writeFileSync(path.join(twoNotes, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "two-notes", version: "1.0.0", hooks: ["./more.json"], mcpServers: "./mcp more.json" }));
+    for (const file of ["more.json", "mcp more.json"]) fs.writeFileSync(path.join(twoNotes, file), "{");
     const torn = plugin(path.join(cache, "session-note-torn"), "session-note", []);
     fs.writeFileSync(path.join(torn, "hooks", "hooks.json"), "{");
     installed["session-note@local"].push({ scope: "project", installPath: torn, version: "1.2.0" }, { scope: "project", installPath: plugin(path.join(cache, "session-note-next"), "session-note", ["./register.js"]), version: "1.1.0" });
@@ -130,7 +131,7 @@ test("Hooks, Plugins, the pack review and a profile each show a mod, and nothing
   await waitForDom(doc, "the mods under their plugins", () => rows().length === 6);
   const card = doc.querySelector('[data-native-plugin="claude:two-notes@local"]')!;
   assert.match(card.textContent!, /2 mods · 1 possible mod/);
-  assert.match(card.textContent!, /May hold a modPackdeck cannot read more\.json: it is not valid JSON/);
+  assert.match(card.textContent!, /May hold a modPackdeck cannot read more\.json: it is not valid JSON[^]*Invalid JSON in \.\/mcp more\.json/, "a warning hides only the file it names");
   const copies = doc.querySelector('[data-native-plugin="claude:session-note@local"]')!.textContent!;
   assert.match(copies, /2 mods · 1 possible mod/, "the mods of every installed copy count");
   assert.match(copies, /May hold a modPackdeck cannot read hooks\/hooks\.json: it is not valid JSON\S*session-note-torn/, "a copy Packdeck cannot read is named");

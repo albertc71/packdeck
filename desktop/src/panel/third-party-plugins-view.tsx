@@ -13,10 +13,10 @@ import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Spinner } from "@/components/ui/spinner"
 
 import { agentName, oldAgentNames } from "../../../src/harness-registry"
-import type { NativeMod, NativePluginAgent, NativePluginRecord, NativePluginReport, NativePluginState } from "../../../src/native-plugins"
+import type { NativePluginAgent, NativePluginRecord, NativePluginReport, NativePluginState } from "../../../src/native-plugins"
 import { COLUMN } from "./home-parts"
 import { request } from "./model"
-import { modCounts, modLabel, modLine, modPlace, modRecords } from "./mods-model"
+import { modCounts, modLabel, modLine, modPlace, modRecords, shownMods } from "./mods-model"
 import { usePanel } from "./panel-state"
 
 const AGENT_FILTER_OPTIONS: Array<[NativePluginAgent | "all", string]> = [
@@ -34,14 +34,6 @@ const STATE_BADGE: Record<NativePluginState, { label: string; variant: "success"
 }
 
 const folderErrorReason = (code: string) => (code === "EACCES" || code === "EPERM" ? `permission denied, ${code}` : code)
-
-// The card's warnings speak for the copy whose parts it lists, and not for every file there that may declare a mod.
-function inWarnings(plugin: NativePluginRecord, mod: NativeMod) {
-  if (mod.installPath !== plugin.installPath) return false
-  return mod.declaredIn === "." || plugin.warnings.some((warning) => warning.endsWith(` ${mod.declaredIn}`) || warning.endsWith(` ./${mod.declaredIn}`))
-    || Boolean(plugin.unopenedFolders?.some(({ folder }) => mod.declaredIn.startsWith(`${folder}/`)))
-}
-const shownMods = (plugin: NativePluginRecord) => (plugin.mods ?? []).filter((mod) => !mod.unknown || !inWarnings(plugin, mod))
 
 function partsSummaryText(plugin: NativePluginRecord): Array<{ label: string; detail: string; kind: "skills" | "hooks" | "agents" | "commands" | "mcp" | "other" }> {
   const out: Array<{ label: string; detail: string; kind: "skills" | "hooks" | "agents" | "commands" | "mcp" | "other" }> = []

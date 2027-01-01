@@ -1,6 +1,7 @@
 // What the Library, a plugin's card and a profile's page know about each Claude Code mod, and the words for it. Free of
 // React and of the browser, so checks can run every shape of mod against it directly.
 import type { Mod, ShownMod } from "../../../src/mods"
+import type { NativeMod, NativePluginRecord } from "../../../src/native-plugins"
 import type { HarnessId, Profile } from "../../../src/types"
 import { count } from "./hub-shared.ts"
 
@@ -54,6 +55,22 @@ export function modCounts(mods: readonly Mod[]): string[] {
   const possible = mods.filter((mod) => mod.unknown).length, named = mods.length - possible
   return [...(named ? [count(named, "mod")] : []), ...(possible ? [count(possible, "possible mod")] : [])]
 }
+
+// The file, or the folder with its "/", that one of a plugin's warnings names.
+const warnedPlace = (warning: string) => (
+  /^(?:Invalid JSON in|Could not read|Skipped (?:symlink|path) outside boundary:|Skipped oversized file \(\d+ bytes\):) (?:\.\/)*(.+)$/.exec(warning)
+  ?? /^Skipped (.+\/) symlink outside plugin root$/.exec(warning)
+)?.[1]
+
+// A plugin's warnings speak only for the copy whose parts Packdeck lists, and there not for every file that may declare a mod.
+function inWarnings(plugin: NativePluginRecord, { installPath, declaredIn, problem }: NativeMod) {
+  if (installPath !== plugin.installPath) return false
+  return declaredIn === "." || plugin.warnings.map(warnedPlace).some((place) => place === declaredIn || (place?.endsWith("/") && declaredIn.startsWith(place)))
+    || Boolean(plugin.unopenedFolders?.some(({ folder, code }) => declaredIn.startsWith(`${folder}/`) && problem?.endsWith(code)))
+}
+
+// What a plugin's card lists: its mods, and each place that may hold one and that its warnings leave out.
+export const shownMods = (plugin: NativePluginRecord) => (plugin.mods ?? []).filter((mod) => !mod.unknown || !inWarnings(plugin, mod))
 
 // A skill or part picked alone brings its pack's mod no more than the whole pack does, so each pack a profile takes from counts.
 export const modsLeftOutOf = (profile: Profile, mods: readonly ModRecord[]) =>

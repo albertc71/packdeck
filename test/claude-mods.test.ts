@@ -10,13 +10,14 @@ import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
+import { shownMods } from "../desktop/src/panel/mods-model.ts";
 import { scanNativePlugins } from "../src/native-plugins.ts";
 import { packMods, type Mod } from "../src/mods.ts";
 import { defaultHomes } from "../src/paths.ts";
 import type { PackRecord } from "../src/types.ts";
 import { fileOnlyEnv } from "./agent-env.ts";
 import { passesThrough } from "./agent-folders.ts";
-import { denyRead, readsEverything } from "./deny-read.ts";
+import { denyList, denyRead, readsEverything } from "./deny-read.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 const BIN = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "src", "bin.js");
@@ -344,6 +345,66 @@ test("where Packdeck cannot look for a mod, hooks list says so instead of findin
   fs.symlinkSync(outside, path.join(homes.claude, "skills"));
   await said(/skills\/elsewhere is a plugin reached through a link/);
   assert.equal(fs.existsSync(marker), false, "no mod ran");
+});
+
+// Rule: a plugin's card says once that Packdeck cannot read a hooks file, or a manifest that may name one: in a warning that
+// names that file or its folder, or in a row of its own.
+// Bounded: every fault below at every place a plugin can declare a mod, in one copy and in two that share it, alone and
+// beside each other trouble that looks like it. Warnings speak for the first copy. Alone, any warning is about that file,
+// and no other trouble may change whether the file has a row.
+test("bounded check: a card says once that Packdeck cannot read a hooks file, whatever else is wrong in the plugin", { skip: process.platform === "win32" && "Links to files need a right that Windows accounts lack by default." }, (t: TestContext) => {
+  const root = fs.realpathSync(scratchFolder(t, "packdeck-mod-said-"));
+  const homes = defaultHomes(root);
+  const outside = path.join(root, "outside");
+  writeTree(outside, { "plugin.json": "{}", "hooks.json": "{}", "more.json": "{}" });
+  const reopen: Array<() => void> = [];
+  const close = (at: string) => { reopen.push(denyRead(at)); };
+  const link = (to: string, at: string) => { fs.rmSync(at, { recursive: true }); fs.symlinkSync(to, at); };
+  const inside: Record<string, (at: string) => void> = {
+    "is not JSON": (at) => fs.writeFileSync(at, "{"),
+    "is too large": (at) => fs.writeFileSync(at, " ".repeat(300 * 1024)),
+  };
+  const faults: typeof inside = {
+    ...inside,
+    "is a link that leads outside": (at) => link(path.join(outside, path.basename(at)), at),
+    "has a folder that leads outside": (at) => link(outside, path.dirname(at)),
+    ...readsEverything ? {} : { "is closed": close, "has a closed folder": (at: string) => close(path.dirname(at)) },
+  };
+  const manifest = ".claude-plugin/plugin.json";
+  // What the manifest says of its hooks for each place. The card's own reader follows one name, not a list of them.
+  const places: Record<string, unknown> = { [manifest]: undefined, "hooks/hooks.json": undefined, "./more.json": "./more.json", "./config/more.json": "./config/more.json", "more.json": ["./more.json"], "hooks/more.json": ["./hooks/more.json"] };
+  const beside: Record<string, { says?: (file: string) => object; adds?: (folder: string, file: string) => void; only?: object }> = {
+    nothing: {},
+    "a tool server file whose name ends the same": { says: (file) => ({ mcpServers: `./mcp ${file}` }), adds: (folder, file) => writeTree(folder, { [`mcp ${file}`]: "{" }) },
+    "a skill link with the same name": { adds: (folder, file) => { fs.mkdirSync(path.join(folder, "skills")); fs.symlinkSync(outside, path.join(folder, "skills", path.basename(file))); } },
+    ...readsEverything ? {} : { "a hooks folder that cannot be listed": { adds: (folder: string) => { writeTree(folder, { "hooks/note.txt": "" }); reopen.push(denyList(path.join(folder, "hooks"))); }, only: inside } },
+  };
+  const cases = Object.keys(beside).flatMap((other) => Object.keys(beside[other].only ?? faults).flatMap((fault) => Object.keys(places).flatMap((place) => [["user"], ["user", "project"]].map((scopes) => ({ other, fault, place, file: path.posix.normalize(place), scopes })))))
+    // Claude Code loads no plugin whose manifest is not JSON, and a file at the top has the plugin's own folder.
+    .filter(({ fault, file }) => !(file === manifest && fault === "is not JSON") && !(path.dirname(file) === "." && fault.startsWith("has ")));
+  const copies = cases.map(({ other, fault, place, file, scopes }, index) => scopes.map((scope) => {
+    const folder = path.join(homes.claude, "plugins", "cache", "said", String(index), scope);
+    writeTree(folder, { [file]: "{}", [manifest]: JSON.stringify({ name: "said", hooks: places[place], ...beside[other].says?.(file) }) });
+    beside[other].adds?.(folder, file);
+    faults[fault](path.join(folder, file));
+    return { scope, installPath: folder };
+  }));
+  writeTree(homes.claude, { "plugins/installed_plugins.json": JSON.stringify({ version: 2, plugins: Object.fromEntries(copies.map((scopes, index) => [`said-${index}@said`, scopes])) }) });
+  try {
+    const cards = new Map(scanNativePlugins(homes).plugins.map((card) => [card.pluginId, card]));
+    const warned = new Map<string, number>();
+    for (const [index, { other, fault, place, file, scopes }] of cases.entries()) {
+      const card = cards.get(`said-${index}@said`)!, alone = `${place} ${fault}`;
+      if (other === "nothing") warned.set(alone, card.warnings.length);
+      for (const [at, { installPath }] of copies[index].entries()) {
+        const rows = shownMods(card).filter((mod) => mod.unknown && mod.declaredIn === file && mod.installPath === installPath);
+        assert.equal(rows.length + (at ? 0 : warned.get(alone)!), 1, `${alone}, beside ${other}, in copy ${at + 1} of ${scopes.length}: ${JSON.stringify(card)}`);
+      }
+    }
+    for (const other of Object.keys(beside).slice(1)) assert.ok(cases.some((item, index) => item.other === other && cards.get(`said-${index}@said`)!.warnings.length > warned.get(`${item.place} ${item.fault}`)!), other);
+  } finally {
+    for (const open of reopen) open();
+  }
 });
 
 test("a skills folder entry Packdeck cannot open is named without being called a plugin", { skip: passesThrough || readsEverything }, (t: TestContext) => {
