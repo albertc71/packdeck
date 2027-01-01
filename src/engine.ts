@@ -3656,8 +3656,8 @@ export function openEngine(options: EngineOptions) {
       });
     },
     // The Claude Code mods of one library pack, or with no id those of every library pack and installed plugin.
-    // unseen says where one may be that Packdeck does not look.
-    mods(filters: { packId?: string; harness?: HarnessId; sourceKind?: HookRecord["sourceKind"] } = {}): { mods: ListedMod[]; unseen: string[] } {
+    // unseen says where one may be that Packdeck does not look, with the folder when it could not open one.
+    mods(filters: { packId?: string; harness?: HarnessId; sourceKind?: HookRecord["sourceKind"] } = {}): { mods: ListedMod[]; unseen: { warning: string; folder?: ClosedFolder }[] } {
       if (filters.harness && filters.harness !== "claude") return { mods: [], unseen: [] };
       const { packId, sourceKind } = filters;
       const library: ListedMod[] = sourceKind && sourceKind !== "library" ? [] : loadPacks(options.home)
@@ -3665,10 +3665,11 @@ export function openEngine(options: EngineOptions) {
         // One pack is asked for after an add or update, whose answer names nothing else that could not be read.
         .flatMap((pack) => (packId === undefined ? modsBesideParts : packMods)(packFilesRoot(options.home, pack.id), pack));
       if (packId !== undefined || (sourceKind && sourceKind !== "installed")) return { mods: library, unseen: [] };
-      const report = scanNativePlugins(options.homes, options.home);
+      const folders = new Map<string, ClosedFolder>();
+      const report = scanNativePlugins(options.homes, options.home, (folder, warning) => folders.set(warning, folder));
       const installed = report.plugins.flatMap((plugin) => (plugin.mods ?? []).map((mod) => ({ ...mod, pluginId: plugin.pluginId, state: plugin.state })));
       // A caller that only shows names a closed ~/.claude itself, so the folders in it are not named again.
-      return { mods: [...installed, ...library], unseen: closedWhileShowing(options.homes.claude) ? [] : report.unseenMods ?? [] };
+      return { mods: [...installed, ...library], unseen: closedWhileShowing(options.homes.claude) ? [] : (report.unseenMods ?? []).map((warning) => ({ warning, folder: folders.get(warning) })) };
     },
     // Every plugin part of the library's packs, or of the packs and individual hooks or agents one profile holds, with what each needs to run.
     parts(profileName?: string, opts?: { summary?: boolean }) {

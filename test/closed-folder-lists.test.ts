@@ -665,16 +665,29 @@ test("real packdeck CLI lists ids usable for hooks off and mcp off beside closed
     assert.deepEqual(stderrLines(readAgent.stderr), [CLOSED_LINE(grok)]);
   });
 
-  // One folder can be both an agent's own and a place a profile's plugin loads from. hooks list names it once with both
-  // reasons, and keeps any other closed folder's line to its own.
+  // One folder can be an agent's own, a place a profile's plugin loads from and a place Claude Code finds mods in. hooks list
+  // names it once with every reason, and keeps any other closed folder's line to its own.
   const plugins = path.join(grok, "plugins");
   const cursor = path.join(home, ".cursor");
   const both = (folder: string) => CLOSED_LINE(folder).replace(/\.$/, ", and this list may not show which agents load a pack's hook from there.");
+  const mods = (line: string) => line.replace(/\.$/, ", and Packdeck cannot tell whether it holds a Claude Code mod.");
+  const claudePlugins = path.join(claude, "plugins");
+  const review = path.join(claude, "skills/code-review");
+  const manifest = path.join(claude, "skills/modded/.claude-plugin");
+  for (const folder of [claudePlugins, manifest]) fs.mkdirSync(folder, { recursive: true });
+  fs.writeFileSync(path.join(claude, "skills/modded/SKILL.md"), "---\nname: modded\ndescription: Has a manifest\n---\n\nx\n");
+  const hookLine = `Packdeck could not open ${claudePlugins} (EACCES), so this list may not show which agents load a pack's hook from there.`;
   for (const [codexHome, shut, expected] of [
     [plugins, [plugins], [both(plugins)]],
     [`${plugins}/`, [plugins], [both(`${plugins}/`)]],
     [path.join(plugins, "pd-daily"), [path.join(plugins, "pd-daily/hooks")], [both(path.join(plugins, "pd-daily/hooks"))]],
     [plugins, [plugins, cursor], [CLOSED_LINE(cursor), both(plugins)]],
+    [claudePlugins, [claudePlugins], [mods(CLOSED_LINE(claudePlugins))]],
+    [review, [review], [mods(CLOSED_LINE(review))]],
+    [manifest, [manifest], [mods(CLOSED_LINE(manifest))]],
+    [claude, [claudePlugins], [mods(hookLine)]],
+    // With nothing else to say about it, the mods list's own warning stays as it is.
+    [cursor, [claudePlugins, cursor], [CLOSED_LINE(cursor), `warning: Claude Code: Could not open plugins folder ${claudePlugins} (permission denied, EACCES)`]],
   ] as const) {
     closed([...shut], () => {
       const json = spawnPackdeck(home, ["hooks", "list", "--json"], { CODEX_HOME: codexHome });

@@ -795,7 +795,11 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
         if (unfiltered) console.log(unfiltered);
         console.log(MOD_WARNING);
       }
-      for (const line of unseen) console.error(visible(`warning: ${line}`));
+      const named = [...leftOut, ...reasons.map(({ folder }) => folder)];
+      for (const { warning, folder } of unseen) {
+        if (folder && insideClosed(named, folder.path)) reasons.push({ folder, reason: "Packdeck cannot tell whether it holds a Claude Code mod" });
+        else console.error(visible(`warning: ${warning}`));
+      }
       printClosedFolders(leftOut, reasons);
       return;
     }
