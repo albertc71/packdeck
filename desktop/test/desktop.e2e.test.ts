@@ -1640,6 +1640,70 @@ journey("closing an agent's own folder between check and Apply refuses naming th
   }
 });
 
+// Intent: a report that when a generated Grok Build plugin folder (such as ~/.grok/plugins/pd-daily) closes inside an open
+// ~/.grok between applying a change set and pressing Undo, Undo must leave that plugin and its config.toml setting untouched,
+// revert the other agents and open Grok plugins, name the closed folder cleanly, and let Restore finish once reopened.
+journey("Undo in Plugins handles a closed Grok Build plugin folder cleanly inside an open ~/.grok, reverts other agents and open plugins, and Restore cleans up once reopened", {
+  skip: readsEverything || (windows && "Windows lets a path pass through a folder it may not list"), timeout: 90_000 + 2 * SHOT_ROOM_MS,
+}, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  const claudeSettings = path.join(env.PACKDECK_CLAUDE_HOME!, "settings.json");
+  const codexSettings = path.join(env.PACKDECK_CODEX_HOME!, "config.toml");
+  const grokSettings = path.join(env.PACKDECK_GROK_HOME!, "config.toml");
+  const original = [claudeSettings, codexSettings, grokSettings].map((file) => fs.readFileSync(file, "utf8"));
+  const engine = engineFromEnv(env);
+  const { id: pack } = engine.add(path.join(root, "matt")) as { id: string };
+  for (const [profile, skill] of [["Daily", "tdd"], ["Release", "grill-with-docs"]]) {
+    engine.createProfile(profile);
+    engine.addToProfile(profile, pack, skill);
+  }
+  const operations = [
+    { op: "switch" as const, id: "profile:Daily", enabled: true },
+    { op: "switch" as const, id: "profile:Release", enabled: true },
+  ];
+  engine.plugins.apply({ operations }, engine.plugins.check({ operations }).digest);
+  const dailyPlugin = path.join(env.PACKDECK_GROK_HOME!, "plugins", "pd-daily");
+  const releasePlugin = path.join(env.PACKDECK_GROK_HOME!, "plugins", "pd-release");
+  assert.ok(fs.existsSync(dailyPlugin) && fs.existsSync(releasePlugin), "both Grok Build plugins were published");
+
+  const { page } = await launch(root, env);
+  await tab(page, "Plugins");
+  await page.locator('[data-testid="plugin-history"] [data-set]').first().waitFor();
+  assert.equal(await page.locator('[data-testid="plugin-history"] [data-set]').count(), 1, "applied set appears in History");
+
+  const reopen = denyRead(dailyPlugin);
+  try {
+    await click(page, "Undo");
+    await settled(page);
+    const said = await page.locator("#messages").innerText();
+    assert.equal(await page.locator("#messages .error").count(), 0, `Undo shows no error: ${said}`);
+    assert.ok(said.includes(`Packdeck could not open ${dailyPlugin} (EACCES), so it left pd-daily in Grok Build terminal as it is. Once you can open it, your next profile switch brings it up to date.`), `Undo names closed pd-daily: ${said}`);
+    assert.ok(said.includes(`Packdeck could not check ${dailyPlugin}, since it cannot open it; it may still hold hooks or tool servers`), `Undo shows one explicit audit warning: ${said}`);
+    assert.doesNotMatch(said, /scandir|permission denied|did not publish|not one Packdeck published|remove that copy or reinstall the plugin/i);
+    await page.locator('[data-testid="plugin-history"]').getByText("No set applied yet.").waitFor();
+    await settled(page);
+    await shot(page, "closed-grok-plugin-undo");
+    assert.equal(await page.locator('[data-testid="plugin-history"] [data-set]').count(), 0, "Undo removes set from History");
+    assert.equal(fs.readFileSync(claudeSettings, "utf8"), original[0], "Claude Code settings reverted");
+    assert.equal(fs.readFileSync(codexSettings, "utf8"), original[1], "Codex settings reverted");
+    assert.equal(fs.existsSync(releasePlugin), false, "open pd-release plugin was removed");
+    assert.doesNotMatch(fs.readFileSync(grokSettings, "utf8"), /pd-release/, "open pd-release removed from config.toml");
+    assert.match(fs.readFileSync(grokSettings, "utf8"), /pd-daily/, "closed pd-daily kept in config.toml");
+  } finally {
+    reopen();
+  }
+
+  await tab(page, "Settings");
+  await click(page, "Restore settings");
+  await click(page, "Restore");
+  await idle(page);
+  assert.equal(fs.existsSync(dailyPlugin), false, "Restore removes pd-daily once reopened");
+  assert.equal(fs.readFileSync(claudeSettings, "utf8"), original[0]);
+  assert.equal(fs.readFileSync(codexSettings, "utf8"), original[1]);
+  assert.equal(fs.readFileSync(grokSettings, "utf8"), original[2], "Restore puts Grok config.toml back byte for byte");
+});
+
 const hubTab = (page: Page, id: string) => page.locator(`[data-focus-key="hub-tab:${id}"]`);
 type ClosedKind = "Subagent" | "Hook" | "Command" | "Plugins" | "Profile plugin";
 const closedNotice = (page: Page, kind: ClosedKind) => page.getByRole("region", { name: `${kind} folders Packdeck could not open` });
