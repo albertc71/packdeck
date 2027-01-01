@@ -372,13 +372,22 @@ test("Undo refreshes an unchanged Grok Build folder and rebases unchanged journa
   assert.equal(fs.existsSync(flow.grokPlugin), false, "first Undo removes Work Grok plugin after unchanged-journal refreshes");
 
   const tampered = setupCodexJournal(t);
-  const state = JSON.parse(fs.readFileSync(tampered.stateFile, "utf8")) as { takeovers: unknown[] };
-  state.takeovers.push({ harness: "grok", path: "outside-edit" });
-  fs.writeFileSync(tampered.stateFile, JSON.stringify(state, null, 2) + "\n");
+  const recorded = fs.readFileSync(tampered.stateFile, "utf8");
   const beforeHooks = fs.readFileSync(path.join(tampered.grokPlugin, "hooks/hooks.json"), "utf8");
   tampered.write(tampered.grokSettings, JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: `"${tampered.ownA}"` }] }] } }));
-  assert.throws(() => tampered.engine.plugins.undo(tampered.third.id), /state\.json changed after this set/);
-  assert.equal(fs.readFileSync(path.join(tampered.grokPlugin, "hooks/hooks.json"), "utf8"), beforeHooks);
+  type Journal = { takeovers: unknown[]; files: Record<string, { entries: { pointer: string; wrote?: string }[] }> };
+  const codexKey = (state: Journal) => Object.values(state.files).flatMap(({ entries }) => entries).find((entry) => entry.pointer.startsWith('toml-key:[plugins."') && entry.wrote !== undefined)!;
+  for (const outside of [
+    (state: Journal) => { state.takeovers.push({ harness: "grok", path: "outside-edit" }); },
+    (state: Journal) => { codexKey(state).wrote = "false"; },
+    (state: Journal) => { delete codexKey(state).wrote; },
+  ]) {
+    const state = JSON.parse(recorded) as Journal;
+    outside(state);
+    fs.writeFileSync(tampered.stateFile, JSON.stringify(state, null, 2) + "\n");
+    assert.throws(() => tampered.engine.plugins.undo(tampered.third.id), /state\.json changed after this set/);
+    assert.equal(fs.readFileSync(path.join(tampered.grokPlugin, "hooks/hooks.json"), "utf8"), beforeHooks);
+  }
 });
 
 // History and Undo: identical contents alone do not make a Grok Build folder Packdeck's to replace.

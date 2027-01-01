@@ -1669,31 +1669,37 @@ test("reopening Codex, Claude or Antigravity after turning single-skill-switch o
   }
 });
 
-// An earlier Packdeck kept no value it wrote for a Codex key, and the next write adds it without changing a setting.
-test("Undo still takes back a change set an earlier Packdeck applied once a later write names what it wrote in Codex's config", (t) => {
+// A change set that switched Daily on, and the Codex keys Packdeck's record names a value for.
+function codexSet(t: TestContext) {
   const fixtures = fileURLToPath(new URL("./fixtures", import.meta.url));
-  const home = scratchFolder(t, "packdeck-undo-earlier-set-");
+  const home = scratchFolder(t, "packdeck-undo-codex-record-");
   const homes = defaultHomes(home);
   for (const [fixture, folder, file] of [["claude-settings.json", homes.claude, "settings.json"], ["codex-config.toml", homes.codex, "config.toml"],
     ["gemini-config.json", homes.gemini, "config.json"], ["gemini-skills.json", homes.gemini, "skills.json"], ["grok-config.toml", homes.grok, "config.toml"]]) {
     fs.mkdirSync(folder, { recursive: true });
     fs.copyFileSync(path.join(fixtures, "settings", fixture), path.join(folder, file));
   }
-  const codexConfig = path.join(homes.codex, "config.toml");
-  const original = fs.readFileSync(codexConfig, "utf8");
+  const config = path.join(homes.codex, "config.toml");
+  const original = fs.readFileSync(config, "utf8");
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [home], registerWithCli: false });
   const { id } = engine.add(path.join(fixtures, "pstack"));
   engine.createProfile("Daily");
   engine.addToProfile("Daily", id);
   const set = engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Daily", enabled: true }] });
-
-  // The record and History as the earlier version left them.
   const stateFile = path.join(homes.packdeck, "state.json");
-  const state = loadState(homes.packdeck);
-  const named = () => Object.values(loadState(homes.packdeck).files).flatMap(({ entries }) => entries).filter((entry) => entry.pointer.startsWith("toml-key:") && entry.wrote !== undefined).length;
+  const keys = (state: ReturnType<typeof loadState>) => Object.values(state.files).flatMap(({ entries }) => entries).filter((entry) => entry.pointer.startsWith("toml-key:"));
+  const named = () => keys(loadState(homes.packdeck)).filter((entry) => entry.wrote !== undefined).length;
+  assert.ok(named() > 0);
+  return { homes, engine, set, config, original, stateFile, keys, named };
+}
+
+// An earlier Packdeck kept no value it wrote for a Codex key, and the next write adds it without changing a setting.
+for (const later of [false, true]) test(`Undo still takes back a change set an earlier Packdeck applied once a later write names what it wrote in Codex's config${later ? ", and after a later set is undone" : ""}`, (t) => {
+  const { homes, engine, set, config, original, stateFile, keys, named } = codexSet(t);
+  // The record and History as the earlier version left them.
   const codexKeys = named();
-  assert.ok(codexKeys > 0);
-  for (const { entries } of Object.values(state.files)) for (const entry of entries) if (entry.pointer.startsWith("toml-key:")) delete entry.wrote;
+  const state = loadState(homes.packdeck);
+  for (const entry of keys(state)) delete entry.wrote;
   const bytes = `${JSON.stringify(state, null, 2)}\n`;
   fs.writeFileSync(stateFile, bytes);
   const sum = (text: string) => createHash("sha256").update(text).digest("hex");
@@ -1703,12 +1709,40 @@ test("Undo still takes back a change set an earlier Packdeck applied once a late
   Object.assign(target, { after: `f:${sum(bytes)}`, afterJournal: sum(JSON.stringify({ ...rest, files })) });
   writeJson(path.join(homes.packdeck, "plugin-history.json"), history);
 
-  const applied = fs.readFileSync(codexConfig, "utf8");
+  const applied = fs.readFileSync(config, "utf8");
   engine.dedupe({ fix: true });
-  assert.equal(fs.readFileSync(codexConfig, "utf8"), applied);
+  assert.equal(fs.readFileSync(config, "utf8"), applied);
   assert.equal(named(), codexKeys);
+  if (later) {
+    // Undo makes Grok Build's plugin folder again, so the older set must follow the record of the new folder.
+    const off = engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Daily", enabled: false }] });
+    engine.plugins.undo(off.id);
+    assert.equal(fs.readFileSync(config, "utf8"), applied);
+  }
 
   engine.plugins.undo(set.id);
-  assert.equal(fs.readFileSync(codexConfig, "utf8"), original);
+  assert.equal(fs.readFileSync(config, "utf8"), original);
   assert.equal(loadProfiles(homes.packdeck)[0].on, false);
+});
+
+test("Undo refuses a change set once a value Packdeck recorded for Codex's config is changed or removed in its record", (t) => {
+  const { homes, engine, set, config, original, stateFile, keys } = codexSet(t);
+  const recorded = fs.readFileSync(stateFile, "utf8");
+  const applied = fs.readFileSync(config, "utf8");
+  for (const [edit, change] of [
+    ["changed", (entry) => { entry.wrote = `${entry.wrote} `; }],
+    ["removed", (entry) => { delete entry.wrote; }],
+  ] as Array<[string, (entry: { wrote?: string }) => void]>) {
+    const state = loadState(homes.packdeck);
+    change(keys(state)[0]);
+    const edited = `${JSON.stringify(state, null, 2)}\n`;
+    assert.notEqual(edited, recorded);
+    fs.writeFileSync(stateFile, edited);
+    assert.throws(() => engine.plugins.undo(set.id), /state\.json changed after this set/, edit);
+    assert.equal(fs.readFileSync(stateFile, "utf8"), edited, edit);
+    assert.equal(fs.readFileSync(config, "utf8"), applied, edit);
+    fs.writeFileSync(stateFile, recorded);
+  }
+  engine.plugins.undo(set.id);
+  assert.equal(fs.readFileSync(config, "utf8"), original);
 });

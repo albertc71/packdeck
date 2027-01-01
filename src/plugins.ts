@@ -1296,14 +1296,20 @@ function leftOutTrouble(home: string, entry: HistoryEntry, item: Saved): string 
 
 const CODEX_KEY = /^toml-key:\[(?:marketplaces\.packdeck\]|plugins\.")/;
 
+interface JournalView { digest: string; reversible: string; unnamed: string }
+
+// An earlier version named no value it wrote for a Codex key, and the next write adds one without changing a setting. A set
+// recorded then matches today's journal without those values. One recorded since names them, so it matches only the same ones.
+const journalStill = (view: JournalView, recorded: string | undefined) => view.reversible === recorded || view.unnamed === recorded;
+
 // Registration after commit may change install ownership, but never grants Undo permission to replace other settings
 // journal entries. An ownership-only book can survive Undo even when the previous journal had no such book.
-function journalView(file: string): { digest: string; reversible: string } | null {
+function journalView(file: string): JournalView | null {
   checkWriteRoute(file);
   const named = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
   const stamp = (state: unknown) => createHash("sha256").update(JSON.stringify(state)).digest("hex");
   const empty = { version: 1, takeovers: [], files: {} };
-  if (!named) return { digest: "-", reversible: stamp(empty) };
+  if (!named) return { digest: "-", reversible: stamp(empty), unnamed: stamp(empty) };
   if (!named.isFile()) return null;
   const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
   try {
@@ -1318,13 +1324,11 @@ function journalView(file: string): { digest: string; reversible: string } | nul
     const { antigravityCopies, installedCopies, files, ...rest } = state;
     const clean = Object.fromEntries(Object.entries(files).flatMap(([place, book]) => {
       const { codexInstalls, codexCopies, ...owned } = book;
-      if (codexInstalls?.length && owned.entries.length === 0) return [];
-      // An earlier version kept no value for the Codex keys it wrote. The next write adds it without changing a setting, and
-      // Undo checks config.toml itself, so the value alone is no reason to refuse either.
-      const entries = owned.entries.map((entry) => CODEX_KEY.test(entry.pointer) ? { ...entry, wrote: undefined } : entry);
-      return [[place, { ...owned, entries }]];
+      return codexInstalls?.length && owned.entries.length === 0 ? [] : [[place, owned]];
     }));
-    return { digest: `f:${createHash("sha256").update(bytes).digest("hex")}`, reversible: stamp({ ...rest, files: clean }) };
+    const unnamed = Object.fromEntries(Object.entries(clean).map(([place, book]) =>
+      [place, { ...book, entries: book.entries.map((entry) => CODEX_KEY.test(entry.pointer) ? { ...entry, wrote: undefined } : entry) }]));
+    return { digest: `f:${createHash("sha256").update(bytes).digest("hex")}`, reversible: stamp({ ...rest, files: clean }), unnamed: stamp({ ...rest, files: unnamed }) };
   } catch {
     return null;
   } finally {
@@ -1365,7 +1369,7 @@ function undoTrouble(home: string, host: Host, entry: HistoryEntry): string | nu
     const found = digest(item.path);
     if (found !== item.after) {
       const view = item.afterJournal === undefined ? null : journalView(item.path);
-      if (!view || view.digest !== found || view.reversible !== item.afterJournal) return `${path.basename(item.path)} changed after this set (${item.path}); Undo would overwrite that change`;
+      if (!view || view.digest !== found || !journalStill(view, item.afterJournal)) return `${path.basename(item.path)} changed after this set (${item.path}); Undo would overwrite that change`;
       item.after = found;
     }
     if (item.before !== "-" && item.link === undefined && digest(copy) !== item.before) return `the saved copy of ${item.path} is gone or changed`;
@@ -1559,7 +1563,7 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
       let liveJournal = journal.after!;
       if (found !== liveJournal) {
         const view = journal.afterJournal === undefined ? null : journalView(journal.path);
-        if (!view || view.digest !== found || view.reversible !== journal.afterJournal) {
+        if (!view || view.digest !== found || !journalStill(view, journal.afterJournal)) {
           throw new PackdeckError(`${path.basename(journal.path)} changed after this set (${journal.path}); Undo would overwrite that change`);
         }
         liveJournal = found;
@@ -1672,10 +1676,12 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
       const file = JSON.parse(earlier) as HistoryFile;
       const live = new Map(history.sets.map((saved) => [saved.id, saved]));
       const nextJournal = journal && restoring(journal) ? journalView(journal.path) : null;
+      const savedJournal = journal ? journalView(savedCopy(copies, journal, entry.targets.indexOf(journal))) : null;
       // An earlier set meets a file left out as this set left it.
       const replacements = entry.targets.filter((item) => (restoring(item) && special(item)) || (changed(item) && isLeftOut(item.path))).map((item) => ({
         ...item,
         beforeJournal: item.beforeJournal ?? (item === journal ? refreshedJournalView : undefined),
+        beforeUnnamed: item === journal && savedJournal?.digest === item.before ? savedJournal.unnamed : undefined,
         restored: isLeftOut(item.path) ? item.after! : pluginExpectedDigest(item.path),
       }));
       const usable = file.sets.filter((item) => fs.existsSync(saves(home, item.id))).map((item) => ({
@@ -1690,7 +1696,8 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
             const one = active.get(target.path);
             if (!one) return target;
             // Rebasing a known safe adjustment must not bless edits that happened outside recorded sets.
-            const matches = one.before === target.after || (one.beforeJournal !== undefined && one.beforeJournal === target.afterJournal);
+            const matches = one.before === target.after ||
+              (target.afterJournal !== undefined && (one.beforeJournal === target.afterJournal || one.beforeUnnamed === target.afterJournal));
             if (!matches) {
               active.delete(target.path);
               return target;
