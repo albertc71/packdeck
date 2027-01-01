@@ -12,7 +12,7 @@ import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
 import { approvedNow, loadApprovals, loadRefusals, saveApprovals, dropRefusals, type Approval, type Refusal } from "./approvals.ts";
 import { blockedByPlainFile, configHarnessesForRoot, entityAllowRoots, insideRoot, installedAgentPlace, installedCommandPlace, isPluginSlug, linkedTargets, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, readPlain, readRegularText, resolvedPlace, resolveHarnessHomes, routeLeaf, type RouteWatch, indexFolderSpellings, sameFolderSpelledPlainly, skillLinkName, skillNameKey } from "./paths.ts";
 import { HARNESSES, reloadLine, type HarnessSpec } from "./harness-registry.ts";
-import { closedBy, closedFolderCliCode, couldNotOpen, emptiedAgentFolders, foldersToLeaveOut, isLeftOut, leavingOut, leftOutAt, placesBesideJournals, refuseLeftOut, unopenedParent, whileShowing, type ClosedFolder } from "./closed-folders.ts";
+import { closedBy, closedFolderCliCode, closedSkillFolders, couldNotOpen, emptiedAgentFolders, foldersToLeaveOut, insideClosed, isLeftOut, leavingOut, leftOutAt, placesBesideJournals, refuseLeftOut, unopenedParent, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { absentAgents, blockedSettingsAgents, isFolder, readersOfRoot, withPresentAgents } from "./harnesses.ts";
 import { antigravityConfigFaults, antigravityRepeatedKeyLabels, normalizePath, parseAntigravityConfig, readAntigravitySettings, readGrokDisabled, type SettingsReader } from "./harness-state.ts";
 import { modLeftOut, modsBesideParts } from "./mods.ts";
@@ -533,6 +533,7 @@ export function apply(
       const savedApprovals = loadApprovals(home);
       const savedSwitches = loadSwitches(home);
       const closed = foldersToLeaveOut(home, options.homes).filter((folder) => !isLeftOut(folder.path));
+      const closedSkills = closedSkillFolders(options.homes).filter((folder) => !insideClosed(closed, folder.path) && !isLeftOut(folder.path));
       leavingOut(closed, () => {
         const savedDedupe = buildApplyDedupePlan(home, options.homes, saved, packs, savedApprovals, new Map(), savedSwitches, loadSettings(home).grokDedupeMode ?? "smart-omission");
         const check = plainLibrary(home);
@@ -550,7 +551,7 @@ export function apply(
           const slug = pluginSlug(profile.name);
           writeProfilePlugin(home, profile, packs, savedApprovals, new Map(), undefined, undefined, undefined, home, undefined, savedSwitches, undefined, savedDedupe.bySlug.get(slug), undefined, options.homes, options.allowRoots, { notices: retained, places: [] });
         }
-      });
+      }, closedSkills);
     } catch (rebuildError) {
       const left = retained.length > 0 ? `. ${retained.join(". ")}` : "";
       throw new AggregateError([error, rebuildError], `Could not restore generated profiles: ${errorMessage(error)}; ${errorMessage(rebuildError)}${left}`);
@@ -2113,6 +2114,7 @@ export function draftDedupeFix(configured: string, base: ApplyOptions) {
 export function previewDedupeApply(configured: string, base: ApplyOptions, fix: ReturnType<typeof draftDedupeFix>): DedupeApplyPreview | null {
   // A folder can close after the draft was made, and the fix would then pass it over too.
   const closed = foldersToLeaveOut(configured, base.homes);
+  const closedSkills = closedSkillFolders(base.homes).filter((folder) => !insideClosed(closed, folder.path));
   return collectingSettingsErrors(undefined, () => leavingOut(closed, () => {
     const homes = whileShowing(() => withPresentAgents(base.homes));
     const options: ApplyOptions = { ...base, homes };
@@ -2145,7 +2147,7 @@ export function previewDedupeApply(configured: string, base: ApplyOptions, fix: 
         const plan = buildApplyDedupePlan(home, options.homes, profiles, packs, approvals, inventory, switches, grokMode, read);
         sharedPlan = { plan, inventory, grokOverrides: new Map<string, GrokPluginOverrides>() };
         return sharedPlan;
-      }));
+      }, closedSkills));
     };
     const baseBySlug = new Map<string, ProjectedBase>();
     const projectBase = (slug: string): ProjectedBase => {
@@ -2226,7 +2228,7 @@ export function previewDedupeApply(configured: string, base: ApplyOptions, fix: 
           grokSourceWithinBudget,
           grokOverrides: shared.grokOverrides.get(slug),
         };
-      }));
+      }, closedSkills));
       baseBySlug.set(slug, result);
       return result;
     };
@@ -2367,8 +2369,8 @@ export function previewDedupeApply(configured: string, base: ApplyOptions, fix: 
         });
       }
     }
-    return { nextSettings: read, antigravityMayLoad, folders: withPlannedPlugins(plans), leftOut: closed };
-  }));
+    return { nextSettings: read, antigravityMayLoad, folders: withPlannedPlugins(plans), leftOut: closed, leftOutExact: closedSkills };
+  }, closedSkills));
 }
 
 // A competing copy can sit inside a different member. Neither its text nor its helpers belong in that member's files.

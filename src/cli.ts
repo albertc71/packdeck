@@ -872,9 +872,10 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       reports: engine.harnesses(),
       crew: engine.crewHarness(),
     }));
+    const notices = mergeClosedFolders(engine, [...leftOut, ...engine.closedSkillFolders()]);
     if (asJson) {
       emit([...reports, crew]);
-      printClosedFolders(leftOut);
+      printClosedFolders(notices);
       return;
     }
     for (const item of reports) {
@@ -892,7 +893,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       : crew.state === "unknown" ? "Infinitary's switch unknown"
       : crew.state === "off" ? "Infinitary's switch is off" : "badges off in Packdeck";
     console.log(`${crew.label} (shows only)  ${crew.roots.join(", ")}  ·  ${crewStatus}`);
-    printClosedFolders(leftOut);
+    printClosedFolders(notices);
     return;
   }
   if (command === "hooks") {

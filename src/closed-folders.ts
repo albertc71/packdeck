@@ -334,6 +334,27 @@ export function closedAgentFolders(homes: Homes): ClosedFolder[] {
   return [...closed.values()];
 }
 
+// Built-in (and resolved manifest) skills folders such as ~/.claude/skills that cannot be opened while the agent's
+// own folder stays open. Manifest roots check plainFolderRoute first so a replacement symlink is never followed.
+export function closedSkillFolders(homes: Homes): ClosedFolder[] {
+  const closed = new Map<string, ClosedFolder>();
+  for (const root of homes.skillRoots) {
+    if (root.custom) continue;
+    let found: ClosedFolder | undefined;
+    if (root.manifestHome !== undefined) {
+      const route = plainFolderRoute(root.path, root.manifestHome);
+      if (route === "rejected") continue;
+      found = route === "plain" ? outermostClosed(root.path) : route;
+    } else {
+      found = outermostClosed(root.path);
+    }
+    if (!found) continue;
+    const key = path.resolve(found.path);
+    if (!closed.has(key)) closed.set(key, found);
+  }
+  return [...closed.values()];
+}
+
 type OwnerAgent = Exclude<keyof ReturnType<typeof resolveHarnessHomes>, "userHome" | "grokSystem">;
 type JournalAgent = "claude" | "codex" | "gemini" | "grok" | "pi";
 type RecordedEntry = { place: string; owner?: string | null; journal?: true; waiting?: true; nested?: true };
