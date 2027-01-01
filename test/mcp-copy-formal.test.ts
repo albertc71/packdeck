@@ -621,10 +621,11 @@ test("copying back to the server's own agent is refused", (t) => {
 
 // Formal rule 3 (bounded round trip):
 // Copying an installed server via applyMcpCopy writes only the chosen target with the exact previewed bytes,
-// leaves all other agents byte-identical, records the write in translated-mcp.json, and Restore takes it back byte for byte.
+// leaves all other agents byte-identical, records the write in translated-mcp.json, and Restore takes it back byte for byte,
+// for all agents or for the chosen agent alone.
 for (const dst of ["codex", "grok", "gemini-cli", "opencode", "antigravity"] as const) {
-  for (const mode of ["existing", "new-file"] as const) {
-    test(`bounded round trip: claude -> ${dst} (${mode}) restores byte for byte`, (t) => {
+  for (const mode of ["existing", "new-file"] as const) for (const scope of [{ kind: "all" }, { kind: "agent", agent: dst }] as const) {
+    test(`bounded round trip: claude -> ${dst} (${mode}) restores byte for byte with Restore for ${scope.kind === "all" ? "all agents" : `${dst} alone`}`, (t) => {
       const { homes, files, engine } = setupWorld(t, "packdeck-mcp-copy-rt-");
       fs.writeFileSync(files.claude, JSON.stringify({
         mcpServers: {
@@ -663,7 +664,7 @@ for (const dst of ["codex", "grok", "gemini-cli", "opencode", "antigravity"] as 
       assert.equal(journal.entries.length, 1);
       assert.equal(journal.entries[0].file, targetFile);
 
-      const notices = engine().restore();
+      const notices = engine().restore(false, { scope });
       assert.ok(notices.every((line) => !line.includes("kept the ownership record")), notices.join("\n"));
       if (mode === "new-file") assert.equal(fs.existsSync(targetFile), false);
       else assert.deepEqual(fs.readFileSync(targetFile), preBytes);

@@ -92,7 +92,7 @@ export function McpCopyDialog({ target }: { target: { id: string; name: string }
       void run(async () => ({
         effects: result.reload ? [result.reload] : [],
       }), `Copying ${result.name}`, {
-        text: `Copied ${result.name} to ${result.label}. Restore in Settings takes it back together with everything else Packdeck changed.`,
+        text: `Copied ${result.name} to ${result.label}. Restore in Settings can take it back.`,
       })
     } catch (err) {
       if (!mountedRef.current) return
@@ -265,7 +265,7 @@ export function McpCopyDialog({ target }: { target: { id: string; name: string }
                             data-testid="mcp-copy-added"
                             className="max-h-52 overflow-auto rounded-lg bg-secondary px-3 py-2.5 font-mono text-xs leading-relaxed whitespace-pre-wrap break-all text-foreground"
                           >{preview.write.added}</pre>
-                          <p className="text-xs text-muted-foreground">Recorded so Restore in Settings takes this copy back with everything else Packdeck changed (exact bytes if nothing else in the file changed).</p>
+                          <p className="text-xs text-muted-foreground">Recorded so Restore in Settings can take this copy back (exact bytes if nothing else in the file changed).</p>
                         </div>
                       </section>
                     </>

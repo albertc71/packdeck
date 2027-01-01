@@ -9329,7 +9329,7 @@ journey("copying an installed tool server previews exact text, guards secrets, r
   await dialog.waitFor({ state: "detached" });
   await idle(page);
 
-  await page.getByText(/Copied linear to Codex\. Restore in Settings takes it back together with everything else Packdeck changed\./).waitFor();
+  await page.getByText(/Copied linear to Codex\. Restore in Settings can take it back\./).waitFor();
   const bodyText = await page.locator("body").innerText();
   assert.equal(bodyText.includes("Codex: Codex:"), false, "reload line must not repeat the agent name");
   await page.locator('[data-focus-key="nav:profiles"]').click();
