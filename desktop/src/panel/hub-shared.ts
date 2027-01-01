@@ -242,13 +242,15 @@ function indexOverlapSkills(skills: CatalogSkill[], profiles: Profile[]): (item:
   }
 }
 
+export type SkillDuplicateStatus = DuplicateStatus & { canDeduplicate?: boolean }
+
 // Maps each CatalogSkill.key to its highest-severity duplicate/shadow classification, invariant to overlap order.
 export function buildSkillDuplicateMap(
   dedupe: Omit<DedupeReport, "harnesses"> | undefined,
   skills: CatalogSkill[],
   profiles: Profile[] = [],
-): Map<string, DuplicateStatus> {
-  const out = new Map<string, DuplicateStatus>()
+): Map<string, SkillDuplicateStatus> {
+  const out = new Map<string, SkillDuplicateStatus>()
   if (!dedupe) return out
   const overlaps: DedupeOverlap[] = [
     ...dedupe.activeDuplicates,
@@ -257,10 +259,11 @@ export function buildSkillDuplicateMap(
   ]
   if (overlaps.length === 0) return out
   const skillsFor = indexOverlapSkills(skills, profiles)
-  const acc = new Map<string, { status: DuplicateStatus["status"]; harnesses: Set<HarnessId>; details: Set<string> }>()
+  const acc = new Map<string, { status: DuplicateStatus["status"]; harnesses: Set<HarnessId>; details: Set<string>; canDeduplicate: boolean }>()
   for (const overlap of overlaps) {
     if (overlap.kind !== "skill") continue
     const nextRank = DUPLICATE_RANK[overlap.classification]
+    const removable = Boolean(overlap.removable)
     for (const skill of new Set(overlap.items.flatMap((item) => [...skillsFor(item)]))) {
       const existing = acc.get(skill.key)
       if (!existing) {
@@ -270,6 +273,7 @@ export function buildSkillDuplicateMap(
           status: overlap.classification,
           harnesses: new Set<HarnessId>([overlap.harness]),
           details,
+          canDeduplicate: removable,
         })
         continue
       }
@@ -279,8 +283,10 @@ export function buildSkillDuplicateMap(
         existing.status = overlap.classification
         existing.details.clear()
         if (overlap.detail) existing.details.add(overlap.detail)
-      } else if (nextRank === prevRank && overlap.detail) {
-        existing.details.add(overlap.detail)
+        existing.canDeduplicate = removable
+      } else if (nextRank === prevRank) {
+        if (overlap.detail) existing.details.add(overlap.detail)
+        if (removable) existing.canDeduplicate = true
       }
     }
   }
@@ -290,6 +296,7 @@ export function buildSkillDuplicateMap(
       status: entry.status,
       harnesses: [...entry.harnesses].sort(),
       ...(detail ? { detail } : {}),
+      ...(entry.canDeduplicate ? { canDeduplicate: true } : {}),
     })
   }
   return out

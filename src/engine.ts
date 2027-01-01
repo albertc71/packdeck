@@ -10,7 +10,7 @@ import path from "node:path";
 import { setImmediate as yieldTurn } from "node:timers/promises";
 import { needsPreview, switchClashes } from "./profile-preview-rule.ts";
 import { forgetPreviewed, markPreviewed, previewedUnchanged, profileScope } from "./profile-previews.ts";
-import { GROK_EFFECT, publicationHome, publicationPacks, profileOmissions, savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, allProfileClashes, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, clashes, codexSkillAvailability, dedupeCopyChange, draftDedupeFix, switchOffCodexSkill, grokCopies, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, finishRestore, grokSkillsOff, keepStoppedWrite, settingsReloads, profileOutcome, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, refreshWithdrawnGrokCopies, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, watchAgentFolders, writeProfilePlugins, writtenSkillOffs, type ApplyOptions, type GrokPluginOverrides, type PluginWrites } from "./apply.ts";
+import { GROK_EFFECT, publicationHome, publicationPacks, profileOmissions, savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, allProfileClashes, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, clashes, codexSkillAvailability, dedupeCopyChange, draftDedupeFix, switchOffCodexSkill, grokCopies, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, finishRestore, grokSkillsOff, keepStoppedWrite, settingsReloads, previewDedupeApply, profileOutcome, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, refreshWithdrawnGrokCopies, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, watchAgentFolders, writeProfilePlugins, writtenSkillOffs, type ApplyOptions, type GrokPluginOverrides, type PluginWrites } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { jobLauncher, launcherEnv, POWERSHELL_LIMITED, powershellLimitedNote } from "./windows-job.ts";
 import { isSavedCopy } from "./copy-switches.ts";
@@ -3306,11 +3306,12 @@ export function openEngine(options: EngineOptions) {
       });
     },
     dedupe(opts?: { fix?: boolean; verifyGrok?: boolean; grokBin?: string; unopened?: DiscoverOptions["unopened"]; unopenedPlugin?: UnopenedPlugin; forecastFix?: boolean }): DedupeReport & { applied?: ApplyReport; fixRefused?: boolean } {
+      const current = { ...options, ...effectiveHomes() };
       let fix: ReturnType<typeof draftDedupeFix> | undefined;
       if (opts?.forecastFix) {
         try {
           // The Library reads a file it cannot parse as an empty one, but the fix stops there.
-          fix = collectingSettingsErrors(undefined, () => leavingClosed(() => draftDedupeFix(options.home, { ...options, ...effectiveHomes() }), (drafted) => drafted));
+          fix = collectingSettingsErrors(undefined, () => leavingClosed(() => draftDedupeFix(options.home, current), (drafted) => drafted));
         } catch { /* Any refusal hides the button everywhere; a run of the fix is what names it. */ }
       }
       const copyChange = opts?.forecastFix ? dedupeCopyChange(fix) : undefined;
@@ -3320,6 +3321,7 @@ export function openEngine(options: EngineOptions) {
         unopened: opts?.unopened,
         unopenedPlugin: opts?.unopenedPlugin,
         copyChange,
+        previewFix: fix && (() => previewDedupeApply(options.home, current, fix)),
       });
       // The desktop snapshot already names unopened folders and shares its scan with the rest of the Library.
       // A standalone report needs its own warnings, not a clean bill of health for a partial scan; runDedupeCheck leaves

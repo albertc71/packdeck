@@ -62,7 +62,7 @@ export function discoverSkills(
   const skillFolders = files.map((file) => folders.get(path.dirname(file))!);
   noteSkillsInside(skillFolders, "holds");
   noteSkillsInside(skillFolders, "reaches");
-  const above = options?.rootId ? linkAbove(root) : undefined;
+  const above = options?.rootId ? linkAbove(root, view) : undefined;
   for (const file of files) {
     check?.();
     const directory = path.dirname(file);
@@ -173,9 +173,10 @@ export function linkedParentDetail(skill: { name: string; linkedParent?: string 
 
 // The nearest link among a skills folder and the folders above it. The top folder of a disk is never one, and a refresh
 // must not read it.
-function linkAbove(root: string): string | undefined {
+function linkAbove(root: string, view: FolderView): string | undefined {
   for (let folder = path.resolve(root); folder !== path.dirname(folder); folder = path.dirname(folder)) {
-    if (isLink(folder)) return folder;
+    try { if (view.isLink(folder)) return folder; }
+    catch { continue; }
   }
   return undefined;
 }
@@ -368,9 +369,12 @@ export function frontmatter(text: string, key: string): string | null {
 let head = Buffer.alloc(0);
 
 // Reads at most maxBytes from the start of a file, so a huge SKILL.md costs no more than the front matter limit.
-export function readHead(file: string, maxBytes: number): string {
-  const handle = fs.openSync(file, "r");
+export function readHead(file: string | Buffer, maxBytes: number): string {
+  if (Buffer.isBuffer(file)) return file.subarray(0, maxBytes).toString("utf8");
+  const handle = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
   try {
+    const stat = fs.fstatSync(handle);
+    if (!stat.isFile()) throw Object.assign(new Error(`${file} is not a regular file`), { code: stat.isDirectory() ? "EISDIR" : "EINVAL" });
     if (head.length < maxBytes) head = Buffer.allocUnsafe(maxBytes);
     const buffer = head;
     let length = 0;

@@ -10,8 +10,8 @@ import { joinNotices } from "./notice-rule"
 import { flushSync } from "react-dom"
 
 import { needsPreview, switchClashes } from "../../../src/profile-preview-rule"
-import { buildCatalogSkills, count, findOpenHook, frontMatter, grokOnly, keptByLink, notesOf, packTitle, report, request, requestWithNotes, restorable, skillFile, type AgentSourceRead, type CatalogSkill, type Clash, type CommandSourceRead, type DraftSummary, type DuplicateStatus, type HarnessId, type HealthReport, type HookLeftOut, type HookRecord, type HookSharedReaders, type HookSourceRead, type InstalledSkill, type McpSourceRead, type PartItem, type Profile, type ProfileMemberKind, type Reload, type SkillDetails, type Snapshot, type TerminalTestTarget, type TrayCommand } from "./model"
-import { buildSkillDuplicateMap, dedupeIssueCounts, hookTitle } from "./hub-shared"
+import { buildCatalogSkills, count, findOpenHook, frontMatter, grokOnly, keptByLink, notesOf, packTitle, report, request, requestWithNotes, restorable, skillFile, type AgentSourceRead, type CatalogSkill, type Clash, type CommandSourceRead, type DraftSummary, type HarnessId, type HealthReport, type HookLeftOut, type HookRecord, type HookSharedReaders, type HookSourceRead, type InstalledSkill, type McpSourceRead, type PartItem, type Profile, type ProfileMemberKind, type Reload, type SkillDetails, type Snapshot, type TerminalTestTarget, type TrayCommand } from "./model"
+import { buildSkillDuplicateMap, dedupeIssueCounts, hookTitle, type SkillDuplicateStatus } from "./hub-shared"
 import { NO_FILTERS, type LibraryFilters } from "./library-model"
 import { clashVersions, homeNeeds, impactSwitches, skillSwitchedText, undoSwitches, type ProfileImpactRequest, type ProfileSwitch } from "./home-model"
 import { covers, type Health } from "./health-needs"
@@ -1069,7 +1069,7 @@ function usePanelState() {
     return () => catalog ??= buildCatalogSkills(packs, installed, enabled, tags, labels, crew, profiles)
   }, [packs, installed, enabled, tags, labels, crew, profiles])
   const getSkillDuplicates = React.useMemo(() => {
-    let map: Map<string, DuplicateStatus> | undefined
+    let map: Map<string, SkillDuplicateStatus> | undefined
     return () => {
       if (map) return map
       const hasSkillOverlaps = Boolean(
@@ -1079,7 +1079,7 @@ function usePanelState() {
           dedupe.symlinkAliases.some((o) => o.kind === "skill")
         ),
       )
-      return (map = hasSkillOverlaps ? buildSkillDuplicateMap(dedupe, getCatalog(), profiles) : new Map<string, DuplicateStatus>())
+      return (map = hasSkillOverlaps ? buildSkillDuplicateMap(dedupe, getCatalog(), profiles) : new Map<string, SkillDuplicateStatus>())
     }
   }, [dedupe, getCatalog, profiles])
   const clashes = state.data?.clashes ?? []
