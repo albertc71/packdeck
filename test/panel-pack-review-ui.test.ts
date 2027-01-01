@@ -201,19 +201,24 @@ test("a Send found still running leaves the pack's list on screen", async (t) =>
   const question = { text: "How do I tag a skill?", library: false };
   const shown = await requests["packdeck.ask.request"](question);
   const running = requests["packdeck.ask.send"]({ ...question, send: "still-running", agent: "claude", request: shown.sha256 }).catch(() => undefined);
-  t.after(async () => { requests["packdeck.send.cancel"]({ send: "still-running" }); await running; });
-  // The engine's list changes with no change to the page, so it is asked until it says so.
-  for (const end = Date.now() + 30_000; requests["packdeck.send.list"]()[0]?.stage !== "waiting";) {
-    assert.ok(Date.now() < end, "Claude Code is waiting");
-    await new Promise((resolve) => setTimeout(resolve, 5));
-  }
-  await open();
+  // Stopped in the test itself: the fixture removes its folder, which the Send writes into, before a later hook runs.
+  try {
+    // The engine's list changes with no change to the page, so it is asked until it says so.
+    for (const end = Date.now() + 30_000; requests["packdeck.send.list"]()[0]?.stage !== "waiting";) {
+      assert.ok(Date.now() < end, "Claude Code is waiting");
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    await open();
 
-  tickOf("Hook, when a session starts").click();
-  await waitForDom(doc, "the count without it", () => allow().textContent === "Allow these 2");
-  row("Hook, when a session starts").querySelector<HTMLElement>('[aria-label^="Refuse "]')!.click();
-  await waitForDom(doc, "the running Send to be taken up", () => found && doc.querySelector("#app[aria-busy=false]"));
-  assert.equal(found, 1);
-  assert.equal(doc.querySelector("#content h1")?.textContent, "guard-kit wants to run code");
-  assert.deepEqual(titles(), ["Hook, after each use of Edit or Write", "Tool server, guard", "Tool server, reviewsRefused"]);
+    tickOf("Hook, when a session starts").click();
+    await waitForDom(doc, "the count without it", () => allow().textContent === "Allow these 2");
+    row("Hook, when a session starts").querySelector<HTMLElement>('[aria-label^="Refuse "]')!.click();
+    await waitForDom(doc, "the running Send to be taken up", () => found && doc.querySelector("#app[aria-busy=false]"));
+    assert.equal(found, 1);
+    assert.equal(doc.querySelector("#content h1")?.textContent, "guard-kit wants to run code");
+    assert.deepEqual(titles(), ["Hook, after each use of Edit or Write", "Tool server, guard", "Tool server, reviewsRefused"]);
+  } finally {
+    requests["packdeck.send.cancel"]({ send: "still-running" });
+    await running;
+  }
 });
