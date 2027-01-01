@@ -385,21 +385,41 @@ export function readHead(file: string | Buffer, maxBytes: number): string {
   }
 }
 
+// Walks only folders under root with discoverSkills' skip, parked-name, cycle, link and ordering rules.
+export function walkSkillFolders(
+  root: string,
+  followLinks: boolean,
+  unopened: (directory: string, error: NodeJS.ErrnoException) => void,
+  options: { stop?: () => boolean; observeDirectory?: (directory: string) => void } = {},
+): void {
+  walk(root, followLinks, undefined, {
+    directoriesOnly: true,
+    stop: options.stop,
+    observeDirectory: options.observeDirectory,
+    unopened: (directory, error) => {
+      if (!isGone(error)) unopened(directory, error);
+    },
+  });
+}
+
 function walk(
   root: string,
   followLinks = false,
   check?: () => void,
-  { observeDirectory, keepUnreadable, unopened, view = DISK, passedOver, folders, excluded }: Pick<DiscoverOptions, "observeDirectory" | "keepUnreadable" | "unopened" | "view"> & {
+  { observeDirectory, keepUnreadable, unopened, view = DISK, passedOver, folders, excluded, directoriesOnly, stop }: Pick<DiscoverOptions, "observeDirectory" | "keepUnreadable" | "unopened" | "view"> & {
     excluded?: ReadonlySet<string>;
     passedOver?: (link: string) => void;
     // Filled with every folder walked, by path.dirname of the files listed in it: the root may be given another way.
     folders?: Map<string, MetFolder>;
+    directoriesOnly?: boolean;
+    stop?: () => boolean;
   } = {},
 ): string[] {
   const files: string[] = [];
   const visited = new Map<string, MetFolder>();
   const parked = parkedNames();
   const visit = (directory: string, outer?: MetFolder["outer"][number], knownReal?: string) => {
+    if (stop?.()) return;
     let real: string;
     try {
       real = knownReal ?? view.real(directory);
@@ -416,6 +436,7 @@ function walk(
     const met: MetFolder = { path: directory, outer: outer ? [outer] : [], holds: [], reaches: [] };
     visited.set(real, met);
     observeDirectory?.(directory);
+    if (stop?.()) return;
     let entries: ReturnType<FolderView["list"]>;
     try {
       // A folder that several names lead to is listed under the first one met, and each system gives names in its own order.
@@ -429,11 +450,12 @@ function walk(
     const prefix = path.join(directory, "_").slice(0, -1);
     folders?.set(path.dirname(`${prefix}_`), met);
     for (const entry of entries) {
+      if (stop?.()) return;
       check?.();
       if (SKIP.has(entry.name) || parked.has(entry.name)) continue;
       const full = prefix + entry.name;
       if (entry.isDirectory()) visit(full, { folder: met, byLink: false }, path.join(real, entry.name));
-      else if (entry.isFile()) files.push(full);
+      else if (!directoriesOnly && entry.isFile()) files.push(full);
       else if (followLinks && entry.isSymbolicLink()) {
         let stat: ReturnType<FolderView["stat"]>;
         try {
@@ -450,7 +472,7 @@ function walk(
           continue;
         }
         if (stat.isDirectory()) visit(full, { folder: met, byLink: true });
-        else if (stat.isFile()) files.push(full);
+        else if (!directoriesOnly && stat.isFile()) files.push(full);
       } else if (entry.isSymbolicLink()) passedOver?.(full);
     }
   };

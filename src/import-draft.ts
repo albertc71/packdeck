@@ -6,7 +6,7 @@ import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { missingPlainly, readPlain, routeLeaf, sameEntry, insideSource, packDir, skillLinkName } from "./paths.ts";
 import { assertRestoredSkills, bindLostCopySlot, checkRecoveryCandidate, commitRecoveredPack, existingGitRemote, findMatchingLocalCopyPack, type RecoverySource } from "./pack-recovery.ts";
-import { assertProfilesCompatibleWithPack, checkImportSlot, checkPackSlot, describePack, ensureHome, loadPacks, packageRunnersAllowed, PackdeckError } from "./store.ts";
+import { assertProfilesCompatibleWithPack, checkImportSlot, checkPackSlot, describePack, ensureHome, loadPacks, packageRunnersAllowed, PackdeckError, type WholeFolderRoots } from "./store.ts";
 import type { GitRefKind } from "./types.ts";
 import { pluginWriteActive, replacePluginPath, writeDigest } from "./plugin-writes.ts";
 import { atomicWrite, withWriteLock } from "./transaction.ts";
@@ -1522,7 +1522,7 @@ function importRecord(draft: ImportDraft, dir: string, target: string) {
   return { ...described, ...(draft.refKind ? { refKind: draft.refKind } : {}), ...(draft.version && draft.version !== draft.commit ? { version: draft.version } : {}), ...(draft.provenance ? { provenance: draft.provenance } : {}), skills: selected.map((choice) => ({ packId: draft.packId, name: choice.name, author: choice.author, directory: path.join(files, choice.folder) })), libraryOnly: draft.choices.length === 0 && (draft.pluginParts?.kept.length ?? 0) === 0 };
 }
 
-export function confirmImport(home: string, id: string, roots: () => Iterable<string>) {
+export function confirmImport(home: string, id: string, roots: () => Iterable<string>, folderRoots?: WholeFolderRoots) {
   const draft = read(home, id);
   if (!draft.selection) throw new PackdeckError("validate the draft first");
   const { draft: valid, retained: keptParts } = validated(home, id, { selection: draft.selection });
@@ -1580,10 +1580,10 @@ export function confirmImport(home: string, id: string, roots: () => Iterable<st
     if (restoreBinding) {
       if (!existing) throw new PackdeckError(`${valid.packId} changed while staging; try again`);
       assertRestoredSkills(home, restoreBinding.record, selected, output, valid.choices);
-      commitRecoveredPack(home, valid.packId, temporary, restoreBinding, () => assertProfilesCompatibleWithPack(home, pack));
+      commitRecoveredPack(home, valid.packId, temporary, restoreBinding, () => assertProfilesCompatibleWithPack(home, pack, folderRoots));
     } else {
       if (existing) throw new PackdeckError(`${valid.packId} changed while staging; try again`);
-      assertProfilesCompatibleWithPack(home, pack);
+      assertProfilesCompatibleWithPack(home, pack, folderRoots);
       replacePluginPath(target, temporary);
     }
   } finally {

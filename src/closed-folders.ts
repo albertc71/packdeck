@@ -1,10 +1,10 @@
 // Agents' own folders, such as ~/.claude, and folders in them that Packdeck cannot look inside.
 import fs from "node:fs";
 import path from "node:path";
-import { insideSource, resolveHarnessHomes } from "./paths.ts";
+import { insideSource, resolveHarnessHomes, routeLeaf } from "./paths.ts";
 import { lostFolderSteps, waitingPath, type LostFolderStep } from "./plugin-writes.ts";
 import { resolveLinks, spellOut, stepsBack } from "./resolve-links.ts";
-import { isGone, type DiscoverOptions } from "./skills.ts";
+import { isGone, walkSkillFolders, type DiscoverOptions } from "./skills.ts";
 import type { HarnessId, Homes } from "./types.ts";
 
 export interface ClosedFolder {
@@ -232,6 +232,56 @@ export function unopenedParent(target: string): ClosedFolder | undefined {
     if (isGone(error)) return undefined;
     return outermostClosed(parent) ?? { path: parent, error: error as NodeJS.ErrnoException };
   }
+}
+
+// Checks manifestHome -> folder with lstat only so a link on an added Agent's route is never opened or followed.
+function plainFolderRoute(folder: string, manifestHome: string): "plain" | "rejected" | ClosedFolder {
+  let lastPlain: string | undefined;
+  let failedError: unknown;
+  const leaf = routeLeaf(
+    folder,
+    manifestHome,
+    (place, stat) => {
+      if (stat && !stat.isSymbolicLink() && stat.isDirectory()) lastPlain = place;
+    },
+    (error) => { failedError = error; },
+  );
+  if (leaf) return leaf.isDirectory() ? "plain" : "rejected";
+  if (failedError !== undefined && !isGone(failedError)) {
+    const error = failedError as NodeJS.ErrnoException;
+    const base = lastPlain ?? path.resolve(manifestHome);
+    return outermostClosed(base) ?? { path: base, error };
+  }
+  return "rejected";
+}
+
+// The outermost closed folder keeping Packdeck from looking inside folder, or the first folder inside it (including
+// folder itself when its listing cannot be read, or a linked folder when followLinks is true) that cannot be opened.
+// When manifestHome is given, checks the plain-folder route first without following links.
+export function unopenedInSkillsFolder(folder: string, followLinks = true, manifestHome?: string): ClosedFolder | undefined {
+  if (manifestHome !== undefined) {
+    const route = plainFolderRoute(folder, manifestHome);
+    if (route === "rejected") return undefined;
+    if (route !== "plain") return route;
+  }
+  const closed = outermostClosed(folder);
+  if (closed) return closed;
+  let found: ClosedFolder | undefined;
+  walkSkillFolders(
+    folder,
+    followLinks,
+    (directory, error) => { found ??= { path: directory, error }; },
+    {
+      stop: () => found !== undefined,
+      observeDirectory: (directory) => {
+        if (found) return;
+        // A folder without search permission (mode 400) can still be listed on POSIX, so check searchability too.
+        const denied = closedBy(directory);
+        if (denied) found = { path: directory, error: denied };
+      },
+    },
+  );
+  return found;
 }
 
 // What is directly in folder, or nothing when it is not there or cannot be opened, which unopened then hears.

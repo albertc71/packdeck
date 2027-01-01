@@ -1,3 +1,4 @@
+import type { ClosedFolder } from "./closed-folders.ts";
 import type { unknownHome } from "./hook-home.ts";
 
 export type HarnessId = string;
@@ -634,6 +635,10 @@ export interface Homes {
   // The folders that hold what an added agent's manifest names, when Packdeck could not use that manifest. One of them
   // may be closed, so they are only for closedAgentFolders to name, never for scanning or a write.
   unresolvedParents?: string[];
+  // Lazy per-root access-failure check for active added agents whose manifest could not be resolved.
+  // Called only for a held whole root missing both its library inventory and an active skillRoot;
+  // never exposed to scanning, Restore or paused agents.
+  unopenedAgentRoot?: (rootId: string) => ClosedFolder | undefined;
 }
 
 export interface McpDriftRecord {
