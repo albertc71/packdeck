@@ -30,13 +30,18 @@ export type SettingsPage = null | "agents" | "packs" | "connections" | "advanced
 export type CreateSession = {
   text: string
   jobOverride: Exclude<CreateJob, "unclear"> | null
+  jobOverrideText: string | null
   askClarify: boolean
   mixSetupOpen: boolean
+  mixReady: boolean
   mixName: string
   mixProfiles: string[]
   requestOpen: boolean
   manualPasteOpen: boolean
+  manualCopyFailed: boolean
   pastedReply: string
+  stagedDraftId: string | null
+  stagedDraftKey: string
   exampleIndex: number
 }
 
@@ -169,6 +174,7 @@ export type State = {
   createAi: string
   createAgentsExcluded: string[]
   createSession: CreateSession
+  draftFollowUps: Record<string, string>
   // Home's Review waits here until the Plugins view has drawn the change card.
   focusStaged: boolean
   // The sets a coding agent staged, for Home's row and the change card: null until first read.
@@ -281,13 +287,18 @@ export type SignIn = {
 const emptyCreateSession = (exampleIndex = 0): CreateSession => ({
   text: "",
   jobOverride: null,
+  jobOverrideText: null,
   askClarify: false,
   mixSetupOpen: false,
+  mixReady: false,
   mixName: "",
   mixProfiles: [],
   requestOpen: false,
   manualPasteOpen: false,
+  manualCopyFailed: false,
   pastedReply: "",
+  stagedDraftId: null,
+  stagedDraftKey: "",
   exampleIndex,
 })
 
@@ -300,7 +311,7 @@ const initial: State = {
   partsError: "",
   selectedKeys: [], paletteOpen: false, addOpen: false, addThread: "", captureProfileOpen: false, customRootInput: "", loadoutWorkspace: "",
   create: false,
-  name: "", error: "", notice: "", reload: [], busy: true, activity: "", readerRefreshing: false, confirmPack: "", confirmOff: null, sharedSwitch: null, profileImpact: null, focusConnections: false, focusAgents: false, focusCreateAi: false, settingsPage: null, createAi: "", createAgentsExcluded: [], createSession: emptyCreateSession(0), focusStaged: false, staged: null, stagedError: "",
+  name: "", error: "", notice: "", reload: [], busy: true, activity: "", readerRefreshing: false, confirmPack: "", confirmOff: null, sharedSwitch: null, profileImpact: null, focusConnections: false, focusAgents: false, focusCreateAi: false, settingsPage: null, createAi: "", createAgentsExcluded: [], createSession: emptyCreateSession(0), draftFollowUps: {}, focusStaged: false, staged: null, stagedError: "",
   profileOpen: "", packReview: "", undo: null, skipped: [], firstDone: null, restoreOpen: false, health: { report: null, error: "" }, refusalsShown: [],
   fingerprints: null, reader: null, readerError: "", refusedChange: null, files: [], file: "", text: null, skillDetails: null, hookRead: null, openHook: null, agentRead: null, mcpRead: null, commandRead: null,
   terminalTarget: null, lastTerminalCwd: "",
@@ -1346,6 +1357,15 @@ function usePanelState() {
       set({ createAgentsExcluded: excluded })
     },
     updateCreateSession: (patch: Partial<CreateSession>) => set((s) => ({ createSession: { ...s.createSession, ...patch } })),
+    setDraftFollowUp: (id: string, text: string) => set((s) => {
+      if (!text) {
+        if (!(id in s.draftFollowUps)) return {}
+        const next = { ...s.draftFollowUps }
+        delete next[id]
+        return { draftFollowUps: next }
+      }
+      return { draftFollowUps: { ...s.draftFollowUps, [id]: text } }
+    }),
     resetCreateSession: () => set((s) => ({
       thread: "",
       compose: "build-skill",
@@ -1366,11 +1386,16 @@ function usePanelState() {
           ...s.createSession,
           text: trimmed,
           jobOverride: "ask",
+          jobOverrideText: trimmed,
           askClarify: false,
           mixSetupOpen: false,
+          mixReady: false,
           requestOpen: true,
           manualPasteOpen: false,
+          manualCopyFailed: false,
           pastedReply: "",
+          stagedDraftId: null,
+          stagedDraftKey: "",
         },
       }))
     },
@@ -1994,7 +2019,9 @@ function usePanelState() {
           : {
               ...emptyCreateSession(nextCreateExample(s.createSession.exampleIndex)),
               jobOverride: mappedJob,
+              jobOverrideText: compose === "organize" ? "Tidy my skills" : null,
               mixSetupOpen: compose === "mix",
+              mixReady: false,
               ...(compose === "organize" ? { text: "Tidy my skills", requestOpen: true } : {}),
             },
       }

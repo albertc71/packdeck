@@ -8,8 +8,9 @@ import { cleanExpiredDrafts, DRAFT_LIFETIME_MS, withSend } from "./draft-lifecyc
 import type { Homes, PackRecord, ProfileMember, SkillRecord } from "./types.ts";
 import { attachReview, buildReport, clashFindings, Collector, containedInventory, describeBlockers, LIMITS, scanTree, type CheckReport, type Finding } from "./checks.ts";
 import { compatibilityFor } from "./compatibility.ts";
+import { assertNoCredential } from "./draft-requests.ts";
 import { pluginEffects } from "./plugins.ts";
-import { promptVersions } from "./prompts.ts";
+import { promptVersions, renderPrompt } from "./prompts.ts";
 
 interface MixDraft {
   kind: "mix";
@@ -158,8 +159,7 @@ function save(home: string, draft: MixDraft): void {
   atomicWrite(draftPath(home, draft.id), JSON.stringify(draft));
 }
 
-export function stageMix(home: string, roots: Roots, name: string, sources: string[]) {
-  cleanExpiredDrafts(home);
+function resolveMixChoices(home: string, roots: Roots, name: string, sources: string[]): MixDraft["choices"] {
   if (!name.trim() || sources.length === 0) throw new PackdeckError("mix needs a name and source profiles");
   const profiles = loadProfiles(home);
   const choices: MixDraft["choices"] = [];
@@ -183,6 +183,41 @@ export function stageMix(home: string, roots: Roots, name: string, sources: stri
     }
   }
   if (choices.length > 500) throw new PackdeckError("too many mix choices");
+  return choices;
+}
+
+export function formatMixChoiceLabel(member: ProfileMember): string {
+  const { packId, skillName } = member;
+  const label = skillName ? `Single skill ${skillName} (${packId})` : `Whole pack ${packId}`;
+  // Folder and skill names can contain line breaks, but the mix prompt reserves one line per code.
+  return label.replace(/[\p{Cc}\u2028\u2029]/gu, " ");
+}
+
+export function renderMixPrompt(home: string, choices: MixDraft["choices"], text: string, promptCopies = pluginEffects(home).prompts) {
+  if (typeof text !== "string" || !text.trim()) throw new PackdeckError("request needs --text");
+  if (text.length > 4096) throw new PackdeckError("request is too long");
+  assertNoCredential(text, "the request");
+  const formatted = choices.map((choice) => ({ code: choice.code, label: formatMixChoiceLabel(choice.member) }));
+  const prompt = renderPrompt("mix", { request: text, choices: formatted.map((choice) => `${choice.code}: ${choice.label}`).join("\n") }, promptCopies);
+  assertNoCredential(prompt.text, "the request");
+  return {
+    request: text,
+    choices: formatted,
+    response: { selection: ["selection codes"] },
+    prompt,
+    sha256: createHash("sha256").update(prompt.text, "utf8").digest("hex"),
+  };
+}
+
+// Read-only rendering of a mix request before staging, so opening the line writes no draft to disk.
+export function previewMixRequest(home: string, roots: Roots, name: string, sources: string[], text: string) {
+  const choices = resolveMixChoices(home, roots, name, sources);
+  return renderMixPrompt(home, choices, text);
+}
+
+export function stageMix(home: string, roots: Roots, name: string, sources: string[]) {
+  cleanExpiredDrafts(home);
+  const choices = resolveMixChoices(home, roots, name, sources);
   const draft: MixDraft = { kind: "mix", id: randomUUID(), name, expires: Date.now() + DRAFT_LIFETIME_MS, revision: revision(home, roots, choices), choices, selection: null, prompts: promptVersions(["mix"], pluginEffects(home).prompts), checks: null };
   draft.checks = runChecks(home, roots, draft);
   save(home, draft);

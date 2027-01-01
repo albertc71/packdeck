@@ -100,19 +100,8 @@ export function SelectableList({
           {visible.map((item) => {
             const locked = Boolean(item.requiresCodeApproval || item.disabled)
             const checked = !locked && selectedSet.has(item.id)
-            return (
-              <li key={item.id} className="flex min-h-11 items-center gap-2.5 border-t border-border py-2 text-sm">
-                {locked ? (
-                  <span className="size-4 shrink-0" aria-hidden="true" />
-                ) : (
-                  <Checkbox
-                    aria-label={item.label}
-                    checked={checked}
-                    disabled={disabled}
-                    className="data-checked:border-brand data-checked:bg-brand data-checked:text-white"
-                    onCheckedChange={(on) => toggleOne(item, Boolean(on))}
-                  />
-                )}
+            const labelContent = (
+              <>
                 {item.tagPill ? (
                   <span className="shrink-0 rounded-[7px] bg-muted px-2 py-0.5 text-[13px] font-medium text-foreground">{item.label}</span>
                 ) : (
@@ -126,6 +115,27 @@ export function SelectableList({
                   <span className="flex-1" />
                 )}
                 {item.extra ? <span className="ml-auto shrink-0 text-[13px] text-muted-foreground">{item.extra}</span> : null}
+              </>
+            )
+            return (
+              <li key={item.id} className="flex min-h-11 items-center gap-2.5 border-t border-border py-2 text-sm">
+                {locked ? (
+                  <>
+                    <span className="size-4 shrink-0" aria-hidden="true" />
+                    {labelContent}
+                  </>
+                ) : (
+                  <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5">
+                    <Checkbox
+                      aria-label={item.label}
+                      checked={checked}
+                      disabled={disabled}
+                      className="data-checked:border-brand data-checked:bg-brand data-checked:text-white"
+                      onCheckedChange={(on) => toggleOne(item, Boolean(on))}
+                    />
+                    {labelContent}
+                  </label>
+                )}
               </li>
             )
           })}

@@ -5005,8 +5005,8 @@ async function shownUnlessFailed(shown: Locator, failed: Locator, timeout: numbe
 }
 
 // A mix named Combined from the first profile, with the words the request carries, started in Create.
-// When an AI is connected, Continue stages and sends to the active Create AI right away.
-async function stageMixInWindow(page: Page): Promise<void> {
+// Continue finishes Mix setup so the request can be read on the line before Enter stages and sends it.
+async function stageMixInWindow(page: Page): Promise<string> {
   await tab(page, "Home");
   await chooseMenu(page, "New", "Mix a profile with AI");
   const mix = page.getByTestId("create-mix-setup");
@@ -5014,9 +5014,14 @@ async function stageMixInWindow(page: Page): Promise<void> {
   await mix.getByLabel("New profile name").fill("Combined");
   await mix.locator('[role=checkbox]').first().click();
   await page.getByTestId("create-input").fill("Reviewing pull requests");
-  await page.getByTestId("create-line-toggle").waitFor({ timeout: ROUTES_CHECK_MS });
   await mix.getByRole("button", { name: "Continue", exact: true }).click();
+  await page.getByTestId("create-line-toggle").waitFor({ timeout: ROUTES_CHECK_MS });
+  await page.getByTestId("create-line-toggle").click();
+  await page.getByTestId("create-request-text").waitFor({ timeout: ROUTES_CHECK_MS });
+  const shownText = await page.getByTestId("create-request-text").innerText();
+  await page.getByTestId("create-input").press("Enter");
   await page.getByTestId("create-thread").waitFor();
+  return shownText;
 }
 
 test("Organizer refreshes an audit-only library and restores a checked reply and its route after desktop restart", { timeout: 300_000 }, async (t) => {
@@ -5042,7 +5047,7 @@ test("Organizer refreshes an audit-only library and restores a checked reply and
   await openTidyViaPalette(app.page);
   await app.page.getByTestId("create-request-text").waitFor({ timeout: ROUTES_CHECK_MS });
   for (const file of [installed, duplicate]) fs.writeFileSync(file, original);
-  await app.page.getByTestId("create-input").fill("Tidy my skills now");
+  await app.page.getByRole("button", { name: "Read the library again", exact: true }).click();
   await app.page.getByTestId("create-request-text").getByText(/"name":"ub-mode"/).waitFor({ timeout: ROUTES_CHECK_MS });
   const text = await app.page.getByTestId("create-request-text").innerText();
   const id = JSON.parse(text.split("\n").find((line) => line.startsWith('{"id":'))!).id;
@@ -5264,13 +5269,15 @@ journey("the window sends and cancels with Claude Code, never offers a review to
   const messages = page.locator("#messages");
 
   await selectCreateAi(page, "Claude Code");
-  await stageMixInWindow(page);
+  const shownMixRequest = await stageMixInWindow(page);
   const progress = page.locator('[aria-label="Send progress"]');
   await progress.waitFor({ timeout: ROUTES_CHECK_MS });
   assert.match((await progress.textContent())!, /Claude Code is writing/);
   await until("Claude Code to be started", Date.now() + ROUTES_CHECK_MS, () => fs.existsSync(programs.record));
+  const sentRecord = JSON.parse(fs.readFileSync(programs.record, "utf8")) as { pid: number; descendant: number; stdin: string };
+  assert.ok(shownMixRequest.startsWith(sentRecord.stdin), "Claude Code received the exact mix request shown on screen");
   await shot(page, "send-progress");
-  const hung = JSON.parse(fs.readFileSync(programs.record, "utf8")) as { pid: number; descendant: number };
+  const hung = sentRecord;
   const stand = [hung.pid, hung.descendant].map((pid) => ({ pid, started: startTime(pid) }));
   for (const { pid, started } of stand) assert.notEqual(started, null, `the stand-in's process ${pid} was running before Stop`);
   await progress.getByRole("button", { name: "Stop" }).click();
@@ -5295,7 +5302,7 @@ journey("the window sends and cancels with Claude Code, never offers a review to
   await click(page, "Save profile");
   await page.locator("[aria-label=Saved]").waitFor({ timeout: 30_000 });
 
-  // A build offers Antigravity; its security review excludes Antigravity and never starts agy.
+  // A build offers Antigravity; its security review opens a readable request, excludes Antigravity and never starts agy.
   await selectCreateAi(page, "Antigravity");
   await tab(page, "Create");
   await page.getByTestId("create-input").fill("A skill that writes release notes from the git log");
@@ -5306,6 +5313,14 @@ journey("the window sends and cancels with Claude Code, never offers a review to
   await page.getByTestId("create-paste-box").locator("textarea").fill(JSON.stringify({ name: "release-notes", description: "Writes release notes from the git log.", files: [{ path: "release-notes/SKILL.md", text: skill }] }));
   await click(page, "Check the reply");
   await page.getByTestId("open-skill-page").waitFor();
+  await page.getByTestId("open-skill-page").click();
+  await page.locator('[data-focus-key="skill-page-more"]').click();
+  await page.getByRole("menuitem", { name: "AI security review", exact: true }).click();
+  await page.getByTestId("prepared-request").waitFor();
+  const reviewLine = await page.getByTestId("prepared-request-line").innerText();
+  assert.match(reviewLine, /Claude Code/, "security review offers Claude Code instead of Antigravity");
+  assert.doesNotMatch(reviewLine, /Antigravity/, "security review never offers Antigravity");
+  assert.equal(await page.locator('[aria-label="Send progress"]').count(), 0, "preparing a security review does not send before clicking Send");
   assert.equal(fs.existsSync(path.join(root, "agy.log")), false, "no Antigravity program was started");
 
   // Settings lists Antigravity with nothing to connect; Codex can still be disconnected and connected.
@@ -5741,7 +5756,7 @@ test("an AI route shows its choice before Send, and a link parser its destinatio
   };
   const mixId = await stageWaitingMix();
   const choose = async () => {
-    const toggle = page.getByTestId("create-thread").locator('button[aria-expanded]').first();
+    const toggle = page.getByTestId("prepared-request-line").locator('button[aria-expanded]').first();
     if ((await toggle.getAttribute("aria-expanded")) === "false") await toggle.click();
     await page.getByRole("button", { name: "Choose with code:by-purpose" }).click({ timeout: ROUTES_CHECK_MS });
     const panel = page.getByRole("region", { name: "Route choice" });

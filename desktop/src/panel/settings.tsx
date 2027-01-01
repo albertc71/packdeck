@@ -333,7 +333,12 @@ function PackUpdates() {
               </NativeSelect>
               <Button size="sm" disabled={state.busy || !selected} onClick={() => void run(() => request("packdeck.update", { id }), `Updating ${id}`)}>Update</Button>
             </div>
-            {selected && <span className="text-[13px] text-muted-foreground [overflow-wrap:anywhere]">{selected.source}{selected.commit && ` · ${selected.commit.slice(0, 12)}`}</span>}
+            {selected ? (
+              <span className="flex flex-wrap items-baseline gap-x-2 text-[13px] text-muted-foreground [overflow-wrap:anywhere]">
+                <span>{selected.source}</span>
+                {selected.commit ? <span className="font-mono text-xs">{selected.commit.slice(0, 12)}</span> : null}
+              </span>
+            ) : null}
           </> : <span className="text-[13px] text-muted-foreground">Add a pack from a link or folder to update it here.</span>}
         </div>}
       </Card>

@@ -127,7 +127,7 @@ function save(home: string, draft: BuildDraft): void {
   fileStep("save the draft", () => atomicWrite(path.join(directory(home, draft.id), "draft.json"), JSON.stringify(draft)));
 }
 
-export function stageBuild(home: string, text: string, agents: string[], kind: string, made: DraftMaker = {}): BuildDraft {
+function validateBuildInput(text: string, agents: string[], kind: string): { kind: BuildKind; ordered: AgentId[] } {
   if (typeof text !== "string" || !text.trim()) throw new PackdeckError("say what the skill or plugin should do");
   if (text.length > REQUEST_CHARS) throw new PackdeckError("request is too long");
   assertNoCredential(text, "the request");
@@ -138,16 +138,21 @@ export function stageBuild(home: string, text: string, agents: string[], kind: s
   const chosen = agents.length === 0 ? known : agents;
   const unknown = chosen.find((agent) => !known.includes(agent as AgentId));
   if (unknown !== undefined) throw new PackdeckError(`unknown agent ${unknown}; agents: ${known.join(", ")}`);
+  return { kind, ordered: known.filter((agent) => chosen.includes(agent)) };
+}
+
+export function stageBuild(home: string, text: string, agents: string[], kind: string, made: DraftMaker = {}): BuildDraft {
+  const validated = validateBuildInput(text, agents, kind);
   cleanExpiredDrafts(home);
   const id = randomUUID();
   const draft: BuildDraft = {
     kind: "build",
     id,
     request: text,
-    agents: known.filter((agent) => chosen.includes(agent)),
-    buildKind: kind,
+    agents: validated.ordered,
+    buildKind: validated.kind,
     expires: Date.now() + DRAFT_LIFETIME_MS,
-    prompts: promptVersions([promptFor(kind), "fix-findings", "revise", "security-review", "compatibility-review"], pluginEffects(home).prompts),
+    prompts: promptVersions([promptFor(validated.kind), "fix-findings", "revise", "security-review", "compatibility-review"], pluginEffects(home).prompts),
     rounds: 0,
     preview: null,
     ...(made.agent === true ? { agentMade: true } : {}),
@@ -275,18 +280,8 @@ export function buildRequest(home: string, id: string): DraftRequest {
 
 // Read-only rendering of a build request before staging, so typing or inspecting what leaves writes no draft to disk.
 export function previewBuildRequest(home: string, text: string, agents: string[], kind: string): DraftRequest {
-  if (typeof text !== "string" || !text.trim()) throw new PackdeckError("say what the skill or plugin should do");
-  if (text.length > REQUEST_CHARS) throw new PackdeckError("request is too long");
-  assertNoCredential(text, "the request");
-  if (ambiguousPathIn(text)) throw new PackdeckError(`the request ${AMBIGUOUS_PATH}`);
-  if (kind !== "skill" && kind !== "plugin") throw new PackdeckError("--kind needs skill or plugin");
-  if (!Array.isArray(agents) || agents.some((agent) => typeof agent !== "string")) throw new PackdeckError("agents must be a list of agent names");
-  const known = AGENTS.map((agent) => agent.id);
-  const chosen = agents.length === 0 ? known : agents;
-  const unknown = chosen.find((agent) => !known.includes(agent as AgentId));
-  if (unknown !== undefined) throw new PackdeckError(`unknown agent ${unknown}; agents: ${known.join(", ")}`);
-  const ordered = known.filter((agent) => chosen.includes(agent));
-  return finishRequest(home, "preview", "build", promptFor(kind), { request: text, agents: agentLabels(ordered) }, [], [], "");
+  const validated = validateBuildInput(text, agents, kind);
+  return finishRequest(home, "preview", "build", promptFor(validated.kind), { request: text, agents: agentLabels(validated.ordered) }, [], [], "");
 }
 
 // A fix request carries the skill files only, as the file-sharing answer allows, with the findings about them. A

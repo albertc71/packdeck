@@ -7,12 +7,20 @@ import { setup } from './panel-setup.ts';
 
 // PACK-391: Add pack is separate from AI Studio and must not replace its selected thread.
 test('reviewing a folder leaves the selected Create draft and typed words intact', async t => {
-  const { dir, doc, button, nav, type, until } = await setup(t);
+  const { requests, dir, doc, button, nav, type, until, refresh } = await setup(t);
   const folder = path.join(dir, 'extra-pack');
   fs.cpSync(path.join(dir, 'matt'), folder, { recursive: true });
+
+  // First stage and select an open Create draft, then verify Add pack leaves that selected thread open.
+  const staged = requests['packdeck.draft.build']({ text: 'A skill that writes release notes from the git log', agents: [], kind: 'skill' });
+  await refresh();
   nav('studio');
-  await until('Create box opens', () => doc.querySelector<HTMLTextAreaElement>('[data-testid="create-input"]'));
-  type(doc.querySelector<HTMLTextAreaElement>('[data-testid="create-input"]')!, 'A skill that writes release notes from the git log');
+  await until('Drafts button appears', () => doc.querySelector('[data-testid="drafts-button"]'));
+  doc.querySelector<HTMLButtonElement>('[data-testid="drafts-button"]')!.click();
+  await until('draft menu item shows', () => [...doc.querySelectorAll('[role="menuitem"]')].find(node => node.textContent?.includes('release notes')));
+  ([...doc.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(node => node.textContent?.includes('release notes'))!).click();
+  await until('selected Create draft thread opens', () => doc.querySelector('[data-testid="create-thread"]')?.textContent?.includes('release notes'));
+
   nav('skills');
   button('Add link or folder').click();
   await until('Add pack opens', () => doc.querySelector('[role="dialog"] #input-source'));
@@ -25,8 +33,22 @@ test('reviewing a folder leaves the selected Create draft and typed words intact
   assert.equal(close.textContent?.trim(), 'Close');
   close.click();
   await until('Add pack closes', () => !doc.querySelector('[role="dialog"]'));
+
   nav('studio');
-  await until('the typed words remain intact in Create', () => doc.querySelector<HTMLTextAreaElement>('[data-testid="create-input"]')?.value.includes('release notes'));
+  await until('the selected Create draft stays open', () => doc.querySelector('[data-testid="create-thread"]')?.textContent?.includes('release notes'));
+  assert.ok(requests['packdeck.draft.list']().some((d: { id: string }) => d.id === staged.id));
+
+  // Return to Create start, type words, open Add pack again, and verify typed words also remain intact.
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="thread-back"]')!.click();
+  await until('Create box opens', () => doc.querySelector<HTMLTextAreaElement>('[data-testid="create-input"]'));
+  type(doc.querySelector<HTMLTextAreaElement>('[data-testid="create-input"]')!, 'A skill that summarizes pull requests');
+  nav('skills');
+  button('Add link or folder').click();
+  await until('Add pack reopens', () => doc.querySelector('[role="dialog"]'));
+  doc.querySelector<HTMLButtonElement>('[role="dialog"] [data-slot="dialog-close"]')!.click();
+  await until('Add pack closes again', () => !doc.querySelector('[role="dialog"]'));
+  nav('studio');
+  await until('the typed words remain intact in Create', () => doc.querySelector<HTMLTextAreaElement>('[data-testid="create-input"]')?.value.includes('summarizes pull requests'));
 });
 
 async function closeDialog({ doc, until }: Awaited<ReturnType<typeof setup>>) {

@@ -1635,7 +1635,7 @@ test('AI Studio builds a skill by copy and paste: the whole request, Save off wh
 
   button('Fix it').click();
   await until('the fix request shows', () => doc.querySelector('[data-testid="create-request-text"]')?.textContent?.includes('fix'));
-  button('Copy').click();
+  button('Copy the request').click();
   await until('the fix paste box opens', () => doc.querySelector('[data-testid="create-paste-box"] textarea'));
   type(doc.querySelector<HTMLTextAreaElement>('[data-testid="create-paste-box"] textarea')!, JSON.stringify({ fix: true, ...RELEASE_NOTES }));
   button('Check the reply').click();
@@ -1767,12 +1767,13 @@ test('Mix a profile with AI under New stages a mix, shows the mix request and sa
   doc.querySelector<HTMLButtonElement>('[data-testid="create-mix-setup"] [role=checkbox][aria-label="Select all"]')!.click();
   type(doc.querySelector<HTMLTextAreaElement>('[data-testid="create-input"]')!, 'Reviewing pull requests');
   button('Continue').click();
-  await until('the mix thread opens with Read request', () => doc.querySelector('[data-testid="create-thread"]') && [...doc.querySelectorAll('button')].some(n => n.textContent?.trim() === 'Read request'));
+  await until('Mix setup completes without writing a draft', () => doc.querySelector('[data-testid="create-mix-summary"]') && [...doc.querySelectorAll('button')].some(n => n.textContent?.trim() === 'Read request'));
+  assert.equal(requests['packdeck.draft.list']().length, 0, 'opening a mix preview writes no draft to disk');
   button('Read request').click();
-  await until('the mix request shows', () => doc.querySelector('[data-testid="create-request-text"]'));
-  const id = requests['packdeck.draft.list']()[0].id;
-  const first = requests['packdeck.draft.inspect']({ id }).choices[0].code;
-  assert.match(doc.querySelector('[data-testid="create-request-text"]')!.textContent!, new RegExp(`${first}: Whole pack`));
+  await until('the mix request shows on screen', () => doc.querySelector('[data-testid="create-request-text"]')?.textContent?.includes('Whole pack'));
+  const match = /(S\d+): Whole pack/.exec(doc.querySelector('[data-testid="create-request-text"]')!.textContent!);
+  assert.ok(match, 'mix preview lists whole pack choices');
+  const first = match[1];
   button('Copy the request').click();
   await until('the paste box opens', () => doc.querySelector('[data-testid="create-paste-box"] textarea'));
   type(doc.querySelector<HTMLTextAreaElement>('[data-testid="create-paste-box"] textarea')!, JSON.stringify({ selection: [first] }));
@@ -1873,7 +1874,7 @@ async function studioWith(t: import('node:test').TestContext, answer: Parameters
     const btn = doc.querySelector<HTMLButtonElement>('[data-testid="create-writing"] button[aria-expanded]')!;
     if (btn.getAttribute('aria-expanded') === 'false') btn.click();
   };
-  const stageAndSendMix = async () => {
+  const stageAndSendMix = async (): Promise<string> => {
     const { requests, nav, tick, type, refresh } = panel;
     requests['packdeck.profile.create']({ name: 'Review' }); requests['packdeck.profile.add']({ name: 'Review', pack: 'matt' });
     await refresh(); await tick();
@@ -1883,8 +1884,13 @@ async function studioWith(t: import('node:test').TestContext, answer: Parameters
     type(doc.querySelector<HTMLInputElement>('input[aria-label="New profile name"]')!, 'Combined');
     doc.querySelector<HTMLButtonElement>('[data-testid="create-mix-setup"] [role=checkbox]')!.click();
     type(doc.querySelector<HTMLTextAreaElement>('[data-testid="create-input"]')!, 'Reviewing pull requests');
-    await until('the active AI route is ready', () => doc.querySelector('[data-testid="create-line-toggle"]'));
     button('Continue').click();
+    await until('the active AI route is ready for mix', () => doc.querySelector('[data-testid="create-line-toggle"]'));
+    doc.querySelector<HTMLButtonElement>('[data-testid="create-line-toggle"]')!.click();
+    await until('the mix request text shows on screen', () => doc.querySelector('[data-testid="create-request-text"]')?.textContent?.includes('Reviewing pull requests'));
+    const shownOnScreen = doc.querySelector('[data-testid="create-request-text"]')!.textContent!;
+    pressEnter(doc.querySelector<HTMLTextAreaElement>('[data-testid="create-input"]')!);
+    return shownOnScreen;
   };
   return { ...panel, pressEnter, openDraft, expandLive, stageAndSendMix };
 }
@@ -1899,7 +1905,7 @@ test('a mix request sends to Claude Code, shows its progress and lands the reply
     sent.push(input);
     return gate.then(() => result);
   }, claudeIn('signed-in'));
-  await stageAndSendMix();
+  const shownOnScreen = await stageAndSendMix();
   await until('the Send shows its progress', () => doc.querySelector('[aria-label="Send progress"]'));
   assert.match(doc.querySelector('[aria-label="Send progress"]')!.textContent!, /Claude Code is writing/);
   assert.ok(button('Stop'));
@@ -1912,8 +1918,10 @@ test('a mix request sends to Claude Code, shows its progress and lands the reply
   const id = requests['packdeck.draft.list']()[0].id;
   const thread = requests['packdeck.thread.get']({ id });
   const reqMsg = thread.messages.find((m: { role: string }) => m.role === 'request');
-  assert.deepEqual(JSON.parse(JSON.stringify(sent)), [{ id: sent[0].id, agent: 'claude', request: createHash('sha256').update(reqMsg.text, 'utf8').digest('hex'), text: 'Reviewing pull requests', send: sent[0].send }]);
-  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'claude-run.json'), 'utf8')).stdin, reqMsg.text, 'Claude Code was given the request on screen');
+  const sentStdin = JSON.parse(fs.readFileSync(path.join(dir, 'claude-run.json'), 'utf8')).stdin as string;
+  assert.ok(shownOnScreen.startsWith(sentStdin), 'the request shown on screen begins with the exact prompt sent to Claude Code');
+  assert.equal(sentStdin, reqMsg.text, 'Claude Code was given the exact request on screen');
+  assert.deepEqual(JSON.parse(JSON.stringify(sent)), [{ id: sent[0].id, agent: 'claude', request: createHash('sha256').update(sentStdin, 'utf8').digest('hex'), text: 'Reviewing pull requests', send: sent[0].send }]);
   assert.deepEqual(requests['packdeck.draft.inspect']({ id }).selection, ['S1']);
   assert.equal(requests['packdeck.draft.list']()[0].route, 'claude-code');
   const kept = thread.messages.find((m: { role: string }) => m.role === 'reply');
@@ -2062,7 +2070,8 @@ const pieceWriter = (dir: string) => {
   };
 };
 
-// Intent: PACK-163, AI security and compatibility reviews run through Create's skill page menu and land cleanly.
+// Intent: PACK-163, preparing another review while a review Send runs keeps that prepared choice when the running
+// Send succeeds or is refused.
 test('choosing another review while a review Send runs keeps that choice when the Send succeeds or is refused', async t => {
   const asked: unknown[] = [];
   const { dir, doc, button, until, nav, type } = await studioWith(t, (name, result, input) => {
@@ -2086,24 +2095,36 @@ test('choosing another review while a review Send runs keeps that choice when th
   button('Check the reply').click();
   await until('the reply shows', () => doc.querySelector('[data-testid="open-skill-page"]'));
 
-  const startReview = async (label: string) => {
+  const prepareReview = async (label: string) => {
     doc.querySelector<HTMLButtonElement>('[data-testid="open-skill-page"]')!.click();
     await until('skill page opens', () => doc.querySelector('[data-focus-key="skill-page-more"]'));
     doc.querySelector<HTMLButtonElement>('[data-focus-key="skill-page-more"]')!.click();
     await until(`${label} item shows`, () => [...doc.querySelectorAll('[role="menuitem"]')].find(node => node.textContent?.trim() === label));
     ([...doc.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(node => node.textContent?.trim() === label)!).click();
+    await until(`${label} prepared request opens`, () => doc.querySelector('[data-testid="prepared-request"]')?.textContent?.includes(label));
   };
 
-  await startReview('AI security review');
+  // Start security review Send, then while it runs prepare compatibility review and confirm it survives completion.
+  await prepareReview('AI security review');
+  assert.equal(Boolean(running()), false, 'preparing a review does not send before clicking Send');
+  button('Send').click();
   await until('the security Send runs', () => running() && asked.includes('security'));
+  await prepareReview('AI compatibility review');
+  assert.equal(doc.querySelector('[data-testid="prepared-request"]')?.getAttribute('data-request-kind'), 'compatibility');
+  assert.ok(running(), 'preparing another review leaves the running Send active');
   answer('{"findings":[]}');
   await until('the security Send ends', () => !running() && /Sent to Claude Code/.test(doc.querySelector('#messages')?.textContent ?? ''));
+  assert.equal(doc.querySelector('[data-testid="prepared-request"]')?.getAttribute('data-request-kind'), 'compatibility', 'prepared compatibility review stays on screen when the running Send succeeds');
 
+  // Now send that compatibility review, prepare security review while it runs, and refuse the compatibility Send.
   fs.rmSync(path.join(dir, 'claude-run.json.step-0'));
-  await startReview('AI compatibility review');
-  await until('the compatibility Send runs', () => running() && asked.includes('compatibility'));
+  button('Send').click();
+  await until('the compatibility Send runs', () => running());
+  await prepareReview('AI security review');
+  assert.equal(doc.querySelector('[data-testid="prepared-request"]')?.getAttribute('data-request-kind'), 'security');
   answer('not a review');
   await until('the compatibility Send ends refused', () => !running() && doc.querySelector('#messages .error'));
+  assert.equal(doc.querySelector('[data-testid="prepared-request"]')?.getAttribute('data-request-kind'), 'security', 'prepared security review stays on screen when the running Send is refused');
 });
 
 // Intent: PACK-163, scrolled up the text holds where the person is reading, while more text and new files arrive,
@@ -2228,7 +2249,8 @@ test('after Cancel, a stop Packdeck could not confirm shows as an error, not as 
   assert.doesNotMatch(doc.querySelector('#messages')!.textContent!, /Nothing was applied/);
 });
 
-// Intent: Antigravity is offered for a build and never for a review or revise request (which carry skill files).
+// Intent: Antigravity is offered for a build and never for a review or revise request (which carry skill files),
+// and a CLI edit to a masked path invalidates a stale pasted revise reply even when the displayed sha256 matches.
 test('Antigravity is offered for a build and never for a review or revise request', async t => {
   const { requests, doc, dir, button, until, type, nav } = await studioWith(t, undefined, (dir) => {
     const { program } = agyIn(dir, true);
@@ -2253,13 +2275,52 @@ test('Antigravity is offered for a build and never for a review or revise reques
   button('Check the reply').click();
   await until('reply opens', () => doc.querySelector('[data-testid="create-reply"]'));
 
-  // Even with Antigravity selected in Settings, revise/security/compatibility requests never sendable to Antigravity.
-  const { id } = requests['packdeck.draft.list']().find(({ kind }) => kind === 'build')!;
-  for (const input of [{ review: 'security' }, { review: 'compatibility' }, { text: 'Add a step that runs the tests', revise: true }]) {
-    requests['packdeck.draft.request']({ id, ...input });
-    const latest = [...requests['packdeck.thread.get']({ id }).messages].reverse().find((m: { role: string }) => m.role === 'request');
-    assert.equal(latest.sendable.includes('antigravity'), false, `${JSON.stringify(input)} excludes Antigravity`);
+  // On screen, the follow-up box names Claude Code (never Antigravity) even though Antigravity is selected in Settings.
+  const followBox = doc.querySelector<HTMLTextAreaElement>('textarea[aria-label="Ask for a change, or something new"]')!;
+  type(followBox, 'Add a step that runs the tests');
+  await until('follow-up line names Claude Code', () => doc.querySelector('[data-testid="follow-up-line-toggle"]')?.textContent?.includes('Claude Code'));
+  assert.doesNotMatch(doc.querySelector('[data-testid="follow-up-line-toggle"]')!.textContent!, /Antigravity/);
+
+  // On screen, AI security review and AI compatibility review prepare readable requests naming Claude Code, never Antigravity.
+  for (const label of ['AI security review', 'AI compatibility review'] as const) {
+    doc.querySelector<HTMLButtonElement>('[data-testid="open-skill-page"]')!.click();
+    await until('skill page opens', () => doc.querySelector('[data-focus-key="skill-page-more"]'));
+    doc.querySelector<HTMLButtonElement>('[data-focus-key="skill-page-more"]')!.click();
+    await until(`${label} item shows`, () => [...doc.querySelectorAll('[role="menuitem"]')].find(node => node.textContent?.trim() === label));
+    ([...doc.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(node => node.textContent?.trim() === label)!).click();
+    await until(`${label} request line shows`, () => doc.querySelector('[data-testid="prepared-request-line"]'));
+    const lineText = doc.querySelector('[data-testid="prepared-request-line"]')!.textContent!;
+    assert.match(lineText, /Claude Code/, `${label} offers Claude Code`);
+    assert.doesNotMatch(lineText, /Antigravity/, `${label} never offers Antigravity`);
+    button('Close').click();
   }
+
+  // Restored CLI-revision check: editing a masked local path changes revision while keeping sha256 identical,
+  // and refreshing the follow-up preview clears the stale pasted reply.
+  const { id } = requests['packdeck.draft.list']().find(({ kind }) => kind === 'build')!;
+  const text = 'Add a step that runs the tests';
+  const withReport = (report: string) => ({ ...RELEASE_NOTES, files: RELEASE_NOTES.files.map((file) => ({ ...file, text: `${file.text}\nCheck results in /var/tmp/${report}.md.\n` })) });
+  requests['packdeck.draft.validate']({ id, reply: withReport('test-results-first') });
+  const shown = requests['packdeck.draft.request']({ id, text, revise: true }) as { sha256: string; revision: string };
+  doc.querySelector<HTMLButtonElement>('[data-testid="follow-up-line-toggle"]')!.click();
+  await until('follow-up Copy shows', () => [...doc.querySelectorAll('[data-testid="follow-up-line"] button')].some(node => node.textContent?.trim() === 'Copy'));
+  ([...doc.querySelectorAll<HTMLButtonElement>('[data-testid="follow-up-line"] button')].find(node => node.textContent?.trim() === 'Copy')!).click();
+  await until('follow-up paste box shows', () => doc.querySelector('[data-testid="create-paste-box"] textarea'));
+  const pasteBox = () => doc.querySelector<HTMLTextAreaElement>('[data-testid="create-paste-box"] textarea')!;
+  type(pasteBox(), 'a reply to the prior local revision');
+  // Toggle closed and open again with identical draft: paste stays intact.
+  doc.querySelector<HTMLButtonElement>('[data-testid="follow-up-line-toggle"]')!.click();
+  doc.querySelector<HTMLButtonElement>('[data-testid="follow-up-line-toggle"]')!.click();
+  await until('identical retry keeps pasted reply', () => doc.querySelector('[data-testid="create-request-text"]'));
+  assert.equal(pasteBox().value, 'a reply to the prior local revision');
+  // Now mutate a masked local path via CLI: sha256 stays the same, revision changes, and refreshing clears the old paste.
+  requests['packdeck.draft.validate']({ id, reply: withReport('test-results-latest') });
+  const latest = requests['packdeck.draft.request']({ id, text, revise: true }) as typeof shown;
+  assert.equal(latest.sha256, shown.sha256, 'both request previews mask the edited local path');
+  assert.notEqual(latest.revision, shown.revision);
+  doc.querySelector<HTMLButtonElement>('[data-testid="follow-up-line-toggle"]')!.click();
+  doc.querySelector<HTMLButtonElement>('[data-testid="follow-up-line-toggle"]')!.click();
+  await until('the revised local copy discards the old paste', () => doc.querySelector('[data-testid="create-request-text"]') && pasteBox().value === '');
   assert.equal(fs.existsSync(path.join(dir, 'agy.log')), false, 'no Antigravity program started');
 });
 
@@ -2852,12 +2913,18 @@ test('checked draft Revise, Fix and review Sends can be cancelled after navigati
       pressEnter(follow);
     } else if (action === 'Fix it') {
       button('Fix it').click();
+      await until('Fix it opens readable request without sending', () => doc.querySelector('[data-testid="prepared-request"]'));
+      assert.equal(fs.existsSync(record), false, 'Fix it does not send before clicking Send');
+      button('Send').click();
     } else {
       doc.querySelector<HTMLButtonElement>('[data-testid="open-skill-page"]')!.click();
       await until('skill page opens', () => doc.querySelector('[data-focus-key="skill-page-more"]'));
       doc.querySelector<HTMLButtonElement>('[data-focus-key="skill-page-more"]')!.click();
       await until(`${action} menu item shows`, () => [...doc.querySelectorAll('[role="menuitem"]')].find(node => node.textContent?.trim() === action));
       ([...doc.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(node => node.textContent?.trim() === action)!).click();
+      await until(`${action} opens readable request without sending`, () => doc.querySelector('[data-testid="prepared-request"]'));
+      assert.equal(fs.existsSync(record), false, `${action} does not send before clicking Send`);
+      button('Send').click();
     }
     await until(`${action} sent the request`, () => fs.existsSync(record) && progress());
     nav('profiles');
@@ -2906,8 +2973,8 @@ test('Improve in the panel opens a copy with a side-by-side diff and saves it as
   assert.match(comparison()!.textContent!, /Improved copy tdd-improved\. The original stays as it is\./);
 
   type(doc.querySelector<HTMLTextAreaElement>('textarea[aria-label="Ask for a change, or something new"]')!, 'Swap the line endings');
-  await until('follow-up request toggle shows', () => doc.querySelector('[data-testid="create-thread"] button[aria-expanded]'));
-  doc.querySelector<HTMLButtonElement>('[data-testid="create-thread"] button[aria-expanded]')!.click();
+  await until('follow-up request toggle shows', () => doc.querySelector('[data-testid="follow-up-line-toggle"]'));
+  doc.querySelector<HTMLButtonElement>('[data-testid="follow-up-line-toggle"]')!.click();
   await until('the revise request shows', () => doc.querySelector('[data-testid="create-request-text"]'));
   button('Copy').click();
   await until('paste box shows', () => doc.querySelector('[data-testid="create-paste-box"] textarea'));
@@ -3197,7 +3264,7 @@ test('Ask shows the request with the conversation so far, sends it, keeps the an
   doc.querySelector<HTMLButtonElement>('[data-testid="create-line-toggle"]')!.click();
   await untilAsked('Attach a skill select shows', () => doc.querySelector('select[aria-label="Attach a skill"]'));
   const attachment = doc.querySelector<HTMLSelectElement>('select[aria-label="Attach a skill"]')!;
-  attachment.value = [...attachment.options].find(option => option.text === 'tdd · pstack')!.value;
+  attachment.value = [...attachment.options].find(option => option.text === 'tdd (pstack)')!.value;
   attachment.dispatchEvent(new doc.defaultView!.Event('change', { bubbles: true }));
   await untilAsked('the request shows the attached skill', () => doc.querySelector('[data-testid="create-request-text"]')?.textContent?.includes('Files from the skill the person attached'));
   const preview = doc.querySelector('[data-testid="create-request-text"]')!.textContent!;
@@ -3234,7 +3301,7 @@ test('Ask clears a pasted preview after the conversation is deleted, but keeps i
   await wait('the conversation is open', () => doc.querySelector('[aria-label=Conversation]')?.textContent?.includes('In the Inspector.'));
   const kept = (await requests['packdeck.ask.list']())[0];
   type(doc.querySelector<HTMLTextAreaElement>('[aria-label="Ask a follow-up"]')!, 'Can I remove a tag?');
-  doc.querySelector<HTMLButtonElement>('[data-testid="create-ask-view"] button[aria-expanded]')!.click();
+  doc.querySelector<HTMLButtonElement>('[data-testid="ask-line-toggle"]')!.click();
   await wait('Copy shows', () => [...doc.querySelectorAll('button')].some(node => node.textContent?.trim() === 'Copy'));
   button('Copy').click();
   await wait('paste box opens', () => doc.querySelector('[data-testid="create-paste-box"] textarea'));
@@ -3247,6 +3314,8 @@ test('Ask clears a pasted preview after the conversation is deleted, but keeps i
   await requests['packdeck.ask.delete']({ id: kept.id });
   button('Check the reply').click();
   await wait('the disappeared thread is reported', () => doc.querySelector('#messages .error')?.textContent?.includes('no such conversation'));
+  assert.equal(Boolean(doc.querySelector('[data-testid="create-paste-box"]')), false, 'the departed conversation clears the paste box');
+  assert.equal(Boolean(doc.querySelector('[data-testid="create-request-text"]')), false, 'the departed conversation clears the request preview');
   assert.deepEqual(await requests['packdeck.ask.list'](), []);
 });
 
@@ -3278,7 +3347,7 @@ test('an Ask suggestion button identifies and changes exactly one of two same-na
   await wait('the personal switch button is ready', () => [...doc.querySelectorAll('button')].some((node) => node.textContent === consent && !node.disabled));
   assert.deepEqual(snapshot(), before);
   button(consent).click();
-  await wait('the conversation confirms the switch', () => doc.querySelector('[aria-label=Conversation]')?.textContent?.includes('tdd · switched off'));
+  await wait('the conversation confirms the switch', () => doc.querySelector('[aria-label=Conversation]')?.textContent?.includes('tdd: switched off'));
   const after = snapshot();
   assert.equal(skillsConfigValue(after[1], path.join(installed(dir), 'personal-tdd', 'SKILL.md')), 'false');
   assert.equal(skillsConfigValue(after[1], path.join(installed(dir), 'team-tdd', 'SKILL.md')), 'absent');
@@ -3314,7 +3383,7 @@ test('Ask names the Codex command that failed after its Switch off changed a pro
   const press = 'Switch off tdd in Codex (codex: tdd)';
   await wait('the switch button is ready', () => [...doc.querySelectorAll('button')].some((node) => node.textContent === press && !node.disabled));
   button(press).click();
-  await wait('the press ends with the skill switched off', () => doc.querySelector('#app[aria-busy=false]') && doc.querySelector('[aria-label=Conversation]')?.textContent?.includes('tdd · switched off'));
+  await wait('the press ends with the skill switched off', () => doc.querySelector('#app[aria-busy=false]') && doc.querySelector('[aria-label=Conversation]')?.textContent?.includes('tdd: switched off'));
   assert.match(doc.querySelector('#messages')?.textContent ?? '', /codex plugin add pd-testing@packdeck.*disk quota exceeded/);
 });
 

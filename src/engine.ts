@@ -151,7 +151,7 @@ import {
 } from "./store.ts";
 import type { AgentId, AgentKind, AgentRecord, AntigravityHookFileRejection, ApplyReport, AskPerson, Clash, GrokDedupeMode, OnText, HarnessId, HarnessSkillState, Homes, HookRecord, KeptByPlugin, McpServerRecord, PackRecord, Profile, ProfileMember, ProfileMemberKind, EntityQuarantineEntry, QuarantineEntry, SavedCopy, SkillRecord, SkillSwitch, SlashCommandRecord, UnreadPackFile } from "./types.ts";
 import { atomicWrite, LOCK_WARNING, withWriteLock, withWriteLockYielding } from "./transaction.ts";
-import { assertMixCurrent, cancelMix, checkMix, confirmMix, inspectMix, stageMix, validateMix } from "./mix-draft.ts";
+import { assertMixCurrent, cancelMix, checkMix, confirmMix, formatMixChoiceLabel, inspectMix, previewMixRequest, stageMix, validateMix } from "./mix-draft.ts";
 import { cancelImport, checkImport, confirmImport, inspectImport, listTree, previewImport, reviewFilesOfImport, stageFolder, stageImport, validateImport } from "./import-draft.ts";
 import { buildRequest, cancelBuild, checkBuild, confirmBuild, fixRequest, improveDiff, inspectBuild, previewBuildRequest, reviewFilesOfBuild, reviseRequest, stageBuild, stageImprove, validateBuild, type DraftMaker, type PersonConfirmation } from "./build-draft.ts";
 import { AskRequestChanged, CONVERSATION_LIMITS, conversationRouteUses, converseRequest, decideSuggestion, deleteConversation, forgetConversation, keepExchange, listConversations, parseConverseReply, readConversation, requireConversationSpace, type ConverseInput, type ConverseTarget } from "./conversation.ts";
@@ -1720,6 +1720,9 @@ export function openEngine(options: EngineOptions) {
     stageMix(name: string, profiles: string[]) {
       return shownDraft(stageMix(options.home, options.homes.skillRoots, name, profiles));
     },
+    previewMixRequest(name: string, profiles: string[], text: string) {
+      return seal(previewMixRequest(options.home, options.homes.skillRoots, name, profiles, text));
+    },
     // The source a parser plugin names for a link, shown before anything is fetched.
     async sourceChoice(link: string, parser: string, signal?: AbortSignal) {
       return (await parsedSource(link, parser, signal)).shown;
@@ -1738,24 +1741,11 @@ export function openEngine(options: EngineOptions) {
       return shownDraft(stageFolder(options.home, source, started));
     },
     stageBuild(text: string, agents: string[], kind: string, made: DraftMaker = {}) {
-      const off = pluginEffects(options.home).off;
-      // A value that is not a list reaches stageBuild unchanged, which refuses it.
-      if (!Array.isArray(agents)) return stageBuild(options.home, text, agents, kind, made);
-      const named = agents;
-      const switchedOff = named.find((agent) => off.has(`agent:${agent}`));
-      if (switchedOff !== undefined) throw new PackdeckError(`${switchedOff} is switched off in Plugins; switch agent:${switchedOff} on to build for it`);
-      // No agent named means every agent that is on.
-      const chosen = named.length === 0 ? HARNESSES.filter((spec) => spec.profile !== "none" && !off.has(`agent:${spec.id}`)).map((spec) => spec.id) : named;
-      if (named.length === 0 && chosen.length === 0) throw new PackdeckError("every agent is switched off in Plugins");
+      const chosen = resolveBuildAgents(options.home, agents);
       return stageBuild(options.home, text, chosen, kind, made);
     },
     previewBuildRequest(text: string, agents: string[], kind: string) {
-      const off = pluginEffects(options.home).off;
-      if (!Array.isArray(agents)) return seal(previewBuildRequest(options.home, text, agents, kind));
-      const switchedOff = agents.find((agent) => off.has(`agent:${agent}`));
-      if (switchedOff !== undefined) throw new PackdeckError(`${switchedOff} is switched off in Plugins; switch agent:${switchedOff} on to build for it`);
-      const chosen = agents.length === 0 ? HARNESSES.filter((spec) => spec.profile !== "none" && !off.has(`agent:${spec.id}`)).map((spec) => spec.id) : agents;
-      if (agents.length === 0 && chosen.length === 0) throw new PackdeckError("every agent is switched off in Plugins");
+      const chosen = resolveBuildAgents(options.home, agents);
       return seal(previewBuildRequest(options.home, text, chosen, kind));
     },
     // Resolve the exact catalog key without running the link-following installed scan.
@@ -2034,10 +2024,7 @@ export function openEngine(options: EngineOptions) {
       const publicSource = draft.kind === "import" && "publicSource" in draft && draft.publicSource;
       const choices = draft.choices.map((choice) => {
         if ("name" in choice) return { code: choice.code, label: publicSource ? choice.name : `Skill ${choice.code}` };
-        const { packId, skillName } = choice.member;
-        const label = skillName ? `Single skill ${skillName} (${packId})` : `Whole pack ${packId}`;
-        // Folder and skill names can contain line breaks, but the mix prompt reserves one line per code.
-        return { code: choice.code, label: label.replace(/[\p{Cc}\u2028\u2029]/gu, " ") };
+        return { code: choice.code, label: formatMixChoiceLabel(choice.member) };
       });
       // The sha256 binds a Send to exactly this text: send renders it again and refuses any other.
       const prompt = draft.kind === "mix" ? renderPrompt("mix", { request: text, choices: choices.map((choice) => `${choice.code}: ${choice.label}`).join("\n") }, promptCopies()) : null;
@@ -4939,6 +4926,18 @@ function reviewRequest(home: string, id: string, kind: "import" | "build" | "mix
   if (review === "security") return finishRequest(home, id, "security", "security-review", { findings: findingsText(checks, found.shared.map((file) => file.path)), files: filesText(found.shared) }, found.shared, found.omitted, reply, folders);
   const compatibility = JSON.stringify(compatibilityFor(["skills"]), null, 2);
   return finishRequest(home, id, "compatibility", "compatibility-review", { agents: agentLabels(agents), compatibility, files: filesText(found.shared) }, found.shared, found.omitted, reply, folders);
+}
+
+function resolveBuildAgents(home: string, agents: string[]): string[] {
+  const off = pluginEffects(home).off;
+  // A value that is not a list reaches stageBuild/previewBuildRequest unchanged, which refuses it.
+  if (!Array.isArray(agents)) return agents;
+  const switchedOff = agents.find((agent) => off.has(`agent:${agent}`));
+  if (switchedOff !== undefined) throw new PackdeckError(`${switchedOff} is switched off in Plugins; switch agent:${switchedOff} on to build for it`);
+  // No agent named means every agent that is on.
+  const chosen = agents.length === 0 ? HARNESSES.filter((spec) => spec.profile !== "none" && !off.has(`agent:${spec.id}`)).map((spec) => spec.id) : agents;
+  if (agents.length === 0 && chosen.length === 0) throw new PackdeckError("every agent is switched off in Plugins");
+  return chosen;
 }
 
 function configuredAgentRegistry(base: Homes, home: string, images = false) {

@@ -917,8 +917,16 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       return draft;
     },
     "packdeck.draft.diff": ({ id, hash }: { id: string; hash?: string }) => engine.improveDiff(id, hash),
-    // Read-only build request preview for Create, so opening the request writes no draft to disk.
-    "packdeck.create.preview": ({ text, agents, kind }: { text: string; agents?: string[]; kind: "skill" | "plugin" }) => {
+    // Read-only request preview for Create (build or mix), so opening the request writes no draft to disk.
+    "packdeck.create.preview": ({ text, agents, kind, name, profiles }: { text: string; agents?: string[]; kind: "skill" | "plugin" | "mix"; name?: string; profiles?: string[] }) => {
+      if (kind === "mix") {
+        const request = engine.previewMixRequest(name ?? "", profiles ?? [], text);
+        return {
+          ...request,
+          sendable: sendableAgents({ prompt: request.prompt.id, draft: "mix", copied: false }),
+          ...sendNotes(request.prompt.id, "mix", false),
+        };
+      }
       const request = engine.previewBuildRequest(text, agents ?? [], kind);
       return {
         ...request,

@@ -5,6 +5,7 @@ import type { SendRoute } from "./send-rule"
 
 export type CreateJob = "build-skill" | "build-plugin" | "mix" | "check-pack" | "tidy" | "ask" | "unclear"
 export type AiCreateJob = "build-skill" | "build-plugin" | "mix" | "tidy" | "ask"
+export type RequestRouteJob = CreateJob | "revise" | "fix" | "security" | "compatibility"
 
 export type CreateExample = { job: Exclude<CreateJob, "unclear">; text: string }
 
@@ -43,7 +44,7 @@ export function extractCheckSource(raw: string): { source: string; sourceKind: "
   return null
 }
 
-const TIDY_RE = /\b(?:tidy|organis(?:e|ing)|organiz(?:e|ing)|auto[- ]?tag|suggest\s+tags?|tag\s+(?:my\s+)?skills?|find\s+duplicates?|clean\s+up\s+(?:my\s+)?skills?|sort\s+(?:my\s+)?skills?|check\s+(?:for\s+)?(?:duplicates?|drift))\b/i
+const TIDY_RE = /\b(?:tidy(?:\s+(?:up\s+)?)?(?:(?:my|the)\s+)?(?:skills?|library)|organi[sz](?:e|ing)\s+(?:(?:my|the)\s+)?(?:skills?|library)|auto[- ]?tag|suggest\s+tags?|tag\s+(?:my\s+)?skills?|find\s+duplicates?|clean\s+up\s+(?:(?:my|the)\s+)?(?:skills?|library)|sort\s+(?:(?:my|the)\s+)?(?:skills?|library)|check\s+(?:for\s+)?(?:duplicates?|drift))\b|^\s*(?:tidy|organi[sz]e)\s*$/i
 const MIX_RE = /\b(?:mix(?:\s+a|\s+my|\s+new)?\s+profiles?|combine\s+(?:my\s+)?profiles?|blend\s+profiles?|merge\s+profiles?|(?:new|make|build|create)\s+(?:a\s+)?profile\s+from)\b|^\s*mix\s+\S/i
 const BUILD_PLUGIN_RE = /\b(?:make|build|create|write|generate|draft|new)\b[\s\S]*\bplugins?\b|^\s*(?:a\s+|new\s+)?plugin\b/i
 const BUILD_SKILL_WORD_RE = /\b(?:make|build|create|write|generate|draft|new)\b[\s\S]*\bskills?\b|^\s*(?:a\s+|new\s+)?skill\b/i
@@ -56,23 +57,30 @@ export function classifyCreateJob(raw: string): CreateJob {
   const text = raw.trim()
   if (!text) return "unclear"
   if (extractCheckSource(text)) return "check-pack"
-  if (TIDY_RE.test(text)) return "tidy"
-  if (MIX_RE.test(text)) return "mix"
   if (BUILD_PLUGIN_RE.test(text)) return "build-plugin"
   if (BUILD_SKILL_WORD_RE.test(text)) return "build-skill"
+  if (MIX_RE.test(text)) return "mix"
+  if (TIDY_RE.test(text)) return "tidy"
   if (text.endsWith("?") || ASK_LEAD_RE.test(text) || ASK_ABOUT_LIBRARY_RE.test(text)) return "ask"
   const words = text.split(/\s+/).filter(Boolean)
   if (words.length >= 3 && IMPERATIVE_BUILD_RE.test(text)) return "build-skill"
   return "unclear"
 }
 
-export function allowedAgentsForJob(job: CreateJob): readonly string[] {
-  if (job === "build-skill" || job === "build-plugin" || job === "mix") return ["codex", "grok", "claude", "antigravity"]
-  if (job === "tidy" || job === "ask") return ["codex", "grok", "claude"]
+export function allowedAgentsForJob(job: RequestRouteJob, opts: { copied?: boolean } = {}): readonly string[] {
+  if (job === "build-skill" || job === "build-plugin" || job === "mix") {
+    return opts.copied ? ["codex", "grok", "claude"] : ["codex", "grok", "claude", "antigravity"]
+  }
+  if (job === "fix") {
+    return opts.copied ? ["codex", "grok", "claude"] : ["codex", "grok", "claude", "antigravity"]
+  }
+  if (job === "tidy" || job === "ask" || job === "revise" || job === "security" || job === "compatibility") {
+    return ["codex", "grok", "claude"]
+  }
   return []
 }
 
-export function extraSharedForJob(job: CreateJob | "revise" | "fix", opts: { shareLibrary?: boolean; attachment?: boolean } = {}): string | null {
+export function extraSharedForJob(job: RequestRouteJob, opts: { shareLibrary?: boolean; attachment?: boolean } = {}): string | null {
   if (job === "ask") {
     const parts: string[] = []
     if (opts.shareLibrary !== false) parts.push("your skill list")
@@ -81,22 +89,21 @@ export function extraSharedForJob(job: CreateJob | "revise" | "fix", opts: { sha
   }
   if (job === "tidy") return "your skill list"
   if (job === "mix") return "your profile skills"
-  if (job === "revise" || job === "fix") return "the draft files"
+  if (job === "revise" || job === "fix" || job === "security" || job === "compatibility") return "the draft files"
   return null
 }
 
 export type CreateRoute = SendRoute & { account?: string | null; signIn?: string | null; note?: string }
 
-export function activeCreateRoute<R extends CreateRoute>(
-  job: CreateJob,
+// The single picker used for the disclosure line, Send button, and actual send, so the AI named always matches the AI used.
+export function pickEligibleRoute<R extends CreateRoute>(
+  allowedAgents: readonly string[],
   routes: readonly R[] | null,
   preferredRoute = "",
   recentRoutes: readonly string[] = [],
 ): R | null {
-  if (!routes) return null
-  const allowed = allowedAgentsForJob(job)
-  if (!allowed.length) return null
-  const ready = routes.filter((r) => r.state === "ready" && allowed.includes(r.agent))
+  if (!routes || !allowedAgents.length) return null
+  const ready = routes.filter((r) => r.state === "ready" && allowedAgents.includes(r.agent))
   if (!ready.length) return null
   if (preferredRoute) {
     const preferred = ready.find((r) => r.route === preferredRoute || r.agent === preferredRoute)
@@ -107,6 +114,16 @@ export function activeCreateRoute<R extends CreateRoute>(
     if (match) return match
   }
   return ready[0] ?? null
+}
+
+export function activeCreateRoute<R extends CreateRoute>(
+  job: RequestRouteJob,
+  routes: readonly R[] | null,
+  preferredRoute = "",
+  recentRoutes: readonly string[] = [],
+  opts: { copied?: boolean } = {},
+): R | null {
+  return pickEligibleRoute(allowedAgentsForJob(job, opts), routes, preferredRoute, recentRoutes)
 }
 
 export type SubmitInput = {
@@ -124,7 +141,6 @@ export type SubmitInput = {
   targetAgentsCount?: number
   previewOpen?: boolean
   previewStale?: boolean
-  credentialCheck?: (text: string) => boolean
 }
 
 export type SubmitDecision =
@@ -145,8 +161,7 @@ export function createSubmitDecision(input: SubmitInput): SubmitDecision {
   const trimmed = input.text.trim()
   if (!trimmed) return { action: "ignore", reason: "empty" }
 
-  const checkCred = input.credentialCheck ?? credentialIn
-  if (checkCred(input.text)) return { action: "block", reason: "credential" }
+  if (credentialIn(input.text)) return { action: "block", reason: "credential" }
 
   const job: CreateJob = input.jobOverride ?? classifyCreateJob(input.text)
   if (job === "unclear") return { action: "clarify", reason: "unclear" }
@@ -190,7 +205,7 @@ export type CreateLineState =
 
 export function describeCreateLine(input: {
   text: string
-  jobOverride?: Exclude<CreateJob, "unclear"> | null
+  jobOverride?: Exclude<RequestRouteJob, "unclear"> | null
   routes: readonly CreateRoute[] | null
   preferredRoute?: string
   recentRoutes?: readonly string[]
@@ -200,7 +215,7 @@ export function describeCreateLine(input: {
   targetAgentsCount?: number
   shareLibrary?: boolean
   attachment?: boolean
-  credentialCheck?: (text: string) => boolean
+  copied?: boolean
 }): CreateLineState {
   const trimmed = input.text.trim()
   const routesLoaded = input.routes !== null
@@ -211,12 +226,11 @@ export function describeCreateLine(input: {
     return { kind: "empty" }
   }
 
-  const checkCred = input.credentialCheck ?? credentialIn
-  if (checkCred(input.text)) {
+  if (credentialIn(input.text)) {
     return { kind: "credential", text: "Take out the password or key to send." }
   }
 
-  const job: CreateJob = input.jobOverride ?? classifyCreateJob(input.text)
+  const job: RequestRouteJob = input.jobOverride ?? classifyCreateJob(input.text)
   if (job === "unclear") {
     return { kind: "unclear", text: "Enter asks you one question first" }
   }
@@ -236,7 +250,7 @@ export function describeCreateLine(input: {
     return { kind: "checking", text: "Checking connected AIs…" }
   }
 
-  const route = activeCreateRoute(job, input.routes, input.preferredRoute, input.recentRoutes)
+  const route = activeCreateRoute(job, input.routes, input.preferredRoute, input.recentRoutes, { copied: input.copied })
   if (!route) {
     return { kind: "no-ai-typed", canCopy: true }
   }
@@ -264,6 +278,42 @@ export type SelectableListItem = {
   searchable?: string
   requiresCodeApproval?: boolean
   disabled?: boolean
+}
+
+export type DraftChoiceLike = {
+  code: string
+  name?: string
+  folder?: string
+  kind?: string
+  profile?: string
+  requiresApproval?: boolean
+  member?: { packId: string; skillName?: string; kind?: string }
+}
+
+// Converts draft choices into SelectableList items, locking any hook or tool server so Select all never approves code.
+export function selectableRowsForChoices(
+  choices: readonly DraftChoiceLike[],
+  packLabel: (packId: string) => string = (id) => id,
+): SelectableListItem[] {
+  return choices.map((c) => {
+    const kind = c.member?.kind ?? c.kind
+    const requiresCodeApproval = Boolean(c.requiresApproval || kind === "hook" || kind === "mcp")
+    if (c.member) {
+      return {
+        id: c.code,
+        label: c.member.skillName ?? c.member.packId,
+        detail: c.member.skillName ? `from ${packLabel(c.member.packId)}` : "whole pack",
+        extra: c.profile || undefined,
+        ...(requiresCodeApproval ? { requiresCodeApproval: true } : {}),
+      }
+    }
+    return {
+      id: c.code,
+      label: c.name ?? c.code,
+      detail: c.folder || undefined,
+      ...(requiresCodeApproval ? { requiresCodeApproval: true } : {}),
+    }
+  })
 }
 
 export function visibleListItems<T extends SelectableListItem>(

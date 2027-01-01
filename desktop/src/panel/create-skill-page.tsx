@@ -88,6 +88,7 @@ export function CreateSkillPage({
   open: isDraftOpen,
   canSave,
   compared,
+  initialParts = [],
   onCompared,
   onBack,
   onSave,
@@ -102,10 +103,11 @@ export function CreateSkillPage({
   open: boolean
   canSave: boolean
   compared: boolean
+  initialParts?: string[]
   onCompared: (hash: string | null) => void
   onBack: () => void
   onSave: () => void
-  onAsk: (input: Record<string, unknown>, kind: string) => void
+  onAsk: (input: Record<string, unknown>) => void
   onCancelDraft: () => void
   onDeleteDraft: () => void
 }) {
@@ -117,7 +119,7 @@ export function CreateSkillPage({
   const [skillFileText, setSkillFileText] = React.useState<string | null>(null)
   const [activeText, setActiveText] = React.useState<string | null>(null)
   const [readError, setReadError] = React.useState("")
-  const [openParts, setOpenParts] = React.useState<string[]>([])
+  const [openParts, setOpenParts] = React.useState<string[]>(initialParts)
 
   const togglePart = (partId: string) =>
     setOpenParts((current) => (current.includes(partId) ? current.filter((item) => item !== partId) : [...current, partId]))
@@ -213,14 +215,14 @@ export function CreateSkillPage({
           <DropdownMenuContent align="end" className={MENU}>
             {isDraftOpen ? (
               <>
-                <DropdownMenuItem className={MENU_ITEM} disabled={busy} onClick={() => onAsk({ review: "security" }, "security")}>
+                <DropdownMenuItem className={MENU_ITEM} disabled={busy} onClick={() => onAsk({ review: "security" })}>
                   AI security review
                 </DropdownMenuItem>
-                <DropdownMenuItem className={MENU_ITEM} disabled={busy} onClick={() => onAsk({ review: "compatibility" }, "compatibility")}>
+                <DropdownMenuItem className={MENU_ITEM} disabled={busy} onClick={() => onAsk({ review: "compatibility" })}>
                   AI compatibility review
                 </DropdownMenuItem>
                 {checks && checks.findings.length > 0 ? (
-                  <DropdownMenuItem className={MENU_ITEM} disabled={busy} onClick={() => onAsk({ fix: true }, "fix")}>
+                  <DropdownMenuItem className={MENU_ITEM} disabled={busy} onClick={() => onAsk({ fix: true })}>
                     Fix findings
                   </DropdownMenuItem>
                 ) : null}
@@ -238,7 +240,7 @@ export function CreateSkillPage({
 
         {isDraftOpen ? (
           checks?.blocked ? (
-            <Button variant="brand" className={MEDIUM} disabled={busy || !checks.findings.length} onClick={() => onAsk({ fix: true }, "fix")}>
+            <Button variant="brand" className={MEDIUM} disabled={busy || !checks.findings.length} onClick={() => onAsk({ fix: true })}>
               Fix it
             </Button>
           ) : (

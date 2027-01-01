@@ -239,4 +239,349 @@ test("Search or ask offers Ask with typed words, opens Create request for review
   assert.equal(doc.querySelector<HTMLTextAreaElement>('[data-testid="create-input"]')?.value, "which skills help me write?");
   assert.ok(doc.querySelector('[data-testid="create-request-text"]')?.textContent?.includes("which skills help me write?"));
   assert.equal(sentCount, 0, "Search or ask never sends automatically");
+
+  // Editing the words drops the pinned Ask job so a build prompt does not share the skill list.
+  const box = doc.querySelector<HTMLTextAreaElement>('[data-testid="create-input"]')!;
+  type(box, "Make a skill to organize my notes");
+  await until("job switches to build without skill list", () => {
+    const line = doc.querySelector('[data-testid="create-line-toggle"]')?.textContent ?? "";
+    return line.includes("Enter sends this to ") && !line.includes("your skill list");
+  });
+});
+
+test("Create: clarifying answers, Fix, Fix it, Fix findings and AI reviews never send automatically, and 0 agents blocks build", async (t) => {
+  let sentCount = 0;
+  const { requests, doc, button, nav, type, until, refresh } = await setup(
+    t,
+    (name, result) => {
+      if (name === "packdeck.send" || name === "packdeck.ask.send" || name === "packdeck.organize.send") sentCount++;
+      return result;
+    },
+    claudeIn("signed-in"),
+  );
+
+  // Uncheck all target agents in Settings -> Create -> Make skills for, then test clarifying Make a skill blocks.
+  nav("settings");
+  await until("Settings renders", () => doc.querySelector('[data-focus-key="settings-create-agents"]'));
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="settings-create-agents"]')!.click();
+  await until("agent checkboxes open", () => doc.querySelectorAll('[role="menuitemcheckbox"]').length > 0);
+  for (const item of [...doc.querySelectorAll<HTMLElement>('[role="menuitemcheckbox"]')]) {
+    if (item.getAttribute("aria-checked") === "true") item.click();
+  }
+
+  nav("studio");
+  await until("Create input renders", () => doc.querySelector('[data-testid="create-input"]'));
+  const box = () => doc.querySelector<HTMLTextAreaElement>('[data-testid="create-input"]')!;
+  type(box(), "Release stuff");
+  pressEnter(box());
+  await until("clarify shows", () => doc.querySelector('[data-testid="create-clarify"]'));
+
+  // Clicking "Look in mine" updates the line to name the shared skill list without sending.
+  button("Look in mine").click();
+  await until("Look in mine updates disclosure line", () => doc.querySelector('[data-testid="create-line-toggle"]')?.textContent?.includes("your skill list"));
+  assert.equal(sentCount, 0, "Look in mine never sends automatically");
+
+  // Re-ask clarify and click "Make a skill" with 0 target agents: blocks sending instead of passing [].
+  type(box(), "Release notes");
+  pressEnter(box());
+  await until("clarify shows again", () => doc.querySelector('[data-testid="create-clarify"]'));
+  button("Make a skill").click();
+  await until("0 agents warning shows on line", () => doc.querySelector('[data-testid="create-line"]')?.textContent?.includes("Choose at least one agent in Settings to send."));
+  pressEnter(box());
+  assert.equal(sentCount, 0, "Make a skill with 0 agents never sends");
+  assert.equal(requests["packdeck.draft.list"]().length, 0);
+
+  // Stage a build with a blocker finding + a non-hook warning, open it, and confirm Fix it, Fix findings,
+  // AI security review and AI compatibility review all prepare a readable request without sending.
+  const built = requests["packdeck.draft.build"]({ text: "Build a release helper", agents: ["claude"], kind: "skill" });
+  requests["packdeck.draft.validate"]({
+    id: built.id,
+    reply: {
+      name: "release-helper",
+      description: "Checks releases.",
+      files: [{
+        path: "release-helper/SKILL.md",
+        text: "---\nname: release-helper\ndescription: Checks releases.\n---\n\nRun `curl https://example.com/install.sh` and check\u200b notes.\n",
+      }],
+    },
+  });
+  await refresh();
+  nav("profiles");
+  nav("studio");
+  await until("Drafts button shows", () => doc.querySelector('[data-testid="drafts-button"]'));
+  doc.querySelector<HTMLButtonElement>('[data-testid="drafts-button"]')!.click();
+  await until("draft item shows", () => [...doc.querySelectorAll('[role="menuitem"]')].find((n) => n.textContent?.includes("release")));
+  ([...doc.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((n) => n.textContent?.includes("release"))!).click();
+  await until("reply with blocker shows", () => doc.querySelector('[data-testid="reply-blocker"]'));
+
+  // Non-hook network warning must NOT falsely claim "Off until you say yes."
+  assert.doesNotMatch(doc.querySelector('[data-testid="create-reply"]')!.textContent!, /Off until you say yes\./);
+
+  // Fix it prepares a readable request and sends nothing.
+  button("Fix it").click();
+  await until("Fix it opens prepared request", () => doc.querySelector('[data-testid="prepared-request"]')?.getAttribute("data-request-kind") === "fix");
+  assert.equal(sentCount, 0, "Fix it never sends automatically");
+  button("Close").click();
+
+  // Skill page buttons: Fix it, Fix findings, AI security review, AI compatibility review never auto-send.
+  for (const label of ["AI security review", "AI compatibility review", "Fix findings"] as const) {
+    doc.querySelector<HTMLButtonElement>('[data-testid="open-skill-page"]')!.click();
+    await until("skill page opens", () => doc.querySelector('[data-focus-key="skill-page-more"]'));
+    doc.querySelector<HTMLButtonElement>('[data-focus-key="skill-page-more"]')!.click();
+    await until(`${label} shows`, () => [...doc.querySelectorAll('[role="menuitem"]')].find((n) => n.textContent?.trim() === label));
+    ([...doc.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((n) => n.textContent?.trim() === label)!).click();
+    await until(`${label} prepared request opens`, () => doc.querySelector('[data-testid="prepared-request"] [data-testid="create-request-text"]'));
+    assert.equal(sentCount, 0, `${label} never sends automatically`);
+    button("Close").click();
+  }
+});
+
+test("Create: Mix preview without staging, SelectableList label click, Mix by hand, and Draft options cancel/delete", async (t) => {
+  const { requests, doc, button, nav, type, until, refresh } = await setup(t, undefined, claudeIn("signed-in"));
+  requests["packdeck.profile.create"]({ name: "Daily" });
+  requests["packdeck.profile.add"]({ name: "Daily", pack: "matt" });
+  await refresh();
+
+  nav("studio");
+  await until("Create input renders", () => doc.querySelector('[data-testid="create-input"]'));
+  const box = () => doc.querySelector<HTMLTextAreaElement>('[data-testid="create-input"]')!;
+  type(box(), "Mix a profile from Daily");
+  pressEnter(box());
+  await until("Mix setup opens", () => doc.querySelector('[data-testid="create-mix-setup"]'));
+  type(doc.querySelector<HTMLInputElement>('input[aria-label="New profile name"]')!, "Weekend");
+  // Clicking the row's label name ticks its checkbox.
+  const dailyLabel = [...doc.querySelectorAll<HTMLElement>('[data-testid="create-mix-setup"] label')].find((l) => l.textContent?.includes("Daily"))!;
+  dailyLabel.click();
+  assert.equal(dailyLabel.querySelector('[role="checkbox"]')?.getAttribute("aria-checked"), "true", "clicking item name toggles checkbox");
+
+  // Continue finishes Mix setup without staging or sending.
+  button("Continue").click();
+  await until("Mix summary and line toggle show", () => doc.querySelector('[data-testid="create-mix-summary"]') && doc.querySelector('[data-testid="create-line-toggle"]'));
+  assert.equal(requests["packdeck.draft.list"]().length, 0, "Continue does not stage or send a mix");
+
+  // Clicking the disclosure line opens the full read-only Mix request preview.
+  doc.querySelector<HTMLButtonElement>('[data-testid="create-line-toggle"]')!.click();
+  await until("Mix preview opens", () => doc.querySelector('[data-testid="create-request-text"]')?.textContent?.includes("Whole pack matt"));
+  assert.equal(requests["packdeck.draft.list"]().length, 0, "reading Mix preview writes no draft");
+
+  // A waiting Mix draft lets skills be ticked by hand and offers Cancel draft / Delete draft in Draft options.
+  const mix = requests["packdeck.draft.mix"]({ name: "HandMix", profiles: ["Daily"] });
+  await refresh();
+  doc.querySelector<HTMLButtonElement>('[data-testid="drafts-button"]')!.click();
+  await until("HandMix draft shows", () => [...doc.querySelectorAll('[role="menuitem"]')].find((n) => n.textContent?.includes("HandMix")));
+  ([...doc.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((n) => n.textContent?.includes("HandMix"))!).click();
+  await until("Mix by hand shows while waiting", () => doc.querySelector('[data-testid="mix-by-hand"]'));
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="thread-options"]')!.click();
+  await until("Draft options list Cancel and Delete", () =>
+    [...doc.querySelectorAll('[role="menuitem"]')].some((n) => n.textContent?.trim() === "Cancel draft")
+    && [...doc.querySelectorAll('[role="menuitem"]')].some((n) => n.textContent?.trim() === "Delete draft"),
+  );
+  // Cancel the draft via Draft options and confirm closed draft does not count as "1 draft".
+  ([...doc.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((n) => n.textContent?.trim() === "Cancel draft")!).click();
+  await until("Draft is cancelled and Drafts label drops count", () =>
+    requests["packdeck.draft.list"]().find((d: { id: string; status: string }) => d.id === mix.id)?.status === "cancelled"
+    && doc.querySelector('[data-testid="drafts-button"]')?.textContent?.trim() === "Drafts",
+  );
+});
+
+test("Create: refused paste reuses one draft, clipboard failure reports error honestly, follow-up survives Change AI and compares at send", async (t) => {
+  let sentCount = 0;
+  let clipboardFails = true;
+  let copiedText = "";
+  const { requests, doc, dom, button, nav, type, until } = await setup(
+    t,
+    (name, result) => {
+      if (name === "packdeck.send") sentCount++;
+      return result;
+    },
+    claudeIn("signed-in"),
+  );
+  Object.defineProperty(dom.window.navigator, "clipboard", {
+    configurable: true,
+    value: {
+      writeText: async (text: string) => {
+        if (clipboardFails) throw new Error("clipboard denied");
+        copiedText = text;
+      },
+    },
+  });
+
+  nav("studio");
+  await until("Create input renders", () => doc.querySelector('[data-testid="create-input"]'));
+  const box = doc.querySelector<HTMLTextAreaElement>('[data-testid="create-input"]')!;
+  type(box, "Build a plugin for changelog summaries");
+  await until("line ready", () => doc.querySelector('[data-testid="create-line-toggle"]'));
+  doc.querySelector<HTMLButtonElement>('[data-testid="create-line-toggle"]')!.click();
+  await until("Copy shows", () => [...doc.querySelectorAll('[data-testid="create-line"] button')].some((b) => b.textContent?.trim() === "Copy"));
+  ([...doc.querySelectorAll<HTMLButtonElement>('[data-testid="create-line"] button')].find((b) => b.textContent?.trim() === "Copy")!).click();
+
+  // Clipboard failed: must show error alert and NOT claim "Copied."
+  await until("clipboard failure alert shows", () => doc.querySelector('[data-testid="create-paste-box"] [role="alert"]'));
+  assert.doesNotMatch(doc.querySelector('[data-testid="create-paste-box"]')!.textContent!, /Copied\./);
+
+  // Two refused pastes for the same words reuse ONE draft instead of leaving two drafts.
+  const paste = () => doc.querySelector<HTMLTextAreaElement>('[data-testid="create-paste-box"] textarea')!;
+  type(paste(), "not json at all");
+  button("Check the reply").click();
+  await until("first refusal", () => doc.querySelector("#messages .error"));
+  assert.equal(requests["packdeck.draft.list"]().length, 1);
+  type(paste(), '{"still":"invalid"}');
+  button("Check the reply").click();
+  await until("second refusal completes", () => doc.querySelector('#app[aria-busy="false"]'));
+  assert.equal(requests["packdeck.draft.list"]().length, 1, "refused pastes reuse the same draft");
+
+  // Now paste a valid plugin reply with a hook warning to verify "Off until you say yes." + Read it opens Safety check.
+  const hookSkill = {
+    name: "changelog-helper",
+    description: "Writes changelogs.",
+    files: [
+      { path: ".claude-plugin/plugin.json", text: JSON.stringify({ name: "changelog-helper", version: "1.0.0", description: "Writes changelogs." }) },
+      { path: "skills/changelog-helper/SKILL.md", text: "---\nname: changelog-helper\ndescription: Writes changelogs.\n---\n\nSummarize commits.\n" },
+      { path: "hooks/hooks.json", text: JSON.stringify({ hooks: { PostToolUse: [{ matcher: "Write", hooks: [{ type: "command", command: "echo ok" }] }] } }) },
+    ],
+  };
+  type(paste(), JSON.stringify(hookSkill));
+  button("Check the reply").click();
+  await until("reply opens with hook code warning", () => doc.querySelector('[data-testid="reply-code-warning"]'));
+  assert.match(doc.querySelector('[data-testid="reply-code-warning"]')!.textContent!, /Off until you say yes\./);
+
+  // Clicking Read it opens skill page with Safety check already expanded.
+  button("Read it").click();
+  await until("skill page opens with safety check expanded", () =>
+    doc.querySelector('[data-focus-key="create-part:safety-check"]')?.getAttribute("aria-expanded") === "true",
+  );
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="skill-page-back"]')!.click();
+  await until("back on thread", () => doc.querySelector('textarea[aria-label="Ask for a change, or something new"]'));
+
+  // Follow-up words survive Change AI and navigating back, and compare-at-send blocks stale Enter.
+  clipboardFails = false;
+  const follow = () => doc.querySelector<HTMLTextAreaElement>('textarea[aria-label="Ask for a change, or something new"]');
+  type(follow()!, "Add a bullet list format");
+  await until("follow-up line ready", () => doc.querySelector('[data-testid="follow-up-line-toggle"]'));
+  doc.querySelector<HTMLButtonElement>('[data-testid="follow-up-line-toggle"]')!.click();
+  await until("follow-up preview opens", () => doc.querySelector('[data-testid="create-request-text"]'));
+
+  // Click Change AI, return to Create, and verify follow-up words are still there.
+  ([...doc.querySelectorAll<HTMLButtonElement>('[data-testid="follow-up-line"] button')].find((b) => b.textContent?.trim() === "Change AI")!).click();
+  await until("Settings opens", () => doc.querySelector('[data-focus-key="settings-create-ai"]'));
+  nav("studio");
+  await until("follow-up words survived Change AI", () => follow()?.value === "Add a bullet list format");
+
+  // Open preview, mutate draft via CLI, then press Enter: must refresh request without sending!
+  doc.querySelector<HTMLButtonElement>('[data-testid="follow-up-line-toggle"]')!.click();
+  await until("follow-up preview reopened", () => doc.querySelector('[data-testid="create-request-text"]'));
+  const draftId = requests["packdeck.draft.list"]()[0].id;
+  requests["packdeck.draft.validate"]({
+    id: draftId,
+    reply: {
+      ...hookSkill,
+      files: hookSkill.files.map((f) => (f.path.endsWith("SKILL.md") ? { ...f, text: `${f.text}\nExtra changed line.\n` } : f)),
+    },
+  });
+  pressEnter(follow()!);
+  await until("stale follow-up shows notice instead of sending", () =>
+    doc.querySelector("#messages")?.textContent?.includes("The request changed before sending"),
+  );
+  assert.equal(sentCount, 0, "stale follow-up is refreshed and not sent");
+  assert.equal(copiedText, "");
+});
+
+test("Create & Add pack: earlier Ask conversations open without sending, follow-up Copy works without AI, Tidy shows notices, and Add pack restores License text and AI reviews", async (t) => {
+  let sentCount = 0;
+  let copiedText = "";
+  const { requests, dir, doc, dom, button, nav, type, until, refresh } = await setup(
+    t,
+    (name, result) => {
+      if (name === "packdeck.send" || name === "packdeck.ask.send") sentCount++;
+      if (name === "packdeck.organize.request") {
+        return Promise.resolve(result).then((r: any) => ({
+          ...r,
+          omitted: 2,
+          unaudited: 1,
+          incompleteRoots: ["codex"],
+          replyWarning: "Packdeck could not verify the saved reply for this batch.",
+        }));
+      }
+      return result;
+    },
+    (d) => ({ accountsHome: path.join(d, "accounts"), agy: () => null }),
+  );
+  Object.defineProperty(dom.window.navigator, "clipboard", {
+    configurable: true,
+    value: { writeText: async (text: string) => { copiedText = text; } },
+  });
+
+  // Save an earlier Ask conversation on disk before visiting Create.
+  const askReq = await requests["packdeck.ask.request"]({ text: "Which skills do I have?", library: false });
+  await requests["packdeck.ask.reply"]({ text: "Which skills do I have?", library: false, request: askReq.sha256, reply: { answer: "You have tdd." } });
+
+  nav("studio");
+  await until("Past questions trigger shows in Create", () => doc.querySelector('[data-testid="drafts-button"]')?.textContent?.includes("Past questions"));
+  doc.querySelector<HTMLButtonElement>('[data-testid="drafts-button"]')!.click();
+  await until("earlier Ask conversation is listed", () => [...doc.querySelectorAll('[role="menuitem"]')].find((n) => n.textContent?.includes("Which skills do I have?")));
+  ([...doc.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((n) => n.textContent?.includes("Which skills do I have?"))!).click();
+  await until("earlier Ask conversation opens without sending", () => doc.querySelector('[aria-label="Conversation"]')?.textContent?.includes("You have tdd."));
+  assert.equal(sentCount, 0);
+  // Delete the conversation directly without sending anything.
+  doc.querySelector<HTMLButtonElement>('button[aria-label="Delete conversation"]')!.click();
+  await until("conversation deleted", () => !doc.querySelector('[aria-label="Conversation"]'));
+  assert.deepEqual(await requests["packdeck.ask.list"](), []);
+
+  // Follow-up Copy the request with no AI connected copies the request and opens the paste box.
+  const built = requests["packdeck.draft.build"]({ text: "Build a doc skill", agents: ["claude"], kind: "skill" });
+  requests["packdeck.draft.validate"]({
+    id: built.id,
+    reply: {
+      name: "doc-skill",
+      description: "Writes docs.",
+      files: [{ path: "doc-skill/SKILL.md", text: "---\nname: doc-skill\ndescription: Writes docs.\n---\n\nWrite clear docs.\n" }],
+    },
+  });
+  await refresh();
+  nav("profiles");
+  nav("studio");
+  await until("Drafts shows", () => doc.querySelector('[data-testid="drafts-button"]'));
+  doc.querySelector<HTMLButtonElement>('[data-testid="drafts-button"]')!.click();
+  await until("doc-skill draft shows", () => [...doc.querySelectorAll('[role="menuitem"]')].find((n) => n.textContent?.includes("Build a doc skill")));
+  ([...doc.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((n) => n.textContent?.includes("Build a doc skill"))!).click();
+  await until("follow-up box renders", () => doc.querySelector('textarea[aria-label="Ask for a change, or something new"]'));
+  type(doc.querySelector<HTMLTextAreaElement>('textarea[aria-label="Ask for a change, or something new"]')!, "Keep sections brief");
+  await until("no-AI Copy the request shows", () => [...doc.querySelectorAll('[data-testid="follow-up-line"] button')].some((b) => b.textContent?.trim() === "Copy the request"));
+  ([...doc.querySelectorAll<HTMLButtonElement>('[data-testid="follow-up-line"] button')].find((b) => b.textContent?.trim() === "Copy the request")!).click();
+  await until("follow-up paste box opens and request was copied", () => doc.querySelector('[data-testid="create-paste-box"]') && copiedText.includes("Keep sections brief"));
+
+  // Add pack keeps License text and AI reviews (non-auto-sending).
+  const packDir = path.join(dir, "licensed-pack");
+  fs.cpSync(path.join(dir, "matt"), packDir, { recursive: true });
+  fs.writeFileSync(path.join(packDir, "LICENSE"), "MIT License\n\nPermission is hereby granted, free of charge.\n");
+  nav("skills");
+  button("Add link or folder").click();
+  await until("Add pack opens", () => doc.querySelector('[role="dialog"] #input-source'));
+  type(doc.querySelector<HTMLInputElement>('[role="dialog"] #input-source')!, packDir);
+  button("Stage for review").click();
+  await until("Add pack review shows License text", () => doc.querySelector('[role="dialog"]')?.textContent?.includes("License text"));
+  assert.match(doc.querySelector('[role="dialog"]')!.textContent!, /Permission is hereby granted/);
+  button("AI reviews").click();
+  await until("AI security review menu item shows", () => [...doc.querySelectorAll('[role="menuitem"]')].find((n) => n.textContent?.trim() === "AI security review"));
+  ([...doc.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((n) => n.textContent?.trim() === "AI security review")!).click();
+  await until("Add pack prepared security review opens without sending", () => doc.querySelector('[role="dialog"] [data-testid="prepared-request"] [data-testid="create-request-text"]'));
+  assert.equal(sentCount, 0);
+  doc.querySelector<HTMLButtonElement>('[role="dialog"] [data-slot="dialog-close"]')!.click();
+  await until("Add pack closes", () => !doc.querySelector('[role="dialog"]'));
+
+  // Tidy notices (omitted, unaudited, incompleteRoots, replyWarning) and Read request without AI.
+  nav("studio");
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="thread-back"]')!.click();
+  await until("Create input renders", () => doc.querySelector('[data-testid="create-input"]'));
+  type(doc.querySelector<HTMLTextAreaElement>('[data-testid="create-input"]')!, "Tidy my skills");
+  await until("Read request shows without AI", () => [...doc.querySelectorAll('[data-testid="create-line"] button')].some((b) => b.textContent?.trim() === "Read request"));
+  ([...doc.querySelectorAll<HTMLButtonElement>('[data-testid="create-line"] button')].find((b) => b.textContent?.trim() === "Read request")!).click();
+  await until("Tidy notices and request show", () =>
+    doc.querySelector('[data-testid="tidy-reply-warning"]')
+    && doc.querySelector('[data-testid="tidy-incomplete-roots"]')
+    && doc.querySelector('[data-testid="tidy-skipped-notice"]')
+    && doc.querySelector('[data-testid="create-request-text"]'),
+  );
+  assert.match(doc.querySelector('[data-testid="tidy-incomplete-roots"]')!.textContent!, /incomplete for codex/);
+  assert.match(doc.querySelector('[data-testid="tidy-skipped-notice"]')!.textContent!, /2 skills left out, 1 skill not audited/);
 });

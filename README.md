@@ -209,10 +209,10 @@ The panels of skills and subagents have a **Test in terminal** button. A row has
 ### The rest of the app
 
 - **Search or ask:** **Search** in the sidebar, or Ctrl+K, searches skills, hooks, subagents, packs, profiles and actions, including Deduplicate and Plugins/History. Choose a result to open its panel or run the action.
-- **Add a link or folder:** Adds a pack from a link or a folder in its own review dialog, separate from Create. It is **Add** in the Library, and is also under New on Home, where you can browse for the folder. Check choices runs the checks on the skills you chose, and Save to library then adds them.
-- **Create:** Writes a request for a new skill or plugin and shows it to you in full, so you can copy it into your own AI app. Paste the reply back and Packdeck checks it. It can also send the request for you, as [AI routes and Send](#ai-routes-and-send) describes.
+- **Add a link or folder:** Adds a pack from a link or a folder in its own review dialog, separate from Create. It is **Add** in the Library, and is also under New on Home, where you can browse for the folder. Choices are checked as you pick them, and **Save to Library** adds them.
+- **Create:** One box for new skills, new plugins, profile mixes, checking a link or folder, tidying skills and asking questions. Packdeck works out the job on your computer, names the AI and anything shared beyond your words on the line below, shows the full request when you press the line, and sends on Enter or copies for paste-by-hand. See [AI routes and Send](#ai-routes-and-send).
 - **Plugins and History:** Open it from **Settings → Advanced** or with Ctrl+K. It lists what Packdeck is made of, including its locked core and local views. Switch a view off and press Apply, and Change set history lists the change with an Undo, next to the Direct switch receipts.
-- **Settings:** The basic settings are Display, Pack updates, Custom skill folders (with folder browsing), the detected Agents with a plain explanation of how each is switched, and Restore settings, which puts Packdeck's settings changes back as Restore in the sidebar does. Advanced holds Packdeck modules (Plugins and History), Command line (except in the Microsoft Store package), Switching, Create, AI connections and Diagnostics. Infinitary badges appear only when the Infinitary crew plugin is enabled.
+- **Settings:** One short first page holds Create (chosen AI and target agents), Display (text size, Show details, Talk panel and Loadout view), Agents, Packs and folders, AI connections, Restore agent settings and Advanced. Advanced holds Packdeck modules (Plugins and History), Command line (except in the Microsoft Store package), Switching, Live reply and Diagnostics. Infinitary badges appear only when the Infinitary crew plugin is enabled.
 
 ## Keys
 
@@ -423,7 +423,7 @@ When the app opens, it shows your library as you last saw it, with **Checking…
 
 The app keeps that copy in `last-library.json` in its own settings folder, which only your account can read. It holds what the app's lists show, such as skill names, folder paths and hook commands. The environment values, headers and secret arguments of MCP servers are hidden in it, as they are in the app, but a hook command is kept as you wrote it, with any secret typed into it. Delete the file while the app is closed to start without it.
 
-[Ask Packdeck](#ask-packdeck) opens with Ctrl+J, the Ask Packdeck button in Create, or the search box. It docks beside every view, or opens as a thread in Create if you set **Talk panel** to **Thread in Create** in Settings.
+[Ask Packdeck](#ask-packdeck) opens with Ctrl+J or the search box. It docks beside every view, or opens as a thread in Create if you set **Talk panel** to **Thread in Create** in Settings.
 
 Press Ctrl+F in the Library to search the type you are on. On macOS, use Command in place of Ctrl. **Clear filters** resets the search and filters. **Refresh**, under **View** or in the command palette, reloads the library and scans your agents' skill folders again. While a change runs, a line at the bottom of the window names it. You can still move around, search and read an item's panel, and only actions that write have to wait. Turning off all skills or all profiles asks you to confirm, including from the command palette.
 
@@ -1149,7 +1149,7 @@ Ask can suggest switching off an installed skill when a Codex setting identifies
 
 ### Ask Packdeck
 
-In Ask Packdeck you change the [plugin list](#plugins) by talking. Press Ctrl+J (Command+J on macOS) or the **Ask Packdeck** button in Create to open or close it. It docks beside every view. In a window 1100 px wide or less it floats over the right of the view, and if **Talk panel** in Settings is set to **Thread in Create**, it opens as a thread there. Its conversations are kept in the same private folder as Ask's, and each lists only its own.
+In Ask Packdeck you change the [plugin list](#plugins) by talking. Press Ctrl+J (Command+J on macOS) or choose **Ask Packdeck** from the search box to open or close it. It docks beside every view. In a window 1100 px wide or less it floats over the right of the view, and if **Talk panel** in Settings is set to **Thread in Create**, it opens as a thread there. Its conversations are kept in the same private folder as Ask's, and each lists only its own.
 
 Each message is a request you can read in full before Copy prompt or Send. The request, prompt `change-plan` version 1, holds your message, the conversation so far, each plugin's id, kind, state and one-line description, and the change-set format. It holds no skill file. As in Ask, local paths are screened out and possible credentials are refused. The reply is an answer in plain text and at most one change set, within 64 KB. Any other reply is refused and nothing is kept.
 
@@ -1165,7 +1165,7 @@ Save adds the result as a new local `built:` pack, switched off, without changin
 
 If the files still match the copy Packdeck prepared, the pack says **Local copy**. If a reply changed them, **Built with AI** credits the reply that produced the saved version, not reviews, earlier versions or byte-identical replies. For a pasted Revise, Packdeck records the verified request digest without attributing it to a provider.
 
-**Organize library** in Create suggests tags and looks for duplicates. Each request covers one batch of at most 300 skills and 100 KB, with one line per skill. The line has an id local to the request, the name, agents, tags, a description of at most 160 characters with local paths removed, and a 16-hex fingerprint. No skill file leaves your computer. Previous batch and Next batch choose which batch is tagged. Batches can be smaller for skills with many files, so that Packdeck can recheck the selected files just before it saves a reply or applies tags.
+**Tidy my skills** in Create (type "Tidy my skills" in Create or choose it from Search or ask) suggests tags and looks for duplicates. Each request covers one batch of at most 300 skills and 100 KB, with one line per skill. The line has an id local to the request, the name, agents, tags, a description of at most 160 characters with local paths removed, and a 16-hex fingerprint. No skill file leaves your computer. Previous batch and Next batch choose which batch is tagged. Batches can be smaller for skills with many files, so that Packdeck can recheck the selected files just before it saves a reply or applies tags.
 
 Packdeck first shows an audit it makes offline, which scans the library whatever batch you are on. Skills with the same fingerprint are duplicates, and skills with the same name but different fingerprints have drifted. If Packdeck could not scan an installed root completely, it names the root and continues with the others. A skill with a link, or with an unreadable or oversized file, gets no fingerprint and is left out of the audit.
 
