@@ -6692,8 +6692,8 @@ export function isCodexConfigTomlHook(hook: Pick<HookRecord, "storage" | "rootId
     && hook.relativePath === "config.toml";
 }
 
-export function readHookSource(homes: Homes, home: string, id: string): HookSourceRead {
-  const hooks = scanHooks(homes, home);
+export function readHookSource(homes: Homes, home: string, id: string, unopened?: DiscoverOptions["unopened"]): HookSourceRead {
+  const hooks = scanHooks(homes, home, { unopened });
   const hook = hooks.find((item) => item.id === id);
   if (!hook) throw new PackdeckError(missingHookMessage(hooks, id));
 

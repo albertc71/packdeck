@@ -9,7 +9,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { parse as parseToml } from "smol-toml";
 import { AGENT_PLUGIN_MCP_FILE, AGENT_PLUGIN_SCHEMA_1_0, AGENT_PLUGIN_SCHEMA_PREFIX, agentPluginMcpSchema } from "./agent-plugin-format.ts";
-import { closedBy } from "./closed-folders.ts";
+import { closedBy, outermostClosed, type ClosedFolder } from "./closed-folders.ts";
 import { givenHarnesses } from "./copy-switches.ts";
 import { agentName } from "./harness-registry.ts";
 import { antigravityRefusedEntries, antigravityRepeatedKeyLabels, parseAntigravityConfig } from "./harness-state.ts";
@@ -95,6 +95,9 @@ interface PluginDiscovery {
   // The warnings that say a mod may be somewhere Packdeck does not look.
   unseenMods?: string[];
 }
+
+// Hears of each folder whose refusal one of unseenMods describes, beside that warning.
+type ClosedModFolder = (folder: ClosedFolder, warning: string) => void;
 
 export interface NativePluginReport extends PluginDiscovery {
   readOnly: true;
@@ -300,14 +303,16 @@ function readPluginDir(
 }
 
 // A failure before we know a plugin's name belongs to the scan, not to a made-up plugin record.
-function discoveryFolders(agent: NativePluginAgent, home: string, scan: PluginDiscovery) {
+function discoveryFolders(agent: NativePluginAgent, home: string, scan: PluginDiscovery, closedFolder?: ClosedModFolder) {
   const label = AGENT_LABELS[agent];
   const blocked = new Set<string>();
   const record = (folder: string, error: NodeJS.ErrnoException, blocksLookup = true) => {
     if (blocked.has(folder) || isGone(error) || error.code === "ELOOP") return;
     if (blocksLookup) blocked.add(folder);
     scan.incomplete = true;
-    scan.warnings.push(`${label}: Could not open plugins folder ${folder} (${errorReason(error)})`);
+    const warning = `${label}: Could not open plugins folder ${folder} (${errorReason(error)})`;
+    scan.warnings.push(warning);
+    closedFolder?.({ path: folder, error }, warning);
   };
 
   const homeProbe = probeLstat(home);
@@ -1738,6 +1743,7 @@ function scanClaudePlugins(
   claudeHome: string,
   userHome: string,
   scan: PluginDiscovery,
+  closedFolder?: ClosedModFolder,
 ): Omit<NativePluginRecord, "overlaps" | "packdeckTakeover" | "packdeckPackId">[] {
   const results: Omit<NativePluginRecord, "overlaps" | "packdeckTakeover" | "packdeckPackId">[] = [];
   const globalWarnings = scan.warnings;
@@ -1747,7 +1753,7 @@ function scanClaudePlugins(
     if (lines.length > 0) (scan.unseenMods ??= []).push(...lines);
   };
   const before = globalWarnings.length;
-  const folders = discoveryFolders("claude", claudeHome, scan);
+  const folders = discoveryFolders("claude", claudeHome, scan, closedFolder);
   if (!folders) {
     unlisted(before);
     return results;
@@ -1812,9 +1818,14 @@ function scanClaudePlugins(
     const line = `Claude Code: ${words}, so Packdeck cannot tell whether it holds a mod`;
     globalWarnings.push(line);
     (scan.unseenMods ??= []).push(line);
+    return line;
   };
   // Where no manifest could be seen, nothing says the folder is a plugin.
-  const closedSkill = (name: string) => unseenSkill(`skills/${name} cannot be looked into for a plugin manifest`);
+  const closedSkill = (name: string) => {
+    const warning = unseenSkill(`skills/${name} cannot be looked into for a plugin manifest`);
+    const closed = outermostClosed(path.join(skillsDir, name, ".claude-plugin"));
+    if (closed) closedFolder?.(closed, warning);
+  };
   // A plugin behind a link that leaves its folder is not read. Only that its manifest is there is looked at.
   const passedOver = (name: string) => {
     const manifest = probeLstat(path.join(skillsDir, name, ".claude-plugin", "plugin.json"));
@@ -2569,7 +2580,7 @@ function scanAntigravityPlugins(
   });
 }
 
-export function scanNativePlugins(homes: Homes, packdeckHome = homes.packdeck): NativePluginReport {
+export function scanNativePlugins(homes: Homes, packdeckHome = homes.packdeck, closedModFolder?: ClosedModFolder): NativePluginReport {
   const resolved = resolveHarnessHomes(homes);
   const warnings: string[] = [];
 
@@ -2582,7 +2593,7 @@ export function scanNativePlugins(homes: Homes, packdeckHome = homes.packdeck): 
 
   const discovery: PluginDiscovery = { warnings };
   const rawPlugins = [
-    ...scanClaudePlugins(resolved.claude, resolved.userHome, discovery),
+    ...scanClaudePlugins(resolved.claude, resolved.userHome, discovery, closedModFolder),
     ...scanCodexPlugins(resolved.codex, resolved.userHome, state, discovery),
     ...scanGrokPlugins(resolved, state, discovery).plugins,
     ...scanAntigravityPlugins(resolved.gemini, resolved.userHome, state, discovery),

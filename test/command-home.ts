@@ -1,6 +1,9 @@
+import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import type { TestContext } from "node:test";
+import { openEngine } from "../src/engine.ts";
+import { homesFromEnv } from "../src/paths.ts";
 import { fileOnlyEnv } from "./agent-env.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
@@ -41,4 +44,16 @@ export function commandHome(t: TestContext, prefix: string) {
     .map((entry) => path.join(entry.parentPath, entry.name)).sort()
     .map((file) => [path.relative(home, file), fs.lstatSync(file).isFile() ? fs.readFileSync(file, "utf8") : null]);
   return { home, write, skill, packdeck, files };
+}
+
+// Beside an emptied ~/.grok the command leaves Grok Build out of its lists, yet a person can still name it in a switch.
+// So the switches to try come from every agent the engine finds reading each item, and the command must list the same
+// items for the others.
+export function withEveryReader<T extends { id: string; states: Array<{ harness: string; status: string }> }>(home: string, kind: "hooks" | "agents", listed: T[]): T[] {
+  const homes = homesFromEnv(process.env, home);
+  const read = openEngine({ home: homes.packdeck, homes, allowRoots: [home], registerWithCli: false })[kind]() as unknown as T[];
+  const shown = (items: T[]) => items.map(({ id, states }) => [id, ...states.map(({ harness, status }) => `${harness} ${status}`)]);
+  const others = read.map((item) => ({ ...item, states: item.states.filter(({ harness }) => harness !== "grok") })).filter(({ states }) => states.length > 0);
+  assert.deepEqual(shown(listed), shown(others), `${kind} --json lists everything but Grok Build`);
+  return read;
 }
