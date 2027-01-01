@@ -435,9 +435,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     const closed = [...engine.closedAgentFolders(), ...emptied];
     // Two skill roots can hold the same folder, which is named once.
     const unopened = new Map<string, UnopenedFolder>(closed.map(({ path, error, emptied }) => [path, { path, code: error.code ?? "error", agentFolder: true, ...(emptied ? { emptied } : {}) }]));
-    let fixBlocked = false;
-    const named = (holds: Omit<UnopenedFolder, "path" | "code">) => (folder: string, { code }: NodeJS.ErrnoException, blocksFix = false) => {
-      fixBlocked ||= blocksFix;
+    const named = (holds: Omit<UnopenedFolder, "path" | "code">) => (folder: string, { code }: NodeJS.ErrnoException) => {
       if (!insideClosed(closed, folder)) unopened.set(folder, { path: folder, code: code ?? "error", ...holds });
     };
     // Outside the shared reads, because taking the write lock can first finish an interrupted write.
@@ -460,14 +458,14 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       try { bindings = engine.bindings(); } catch (error) { bindingsError = failure(error); }
       // Each agent's own choice of copies is more than half of a large library's answer, and the screens show only the
       // names of the skills it leaves an agent with.
-      const { harnesses, ...dedupe } = engine.dedupe({
+      const { harnesses, fixRefused, ...dedupe } = engine.dedupe({
         unopened: named({ pluginFolder: true }),
-        unopenedPlugin: (folder, error, above, blocksFix) => named(above ? { pluginFolder: true, switchesGoOn: true } : { profilePlugin: true })(folder, error, blocksFix),
+        unopenedPlugin: (folder, error, above) => named(above ? { pluginFolder: true, switchesGoOn: true } : { profilePlugin: true })(folder, error),
+        forecastFix: true,
       });
       // One refusal stops the whole rebuild, including a fix for a different agent.
-      fixBlocked ||= engine.dedupeFixRefused();
-      const hooks = finishHooks(fixBlocked ? undefined : harnesses);
-      const markedSubagents = markAgentPluginDuplicates(finishSubagents(fixBlocked ? undefined : dedupe.warnings), dedupe.activeDuplicates);
+      const hooks = finishHooks(fixRefused ? undefined : harnesses);
+      const markedSubagents = markAgentPluginDuplicates(finishSubagents(fixRefused ? undefined : dedupe.warnings), dedupe.activeDuplicates);
       // Grok Build's own settings go by a skill's name and Antigravity's by its folder's name, so they hold off a
       // profile's copy too, although the plugin written for the agent has it. That copy's folder has the skill's name.
       const grokSkillsOff = engine.grokSkillsOff();
