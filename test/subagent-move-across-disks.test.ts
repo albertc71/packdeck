@@ -1094,7 +1094,7 @@ for (const on of [false, true]) for (const system of systems) moveTest(`a subage
   assert.deepEqual([under(to), under(from)], [left, []]);
 });
 
-// Intent: README.md, "with nothing lost", for the reports others wait for: the app watches these folders by itself, in
+// Intent: docs/hooks.md, "with nothing lost", for the reports others wait for: the app watches these folders by itself, in
 // desktop/src/file-watcher.ts, and a switch that read its reports would leave the app with an old list.
 if (process.platform === "linux") moveTest("a program that watches the folder of a subagent hears of its move to another disk and back", async (t) => {
   const { live, parked, turn } = setup(t), heard: string[] = [];
@@ -1201,7 +1201,7 @@ for (const name of ["planner", "reviewer"]) for (const { way, on, refused, why, 
   assert.deepEqual([stand(to), fs.existsSync(from)], [original, false]);
 });
 
-// Intent: README.md, "The list is made by running Restore's own steps without their writes", for a subagent that an earlier version
+// Intent: docs/restore.md, "The list is made by running Restore's own steps without their writes", for a subagent that an earlier version
 // moved to another disk: Restore lists it as going back only where Packdeck will take it back, and says why where it will not.
 const spoiledWhy = (_: string, there: string) => `${path.join(there, HIDDEN)} is not as Packdeck left it. Check it and move it away before you try again`;
 const unreadWhy = (file: string) => (parked: string, there: string) => `Packdeck could not read ${path.join(path.dirname(parked), file)} (${windows ? "EPERM" : "EACCES"}), so it could not copy ${path.basename(path.dirname(parked))} to ${there}, which is on another disk`;
@@ -1423,7 +1423,7 @@ if (windows && fs.existsSync(shared(process.cwd()))) test("a subagent stays wher
   assert.deepEqual([stand(live), under(path.join(homes.packdeck, "disabled")), recorded()], [original, [], []]);
 });
 
-// Intent: README.md, "both when you switch it off and when you switch it back on", for a subagent an earlier version left on a disk
+// Intent: docs/hooks.md, "both when you switch it off and when you switch it back on", for a subagent an earlier version left on a disk
 // of a kind that Packdeck does not know: its way back is to one that it knows.
 moveTest("a subagent comes back whole from a disk of an unknown kind", (t) => {
   const { live, parked, recorded, turn } = setup(t);
@@ -1434,7 +1434,7 @@ moveTest("a subagent comes back whole from a disk of an unknown kind", (t) => {
   assert.deepEqual([stand(live), beside(live), fs.existsSync(parked), recorded()], [original, [path.basename(live)], false, []]);
 });
 
-// Intent: README.md, "with nothing lost", for a folder its owner made read-only as a whole.
+// Intent: docs/hooks.md, "with nothing lost", for a folder its owner made read-only as a whole.
 if (!windows) moveTest("a subagent whose own folder is read-only moves to another disk and back with its mode", (t) => {
   const { live, parked, recorded, turn } = setup(t);
   t.after(() => { for (const folder of [live, parked]) if (fs.existsSync(folder)) fs.chmodSync(folder, 0o755); });
@@ -1609,7 +1609,7 @@ if (!windows) for (const on of [false, true]) test(`a subagent and one in a sing
   assert.deepEqual([places.map(stand), entries(), on ? [live, file].flatMap(beside) : under(path.join(homes.packdeck, "disabled"))], [originals, before, []]);
 });
 
-// Intent: README.md, "with nothing lost", for times from before 1970, which Node takes for the current one when they are
+// Intent: docs/hooks.md, "with nothing lost", for times from before 1970, which Node takes for the current one when they are
 // numbers. Node does not promise to keep them on Windows.
 if (!windows) moveTest("a subagent and one in a single file from before 1970 move to another disk and back with their times", (t) => {
   const { live, file, planner, turn, entries } = single(t);
@@ -1643,7 +1643,7 @@ if (windows) for (const on of [false, true]) test(`a subagent switched ${on ? "b
   assert.deepEqual([stand(to), under(from), recorded()], [original, [], on ? [] : ["planner"]]);
 });
 
-// Intent: README.md, "with nothing lost", for what Windows notes on a file from the web, by which it warns before it runs one.
+// Intent: docs/hooks.md, "with nothing lost", for what Windows notes on a file from the web, by which it warns before it runs one.
 moveTest("a subagent and one in a single file move to another disk and back with the mark Windows gives files from the web", (t) => {
   const { live, file, planner, turn, entries } = single(t);
   onSystem(t, " on Windows", live);
@@ -1661,7 +1661,7 @@ moveTest("a subagent and one in a single file move to another disk and back with
   assert.deepEqual([stand(live), stand(file), marks(live, file), entries()], [...originals, [mark, mark], []]);
 });
 
-// Intent: README.md, "with nothing lost", for a file with that mark and a disk that cannot keep it, on which Windows finds no
+// Intent: docs/hooks.md, "with nothing lost", for a file with that mark and a disk that cannot keep it, on which Windows finds no
 // such stream, or that is full by then.
 for (const on of [false, true]) for (const full of [false, true]) moveTest(`a subagent in a single file from the web switched ${on ? "back on" : "off"} on Windows stays where it was when the other disk ${full ? "is full by" : "cannot keep"} its mark, and moves once it has none`, (t) => {
   const { file, turn, entries } = single(t);
@@ -1688,7 +1688,7 @@ for (const on of [false, true]) for (const full of [false, true]) moveTest(`a su
   assert.deepEqual([stand(on ? file : entries()[0].quarantinePath), fs.existsSync(from), entries().length], [original, false, on ? 0 : 1]);
 });
 
-// Intent: README.md, "with nothing lost", for what else Windows keeps with a file: more text or data in a stream of its own, and
+// Intent: docs/hooks.md, "with nothing lost", for what else Windows keeps with a file: more text or data in a stream of its own, and
 // that it is hidden or a part of the system. Elsewhere PowerShell is answered for, as it answers there.
 const extras: { what: string; put: (file: string) => void; take: (file: string) => void }[] = [
   { what: "the stream notes für später", put: (file) => fs.writeFileSync(`${file}:notes für später`, "Kept by hand"), take: (file) => fs.unlinkSync(`${file}:notes für später`) },
@@ -2143,7 +2143,7 @@ for (const system of systems) moveTest(`a subagent${system} stays where it was w
   assert.deepEqual([stand(live), under(path.join(homes.packdeck, "disabled")), recorded()], [original, [], []]);
 });
 
-// Intent: README.md, "with nothing lost", for a subagent cloned with Git, which makes its objects read-only, and for an empty
+// Intent: docs/hooks.md, "with nothing lost", for a subagent cloned with Git, which makes its objects read-only, and for an empty
 // folder that can be listed and not entered. Windows can refuse to change or remove such a file.
 moveTest("a subagent with a read-only Git object and an empty folder that nobody may enter moves to another disk and back with nothing lost", (t) => {
   const { live, parked, recorded, turn } = setup(t);
@@ -2188,7 +2188,7 @@ function single(t: TestContext) {
   return { homes, live, file, planner, turn: (on: boolean) => engine.toggleAgent(id, on), entries: () => loadEntityQuarantine(homes.packdeck) };
 }
 
-// Intent: README.md, "Standalone files ... move to quarantine in ~/.packdeck/disabled with nothing lost": they share the copy.
+// Intent: docs/hooks.md, "Standalone files ... move to quarantine in ~/.packdeck/disabled with nothing lost": they share the copy.
 // A disk that has room for the file once has enough.
 moveTest("a subagent in a single file moves to another disk and back with nothing lost, and never onto a file made there meanwhile", (t) => {
   const { homes, file, turn, entries } = single(t);
