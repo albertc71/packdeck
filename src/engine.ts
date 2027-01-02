@@ -1246,7 +1246,7 @@ export function openEngine(options: EngineOptions) {
     remaining: SkillSwitch[],
     selected: SkillSwitch[],
     plugins?: PluginWrites,
-    settled?: () => void,
+    settled?: (codexOwes: () => string[]) => void,
   ) => {
     const switches = [...remaining, ...selected];
     const isCopy = copySwitch(packs);
@@ -1615,8 +1615,8 @@ export function openEngine(options: EngineOptions) {
   // Which agents load each of these skills and what Packdeck's own records say of it, as the files are now. The skill is
   // looked for in its agent's folder and in each agent's settings without asking the record of a move: when an undo fails,
   // that record can say the opposite of where the folder is.
-  const standing = (skills: SkillRecord[], missing: ReadonlySet<HarnessId>) => {
-    const { switches } = readSwitches(options.home), moved = loadQuarantine(options.home);
+  const standing = (skills: SkillRecord[], missing: ReadonlySet<HarnessId>, readMoved: (home: string) => QuarantineEntry[]) => {
+    const { switches } = readSwitches(options.home), moved = readMoved(options.home);
     const placed = skills.map((skill) => {
       const root = skill.packId.startsWith("installed:") && options.homes.skillRoots.find(({ id }) => id === skillRootMeta(skill).rootId);
       return root ? { ...skill, directory: path.join(root.path, skill.relativePath ?? path.basename(skill.directory)) } : skill;
@@ -3108,7 +3108,8 @@ export function openEngine(options: EngineOptions) {
       const { skills: allSkills, routes } = lookup;
       const packs = loadPacks(options.home);
       const allPackSkills = packs.flatMap((pack) => pack.skills);
-      const quarantineEntries = loadQuarantine(options.home);
+      // The library's skills alone move no folder, so no record of moved ones has to be read for them.
+      const quarantineEntries = targets.length > 0 ? loadQuarantine(options.home) : [];
       const missing = absentAgents(options.homes);
 
       let inventory: ReturnType<typeof engine.installed> | undefined;
@@ -3221,8 +3222,37 @@ export function openEngine(options: EngineOptions) {
       // A switch writes the saved settings of every other skill too, and a profile's plugin whole, so a failure can leave any
       // of those switched, or a skill in a plugin that did not hold it before.
       const watched = [...new Set([...asked, ...allPackSkills])];
-      const standings = () => ({ skills: standing(watched, missing), plugins: inPlugins(watched, missing) });
-      const before = standings();
+      const standings = () => ({ skills: standing(watched, missing, targets.length > 0 ? loadQuarantine : readableQuarantine), plugins: inPlugins(watched, missing) });
+      // These readings only word a failure. Where no folder moves, a file that cannot be read stops the switch only if apply()
+      // has to read it.
+      const look = () => (targets.length > 0 ? standings() : reading(standings));
+      const before = look();
+      const lookAgain = (): { now?: typeof before; unread?: unknown } => {
+        try { return { now: look() }; } catch (unread) { return { unread }; }
+      };
+      // The skills that are not as they were, and the steps that reload the agents that load one otherwise.
+      const switchedSince = (now: typeof before | undefined) => {
+        const kept = before.skills.map((was, index) => ({ was, is: now?.skills[index] })).filter(({ was, is }, index) => now ? !isDeepStrictEqual(was, is) : index < asked.size);
+        const missingFrom = (some: typeof before.plugins, all: typeof before.plugins) => some.filter((one) => !all.some((other) => isDeepStrictEqual(one, other)));
+        const moved = now ? [...missingFrom(before.plugins, now.plugins), ...missingFrom(now.plugins, before.plugins)] : [];
+        return {
+          held: nameList.format(new Set([...kept.map(({ was }) => was.name), ...moved.flatMap(({ names }) => names)])),
+          reloads: registry().specs.filter((spec) => !options.homes.inactiveAgents?.includes(spec.id) && (moved.some(({ harness }) => harness === spec.id) ||
+            kept.some(({ was, is }) => is && is.readers.includes(spec.id) !== was.readers.includes(spec.id)))).map(reloadLine),
+        };
+      };
+      const wentThrough = (held: string, why: string) => `The switch went through${held && ` for ${held}`}, but Packdeck could not finish after it: ${why}`;
+      // What stands once the settings are final, read before any agent command runs: one that cannot be stopped may still be
+      // writing its agent's settings.
+      let committed: ReturnType<typeof lookAgain> | undefined;
+      let codexOwes = (): string[] => [];
+      // Codex loads the copy it saved of a plugin, so a new session shows the switch only once Codex has installed the new one.
+      const codexBehind = (again: string) => {
+        const owed = codexOwes();
+        return owed.length > 0
+          ? [`Codex may still load its earlier copy of ${nameList.format(owed)}, because Packdeck could not confirm that Codex installed the new one. ${again} any skill or profile again to repeat the install, and then start another session. If Packdeck answers that it cannot verify that copy, follow the steps it gives`]
+          : [];
+      };
       let rescanned = false;
       // Restore outer skills before skills inside them using their live originalPath (not quarantinePath or symlinkTarget)
       // so each folder moves back whole, and rollback re-quarantines inner skills first.
@@ -3308,7 +3338,11 @@ export function openEngine(options: EngineOptions) {
             }
             remaining.push(...kept(item).filter(({ harness }) => matched.some((op) => op.enabled && (!op.harness || op.harness === harness))));
           }
-          report = applySwitches(packs, remaining, [...configOps, ...(library?.selected ?? [])], { base, changed }, () => { settled = true; });
+          report = applySwitches(packs, remaining, [...configOps, ...(library?.selected ?? [])], { base, changed }, (owes) => {
+            settled = true;
+            codexOwes = owes;
+            committed = lookAgain();
+          });
         } else if (appliedQuarantine.length > 0) {
           const after = applyAfterMove(options.home, options);
           report = after.report ?? report;
@@ -3371,26 +3405,21 @@ export function openEngine(options: EngineOptions) {
           failures.push(...leftOut.filter((line) => !failures.some((e) => String(e).includes(line))));
         }
         // Read back from the files: a skill can stay switched in a folder or in an agent's settings, whichever undo failed.
-        let now: typeof before | undefined;
-        try {
-          now = standings();
-        } catch (readError) {
-          failures.push(readError);
-        }
-        const kept = before.skills.map((was, index) => ({ was, is: now?.skills[index] })).filter(({ was, is }, index) => now ? !isDeepStrictEqual(was, is) : index < asked.size);
-        const missingFrom = (some: typeof before.plugins, all: typeof before.plugins) => some.filter((one) => !all.some((other) => isDeepStrictEqual(one, other)));
-        const moved = now ? [...missingFrom(before.plugins, now.plugins), ...missingFrom(now.plugins, before.plugins)] : [];
-        const held = nameList.format(new Set([...kept.map(({ was }) => was.name), ...moved.flatMap(({ names }) => names)]));
+        const { now, unread } = committed ?? lookAgain();
+        if (!now) failures.push(unread);
+        const { held, reloads } = switchedSince(now);
         if (failures.length === 1 && !settled && !held) throw error;
-        const reloads = registry().specs.filter((spec) => !options.homes.inactiveAgents?.includes(spec.id) && (moved.some(({ harness }) => harness === spec.id) ||
-          kept.some(({ was, is }) => is && is.readers.includes(spec.id) !== was.readers.includes(spec.id)))).map(reloadLine);
         const details = `${rollbackErrors.length > 0 ? "Toggle failed and quarantine rollback had errors: " : ""}${failures.map((e) => (e instanceof Error ? e.message : String(e))).join("; ")}`;
         const lines = settled
-          ? [`The switch went through${held && ` for ${held}`}, but Packdeck could not finish after it: ${details}`, ...leftOn]
+          ? [wentThrough(held, details), ...leftOn]
           : [details, ...(held ? [`Packdeck could not ${now ? "switch" : "check whether it switched"} ${held} back`] : [])];
-        throw new AggregateError(failures, [...lines, ...reloads].map((line) => line.replace(/\.$/, "")).join(". "),
+        throw new AggregateError(failures, [...lines, ...reloads, ...(settled ? codexBehind(error instanceof CommandStillRunning ? "Once that command has stopped, switch" : "Switch") : [])].map((line) => line.replace(/\.$/, "")).join(". "),
           { cause: failures.length === 1 && error instanceof Error ? error.cause ?? error : error });
       }
+
+      // An agent command can also answer that it failed, which stops nothing.
+      const unfinished = report.commands.filter(({ code }) => code !== 0).map(({ command }) => `${command} failed`);
+      if (unfinished.length > 0) report.effects.push(wentThrough(switchedSince((committed ?? lookAgain()).now).held, unfinished.join("; ")), ...codexBehind("Switch"));
 
       // With every folder open, a skill another one links to is not moved.
       const moved = appliedQuarantine.filter(({ entry, action }) => action === "quarantine" && !entry.isSymlink).map(({ entry }) => entry.name);

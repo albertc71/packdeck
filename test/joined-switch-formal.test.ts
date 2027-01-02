@@ -27,8 +27,8 @@ type Outcome = { claude: string[]; codex: string[]; grok: string[]; cursor: stri
 const NOTHING = { claude: [], codex: [], grok: [], cursor: [] };
 // inner: another skill's folder lies two folders down in the shared skill's own. Each outcome is what the switch is
 // asked to do, for a library with every skill; one without settings has fewer, and no Grok Build terminal.
-// libraryOnly: no folder moves, so it does not matter which disk one is on, and Grok Build desktop, which reads none of the
-// library's skills, has nothing to reload.
+// libraryOnly: no folder moves, so it does not matter which disk one is on. Grok Build desktop has nothing to reload here,
+// since this fixture's app has no copy of the profile saved by Claude Code to load a library skill from.
 const switches: Record<string, { run: (engine: Engine) => { effects: string[] }; first?: (engine: Engine) => unknown; bySettings: boolean; inner?: boolean; libraryOnly?: boolean; outcome: Outcome }> = {
   "every skill off": {
     run: (engine) => engine.allPacksOff(), bySettings: true,
@@ -370,6 +370,76 @@ for (const [what, { run, first, inner, libraryOnly, outcome }] of Object.entries
     }
   });
 }
+
+// An agent command can answer that it failed, or may still run after its time limit. Codex loads the copy it saved of the
+// profile's plugin, so until it has installed the new one a new session still shows the old skills.
+for (const [what, { run, first, bySettings, inner }] of Object.entries(switches)) {
+  test(`whichever agent command fails, the skills that stay switched are named, without reading an agent that may still run: ${what}`, (t) => {
+    for (const how of ["answers that it failed", "may still run"]) for (const [at, command] of ["codex plugin add", "claude plugin marketplace", "claude plugin install"].entries()) {
+      const label = `${command} ${how}`, lab = library(t, bySettings, inner), sent: string[] = [], reads: string[] = [];
+      first?.(lab.open());
+      const real = agents(lab.homes, {}, []), before = lab.loads(), read = fs.readFileSync;
+      const version = (folder: string) => (JSON.parse(read(path.join(folder, ".codex-plugin", "plugin.json"), "utf8")) as { version: string }).version;
+      const saved = path.join(lab.homes.codex, "plugins", "cache", "packdeck", "pd-daily");
+      const stale = () => fs.readdirSync(saved).join() !== version(path.join(lab.homes.packdeck, "generated", "marketplace", "plugins", "pd-daily"));
+      assert.equal(stale(), false, label);
+      let running = "";
+      const engine = lab.open({ run: (agent, args) => {
+        sent.push(`${agent} ${args.slice(0, 2).join(" ")}`);
+        if (sent.length !== at + 1) return real.run(agent, args);
+        if (how === "answers that it failed") return { code: 1, stdout: "", stderr: "disk full" };
+        running = lab.homes[agent as "claude" | "codex"];
+        throw new CommandStillRunning(agent, running);
+      } });
+      const mock = t.mock.method(fs, "readFileSync", ((...args: Parameters<typeof fs.readFileSync>) => {
+        if (running && String(args[0]).startsWith(running + path.sep)) reads.push(String(args[0]));
+        return read(...args);
+      }) as never);
+      let said = "";
+      try {
+        said = run(engine).effects.join("\n");
+      } catch (error) {
+        said = (error as Error).message;
+      } finally {
+        mock.mock.restore();
+      }
+      assert.equal(sent[at], command);
+      assert.equal(running !== "", how === "may still run", label);
+      assert.deepEqual(reads, [], label);
+      const now = lab.loads();
+      assert.match(said, /The switch went through for /, label);
+      assert.deepEqual([...new Set(told(said))].sort(), NAMES.filter((name) => !isDeepStrictEqual(now[name], before[name])).sort(), `${label}: ${said}`);
+      assert.deepEqual(steps(said), lab.reloads(before, now), `${label}: ${said}`);
+      assert.equal(stale(), at === 0, label);
+      assert.equal(said.includes("Codex may still load its earlier copy of pd-daily@packdeck"), at === 0, `${label}: ${said}`);
+      if (at > 0) continue;
+      lab.open().skillSwitch("sql-review", true);
+      assert.equal(stale(), false, label);
+    }
+  });
+}
+
+// The switches of the library alone need neither record, so they went through with both damaged before they told what stays
+// switched. An agent reads a folder in place of a file as one it cannot read, whoever runs this.
+test("a switch of the library alone goes through beside a record and settings it does not need", (t) => {
+  const unneeded: Record<string, (lab: ReturnType<typeof library>) => void> = {
+    "the record of moved skills is cut short": ({ homes }) => {
+      fs.mkdirSync(path.join(homes.packdeck, "disabled"), { recursive: true });
+      fs.writeFileSync(path.join(homes.packdeck, "disabled", "manifest.json"), "[{");
+    },
+    "Pi's settings cannot be read": ({ homes }) => fs.mkdirSync(path.join(homes.pi!, "settings.json"), { recursive: true }),
+  };
+  for (const [reason, damage] of Object.entries(unneeded)) for (const [what, { run, first }] of Object.entries(switches).filter(([, { libraryOnly }]) => libraryOnly)) {
+    const lab = library(t, false), label = `${what}: ${reason}`;
+    fs.rmSync(lab.homes.codex, { recursive: true });
+    first?.(lab.open());
+    const saved = () => lab.files().get(path.join(".packdeck", "switches.json")), before = saved();
+    damage(lab);
+    const { effects } = run(lab.open());
+    assert.notEqual(saved(), before, label);
+    assert.ok(effects.includes(reload("claude")), `${label}: ${effects.join(" | ")}`);
+  }
+});
 
 // What a person or another program does while the switch runs, so that a moved folder cannot go back.
 const closing = process.platform === "win32" ? "POSIX access bits to close a folder" : process.getuid?.() === 0 && "root writes to folders whatever their permissions";
