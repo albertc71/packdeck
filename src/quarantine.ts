@@ -376,9 +376,9 @@ export interface MergeRestoreUndo {
   createdDirs: string[];
   // The folder the inner skills were in, which an undo gives back to them. clear removes it once nothing can be undone.
   // check throws once somebody has put another one in its place, in that of a folder in it that led to one of them, or in
-  // that of the folder that inner is in now.
+  // that of one of the inner skills given by where it is now, or of the folder it is in.
   aside: string;
-  check: (inner?: string) => void;
+  check: (...inner: string[]) => void;
   clear: () => void;
 }
 
@@ -403,10 +403,10 @@ export function undoMergedRestore(
     if (fs.existsSync(entry.quarantinePath) || isLink(entry.quarantinePath)) {
       throw new PackdeckError(`Cannot undo restore of ${entry.name}: ${entry.quarantinePath} already exists`, "CONFLICT");
     }
+    undo.check(...undo.present.map((rel) => path.join(entry.originalPath, ...rel.split("/"))));
     for (const rel of undo.present) {
-      const parts = rel.split("/"), inner = path.join(entry.originalPath, ...parts);
-      undo.check(inner);
-      fs.renameSync(inner, path.join(aside, ...parts));
+      const parts = rel.split("/");
+      fs.renameSync(path.join(entry.originalPath, ...parts), path.join(aside, ...parts));
       moved.push(rel);
     }
     for (const dir of [...undo.createdDirs].reverse()) {
@@ -439,9 +439,9 @@ export function undoMergedRestore(
     undoOrReport(error, `Packdeck could not put ${entry.originalPath} back as it was. Check ${aside}.`, movedOuter ? record : () => {
       for (const dir of dropped) fs.mkdirSync(dir);
       for (const rel of [...moved].reverse()) {
-        const parts = rel.split("/");
-        undo.check();
-        fs.renameSync(path.join(aside, ...parts), path.join(entry.originalPath, ...parts));
+        const parts = rel.split("/"), inner = path.join(aside, ...parts);
+        undo.check(inner);
+        fs.renameSync(inner, path.join(entry.originalPath, ...parts));
       }
       undo.clear();
     });
@@ -646,12 +646,17 @@ export function restoreQuarantinedSkill(home: string, entry: QuarantineEntry, al
     }
     // Each folder by itself: the ones above can be reached through a link by now and still hold these same ones.
     const kept = new Map([...shell].map((folder) => [folder, identity(folder)]));
-    const check = (inner?: string) => {
-      for (const folder of [...shell, ...(inner ? [path.dirname(inner)] : [])]) {
+    // An inner skill is the same one in both of its places.
+    for (const parts of present.map((rel) => rel.split("/"))) {
+      for (const root of [aside, entry.originalPath]) kept.set(path.join(root, ...parts), identity(path.join(aside, ...parts)));
+    }
+    const same = (folders: string[]) => {
+      for (const folder of folders) {
         const now = identity(folder);
-        if (!now || now !== kept.get(folder)) throw new PackdeckError(`${folder} is no longer the folder that held the skills inside ${entry.name}, so Packdeck left it alone`);
+        if (!now || now !== kept.get(folder)) throw new PackdeckError(`${folder} is no longer the same folder, so Packdeck left it alone`);
       }
     };
+    const check = (...inner: string[]) => same([...shell, ...inner.flatMap((folder) => [path.dirname(folder), folder])]);
     const leftovers: Leftover[] = [];
     let crossDevice = false;
     let outerInPlace = false;
@@ -661,6 +666,7 @@ export function restoreQuarantinedSkill(home: string, entry: QuarantineEntry, al
       try {
         fs.renameSync(entry.quarantinePath, entry.originalPath);
         outerInPlace = true;
+        kept.set(entry.originalPath, identity(entry.originalPath));
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "EXDEV") throw error;
         crossDevice = true;
@@ -681,18 +687,20 @@ export function restoreQuarantinedSkill(home: string, entry: QuarantineEntry, al
             createdDirs.push(walk);
           }
         }
-        check();
+        const inner = path.join(aside, ...parts);
+        check(inner);
         if (!kept.has(walk)) kept.set(walk, identity(walk));
-        fs.renameSync(path.join(aside, ...parts), path.join(entry.originalPath, ...parts));
+        fs.renameSync(inner, path.join(entry.originalPath, ...parts));
         movedInner.push(rel);
       }
       saveQuarantine(home, remaining);
     } catch (error) {
       undoOrReport(error, `Packdeck could not put ${entry.originalPath} back as it was. Check ${aside}.`, () => {
+        if (outerInPlace) same([entry.originalPath]);
+        if (movedInner.length > 0) check(...movedInner.map((rel) => path.join(entry.originalPath, ...rel.split("/"))));
         for (const rel of [...movedInner].reverse()) {
-          const parts = rel.split("/"), inner = path.join(entry.originalPath, ...parts);
-          check(inner);
-          fs.renameSync(inner, path.join(aside, ...parts));
+          const parts = rel.split("/");
+          fs.renameSync(path.join(entry.originalPath, ...parts), path.join(aside, ...parts));
         }
         for (const dir of [...createdDirs].reverse()) fs.rmdirSync(dir);
         if (crossDevice) {

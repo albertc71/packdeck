@@ -447,33 +447,42 @@ for (const [other, from] of [["sql-review", "the library"], ["code-review", "Cla
 // A profile refuses a second such skill, and a second of one name, but takes one that turns up in a folder it holds whole.
 // Once the first goes off the second takes its place: the folder stays, and only the skill in it is another one. A plugin
 // keeps an agent's own skill while that is off, so the second gets the place when every skill goes off too.
-for (const [names, first, others] of [["two names", "lint:sql", []], ["one name", "lint-sql", [SHARED, "sql-review"]]] as const) test(`a refused switch names the skills that changed places in one folder of a plugin: ${names}`, (t) => {
-  const lab = library(t, true), state = path.join(lab.homes.packdeck, "state.json"), { mkdirSync, renameSync } = fs, engine = lab.open();
-  const source = path.join(lab.root, "work", "lint"), added = path.join(lab.root, ".deepseek", "skills");
-  const write = (folder: string, name: string, way: number) => {
-    fs.mkdirSync(folder, { recursive: true });
-    fs.writeFileSync(path.join(folder, "SKILL.md"), `---\nname: ${name}\ndescription: Checks a query, way ${way}\n---\n\nRead the schema first.\n`);
-  };
+const places: Record<string, { first: string; second: string | null; same?: boolean }> = {
+  "two names": { first: "lint:sql", second: "lint-sql" },
+  "two names, one only from its folder": { first: "lint:sql", second: null },
+  "one name": { first: "lint-sql", second: "lint-sql" },
+  "one name and one text": { first: "lint-sql", second: "lint-sql", same: true },
+};
+for (const [names, { first, second, same }] of Object.entries(places)) test(`a refused switch names the skills that changed places in one folder of a plugin: ${names}`, (t) => {
+  const lab = library(t, true), state = path.join(lab.homes.packdeck, "state.json"), { mkdirSync, renameSync } = fs;
   // With two names the first is in an agent's folder too. Grok Build terminal reads that one itself, so its plugin has none.
+  // With one, Claude Code would have neither, which names the skill by itself, so here this computer is without it.
   const shared = first === "lint:sql";
-  for (const folder of [path.join(source, "skills"), ...(shared ? [lab.cursor] : [])]) write(path.join(folder, "sql"), first, 0);
-  write(path.join(added, "explain"), "explain-sql", 2);
+  if (!shared) fs.rmSync(lab.homes.claude, { recursive: true });
+  const engine = lab.open(), source = path.join(lab.root, "work", "lint"), added = path.join(lab.root, ".deepseek", "skills");
+  const write = (folder: string, name: string | null, order: string, description = `Checks a query, ${order} first`) => {
+    fs.mkdirSync(folder, { recursive: true });
+    fs.writeFileSync(path.join(folder, "SKILL.md"), `---\n${name ? `name: ${name}\n` : ""}description: ${description}\n---\n\nFollow order.md.\n`);
+    fs.writeFileSync(path.join(folder, "order.md"), order);
+  };
+  for (const folder of [path.join(source, "skills"), ...(shared ? [lab.cursor] : [])]) write(path.join(folder, "sql"), first, "schema");
+  write(path.join(added, "explain"), "explain-sql", "plan");
   engine.plugins.apply({ operations: [{ op: "add", id: "agent:deepseek", manifest: { id: "deepseek", name: "DeepSeek Harness", reload: "open a fresh session", skills: [{ path: "~/.deepseek/skills", switch: "quarantine" }] } }] });
   const { id } = engine.add(source);
   engine.scan();
   for (const pack of [id, "installed:agent-deepseek-0"]) engine.addToProfile("Daily", pack);
-  write(path.join(added, "sql"), "lint-sql", 1);
+  write(path.join(added, "lint-sql"), second, "locks", same ? "Checks a query, schema first" : undefined);
   engine.scan();
   const own = path.join(lab.homes.packdeck, "generated", "marketplace", "plugins", "pd-daily");
-  const way = (plugin: string, agent: HarnessId) => ["skills", `${agent}-skills`].map((root) => path.join(plugin, root, "lint-sql", "SKILL.md")).filter((file) => fs.existsSync(file))
-    .map((file) => /way \d/.exec(fs.readFileSync(file, "utf8"))![0]).join();
-  const ways = () => ({ codex: way(own, "codex"), grok: way(path.join(lab.homes.grok, "plugins", "pd-daily"), "grok") });
-  const before = { codex: "way 0", grok: shared ? "" : "way 0" };
-  assert.deepEqual(ways(), before);
+  const order = (plugin: string, agent: HarnessId) => ["skills", `${agent}-skills`].map((root) => path.join(plugin, root, "lint-sql", "order.md")).filter((file) => fs.existsSync(file))
+    .map((file) => fs.readFileSync(file, "utf8")).join();
+  const orders = () => ({ codex: order(own, "codex"), grok: order(path.join(lab.homes.grok, "plugins", "pd-daily"), "grok") });
+  const before = { codex: "schema", grok: shared ? "" : "schema" };
+  assert.deepEqual(orders(), before);
   // The record cannot be saved, and then Packdeck's own copy of the plugin cannot be written again.
   let refused = false;
   t.mock.method(fs, "renameSync", ((from: fs.PathLike, to: fs.PathLike) => {
-    if (refused || to !== state || ways().codex !== "way 1") return renameSync(from, to);
+    if (refused || to !== state || orders().codex !== "locks") return renameSync(from, to);
     refused = true;
     throw fault();
   }) as never);
@@ -484,9 +493,9 @@ for (const [names, first, others] of [["two names", "lint:sql", []], ["one name"
   let refusal = "";
   try { shared ? lab.open().skillSwitch(first, false) : lab.open().allPacksOff(); } catch (error) { refusal = (error as Error).message; }
   t.mock.restoreAll();
-  assert.deepEqual(ways(), { ...before, codex: "way 1" }, refusal);
-  assert.deepEqual([...new Set(told(refusal))].sort(), [...new Set([first, "lint-sql", ...others])].sort(), refusal);
-  assert.deepEqual(steps(refusal), [reload("claude"), reload("codex")].sort(), refusal);
+  assert.deepEqual(orders(), { ...before, codex: "locks" }, refusal);
+  assert.deepEqual([...new Set(told(refusal))].sort(), [...new Set([first, "lint-sql", ...(shared ? [] : [SHARED, "sql-review"])])].sort(), refusal);
+  assert.deepEqual(steps(refusal), [...(shared ? [reload("claude")] : []), reload("codex")].sort(), refusal);
 });
 
 // Without the record of what is off nothing can go back or be looked at, so each skill that the switch moved is named.

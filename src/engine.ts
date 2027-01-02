@@ -1590,15 +1590,18 @@ export function openEngine(options: EngineOptions) {
   // The skill folders in the plugin of each profile that is on, by the agent that loads them from there: Claude Code and
   // Codex take theirs from Packdeck's own copy, and Grok Build terminal has one in its own folder. A folder that cannot be
   // read holds none, as a switch must not stop for it here. Two skills can have one folder there, as lint:sql and lint-sql
-  // do, and the first that is on gets it. So its text says which it holds, by its name or whole when several have that name.
+  // do, and the first that is on gets it. Its text says which it holds, or has no name when that skill has its own folder's.
+  // When it can still be several, all its files tell whether it holds the same one.
   const inPlugins = (skills: SkillRecord[], missing: ReadonlySet<HarnessId>) => loadProfiles(options.home).filter(({ on }) => on).flatMap(({ name, members }) => {
     const slug = pluginSlug(name), own = path.join(options.home, "generated", "marketplace", "plugins", slug);
     const held = skills.filter(({ packId }) => members.some((member) => member.packId === packId));
     const holds = (directory: string, folder: string) => {
-      let text = "";
-      try { text = readSkillText({ directory }).toString("utf8"); } catch {}
-      const name = frontmatter(text, "name") ?? skills.find((skill) => skillLinkName(skill.name) === folder)?.name ?? folder;
-      return { folder, name, ...(held.filter((skill) => skill.name === name).length > 1 ? { text } : {}) };
+      let name: string | null = null, files = "";
+      try { name = frontmatter(readSkillText({ directory }).toString("utf8"), "name"); files = writeDigest(directory); } catch {}
+      const sharing = held.filter((skill) => skillLinkName(skill.name) === folder);
+      const unnamed = sharing.filter((skill) => [skill.directory, skill.relativePath ?? ""].some((place) => path.basename(place) === skill.name));
+      const those = name ? sharing.filter((skill) => skill.name === name) : unnamed.length > 0 ? unnamed : sharing;
+      return { folder, names: those.length > 0 ? [...new Set(those.map((skill) => skill.name))] : [name ?? folder], ...(those.length > 1 ? { files } : {}) };
     };
     const copies: Array<[HarnessId, string]> = [["claude", own], ["codex", own], ["grok", path.join(options.homes.grok, "plugins", slug)]];
     return copies.filter(([harness]) => !missing.has(harness)).flatMap(([harness, copy]) => ["skills", `${harness}-skills`].flatMap((root) => {
@@ -3374,7 +3377,7 @@ export function openEngine(options: EngineOptions) {
         const kept = before.skills.map((was, index) => ({ was, is: now?.skills[index] })).filter(({ was, is }, index) => now ? !isDeepStrictEqual(was, is) : index < asked.size);
         const missingFrom = (some: typeof before.plugins, all: typeof before.plugins) => some.filter((one) => !all.some((other) => isDeepStrictEqual(one, other)));
         const moved = now ? [...missingFrom(before.plugins, now.plugins), ...missingFrom(now.plugins, before.plugins)] : [];
-        const held = nameList.format(new Set([...kept.map(({ was }) => was.name), ...moved.map(({ name }) => name)]));
+        const held = nameList.format(new Set([...kept.map(({ was }) => was.name), ...moved.flatMap(({ names }) => names)]));
         if (failures.length === 1 && !settled && !held) throw error;
         const reloads = registry().specs.filter((spec) => !options.homes.inactiveAgents?.includes(spec.id) && (moved.some(({ harness }) => harness === spec.id) ||
           kept.some(({ was, is }) => is && is.readers.includes(spec.id) !== was.readers.includes(spec.id)))).map(reloadLine);
