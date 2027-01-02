@@ -155,6 +155,14 @@
   }
 }
 
+/* Windows can report a 1 px overlay in fullscreen even though it has no caption buttons. */
+:root:has(#app[data-window-chrome="windows"]) {
+  --window-caption-height: env(titlebar-area-height, 0px);
+  --window-caption-present: sign(max(0px, calc(var(--window-caption-height) - 2px)));
+  --window-caption-inset: calc((env(titlebar-area-y, 0px) + var(--window-caption-height)) * var(--window-caption-present));
+  --window-drag-height: calc(var(--window-caption-height) * var(--window-caption-present));
+}
+
 #app {
   --window-titlebar-inset: 0px;
   --window-sheet-inset: var(--window-titlebar-inset);
@@ -162,6 +170,10 @@
 
 #app[data-window-chrome] {
   --window-titlebar-inset: calc(env(titlebar-area-y, 0px) + env(titlebar-area-height, 0px));
+}
+
+#app[data-window-chrome="windows"] {
+  --window-titlebar-inset: var(--window-caption-inset);
 }
 
 #app[data-window-chrome="mac"] {
@@ -185,7 +197,7 @@
   top: env(titlebar-area-y, 0px);
   left: env(titlebar-area-x, 0px);
   width: env(titlebar-area-width, 0px);
-  height: min(env(titlebar-area-height, 0px), calc(var(--window-sheet-inset) + var(--spacing) * 4));
+  height: min(var(--window-drag-height, env(titlebar-area-height, 0px)), calc(var(--window-sheet-inset) + var(--spacing) * 4));
   -webkit-app-region: drag;
 }
 

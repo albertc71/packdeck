@@ -4322,6 +4322,66 @@ journey("native titlebar geometry leaves the Packdeck mark, sheet and keyboard f
     assert.equal(await dialog.evaluate((element) => getComputedStyle(element).getPropertyValue("-webkit-app-region")), "no-drag", "open dialogs override the titlebar drag area");
     await page.keyboard.press("Escape");
   }
+
+  {
+    await page.evaluate(() => (window as any).packdeckZoom.set("reset"));
+    await page.setViewportSize({ width: 760, height: 560 });
+    // Use the Windows layout even on the Linux CI host, which has no native app drag surface.
+    await page.evaluate(() => {
+      const app = document.getElementById("app")!;
+      app.dataset.windowChrome = "windows";
+      if (!app.querySelector(".window-drag-surface")) {
+        const surface = document.createElement("div");
+        surface.className = "window-drag-surface";
+        app.prepend(surface);
+      }
+    });
+    await page.getByRole("button", { name: "Other ways to start", exact: true }).click();
+    await page.locator('[data-focus-key="profiles-import"]').click();
+    const dialog = page.getByRole("dialog", { name: "Import profiles", exact: true });
+    await dialog.locator("#profile-import-json").fill(JSON.stringify({
+      format: "packdeck-profiles", version: 1, packs: [], tags: {},
+      profiles: Array.from({ length: 36 }, (_, i) => ({ name: `Example profile ${i + 1}`, members: [] })),
+    }));
+    await dialog.getByRole("button", { name: "Preview import" }).click();
+    await dialog.getByTestId("profile-import-preview").waitFor();
+    await dialog.evaluate(async (element) => { await Promise.all(element.getAnimations().map((animation) => animation.finished)); });
+    const close = dialog.getByRole("button", { name: "Close", exact: true });
+    for (const colorScheme of ["light", "dark"] as const) {
+      await page.emulateMedia({ colorScheme, reducedMotion: "reduce" });
+      for (const captionHeight of [31, 23, 42, 1, 2, 0]) {
+        await page.evaluate(async (height) => {
+          document.documentElement.style.setProperty("--window-caption-height", `${height}px`);
+          await new Promise((paint) => requestAnimationFrame(() => requestAnimationFrame(paint)));
+        }, captionHeight);
+        const geometry = await dialog.evaluate((element) => {
+          const app = document.getElementById("app")!;
+          const surface = app.querySelector(".window-drag-surface")!;
+          const style = getComputedStyle(surface);
+          return {
+            popup: element.getBoundingClientRect().toJSON(),
+            button: element.querySelector('[data-slot="dialog-close"]')!.getBoundingClientRect().toJSON(),
+            dragHeight: surface.getBoundingClientRect().height,
+            sheetTop: app.querySelector('[data-testid="sheet"]')!.getBoundingClientRect().top,
+            chrome: app.dataset.windowChrome,
+            height: style.getPropertyValue("--window-caption-height"),
+            drag: style.getPropertyValue("--window-drag-height"),
+            computedDragHeight: style.height,
+            popupMaxHeight: getComputedStyle(element).maxHeight,
+            inset: style.getPropertyValue("--window-sheet-inset"),
+          };
+        });
+        const expected = captionHeight > 2 ? captionHeight : 0;
+        const { popup, button } = geometry;
+        const label = `${colorScheme}, Windows caption ${captionHeight}px: ${JSON.stringify(geometry)}`;
+        assert.ok(button.y >= expected && popup.y >= expected && popup.bottom <= 560, `${label}: tall dialog and Close fit below the caption`);
+        assert.equal(geometry.dragHeight, expected, `${label}: only a usable titlebar has a drag region`);
+        assert.equal(geometry.sheetTop, expected + 8, `${label}: the sheet follows the usable caption`);
+      }
+    }
+    await close.click();
+    await dialog.waitFor({ state: "hidden" });
+  }
 });
 
 // Intent: PACK-81 Part 1 — Settings Display zoom controls clamp between 75% and 150%, step on 10% grid, show HUD pill, and persist across restart.
