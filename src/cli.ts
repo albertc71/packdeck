@@ -1014,6 +1014,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       }
       if (parsed.listCases) {
         const cases = withClosedNotices(engine, (unopened) => engine.hookGuardrails(parsed.id, unopened));
+        nameUnread(readStashedHooks);
         if (asJson) emit(cases);
         else if (!cases.length) console.log("No saved guardrails for this hook.");
         else for (const fixture of cases) console.log(`${fixture.id}  ${visible(fixture.name)}  (expect ${fixture.expect})`);

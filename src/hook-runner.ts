@@ -37,7 +37,7 @@ import {
 import { isSensitiveEnvVar, publicHookRecord, REDACTED_HOOK_ENV_VALUE } from "./hook-env.ts";
 import { readSessionEndTimeoutOverride, resolveTimeoutMs } from "./hook-timeouts.ts";
 import { jobLauncher, launcherEnv, POWERSHELL_LIMITED, powershellLimitedNote } from "./windows-job.ts";
-import { detectHookPluginRoot, legacyHookRefOf, loadStashedHooks, noSuchHook, parseJsonOrJsonc, scanHooks } from "./hooks.ts";
+import { detectHookPluginRoot, legacyHookRefOf, loadStashedHooks, noSuchHook, parseJsonOrJsonc, readStashedHooks, scanHooks } from "./hooks.ts";
 import { classifyClaudeToolMatcher, HOOK_MATCHER_MAX } from "./hook-trigger-preview.ts";
 import { DIFF_MAX_LINES, splitLines } from "./line-diff.ts";
 import { expandV6 } from "./net-guard.ts";
@@ -2542,7 +2542,7 @@ function indexGuardrailHooks(hooks: readonly HookRecord[], home: string): Guardr
   const eventStats = new Map<string, { count: number; maxGi: number; maxHi: number; stashed: number }>();
 
   const stashedByEvent = new Map<string, StashedHookEntry[]>();
-  for (const entry of loadStashedHooks(home)) {
+  for (const entry of readStashedHooks(home).entries) {
     const scope = eventScopeKey(entry.rootId, entry.sourceFile, entry.event);
     const list = stashedByEvent.get(scope);
     if (list) list.push(entry);
@@ -2783,6 +2783,8 @@ export function saveHookGuardrail(homes: Homes, home: string, hookId: string, in
   }
   if (input.event !== undefined && typeof input.event !== "string") throw new PackdeckError("Guardrail event must be text.", "INVALID_USAGE");
   const options = { dialect: input.dialect, event: input.event, stdinJson: input.stdinJson, baseEnv };
+  // Two alike hooks are told apart by the one Packdeck switched off, so without its record a change could reach the other's cases.
+  loadStashedHooks(home);
   const fixtures = readGuardrails(home);
   const target = guardrailTarget(homes, home, hookId, fixtures);
   const { preview, hooks: previewHooks, rawHook } = resolvePreviewInternal(homes, home, target.id, options);
@@ -2805,6 +2807,8 @@ export function saveHookGuardrail(homes: Homes, home: string, hookId: string, in
 }
 
 export function removeHookGuardrail(homes: Homes, home: string, hookId: string, caseId: string): void {
+  // As for saveHookGuardrail.
+  loadStashedHooks(home);
   const fixtures = readGuardrails(home);
   const target = guardrailTarget(homes, home, hookId, fixtures);
   const owned = new Set(guardrailsForHook(target.index, target.hook, fixtures).map((fixture) => fixture.id));

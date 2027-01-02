@@ -394,14 +394,14 @@ for (const { name, field, damaged, readable } of both) {
       const [stdout, stderr, code] = await Promise.all([readAll(child.stdout), readAll(child.stderr), new Promise((resolve) => child.on("close", resolve))]);
       return { code, json: stdout.trim() === "" ? "nothing" : typeof JSON.parse(stdout), said: stderr.split("\n").filter((line) => line.includes(name)) };
     };
-    const prints = [["hooks", "list"], ["hooks", "read", remind], ...(ledger ? [["parts"], ["mcp", "list"], ["mcp", "read", tickets]] : [])];
+    const prints = [["hooks", "list"], ["hooks", "read", remind], ...(ledger ? [["parts"], ["mcp", "list"], ["mcp", "read", tickets]] : [["hooks", "test", remind, "--list-cases"]])];
     for (const [content, said] of [[saved, []], [text, [error]]] as const) {
       fs.writeFileSync(at(name), content);
       await Promise.all(prints.map(async (command) => assert.deepEqual(await run(...command), { code: 0, json: "object", said }, `${command.join(" ")} on ${content.slice(0, 40)}`)));
     }
     const pack = part("Stop").id;
     const refused = ledger ? [["parts", "deny", tickets], ["hooks", "off", pack], ["hooks", "off", remind, pack], ["off", "Daily"]]
-      : [["hooks", "off", remind], ["hooks", "on", lint], ["hooks", "off", remind, pack], ["hooks", "on", lint, remind], ["hooks", "read", lint]];
+      : [["hooks", "off", remind], ["hooks", "on", lint], ["hooks", "off", remind, pack], ["hooks", "on", lint, remind], ["hooks", "read", lint], ["hooks", "test", lint, "--list-cases"], ["hooks", "test", remind, "--save-case", "Allow status", "--expect", "allow"]];
     // Half a file, then the wrong kind, which the switches below find still there.
     for (const [what, content, why] of [damaged.find(([, half]) => half === "{")!, damaged.at(-1)!]) {
       fs.writeFileSync(at(name), content);
@@ -481,6 +481,41 @@ test("bounded check: a hook switch that finds disabled-hooks.json damaged on its
   [damage, damageAt] = [text, notify];
   const notices = engine.restore().filter((line) => line.includes(error)), [claude, codex] = bytes();
   assert.deepEqual([notices.length, JSON.parse(claude), codex, fs.readFileSync(stash, "utf8")], [2, { hooks: remind }, off[1], text], notices.join("\n"));
+});
+
+// docs/hooks.md: saved guardrails belong to one hook. Two alike hooks are told apart by the one Packdeck switched off, so
+// a change of the saved cases needs its record, and the list of a hook that is on does not.
+test("bounded check: beside a damaged disabled-hooks.json a hook's saved guardrails still show, and no change reaches those of an alike hook", (t) => {
+  const { root, engine, claudeSettings, at, files } = library(t);
+  const script = (name: string) => {
+    const file = path.join(root, "work", name);
+    fs.writeFileSync(file, "process.exit(0);\n");
+    return `${JSON.stringify(process.execPath)} ${JSON.stringify(file)}`;
+  };
+  const alike = script("guard.mjs"), other = script("format.mjs");
+  const settings = JSON.parse(fs.readFileSync(claudeSettings, "utf8")) as { hooks: object };
+  fs.writeFileSync(claudeSettings, JSON.stringify({ ...settings, hooks: { ...settings.hooks, PreToolUse: [alike, alike, other].map((command) => ({ matcher: "Bash", hooks: [{ type: "command", command }] })) } }));
+  const on = (command: string) => engine.hooks().filter((item) => item.command === command && !item.stashed).map((item) => item.id);
+  const cases = (id: string) => engine.hookGuardrails(id).map((item) => item.name);
+  const [first, second] = on(alike), [third] = on(other);
+  for (const [id, name] of [[first, "first"], [second, "second"], [third, "third"]]) engine.saveHookGuardrail(id, { name, expect: "allow" });
+  engine.toggleHook(first, false);
+  assert.deepEqual([on(alike), cases(second)], [[second], ["second"]]);
+
+  const file = at(STASH), saved = fs.readFileSync(file, "utf8");
+  for (const [what, text, error] of both[1].damaged.filter(whole)) {
+    fs.writeFileSync(file, text);
+    const before = files(), [left] = on(alike);
+    assert.deepEqual(cases(third), ["third"], what);
+    for (const id of [left, third]) {
+      assert.throws(() => engine.saveHookGuardrail(id, { name: "new", expect: "deny" }), (thrown: Error) => thrown.message.includes(error), what);
+      for (const { id: saved } of engine.hookGuardrails(id)) assert.throws(() => engine.removeHookGuardrail(id, saved), (thrown: Error) => thrown.message.includes(error), what);
+    }
+    assert.deepEqual(files(), before, what);
+  }
+  fs.writeFileSync(file, saved);
+  engine.toggleHook(first, true);
+  assert.deepEqual([first, second, third].map(cases), [["first"], ["second"], ["third"]]);
 });
 
 // The window's Enable takes every hook ticked, those already on too, which a switch of each alone passes over.
