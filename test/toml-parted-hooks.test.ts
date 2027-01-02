@@ -1003,10 +1003,10 @@ test("switching off the only separator between a Grok header and child is refuse
   assert.deepEqual(loadStashedHooks(dualHookSepEnv.homes.packdeck), []);
 });
 
-// Rule: Switching any hook either is refused and changes nothing, or leaves every other hook's ID and tag slot in place,
-// moves guardrails only as main does, and never lets an old ID act on another hook.
+// Rule: Switching any hook either is refused and changes nothing, or leaves every other hook's ID, tag slot, and saved
+// guardrails in place without showing one hook's guardrails under another, and never lets an old ID act on another hook.
 // Unchecked: switching hooks back on in any order but the reverse, or after a hand edit of config.toml.
-test("bounded check: no 1- or 2-switch sequence redirects Grok IDs, tag slots, or unchanged-position guardrails", (t) => {
+test("bounded check: no 1- or 2-switch sequence redirects Grok IDs, tag slots, or saved guardrails", (t) => {
   type SepKind = "none" | "post" | "post-and-ui" | "post-interleaved";
   type PromptKind = "none" | "prompt" | "prompt-env";
   type LaterKind = "matching" | "unfiltered" | "both";
@@ -1196,12 +1196,9 @@ test("bounded check: no 1- or 2-switch sequence redirects Grok IDs, tag slots, o
           if (found.id !== before.id || found.tagKey !== before.tagKey) {
             failures.push(`${fx.name} [${seqLabel}]: timeout=${timeout} shifted ${before.id}/${before.tagKey} -> ${found.id}/${found.tagKey}`);
           }
-          // Pre-existing guardrailHookKey shifts when an earlier sibling group is stashed; check unchanged positions.
-          if (found.groupIndex === before.groupIndex && found.hookIndex === before.hookIndex) {
-            const owned = env.engine.hookGuardrails(found.id).map((c) => c.name);
-            if (!owned.includes(`case-${timeout}`)) {
-              failures.push(`${fx.name} [${seqLabel}]: timeout=${timeout} lost guardrail case (got ${JSON.stringify(owned)})`);
-            }
+          const owned = env.engine.hookGuardrails(found.id).map((c) => c.name);
+          if (owned.length !== 1 || owned[0] !== `case-${timeout}`) {
+            failures.push(`${fx.name} [${seqLabel}]: timeout=${timeout} guardrails mismatch (got ${JSON.stringify(owned)})`);
           }
         }
         if (fx.displacedOldId) {
@@ -1234,8 +1231,8 @@ test("bounded check: no 1- or 2-switch sequence redirects Grok IDs, tag slots, o
           continue;
         }
         const owned = env.engine.hookGuardrails(found.id).map((c) => c.name);
-        if (!owned.includes(`case-${timeout}`)) {
-          failures.push(`${fx.name} [${seqLabel}]: restore lost guardrail for timeout=${timeout} (got ${JSON.stringify(owned)})`);
+        if (owned.length !== 1 || owned[0] !== `case-${timeout}`) {
+          failures.push(`${fx.name} [${seqLabel}]: restore guardrail mismatch for timeout=${timeout} (got ${JSON.stringify(owned)})`);
         }
       }
       const tagsNow = loadTags(env.homes.packdeck);
@@ -1249,23 +1246,42 @@ test("bounded check: no 1- or 2-switch sequence redirects Grok IDs, tag slots, o
   assert.deepEqual(failures, []);
 });
 
-test("saveHookGuardrail refuses duplicate current keys and enforces the stored-key limit", (t) => {
+test("saveHookGuardrail isolates shifted identical hooks, refuses duplicate current keys after a script edit, and enforces the 16-case limit", (t) => {
   const { homes, engine } = openEnv(t, "packdeck-toml parted-");
   const configFile = path.join(homes.grok, "config.toml");
-  write(path.join(homes.grok, "check.mjs"), RECOVERY_SCRIPT);
+  const scriptFile = path.join(homes.grok, "check.mjs");
+  write(scriptFile, RECOVERY_SCRIPT);
   write(configFile, [
     `[[hooks.PreToolUse]]\nmatcher = "Bash"\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(RECOVERY_COMMAND)}\n`,
     `[[hooks.PreToolUse]]\nmatcher = "Bash"\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(RECOVERY_COMMAND)}\n`,
   ].join("\n"));
 
   engine.toggleHook(RECOVERY_ID_BASH_0, false);
-  const guardrailsFile = path.join(homes.packdeck, "hook-guardrails.json");
-  assert.throws(() => engine.saveHookGuardrail(RECOVERY_ID_BASH_0, { name: "dup-a", expect: "allow" }), /More than one hook shares this declaration key/);
-  assert.throws(() => engine.saveHookGuardrail(RECOVERY_ID_BASH_1, { name: "dup-b", expect: "allow" }), /More than one hook shares this declaration key/);
-  assert.equal(fs.existsSync(guardrailsFile), false);
+  engine.saveHookGuardrail(RECOVERY_ID_BASH_0, { name: "stashed-only", expect: "allow" });
+  engine.saveHookGuardrail(RECOVERY_ID_BASH_1, { name: "live-only", expect: "deny" });
+  assert.deepEqual(engine.hookGuardrails(RECOVERY_ID_BASH_0).map((c) => c.name), ["stashed-only"]);
+  assert.deepEqual(engine.hookGuardrails(RECOVERY_ID_BASH_1).map((c) => c.name), ["live-only"]);
 
-  // Save 16 cases under the stashed hook's currentKey with hookId decisive for the parted Bash hook, so siblings is 0
-  // and only the stored-key limit refuses a 17th write.
+  // Editing the shared script while one identical copy is stashed creates a genuine duplicate current key (both occ 0
+  // with different script hashes), which saveHookGuardrail refuses for both hooks without modifying the store.
+  const dup = openEnv(t, "packdeck-toml parted-");
+  const dupConfig = path.join(dup.homes.grok, "config.toml");
+  const dupScript = path.join(dup.homes.grok, "check.mjs");
+  const dupGuardrails = path.join(dup.homes.packdeck, "hook-guardrails.json");
+  write(dupScript, RECOVERY_SCRIPT);
+  write(dupConfig, [
+    `[[hooks.PreToolUse]]\nmatcher = "Bash"\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(RECOVERY_COMMAND)}\n`,
+    `[[hooks.PreToolUse]]\nmatcher = "Bash"\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(RECOVERY_COMMAND)}\n`,
+  ].join("\n"));
+  dup.engine.toggleHook(RECOVERY_ID_BASH_0, false);
+  write(dupScript, RECOVERY_SCRIPT + "// edited while sibling stashed\n");
+  const editedLive = dup.engine.hooks({ harness: "grok" }).find((h) => !h.stashed)!;
+  assert.throws(() => dup.engine.saveHookGuardrail(RECOVERY_ID_BASH_0, { name: "dup-a", expect: "allow" }), /More than one hook shares this declaration key/);
+  assert.throws(() => dup.engine.saveHookGuardrail(editedLive.id, { name: "dup-b", expect: "allow" }), /More than one hook shares this declaration key/);
+  assert.equal(fs.existsSync(dupGuardrails), false);
+
+  // 16 legacy cases owned by the parted Bash hook still block a 17th case on that hook, while the distinct stashed
+  // unfiltered hook has its own v2 key and enforces its own 16-case limit independently.
   const sub = openEnv(t, "packdeck-toml parted-");
   const subConfig = path.join(sub.homes.grok, "config.toml");
   const subGuardrails = path.join(sub.homes.packdeck, "hook-guardrails.json");
@@ -1289,7 +1305,11 @@ test("saveHookGuardrail refuses duplicate current keys and enforces the stored-k
   }));
   write(subGuardrails, JSON.stringify({ version: 1, cases: sixteen }, null, 2));
   assert.deepEqual(sub.engine.hookGuardrails(RECOVERY_ID_EMPTY_0), []);
-  assert.throws(() => sub.engine.saveHookGuardrail(RECOVERY_ID_EMPTY_0, { name: "case-16", expect: "allow" }), /up to 16 guardrails/);
+  assert.throws(() => sub.engine.saveHookGuardrail(RECOVERY_ID_BASH_0, { name: "case-16", expect: "allow" }), /up to 16 guardrails/);
+  for (let i = 0; i < 16; i += 1) {
+    sub.engine.saveHookGuardrail(RECOVERY_ID_EMPTY_0, { name: `empty-${i}`, expect: "allow" });
+  }
+  assert.throws(() => sub.engine.saveHookGuardrail(RECOVERY_ID_EMPTY_0, { name: "empty-16", expect: "allow" }), /up to 16 guardrails/);
 });
 
 test("verifyHookGuardrails stops when a case is added under the current key during a recovered legacy preview", async (t) => {
