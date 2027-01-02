@@ -4,7 +4,7 @@
 // Rule (bounded check): whatever disabled/entities.json holds, Restore goes through and puts back the agents' settings and
 //   each switched-off file the record still tells how to put back. When that is not every one, it names the record and
 //   what is wrong with it, and leaves the rest of the record and the moved files as they were, so that Restore puts them
-//   back once the record is right. The list Restore shows first says the same, as README.md promises: it names "what it
+//   back once the record is right. The list Restore shows first says the same, as docs/restore.md promises: it names "what it
 //   leaves as it is, with the reason", and a Restore held to that list goes through. Restore for one agent, and for the
 //   switched-off items alone, does so for what it covers, and leaves the entries of files that others use too.
 // Bound: a record of a subagent, a slash command and a linked subagent as Packdeck saves it. Every record below is listed and
