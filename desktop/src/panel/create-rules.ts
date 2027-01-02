@@ -49,8 +49,9 @@ const TIDY_LEAD_RE = /^(?:tidy|organi[sz]e|auto[- ]?tag|suggest\s+tags?|tag\s+(?
 const TIDY_RE = /\b(?:tidy(?:\s+(?:up\s+)?)?(?:(?:my|the)\s+)?(?:skills?|library)|organi[sz](?:e|ing)\s+(?:(?:my|the)\s+)?(?:skills?|library)|auto[- ]?tag|suggest\s+tags?|tag\s+(?:my\s+)?skills?|find\s+duplicates?|clean\s+up\s+(?:(?:my|the)\s+)?(?:skills?|library)|sort\s+(?:(?:my|the)\s+)?(?:skills?|library)|check\s+(?:for\s+)?(?:duplicates?|drift))\b|^\s*(?:tidy|organi[sz]e)\s*$/i
 const MIX_LEAD_RE = /^(?:mix|combine|blend|merge)\b/i
 const MIX_RE = /\b(?:mix(?:\s+(?:a|my|new|a\s+new))?\s+profiles?|combine\s+(?:my\s+)?profiles?|blend\s+profiles?|merge\s+profiles?|(?:new|make|build|create)\s+(?:a\s+)?profile\s+from)\b|^\s*mix\s+\S/i
-const BUILD_PLUGIN_RE = /\b(?:make|build|create|write|generate|draft)\b[^.?!]*\bplugins?\b|^\s*(?:a\s+|new\s+)?plugin\b/i
-const BUILD_SKILL_WORD_RE = /\b(?:make|build|create|write|generate|draft)\b[^.?!]*\bskills?\b|^\s*(?:a\s+|new\s+)?skill\b/i
+const POLITE_REQUEST_RE = /^(?:(?:can|could|would)\s+you\b|please\b)\s*/i
+const BUILD_PLUGIN_RE = /\b(?:make|build|create|write|generate|draft)\b(?:(?!\.\s|[?!]).)*\bplugins?\b|^\s*(?:a\s+|new\s+)?plugin\b|\bnew\s+plugin\b/i
+const BUILD_SKILL_WORD_RE = /\b(?:make|build|create|write|generate|draft)\b(?:(?!\.\s|[?!]).)*\bskills?\b|^\s*(?:a\s+|new\s+)?skill\b|\bnew\s+skill\b/i
 const ASK_LEAD_RE = /^(?:which|what|who|where|when|why|how|do\s+i|does|is|are|can\s+i|could\s+i|have\s+i|explain|compare|describe|list|show|find|look\s+in|search|tell\s+me)\b/i
 const ASK_ABOUT_LIBRARY_RE = /\b(?:my\s+skills?|in\s+my\s+library|which\s+skills?|what\s+skills?|look\s+in\s+(?:mine|my\s+skills?))\b/i
 const IMPERATIVE_BUILD_RE = /^(?:write|make|build|create|draft|generate|turn|convert|summari[sz]e|format|lint|audit|review|deploy|test|refactor|scaffold|extract|parse|translate|document|prepare|automate|enforce|validate|detect|fix|check|analyze|analyse|plan|verify|run|sync|track|monitor|clean|debug)\b/i
@@ -60,16 +61,18 @@ export function classifyCreateJob(raw: string): CreateJob {
   const text = raw.trim()
   if (!text) return "unclear"
   if (extractCheckSource(text)) return "check-pack"
-  if (ASK_LEAD_RE.test(text) || text.endsWith("?")) return "ask"
-  if (MIX_LEAD_RE.test(text) && MIX_RE.test(text)) return "mix"
-  if (TIDY_LEAD_RE.test(text)) return "tidy"
+  const polite = POLITE_REQUEST_RE.test(text)
+  const body = polite ? text.replace(POLITE_REQUEST_RE, "").trim() : text
+  if (MIX_LEAD_RE.test(body) && MIX_RE.test(text)) return "mix"
+  if (TIDY_LEAD_RE.test(body)) return "tidy"
+  if (ASK_LEAD_RE.test(body) || (text.endsWith("?") && !polite)) return "ask"
   if (BUILD_PLUGIN_RE.test(text)) return "build-plugin"
   if (BUILD_SKILL_WORD_RE.test(text)) return "build-skill"
   if (MIX_RE.test(text)) return "mix"
   if (TIDY_RE.test(text)) return "tidy"
-  if (ASK_ABOUT_LIBRARY_RE.test(text)) return "ask"
-  const words = text.split(/\s+/).filter(Boolean)
-  if (words.length >= 3 && IMPERATIVE_BUILD_RE.test(text)) return "build-skill"
+  if (ASK_ABOUT_LIBRARY_RE.test(text) || text.endsWith("?")) return "ask"
+  const words = body.split(/\s+/).filter(Boolean)
+  if (words.length >= 3 && IMPERATIVE_BUILD_RE.test(body)) return "build-skill"
   return "unclear"
 }
 

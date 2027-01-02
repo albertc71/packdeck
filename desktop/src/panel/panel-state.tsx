@@ -2100,7 +2100,7 @@ function usePanelState() {
       const text = override?.text ?? state.ask.text
       const library = override?.library ?? state.ask.library
       const attachment = override?.attachment ?? state.ask.attachment
-      if (!shown || state.sending.ask) return false
+      if (!shown || state.sending.ask) return "failed" as const
       const active = beginSend("ask", route, "ask", shown.sha256)
       let outcome: SendOutcome
       try {
@@ -2110,7 +2110,7 @@ function usePanelState() {
         outcome = failedSend(active.send, error)
       }
       await finishSend(active, outcome, { shown })
-      return outcome.status === "checked"
+      return outcome.status === "checked" ? ("checked" as const) : outcome.status === "stale-preview" ? ("stale-preview" as const) : ("failed" as const)
     },
     // The engine checks the Send against the SHA-256 of the request shown before contacting a route.
     send: async (id: string, message: { sha256: string; kind?: string; revision?: string; ask?: { text?: string; fix?: boolean; revise?: boolean; review?: string } }, route: SendRoute, code?: { route: string; destination: string }) => {

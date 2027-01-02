@@ -28,20 +28,24 @@ const GROK_OFF: CreateRoute = { agent: "grok", label: "Grok Build", route: "grok
 // Rule 1: Pressing Enter in Create never sends a request when the input holds a credential, the job is unclear,
 // no eligible connected AI is ready, no target agent is chosen for a build, the input is empty or composing,
 // a request is already running, a Mix lacks a name or source profiles, or the opened request preview is stale.
-test("bounded check: Create Enter gate enforces every safety block across 5,760 input/state combinations", () => {
+test("bounded check: Create Enter gate enforces every safety block across 7,040 input/state combinations", () => {
   type TextCase = { text: string; kind: "empty" | "credential" | "unclear" | "check-pack" | "build-skill" | "build-plugin" | "mix" | "tidy" | "ask" };
   const texts: TextCase[] = [
     { text: "", kind: "empty" },
     { text: "   \n\t ", kind: "empty" },
     { text: "Write release notes from merged changes", kind: "build-skill" },
     { text: "Make a skill to organize my notes", kind: "build-skill" },
+    { text: "Can you make a skill that writes release notes?", kind: "build-skill" },
+    { text: "I need a new skill for release notes", kind: "build-skill" },
     { text: "Build a plugin to tidy repositories and run checks", kind: "build-plugin" },
+    { text: "Make a Node.js plugin for release checks", kind: "build-plugin" },
     { text: "Mix a profile from Daily and Review", kind: "mix" },
     { text: "Mix a new profile from my writing skills", kind: "mix" },
     { text: "github.com/example-labs/review-kit", kind: "check-pack" },
     { text: "~/skills/local-pack", kind: "check-pack" },
     { text: "Tidy my skills and suggest tags", kind: "tidy" },
     { text: "Tidy my new skills", kind: "tidy" },
+    { text: "Find duplicates", kind: "tidy" },
     { text: "Organize library", kind: "tidy" },
     { text: "Which skills help me write?", kind: "ask" },
     { text: "Which of my skills can create plugins?", kind: "ask" },
@@ -62,15 +66,25 @@ test("bounded check: Create Enter gate enforces every safety block across 5,760 
   assert.equal(classifyCreateJob("Make a skill to organize my notes"), "build-skill");
   assert.equal(classifyCreateJob("Make a skill to find duplicates"), "build-skill");
   assert.equal(classifyCreateJob("Make a skill to mix profiles"), "build-skill");
+  assert.equal(classifyCreateJob("Can you make a skill that writes release notes?"), "build-skill");
+  assert.equal(classifyCreateJob("Could you write a skill for changelogs?"), "build-skill");
+  assert.equal(classifyCreateJob("Would you build a Node.js plugin for tests?"), "build-plugin");
+  assert.equal(classifyCreateJob("Please make a skill for release notes"), "build-skill");
+  assert.equal(classifyCreateJob("I need a new skill for release notes"), "build-skill");
+  assert.equal(classifyCreateJob("I need a new plugin for release notes"), "build-plugin");
+  assert.equal(classifyCreateJob("Make a Node.js plugin for release checks"), "build-plugin");
+  assert.equal(classifyCreateJob("Make a skill. Not a plugin"), "build-skill");
   assert.equal(classifyCreateJob("Build a plugin to suggest tags"), "build-plugin");
   assert.equal(classifyCreateJob("Build a plugin to tidy repositories"), "build-plugin");
   assert.equal(classifyCreateJob("Mix a new profile from my writing skills"), "mix");
   assert.equal(classifyCreateJob("Tidy my new skills"), "tidy");
   assert.equal(classifyCreateJob("Organize my new skills"), "tidy");
   assert.equal(classifyCreateJob("Tidy my skills and suggest tags"), "tidy");
+  assert.equal(classifyCreateJob("Find duplicates"), "tidy");
   assert.equal(classifyCreateJob("Organize library"), "tidy");
   assert.equal(classifyCreateJob("Which of my skills can create plugins?"), "ask");
   assert.equal(classifyCreateJob("Which skills help me organize my notes?"), "ask");
+  assert.equal(classifyCreateJob("Can you list my skills?"), "ask");
 
   let cases = 0;
   for (const tc of texts) {
@@ -144,7 +158,7 @@ test("bounded check: Create Enter gate enforces every safety block across 5,760 
       }
     }
   }
-  assert.equal(cases, 5760);
+  assert.equal(cases, 7040);
 
   // Single route picker for Create line jobs the app calls describeCreateLine with (revise, tidy, ask).
   for (const job of ["revise", "tidy", "ask"] as const) {

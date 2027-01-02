@@ -382,7 +382,7 @@ test("Create: Mix preview without staging, SelectableList label click, Mix by ha
 
   // A waiting Mix draft lets skills be ticked by hand, preserves search text across the first tick,
   // clears ticks without snapping back, saves the profile with the ticked member, and cancels/deletes drafts.
-  const mix = requests["packdeck.draft.mix"]({ name: "HandMix", profiles: ["Six"] });
+  requests["packdeck.draft.mix"]({ name: "HandMix", profiles: ["Six"] });
   await refresh();
   doc.querySelector<HTMLButtonElement>('[data-testid="drafts-button"]')!.click();
   await until("HandMix draft shows", () => [...doc.querySelectorAll('[role="menuitem"]')].find((n) => n.textContent?.includes("HandMix")));
@@ -419,7 +419,37 @@ test("Create: Mix preview without staging, SelectableList label click, Mix by ha
   button("Save profile").click();
   await until("HandMix profile is saved", () => doc.querySelector('[aria-label="Saved"]')?.textContent?.includes("HandMix"));
   const savedProfile = requests["packdeck.snapshot"]().profiles.find((p: { name: string }) => p.name === "HandMix");
-  assert.ok(savedProfile && savedProfile.members.length >= 1, "saved profile records the ticked member");
+  assert.ok(savedProfile, "HandMix profile is saved");
+  assert.equal(savedProfile.members.length, 1, "saved profile records only the ticked skill");
+  assert.equal(savedProfile.members[0].packId, "six-pack");
+  assert.equal(savedProfile.members[0].skillName, "alpha");
+
+  // A Mix whose skills combine private data, untrusted content, and network access shows Combined risk.
+  const riskyPack = path.join(dir, "risky-pack");
+  fs.mkdirSync(path.join(riskyPack, "skills", "env-reader"), { recursive: true });
+  fs.writeFileSync(
+    path.join(riskyPack, "skills", "env-reader", "SKILL.md"),
+    "---\nname: env-reader\ndescription: Reads local env files.\n---\n\nInspect `.env` files in the project.\n",
+  );
+  fs.mkdirSync(path.join(riskyPack, "skills", "issue-triage"), { recursive: true });
+  fs.writeFileSync(
+    path.join(riskyPack, "skills", "issue-triage", "SKILL.md"),
+    "---\nname: issue-triage\ndescription: Triages GitHub issues.\n---\n\nSummarize GitHub issues and run `git push` when ready.\n",
+  );
+  requests["packdeck.add"]({ source: riskyPack, folders: [] });
+  requests["packdeck.profile.create"]({ name: "Risky" });
+  requests["packdeck.profile.add"]({ name: "Risky", pack: "risky-pack", skill: "env-reader" });
+  requests["packdeck.profile.add"]({ name: "Risky", pack: "risky-pack", skill: "issue-triage" });
+  const riskyMix = requests["packdeck.draft.mix"]({ name: "RiskyMix", profiles: ["Risky"] });
+  requests["packdeck.draft.validate"]({ id: riskyMix.id, reply: { selection: ["S1", "S2"] } });
+  await refresh();
+  doc.querySelector<HTMLButtonElement>('[data-testid="drafts-button"]')!.click();
+  await until("RiskyMix draft shows", () => [...doc.querySelectorAll('[role="menuitem"]')].find((n) => n.textContent?.includes("RiskyMix")));
+  ([...doc.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((n) => n.textContent?.includes("RiskyMix"))!).click();
+  await until("Mix reply shows Combined risk warning", () => doc.querySelector('[data-testid="reply-trifecta"]'));
+  assert.match(doc.querySelector('[data-testid="reply-trifecta"]')!.textContent!, /Combined risk/);
+  assert.match(doc.querySelector('[data-testid="reply-trifecta"]')!.textContent!, /Private data, outside content and network access appear together\./);
+  requests["packdeck.draft.cancel"]({ id: riskyMix.id });
 
   // Draft options offers both Cancel draft and Delete draft on a waiting mix, and Delete draft removes it.
   const mix2 = requests["packdeck.draft.mix"]({ name: "CancelDeleteMix", profiles: ["Daily"] });
@@ -442,7 +472,6 @@ test("Create: Mix preview without staging, SelectableList label click, Mix by ha
   await until("Delete draft item shows", () => [...doc.querySelectorAll('[role="menuitem"]')].find((n) => n.textContent?.trim() === "Delete draft"));
   ([...doc.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((n) => n.textContent?.trim() === "Delete draft")!).click();
   await until("Delete draft removes CancelDeleteMix", () => !requests["packdeck.draft.list"]().some((d: { id: string }) => d.id === mix2.id));
-  assert.ok(mix.id);
 });
 
 test("Create: refused paste reuses one draft, clipboard failure reports error honestly, follow-up survives Change AI and compares at send", async (t) => {
@@ -570,6 +599,30 @@ test("Create: words survive stopped first Ask and failed follow-up, trailing spa
     box()?.value === "Which skills help with release notes?",
   );
 
+  // 1b. If the library changes after reading (and closing) a first Ask request, Enter does not send
+  // and returns with the words intact AND the updated request open for review.
+  doc.querySelector<HTMLButtonElement>('[data-testid="create-line-toggle"]')!.click();
+  await until("Ask preview opens", () => doc.querySelector('[data-testid="create-request-text"]'));
+  doc.querySelector<HTMLButtonElement>('[data-testid="create-line-toggle"]')!.click();
+  await until("Ask preview closes", () => !doc.querySelector('[data-testid="create-request-text"]'));
+  const addedPack = path.join(dir, "release-notes-kit");
+  fs.mkdirSync(path.join(addedPack, "skills", "changelog-writer"), { recursive: true });
+  fs.writeFileSync(
+    path.join(addedPack, "skills", "changelog-writer", "SKILL.md"),
+    "---\nname: changelog-writer\ndescription: Writes release notes.\n---\n\nWrite release notes.\n",
+  );
+  requests["packdeck.add"]({ source: addedPack, folders: [] });
+  pressEnter(box());
+  await until("stale first Ask reopens updated request with words kept", () =>
+    !doc.querySelector('[aria-label="Send progress"]')
+    && box()?.value === "Which skills help with release notes?"
+    && doc.querySelector('[data-testid="create-request-text"]')?.textContent?.includes("changelog-writer"),
+  );
+  assert.ok(doc.querySelector("#messages .error"), "stale first Ask explains why it did not send");
+  // Fold the reopened Ask preview before starting the build test below.
+  doc.querySelector<HTMLButtonElement>('[data-testid="create-line-toggle"]')!.click();
+  await until("reopened Ask preview closes", () => !doc.querySelector('[data-testid="create-request-text"]'));
+
   // 2. Trailing spaces/newlines on a previewed build match at Enter (no false "request changed" mismatch).
   type(box(), "Write a small helper skill   \n");
   await until("build line ready", () => doc.querySelector('[data-testid="create-line-toggle"]'));
@@ -601,7 +654,8 @@ test("Create: words survive stopped first Ask and failed follow-up, trailing spa
   await until("follow-up send stops and keeps typed words", () => !doc.querySelector('[aria-label="Send progress"]'));
   assert.equal(follow().value, "Add a concise checklist", "stopped follow-up preserves typed words");
 
-  // 4. Mix Copy ties the pasted reply to the copied request's SHA-256: changing the profile before Check refuses and keeps paste.
+  // 4. Mix Copy ties the pasted reply to the copied request's SHA-256, and after a refused paste
+  // plus a profile change, copying the updated request and pasting a good reply recovers and opens the mix.
   requests["packdeck.profile.create"]({ name: "Daily" });
   requests["packdeck.profile.add"]({ name: "Daily", pack: "matt" });
   await refresh();
@@ -619,10 +673,15 @@ test("Create: words survive stopped first Ask and failed follow-up, trailing spa
   ([...doc.querySelectorAll<HTMLButtonElement>('[data-testid="create-line"] button')].find((b) => b.textContent?.trim() === "Copy")!).click();
   await until("Mix paste box opens", () => doc.querySelector('[data-testid="create-paste-box"] textarea'));
 
+  // First paste a bad reply so a mix draft is staged and kept on the session.
+  const paste = () => doc.querySelector<HTMLTextAreaElement>('[data-testid="create-paste-box"] textarea')!;
+  type(paste(), "not valid json");
+  button("Check the reply").click();
+  await until("bad mix paste is refused", () => doc.querySelector("#messages .error") && doc.querySelector('#app[aria-busy="false"]'));
+
   // Mutate Daily profile after Copy so S1/S2 codes point to a different pack's skill!
   requests["packdeck.profile.remove"]({ name: "Daily", pack: "matt" });
   requests["packdeck.profile.add"]({ name: "Daily", pack: "pstack" });
-  const paste = () => doc.querySelector<HTMLTextAreaElement>('[data-testid="create-paste-box"] textarea')!;
   type(paste(), '{"selection":["S1"]}');
   button("Check the reply").click();
   await until("stale copied mix is refused and refreshed", () =>
@@ -631,7 +690,15 @@ test("Create: words survive stopped first Ask and failed follow-up, trailing spa
   );
   assert.equal(paste().value, '{"selection":["S1"]}', "refused paste keeps what the person pasted");
   assert.equal(requests["packdeck.snapshot"]().profiles.some((p: { name: string }) => p.name === "GuardedMix"), false);
-  assert.ok(dir);
+
+  // Copy the updated request and paste a valid reply: recovers cleanly and opens the mix draft!
+  ([...doc.querySelectorAll<HTMLButtonElement>('[data-testid="create-line"] button')].find((b) => b.textContent?.trim() === "Copy")!).click();
+  await until("paste box resets for updated copy", () => paste().value === "");
+  type(paste(), '{"selection":["S1"]}');
+  button("Check the reply").click();
+  await until("updated mix reply validates and opens GuardedMix", () =>
+    doc.querySelector('[data-testid="create-reply"]')?.textContent?.includes("GuardedMix"),
+  );
 });
 
 test("Create & Add pack: earlier Ask conversations open without sending, follow-up Copy works without AI, Tidy shows notices, and Add pack restores License text and AI reviews", async (t) => {

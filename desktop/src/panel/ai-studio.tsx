@@ -167,6 +167,85 @@ function noteForRequest(
   return customAgent && customAgent !== primary ? [primary, customAgent].filter(Boolean).join("\n\n") : primary
 }
 
+function ReplySafetyNotices({
+  checks,
+  blockerFinding,
+  codeFindings,
+  skippedAgents,
+  warningFindings,
+  busy,
+  onReadSafety,
+  onFixSkipped,
+}: {
+  checks: DraftChecks | null
+  blockerFinding?: DraftChecks["findings"][number]
+  codeFindings: readonly DraftChecks["findings"][number][]
+  skippedAgents: readonly NonNullable<NonNullable<DraftChecks["compatibility"]>["agents"]>[number][]
+  warningFindings: readonly DraftChecks["findings"][number][]
+  busy: boolean
+  onReadSafety?: () => void
+  onFixSkipped?: () => void
+}) {
+  if (!checks) return null
+  const readButton = onReadSafety ? (
+    <Button variant="outline" className={`${SMALL} shrink-0 text-foreground`} onClick={onReadSafety}>
+      Read it
+    </Button>
+  ) : null
+  return (
+    <>
+      {checks.blocked && blockerFinding ? (
+        <StateBox
+          tone="bad"
+          testId="reply-blocker"
+          title={blockerFinding.message}
+          detail={blockerFinding.file ? `${blockerFinding.file}${blockerFinding.line ? `, line ${blockerFinding.line}` : ""}` : "Fix this before saving."}
+        />
+      ) : null}
+
+      {codeFindings.map((finding, index) => (
+        <StateBox key={`code-${index}`} tone="warn" testId="reply-code-warning" title={finding.message} detail="Off until you say yes.">
+          {readButton}
+        </StateBox>
+      ))}
+
+      {skippedAgents.map((agent) => (
+        <StateBox
+          key={agent.agent}
+          tone="warn"
+          title={
+            <span className="inline-flex items-center gap-2">
+              <HarnessIcon harness={agent.agent} className="size-4 shrink-0" />
+              <span>{`${agent.label} would skip it`}</span>
+            </span>
+          }
+        >
+          {onFixSkipped ? (
+            <Button variant="outline" className={`${SMALL} shrink-0 text-foreground`} disabled={busy} onClick={onFixSkipped}>
+              Fix
+            </Button>
+          ) : null}
+        </StateBox>
+      ))}
+
+      {checks.reach?.trifecta ? (
+        <StateBox tone="warn" testId="reply-trifecta" title="Combined risk" detail="Private data, outside content and network access appear together.">
+          {readButton}
+        </StateBox>
+      ) : warningFindings.length > 0 ? (
+        <StateBox
+          tone="warn"
+          testId="reply-warning"
+          title={warningFindings[0].message}
+          detail={warningFindings.length > 1 ? `And ${count(warningFindings.length - 1, "more warning")}.` : undefined}
+        >
+          {readButton}
+        </StateBox>
+      ) : null}
+    </>
+  )
+}
+
 function TidyNotices({
   omitted,
   unaudited,
@@ -493,7 +572,11 @@ function useDraftThread(id: string, autoValidateImport: boolean) {
       void request("packdeck.draft.validate", { id, reply: { selection: allCodes } }).then(
         async (updated) => {
           inFlightValidations.current = Math.max(0, inFlightValidations.current - 1)
-          if (validateSeq.current !== seq) return
+          if (validateSeq.current !== seq) {
+            // Record the superseded server write so a later draft refresh does not restore cleared ticks.
+            lastSyncedSelectionKey.current = JSON.stringify(updated?.selection ?? null)
+            return
+          }
           lastSyncedSelectionKey.current = JSON.stringify(updated?.selection ?? null)
           setDraft(updated)
           setValidatingChoices(false)
@@ -911,7 +994,7 @@ function CreateStart() {
     const fetchNow = () => {
       const seq = ++previewSeq.current
       inFlightKeyRef.current = previewKey
-      setPreview((prev) => ({ key: previewKey, data: prev.data, error: "", loading: true }))
+      setPreview((prev) => ({ key: previewKey, data: prev.key === previewKey ? prev.data : null, error: "", loading: true }))
       void loadPreview(effectiveJob, trimmedText, targetAgents).then(
         (data) => {
           if (previewSeq.current !== seq) return
@@ -985,6 +1068,7 @@ function CreateStart() {
       const currentKey = JSON.stringify(["ask", text, state.ask.library, state.ask.attachment])
       const savedJob = session.jobOverride
       const savedJobText = session.jobOverrideText
+      const hadShown = Boolean(shownDigest)
       let asked: AskRequest | null = null
       await run(async () => {
         const shown = (preview.key === currentKey && preview.data
@@ -997,16 +1081,18 @@ function CreateStart() {
       }, "Preparing question")
       if (asked) {
         const sendRoute = pickEligibleRoute((asked as AskRequest).sendable ?? [], state.routes, state.createAi, recentRoutes) ?? route
-        void actions.sendAsk(sendRoute, { current: null, shown: asked, text, library: state.ask.library, attachment: state.ask.attachment }).then((checked) => {
-          if (checked) return
-          // Keep the person's first question when a send fails, stops, or is refused instead of dropping them into an empty box.
+        void actions.sendAsk(sendRoute, { current: null, shown: asked, text, library: state.ask.library, attachment: state.ask.attachment }).then((status) => {
+          if (status === "checked") return
+          // Keep the person's first question when a send fails, stops, or is refused; open the updated request when stale or previously read.
           set((s) => (!s.ask.current && !s.createSession.text.trim()
             ? {
+                compose: "build-skill",
                 createSession: {
                   ...s.createSession,
                   text,
                   jobOverride: savedJob ?? "ask",
                   jobOverrideText: savedJobText ?? text,
+                  requestOpen: status === "stale-preview" || hadShown,
                 },
               }
             : {}))
@@ -1152,90 +1238,85 @@ function CreateStart() {
     const pasted = session.pastedReply
     if (!pasted.trim()) return
     const copiedDigest = session.copiedSha256
-    const changedCopyRefusal = async () => {
-      const fresh = await loadPreview(effectiveJob, trimmedText, targetAgents).catch(() => null)
-      if (fresh) setPreview({ key: previewKey, data: fresh, error: "", loading: false })
-      actions.updateCreateSession({ requestOpen: true })
+    const refuseChangedCopy = async (fresh?: PreviewPayload | null): Promise<never> => {
+      const next = fresh ?? (await loadPreview(effectiveJob, trimmedText, targetAgents).catch(() => null))
+      if (next) setPreview({ key: previewKey, data: next, error: "", loading: false })
+      actions.updateCreateSession({ requestOpen: true, stagedDraftId: null, stagedDraftKey: "" })
       throw new Error("The request changed since you copied it. Review and copy the updated request, then paste the reply to it.")
     }
+    const staleDraftPattern = /no such (?:build )?draft|expired|preview changed|stage again/i
     void run(async () => {
-      if (effectiveJob === "build-skill" || effectiveJob === "build-plugin") {
+      if (effectiveJob === "build-skill" || effectiveJob === "build-plugin" || effectiveJob === "mix") {
+        const isMix = effectiveJob === "mix"
         if (copiedDigest) {
           const fresh = await loadPreview(effectiveJob, trimmedText, targetAgents)
-          if (fresh.sha256 !== copiedDigest) {
-            setPreview({ key: previewKey, data: fresh, error: "", loading: false })
-            actions.updateCreateSession({ requestOpen: true })
-            throw new Error("The request changed since you copied it. Review and copy the updated request, then paste the reply to it.")
-          }
+          if (fresh.sha256 !== copiedDigest) await refuseChangedCopy(fresh)
         }
-        const stageKey = JSON.stringify([effectiveJob, trimmedText, targetAgents])
+        const stageKey = isMix
+          ? JSON.stringify(["mix", trimmedText, session.mixName.trim(), session.mixProfiles])
+          : JSON.stringify([effectiveJob, trimmedText, targetAgents])
         const closedInList = session.stagedDraftId ? state.drafts.some((d) => d.id === session.stagedDraftId && !OPEN_DRAFT.has(d.status)) : false
         const existing = session.stagedDraftId && session.stagedDraftKey === stageKey && !closedInList
           ? session.stagedDraftId
           : null
+
+        const stageFresh = async (): Promise<string> => {
+          const draft = isMix
+            ? (await request("packdeck.draft.mix", { name: session.mixName.trim(), profiles: session.mixProfiles }) as { id: string })
+            : (await request("packdeck.draft.build", { text: trimmedText, agents: targetAgents, kind: effectiveJob === "build-plugin" ? "plugin" : "skill" }) as { id: string })
+          const req = await request("packdeck.draft.request", isMix ? { id: draft.id, text: trimmedText } : { id: draft.id }) as { sha256?: string }
+          actions.updateCreateSession({ stagedDraftId: draft.id, stagedDraftKey: stageKey })
+          if (copiedDigest && req?.sha256 && req.sha256 !== copiedDigest) await refuseChangedCopy()
+          return draft.id
+        }
+
         let draftId: string
+        let reused = false
         if (existing) {
-          draftId = existing
-          if (copiedDigest) {
-            const req = await request("packdeck.draft.request", { id: draftId }) as { sha256?: string }
-            if (req?.sha256 && req.sha256 !== copiedDigest) await changedCopyRefusal()
+          let matches = true
+          try {
+            const req = await request("packdeck.draft.request", isMix ? { id: existing, text: trimmedText } : { id: existing }) as { sha256?: string }
+            if (copiedDigest && req?.sha256 && req.sha256 !== copiedDigest) matches = false
+          } catch {
+            matches = false
+          }
+          if (matches) {
+            draftId = existing
+            reused = true
+          } else {
+            actions.updateCreateSession({ stagedDraftId: null, stagedDraftKey: "" })
+            draftId = await stageFresh()
           }
         } else {
-          const draft = await request("packdeck.draft.build", { text: trimmedText, agents: targetAgents, kind: effectiveJob === "build-plugin" ? "plugin" : "skill" }) as { id: string }
-          const req = await request("packdeck.draft.request", { id: draft.id }) as { sha256?: string }
-          draftId = draft.id
-          actions.updateCreateSession({ stagedDraftId: draftId, stagedDraftKey: stageKey })
-          if (copiedDigest && req?.sha256 && req.sha256 !== copiedDigest) await changedCopyRefusal()
+          draftId = await stageFresh()
         }
+
         try {
           await request("packdeck.draft.validate", { id: draftId, reply: pasted })
         } catch (error) {
-          if (/no such build draft|expired/i.test((error as Error)?.message ?? "")) {
+          const message = (error as Error)?.message ?? ""
+          if (staleDraftPattern.test(message)) {
             actions.updateCreateSession({ stagedDraftId: null, stagedDraftKey: "" })
+            if (reused) {
+              const replacementId = await stageFresh()
+              try {
+                await request("packdeck.draft.validate", { id: replacementId, reply: pasted })
+                draftId = replacementId
+              } catch (retryError) {
+                if (staleDraftPattern.test((retryError as Error)?.message ?? "")) {
+                  actions.updateCreateSession({ stagedDraftId: null, stagedDraftKey: "" })
+                }
+                void actions.refreshDrafts()
+                throw retryError
+              }
+            } else {
+              void actions.refreshDrafts()
+              throw error
+            }
+          } else {
+            void actions.refreshDrafts()
+            throw error
           }
-          void actions.refreshDrafts()
-          throw error
-        }
-        actions.resetCreateSession()
-        set({ thread: draftId })
-        return
-      }
-      if (effectiveJob === "mix") {
-        if (copiedDigest) {
-          const fresh = await loadPreview("mix", trimmedText, targetAgents)
-          if (fresh.sha256 !== copiedDigest) {
-            setPreview({ key: previewKey, data: fresh, error: "", loading: false })
-            actions.updateCreateSession({ requestOpen: true })
-            throw new Error("The request changed since you copied it. Review and copy the updated request, then paste the reply to it.")
-          }
-        }
-        const stageKey = JSON.stringify(["mix", trimmedText, session.mixName.trim(), session.mixProfiles])
-        const closedInList = session.stagedDraftId ? state.drafts.some((d) => d.id === session.stagedDraftId && !OPEN_DRAFT.has(d.status)) : false
-        const existing = session.stagedDraftId && session.stagedDraftKey === stageKey && !closedInList
-          ? session.stagedDraftId
-          : null
-        let draftId: string
-        if (existing) {
-          draftId = existing
-          if (copiedDigest) {
-            const req = await request("packdeck.draft.request", { id: draftId, text: trimmedText }) as { sha256?: string }
-            if (req?.sha256 && req.sha256 !== copiedDigest) await changedCopyRefusal()
-          }
-        } else {
-          const draft = await request("packdeck.draft.mix", { name: session.mixName.trim(), profiles: session.mixProfiles }) as { id: string }
-          const req = await request("packdeck.draft.request", { id: draft.id, text: trimmedText }) as { sha256?: string }
-          draftId = draft.id
-          actions.updateCreateSession({ stagedDraftId: draftId, stagedDraftKey: stageKey })
-          if (copiedDigest && req?.sha256 && req.sha256 !== copiedDigest) await changedCopyRefusal()
-        }
-        try {
-          await request("packdeck.draft.validate", { id: draftId, reply: pasted })
-        } catch (error) {
-          if (/no such draft|expired/i.test((error as Error)?.message ?? "")) {
-            actions.updateCreateSession({ stagedDraftId: null, stagedDraftKey: "" })
-          }
-          void actions.refreshDrafts()
-          throw error
         }
         actions.resetCreateSession()
         set({ thread: draftId })
@@ -1483,9 +1564,9 @@ function CreateStart() {
                 </label>
               </div>
             ) : null}
-            {preview.error ? (
+            {preview.key === previewKey && preview.error ? (
               <StateBox tone="bad" title="Could not build the request" detail={preview.error} />
-            ) : preview.data ? (
+            ) : preview.key === previewKey && preview.data ? (
               <>
                 {effectiveJob === "tidy" ? (
                   <TidyNotices
@@ -2017,70 +2098,16 @@ function CreateThreadView({ id }: { id: string }) {
             <p className="mt-1.5 text-[13px] text-muted-foreground [overflow-wrap:anywhere]">{ignoredLinkPartNotice(draft.ignoredLinkPart, draft)}</p>
           ) : null}
 
-          {/* Blockers */}
-          {checks.blocked && blockerFinding ? (
-            <StateBox
-              tone="bad"
-              testId="reply-blocker"
-              title={blockerFinding.message}
-              detail={blockerFinding.file ? `${blockerFinding.file}${blockerFinding.line ? `, line ${blockerFinding.line}` : ""}` : "Fix this before saving."}
-            />
-          ) : null}
-
-          {/* Hooks and tool servers */}
-          {codeFindings.map((finding, index) => (
-            <StateBox
-              key={`code-${index}`}
-              tone="warn"
-              testId="reply-code-warning"
-              title={finding.message}
-              detail="Off until you say yes."
-            >
-              <Button variant="outline" className={`${SMALL} shrink-0 text-foreground`} onClick={() => openSkillPage(["safety-check"])}>
-                Read it
-              </Button>
-            </StateBox>
-          ))}
-
-          {/* Agent compatibility warning */}
-          {skippedAgents.map((agent) => (
-            <StateBox
-              key={agent.agent}
-              tone="warn"
-              title={
-                <span className="inline-flex items-center gap-2">
-                  <HarnessIcon harness={agent.agent} className="size-4 shrink-0" />
-                  <span>{`${agent.label} would skip it`}</span>
-                </span>
-              }
-            >
-              {summary.kind === "build" ? (
-                <Button variant="outline" className={`${SMALL} shrink-0 text-foreground`} disabled={busy} onClick={() => void prepareDraftRequest({ fix: true })}>
-                  Fix
-                </Button>
-              ) : null}
-            </StateBox>
-          ))}
-
-          {/* Combined risk or other warnings */}
-          {checks.reach?.trifecta ? (
-            <StateBox tone="warn" testId="reply-trifecta" title="Combined risk" detail="Private data, outside content and network access appear together.">
-              <Button variant="outline" className={`${SMALL} shrink-0 text-foreground`} onClick={() => openSkillPage(["safety-check"])}>
-                Read it
-              </Button>
-            </StateBox>
-          ) : warningFindings.length > 0 ? (
-            <StateBox
-              tone="warn"
-              testId="reply-warning"
-              title={warningFindings[0].message}
-              detail={warningFindings.length > 1 ? `And ${count(warningFindings.length - 1, "more warning")}.` : undefined}
-            >
-              <Button variant="outline" className={`${SMALL} shrink-0 text-foreground`} onClick={() => openSkillPage(["safety-check"])}>
-                Read it
-              </Button>
-            </StateBox>
-          ) : null}
+          <ReplySafetyNotices
+            checks={checks}
+            blockerFinding={blockerFinding}
+            codeFindings={codeFindings}
+            skippedAgents={skippedAgents}
+            warningFindings={warningFindings}
+            busy={busy}
+            onReadSafety={() => openSkillPage(["safety-check"])}
+            onFixSkipped={summary.kind === "build" ? () => void prepareDraftRequest({ fix: true }) : undefined}
+          />
 
           {/* Improve / Fork diff */}
           {summary.kind === "build" && draft?.improvedFrom && preview?.hash ? (
@@ -2136,27 +2163,14 @@ function CreateThreadView({ id }: { id: string }) {
             {summary.status === "waiting" ? "Pick skills by hand, or send the request above." : replySentence}
           </p>
 
-          {checks?.blocked && blockerFinding ? (
-            <StateBox
-              tone="bad"
-              testId="reply-blocker"
-              title={blockerFinding.message}
-              detail={blockerFinding.file ? `${blockerFinding.file}${blockerFinding.line ? `, line ${blockerFinding.line}` : ""}` : "Fix this before saving."}
-            />
-          ) : null}
-
-          {codeFindings.map((finding, index) => (
-            <StateBox key={`code-${index}`} tone="warn" testId="reply-code-warning" title={finding.message} detail="Off until you say yes." />
-          ))}
-
-          {warningFindings.length > 0 ? (
-            <StateBox
-              tone="warn"
-              testId="reply-warning"
-              title={warningFindings[0].message}
-              detail={warningFindings.length > 1 ? `And ${count(warningFindings.length - 1, "more warning")}.` : undefined}
-            />
-          ) : null}
+          <ReplySafetyNotices
+            checks={checks}
+            blockerFinding={blockerFinding}
+            codeFindings={codeFindings}
+            skippedAgents={[]}
+            warningFindings={warningFindings}
+            busy={busy}
+          />
 
           {listRows.length > 0 ? (
             <SelectableList
@@ -2439,7 +2453,11 @@ function CreateAskView() {
       setManualPasteOpen(false)
       setCopyFailed(false)
       const sendRoute = pickEligibleRoute(req.sendable ?? [], state.routes, state.createAi, recentRoutes) ?? decision.route
-      void actions.sendAsk(sendRoute, { current, shown: req, text, library, attachment })
+      void actions.sendAsk(sendRoute, { current, shown: req, text, library, attachment }).then((status) => {
+        if (status === "stale-preview") {
+          void loadAskRequest().then(() => setRequestOpen(true)).catch(() => undefined)
+        }
+      })
     }, "Preparing question")
   }
 
