@@ -83,7 +83,7 @@ const WARNINGS: Array<[string, string, boolean]> = [
   ["hidden-comment", "Hidden HTML comment", false],
   ["broad-allowed-tools", "Broad allowed tools", false],
   ["hook", "Hook that runs on its own", true],
-  ["tool-server", "Tool server that connects out", true],
+  ["tool-server", "MCP server that connects out", true],
 ];
 
 const ROUTES: Array<[string, string]> = [
@@ -110,7 +110,7 @@ const CORE: Array<[string, string, string]> = [
   ["library", "Library and write lock", "the library folder, its single writer and every file it keeps"],
   ["journal", "Settings journal and Restore", "what Packdeck changed in each agent's settings and the way back"],
   ["blockers", "Blocking checks", "the checks that refuse to save files"],
-  ["consent", "Your yes and Save", "the typed yes for hooks and tool servers, and Save for drafts"],
+  ["consent", "Your yes and Save", "the typed yes for hooks and MCP servers, and Save for drafts"],
 ];
 
 export function builtins(): Plugin[] {
@@ -777,7 +777,7 @@ function inspectChangeSet(
         return refuse(n, `${id} is held by ${holders.join(", ")}; remove it from them earlier in this set`);
       }
       const yes = library.approved.get(pack);
-      if (yes && library.withdrawFirst) return refuse(n, `${id} has a yes for hooks or tool servers; take it back first (${yes.map((part) => `packdeck parts deny ${part}`).join(", ")}), or switch off "Take back a yes before removing a pack" in Settings`);
+      if (yes && library.withdrawFirst) return refuse(n, `${id} has a yes for hooks or MCP servers; take it back first (${yes.map((part) => `packdeck parts deny ${part}`).join(", ")}), or switch off "Take back a yes before removing a pack" in Settings`);
       let putBack = "";
       if (quarantined.has(pack)) {
         try {
@@ -858,7 +858,7 @@ function inspectChangeSet(
   const restoredPacks = withdrawals.length === 1 ? "the pack" : "the packs";
   const undoNote = touchesSettings ? `Undo restores ${restoredPacks} and the profile changes, not the approval. It rebuilds affected generated plugins if needed.`
     : `Undo restores ${restoredPacks}, not the approval.`;
-  const note = withdrawals.length ? `Removing ${packsWithApprovals} withdraws hook or tool-server approval. ${undoNote}` : undefined;
+  const note = withdrawals.length ? `Removing ${packsWithApprovals} withdraws hook or MCP server approval. ${undoNote}` : undefined;
   // A settings write rebuilds every profile plugin, including ones currently off. A new pack's bytes are bound by
   // the draft stamp instead of the library stamp.
   const profiles = library.profiles.filter((profile) => touchesSettings || affectedProfiles.has(profile.name));

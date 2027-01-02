@@ -101,7 +101,7 @@ export function resolveMcpConfigScope(mcp: Pick<
         established: true,
         kind: "library",
         label: "Library pack (front matter)",
-        detail: `Declared inside ${mcp.declaredIn} in a library pack, not a user or project MCP config file. Agents do not start tool servers declared in front matter.`,
+        detail: `Declared inside ${mcp.declaredIn} in a library pack, not a user or project MCP config file. Agents do not start MCP servers declared in front matter.`,
       }
     }
     const profiles = mcp.activeInProfiles ?? []

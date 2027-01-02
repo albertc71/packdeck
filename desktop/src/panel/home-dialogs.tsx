@@ -326,7 +326,7 @@ export function RestoreDialog() {
       {currentListed === null ? <p role="status" className="mt-3.5 text-sm text-muted-foreground">Reading what Restore would change…</p> : null}
       {currentListed?.plan ? <RestoreList plan={currentListed.plan} scope={scope} labels={labels} /> : null}
       {untouched ? <p className="mt-3 text-xs text-muted-foreground" data-testid="restore-untouched">{untouched}</p> : null}
-      {showCopyNote ? <p className="mt-2 text-xs text-muted-foreground">Agent copies that still hold a hook or tool server are named after Restore runs.</p> : null}
+      {showCopyNote ? <p className="mt-2 text-xs text-muted-foreground">Agent copies that still hold a hook or MCP server are named after Restore runs.</p> : null}
       {currentListed?.why ? <Refusal>{`Packdeck could not list what Restore would change. ${currentListed.why}`}</Refusal> : null}
       <Fold title="How Restore works">
         {scope.kind === "switched-off" ? (
@@ -335,7 +335,7 @@ export function RestoreDialog() {
           <>
             <p>Restore releases skill switches that changed agent settings. It keeps the local enablement choices for saved Create copies.</p>
             {scope.kind === "all" ? (
-              <p>Restoring all agents turns off profiles, returns quarantined folders and commands, and puts back settings and installed MCP servers. It withdraws local code permissions, removes hooks and tool servers from generated plugins and clears their approvals.</p>
+              <p>Restoring all agents turns off profiles, returns quarantined folders and commands, and puts back settings and installed MCP servers. It withdraws local code permissions, removes hooks and MCP servers from generated plugins and clears their approvals.</p>
             ) : (
               <p>Only this agent’s settings, copies and stashes are restored. Profiles and approvals stay in place. To put back a shared folder, choose Return switched-off items or All agents.</p>
             )}

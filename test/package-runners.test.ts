@@ -200,7 +200,7 @@ test("case check: opt-in setting permits only direct exact-version-pinned invoca
       engine
         .parts()
         .filter((item): item is Extract<(typeof item), { id: string }> => "id" in item && item.packId === packId)
-        .map((item) => [item.label.replace(/^tool server /, ""), item]),
+        .map((item) => [item.label.replace(/^MCP server /, ""), item]),
     );
 
   const partsOff = byKey();
@@ -294,13 +294,13 @@ test("exact-byte approval writes resolved runner path, invalidates on command or
 
   const getGh = () => {
     const listed = requests["packdeck.parts"]() as Array<{ id: string; label: string; status: string; hash: string; program?: string; writes?: { claude: Record<string, unknown> } }>;
-    const found = listed.find((p) => p.label === "tool server gh");
+    const found = listed.find((p) => p.label === "MCP server gh");
     assert.ok(found);
     return found;
   };
   const getEngineGh = () => {
     const listed = engine.parts() as Array<{ id: string; label: string; status: string; hash: string; program?: string }>;
-    const found = listed.find((p) => p.label === "tool server gh");
+    const found = listed.find((p) => p.label === "MCP server gh");
     assert.ok(found);
     return found;
   };
@@ -411,7 +411,7 @@ test("importing a pack while package runners are off still retains files referen
     engine
       .parts()
       .filter((item): item is Extract<(typeof item), { id: string }> => "id" in item && item.packId === saved.id)
-      .find((item) => item.label === "tool server gh")!;
+      .find((item) => item.label === "MCP server gh")!;
   assert.equal(getGh().status, "refused");
   engine.setPackageRunners(true);
   const afterOn = getGh();
@@ -470,7 +470,7 @@ test("CLI setting package-runners toggles the setting and prints apply report cl
   const gh = engine
     .parts()
     .filter((item): item is Extract<(typeof item), { id: string }> => "id" in item && item.packId === runnerPackId)
-    .find((item) => item.label === "tool server gh")!;
+    .find((item) => item.label === "MCP server gh")!;
   engine.allowPart(gh.id, gh.hash);
 
   const off = runCli("setting", "package-runners", "off");

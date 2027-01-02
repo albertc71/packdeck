@@ -18,7 +18,7 @@ import { agentTagKey, commandTagKey, hookTagKey, mcpForAgent, mcpTagKey, unreadP
 import { InstructionsView } from "./instructions-view"
 import { SelectionBar } from "./library-batch"
 import {
-  agentEntry, anyFilter, canPick, commandEntry, filterOptions, hookEntry, isLibraryKind, modEntry, NO_FILTERS, serverEntry, shownEntries, skillEntry, typeButtons, typeLabel, waitsForYes,
+  agentEntry, anyFilter, canPick, commandEntry, filterOptions, hookEntry, isLibraryKind, modEntry, NO_FILTERS, serverEntry, shownEntries, skillEntry, typeButtons, typeNoun, waitsForYes,
   type LibraryEntry, type LibraryFilters, type LibraryKind,
 } from "./library-model"
 import { LibraryList } from "./library-rows"
@@ -177,7 +177,7 @@ export function Library() {
             </div>
             {kind && ready && !matrix ? (
               <div className="ml-auto flex items-center gap-1.5 text-[13px] text-muted-foreground">
-                <span role="status" className={narrowed ? "tabular-nums" : "sr-only"}>{narrowed ? `${shown.length} of ${entries.length}` : [`${entries.filter((entry) => entry.kind !== "mods").length} ${typeLabel(kind).toLowerCase()}`, ...listed].join(", ")}</span>
+                <span role="status" className={narrowed ? "tabular-nums" : "sr-only"}>{narrowed ? `${shown.length} of ${entries.length}` : [`${entries.filter((entry) => entry.kind !== "mods").length} ${typeNoun(kind)}`, ...listed].join(", ")}</span>
                 {narrowed && shown.length ? <ClearFilters onClear={clear} /> : null}
               </div>
             ) : null}
@@ -203,12 +203,12 @@ export function Library() {
         {kind === "hooks" && ready ? <ModsUnread mods={mods} className={`${COLUMN} pb-3`} /> : null}
         {kind === "mcp" && state.data?.mcpStashError ? (
           <div className={`${COLUMN} pb-3`}>
-            <Alert variant="destructive"><AlertDescription className="[overflow-wrap:anywhere]">{`Packdeck cannot read its record of the tool servers it switched off: ${state.data.mcpStashError}. Switches for installed tool servers stay locked until this is repaired.`}</AlertDescription></Alert>
+            <Alert variant="destructive"><AlertDescription className="[overflow-wrap:anywhere]">{`Packdeck cannot read its record of the MCP servers it switched off: ${state.data.mcpStashError}. Switches for installed MCP servers stay locked until this is repaired.`}</AlertDescription></Alert>
           </div>
         ) : null}
       </div>
       {!kind ? (hubTab === "native-plugins" ? <ThirdPartyPluginsView search={deferred} setSearch={librarySearch.set} /> : <InstructionsView search={deferred} setSearch={librarySearch.set} />)
-        : !ready ? <Unread embedded what="skills, hooks and tool servers" />
+        : !ready ? <Unread embedded what="skills, hooks and MCP servers" />
         : matrix ? <CoverageMatrixView kind={kind} search={deferred} setSearch={librarySearch.set} />
         : !shown.length && !groups?.length ? <Nothing kind={kind} query={query} narrowed={narrowed} rejection={Boolean(rejection)} onClear={clear} />
         : (
@@ -223,7 +223,7 @@ export function Library() {
 function SearchBox({ kind, pending }: { kind: HubTab; pending: boolean }) {
   const { librarySearch } = usePanel()
   const query = React.useSyncExternalStore(librarySearch.subscribe, librarySearch.get)
-  const label = `Search ${typeLabel(kind).toLowerCase()}`
+  const label = `Search ${typeNoun(kind)}`
   return (
     <InputGroup className="h-9 min-w-0 flex-1">
       <InputGroupAddon><SearchIcon /></InputGroupAddon>
@@ -294,14 +294,14 @@ const NONE: Record<LibraryKind, string> = {
   skills: "No skills yet. Look for the ones your agents have, or add a pack.",
   hooks: "No hooks yet. A hook is code that runs by itself. Each one stays off until you say yes.",
   agents: "No subagents here yet. Add a pack to bring some in.",
-  mcp: "No tool servers here yet. Add a pack to bring some in.",
+  mcp: "No MCP servers here yet. Add a pack to bring some in.",
   commands: "No commands here yet. Add a pack to bring some in.",
 }
 
 const UNREAD_EMPTY: Partial<Record<LibraryKind, string>> = {
   hooks: "Pack hook files could not be read",
   agents: "Pack subagent files could not be read",
-  mcp: "Pack tool server files could not be read",
+  mcp: "Pack MCP server files could not be read",
   commands: "Pack command files could not be read",
 }
 

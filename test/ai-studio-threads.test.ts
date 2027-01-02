@@ -11,6 +11,7 @@ import path from "node:path";
 import test from "node:test";
 import { engineFromEnv } from "../src/engine.ts";
 import type { NetworkOptions, TransportResponse } from "../src/net-guard.ts";
+import { getPrompt } from "../src/prompts.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { fixture, gitArchive, plainRepository, stubNetwork } from "./local-git.ts";
 
@@ -48,7 +49,7 @@ test("a revise request carries the person's words and every skill file, and its 
   const words = "Put breaking changes first, under their own heading.";
   const request = engine.draftRequest(draft.id, words, { revise: true }) as Request;
   assert.equal(request.kind, "revise");
-  assert.deepEqual({ id: request.prompt.id, version: request.prompt.version }, { id: "revise", version: 1 });
+  assert.deepEqual({ id: request.prompt.id, version: request.prompt.version }, { id: "revise", version: getPrompt("revise").version });
   assert.ok(request.prompt.text.includes(words));
   assert.ok(request.prompt.text.includes("Keep the name release-notes."));
   assert.ok(request.prompt.text.includes("One heading per change type."));
@@ -152,7 +153,7 @@ test("a build thread keeps each request as shown and each reply, refused ones wi
   assert.deepEqual(thread.messages.map((message: { role: string }) => message.role), ["request", "reply", "reply", "event"]);
   assert.equal(thread.messages[0].text, shown.prompt.text);
   assert.equal(thread.messages[0].sha256, shown.sha256);
-  assert.deepEqual(thread.messages[0].prompt, { id: "build-skill", version: 2 });
+  assert.deepEqual(thread.messages[0].prompt, { id: "build-skill", version: getPrompt("build-skill").version });
   assert.equal(thread.messages[1].accepted, false);
   assert.match(thread.messages[1].error, /invalid reply/);
   assert.equal(thread.messages[1].text, "{\"name\": \"release-notes\"}");

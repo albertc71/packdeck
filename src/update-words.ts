@@ -8,7 +8,7 @@ export function versionLine(review: UpdateReview): string | null {
   return review.commit ? `Commit ${review.commit.from} to ${review.commit.to}` : null;
 }
 
-const PART_NOUN = { hook: "hook", server: "tool server" } as const;
+const PART_NOUN = { hook: "hook", server: "MCP server" } as const;
 
 // One line for each kind of part and change, such as "1 hook changed".
 export function partGroups(parts: ReviewPart[]): Array<{ kind: ReviewPart["kind"]; change: ReviewPart["change"]; title: string; note: string; parts: ReviewPart[] }> {

@@ -159,7 +159,7 @@ Google's [Antigravity terms](https://antigravity.google/terms/), as read on 15 D
 - The prompt is the request you read, then a short text (prompt `send-agent`, which you can edit in Plugins) asking `agy` to write a build's files into its working folder.
 - The working folder is new and empty, and Packdeck removes it afterwards. For a build or fix, the files `agy` wrote there are the reply; otherwise its last answer is.
 - When `agy` asks for a permission, the panel or the terminal shows what it asks to do with `agy`'s own choices, and `agy` gets the one you press. Packdeck never answers by itself. A permission `agy` does not ask for, because your own `agy` settings already allow it, shows no question.
-- `agy` runs with your own settings, so it can use the tools, tool servers and skills you gave it. It is not confined to the scratch folder.
+- `agy` runs with your own settings, so it can use the tools, MCP servers and skills you gave it. It is not confined to the scratch folder.
 - API key and Google Cloud project variables are not passed to it.
 - `--model` asks `agy` for that model, and the Send stops if `agy` does not offer it or answers with another.
 - Cancel, the ten-minute limit and cancelling the draft stop `agy` and the programs it started.
@@ -180,7 +180,7 @@ It runs this with the request on standard input, in a new empty folder it remove
 claude -p --output-format stream-json --verbose --include-partial-messages --tools "" --setting-sources "" --strict-mcp-config --no-session-persistence --model <model> --system-prompt <Send prompt>
 ```
 
-So the model has no tools; your Claude Code settings, hooks, tool servers, `CLAUDE.md` files and Packdeck's profile plugins do not load; and no session is saved. The stream-json output lets the desktop app show the reply as it is written; only the final result line is the reply that is checked.
+So the model has no tools; your Claude Code settings, hooks, MCP servers, `CLAUDE.md` files and Packdeck's profile plugins do not load; and no session is saved. The stream-json output lets the desktop app show the reply as it is written; only the final result line is the reply that is checked.
 
 ### Variables Packdeck removes
 

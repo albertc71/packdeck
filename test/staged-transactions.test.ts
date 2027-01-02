@@ -474,7 +474,7 @@ test("the built-in checks name a chosen skill's front matter hook and tool serve
   const warnings = staged.checks!.findings.filter((finding) => finding.rule === "hook" || finding.rule === "tool-server").map((finding) => [finding.rule, finding.file, finding.message]);
   assert.deepEqual(warnings, [
     ["hook", "skills/check/SKILL.md", `${where}a hook on PreToolUse runs this command on its own: node \${CLAUDE_PLUGIN_ROOT}/tools/run.js`],
-    ["tool-server", "skills/check/SKILL.md", `${nowhere}the tool server notes starts this program: node \${CLAUDE_PLUGIN_ROOT}/tools/run.js`],
+    ["tool-server", "skills/check/SKILL.md", `${nowhere}the MCP server notes starts this program: node \${CLAUDE_PLUGIN_ROOT}/tools/run.js`],
   ]);
   const fit = (agent: string) => staged.checks!.compatibility!.agents.find((row) => row.agent === agent)!.parts.filter((row) => row.part !== "skills").map((row) => [row.part, row.support]);
   assert.deepEqual(fit("claude"), [["hooks", "loads"]]);
@@ -527,8 +527,8 @@ test("the built-in checks warn about every front matter hook and tool server, wh
   const nowhere = "In the front matter of skills/check/SKILL.md, where no agent runs it, ";
   const warnings = staged.checks!.findings.filter((finding) => finding.rule === "hook" || finding.rule === "tool-server").map((finding) => finding.message).sort();
   assert.deepEqual(warnings, [
-    `${nowhere}the tool server notes starts this program: node \${CLAUDE_PLUGIN_ROOT}/tools/one.js`,
-    `${nowhere}the tool server notes starts this program: node \${CLAUDE_PLUGIN_ROOT}/tools/two.js`,
+    `${nowhere}the MCP server notes starts this program: node \${CLAUDE_PLUGIN_ROOT}/tools/one.js`,
+    `${nowhere}the MCP server notes starts this program: node \${CLAUDE_PLUGIN_ROOT}/tools/two.js`,
     `${where}a hook on PreToolUse runs this command on its own: node \${CLAUDE_PLUGIN_ROOT}/tools/pre.js`,
     `${where}a hook on toString runs this command on its own: node \${CLAUDE_PLUGIN_ROOT}/tools/odd.js`,
   ]);
@@ -552,7 +552,7 @@ test("compatibility notes front matter hooks beside a config's hooks of the same
   const row = (agent: string) => staged.checks!.compatibility!.agents.find((fit) => fit.agent === agent)!.parts.find((fit) => fit.part === "hooks")!;
   assert.deepEqual(row("claude"), { part: "hooks", support: "loads", runsCode: true, throughPackdeck: true, note: "Some are declared in a skill's front matter, so they run only while that skill is in use." });
   assert.equal(row("codex").support, "loads");
-  assert.equal(row("codex").note, "Codex runs a plugin hook, in its app and its command line, only after you review and trust it in Codex as well. Codex loads those a config declares, but reads no hooks or tool servers from a command's, subagent's or skill's front matter.");
+  assert.equal(row("codex").note, "Codex runs a plugin hook, in its app and its command line, only after you review and trust it in Codex as well. Codex loads those a config declares, but reads no hooks or MCP servers from a command's, subagent's or skill's front matter.");
 });
 
 // An agent that loads a config's hooks but not those in front matter fits only partly, through Packdeck too.
@@ -799,7 +799,7 @@ test("approved import of a plugin with parts and no skills keeps its parts and c
   assert.equal(add.status, 0, add.stderr);
   const parts = JSON.parse(run(env, "parts", "Tools").stdout) as { kind: string; name?: string; label?: string }[];
   assert.deepEqual(parts.filter((part) => part.kind === "command").map((part) => part.name), ["commit.md", "git/push.md", "release_notes.md"]);
-  assert.ok(parts.some((part) => part.label === "tool server notes"));
+  assert.ok(parts.some((part) => part.label === "MCP server notes"));
 });
 
 // A skill's own front matter hook runs a file of its plugin; Save keeps that file so the hook can be offered for a yes.

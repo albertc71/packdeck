@@ -34,7 +34,7 @@ const GUARD = JSON.stringify({
 });
 const NOTES = { notes: { command: "node", args: ["${CLAUDE_PLUGIN_ROOT}/scripts/notes.js"] } };
 const SCRIPTS = { "scripts/guard.js": "process.exit(0);\n", "scripts/notes.js": "process.stdin.resume();\n" };
-const EVERY_KIND = "commands, subagents, hooks and tool servers";
+const EVERY_KIND = "commands, subagents, hooks and MCP servers";
 
 const EVERY_PART: Record<string, string> = {
   ".claude-plugin/plugin.json": JSON.stringify({ name: "team-pack" }),
@@ -209,9 +209,9 @@ test("bounded check: whichever combination of a pack's manifest, hooks, MCP, com
       kind: "server",
       member: "mcp",
       tab: "mcp",
-      words: "tool servers",
+      words: "MCP servers",
       own: mcpFile,
-      partRow: { kind: "unread", packId: "team-pack", file: mcpFile, reason: `any tool servers declared in ${mcpFile} cannot be shown; Packdeck could not read ${mcpFile}` },
+      partRow: { kind: "unread", packId: "team-pack", file: mcpFile, reason: `any MCP servers declared in ${mcpFile} cannot be shown; Packdeck could not read ${mcpFile}` },
     },
   ];
 
@@ -831,10 +831,10 @@ test("panel UI keeps affected tabs visible at count 0, renders amber notices nam
       {
         tab: "mcp",
         file: ".mcp.json",
-        region: "Pack tool server files Packdeck could not read",
-        items: "tool servers",
-        emptyHeading: "Pack tool server files could not be read",
-        forbiddenEmpty: "No tool servers here yet",
+        region: "Pack MCP server files Packdeck could not read",
+        items: "MCP servers",
+        emptyHeading: "Pack MCP server files could not be read",
+        forbiddenEmpty: "No MCP servers here yet",
       },
       {
         tab: "commands",
@@ -886,7 +886,7 @@ test("panel UI keeps affected tabs visible at count 0, renders amber notices nam
     assert.ok(doc.querySelector('section[aria-label="Pack hook files Packdeck could not read"]'), "Hooks still warns for hooks/hooks.json");
 
     for (const [tab, region, itemText] of [
-      ["mcp", "Pack tool server files Packdeck could not read", "notes"],
+      ["mcp", "Pack MCP server files Packdeck could not read", "notes"],
       ["commands", "Pack command files Packdeck could not read", "/deploy"],
       ["agents", "Pack subagent files Packdeck could not read", "tester"],
     ] as const) {

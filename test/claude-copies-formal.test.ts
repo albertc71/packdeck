@@ -21,8 +21,8 @@ const toolkit = fileURLToPath(new URL("fixtures/toolkit/", import.meta.url));
 const PARTS = [
   { label: "hook on PostToolUse matching Edit|Write", name: "hook on PostToolUse", file: "hooks/hooks.json", mark: "format.js" },
   { label: "hook on PreToolUse matching Bash", name: "hook on PreToolUse", file: "hooks/hooks.json", mark: "guard.sh" },
-  { label: "tool server notes", name: "tool server notes", file: ".mcp.json", mark: "notes.js" },
-  { label: "tool server docs", name: "tool server docs", file: ".mcp.json", mark: "docs.example.com" },
+  { label: "MCP server notes", name: "MCP server notes", file: ".mcp.json", mark: "notes.js" },
+  { label: "MCP server docs", name: "MCP server docs", file: ".mcp.json", mark: "docs.example.com" },
   { label: "hook on Stop in skills/review-pr/SKILL.md", name: "hook on Stop", file: "skills/review-pr/SKILL.md", mark: "guard.sh" },
 ];
 

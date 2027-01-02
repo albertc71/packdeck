@@ -57,7 +57,7 @@ test("Review opens the pack's whole list, and one press allows exactly the ticke
   const { doc, open, rows, titles, allow, tickOf, press, approvals, hashes, need } = await withGuardKit(t);
   await open();
   assert.equal(doc.querySelector("#content h1")!.textContent, "guard-kit wants to run code");
-  assert.deepEqual(titles(), ["Hook, after each use of Edit or Write", "Hook, when a session starts", "Tool server, guard", "Tool server, reviewsRefused"]);
+  assert.deepEqual(titles(), ["Hook, after each use of Edit or Write", "Hook, when a session starts", "MCP server, guard", "MCP server, reviewsRefused"]);
   assert.deepEqual(rows().map((row) => row.querySelector("pre")!.textContent), [
     "sh ${CLAUDE_PLUGIN_ROOT}/after-edit.sh",
     "node ${CLAUDE_PLUGIN_ROOT}/check.js",
@@ -68,7 +68,7 @@ test("Review opens the pack's whole list, and one press allows exactly the ticke
   assert.match(rows()[0].textContent!, new RegExp(`after-edit\\.shSHA-256 ${shown.PostToolUse.slice(0, 4)}…${shown.PostToolUse.slice(-4)}`));
   assert.match(rows()[2].textContent!, /Can use the network\./);
   assert.match(rows()[3].textContent!, /Packdeck never lets this run: .*package runner/);
-  assert.ok(!tickOf("Tool server, reviews"), "a refused part has nothing to tick");
+  assert.ok(!tickOf("MCP server, reviews"), "a refused part has nothing to tick");
   assert.match(doc.querySelector('[data-testid="pack-review"]')!.textContent!, /3 things\. Untick any you do not want\. Packdeck refuses 1 more\./);
   assert.equal(allow().textContent, "Allow these 3");
 
@@ -96,10 +96,10 @@ test("a file changed while the list was open refuses the press and shows the new
 test("a part refused alone or all at once leaves Needs you, gets no yes and can still be read", async (t) => {
   const { doc, open, press, tickOf, titles, approvals, need, allow } = await withGuardKit(t);
   await open();
-  tickOf("Tool server, guard").click();
-  await waitForDom(doc, "Refuse it", () => doc.querySelector('[aria-label="Refuse Tool server, guard"]'));
-  doc.querySelector<HTMLElement>('[aria-label="Refuse Tool server, guard"]')!.click();
-  await waitForDom(doc, "the row gone", () => !titles().includes("Tool server, guard") && allow().textContent === "Allow these 2");
+  tickOf("MCP server, guard").click();
+  await waitForDom(doc, "Refuse it", () => doc.querySelector('[aria-label="Refuse MCP server, guard"]'));
+  doc.querySelector<HTMLElement>('[aria-label="Refuse MCP server, guard"]')!.click();
+  await waitForDom(doc, "the row gone", () => !titles().includes("MCP server, guard") && allow().textContent === "Allow these 2");
   doc.querySelector<HTMLElement>('[aria-label="Read Hook, when a session starts"]')!.click();
   await waitForDom(doc, "its panel beside the list", () => itemPanel(doc)?.querySelector('[data-testid="runs-exactly"]'));
   press("pack-refuse-all");
@@ -216,7 +216,7 @@ test("a Send found still running leaves the pack's list on screen", async (t) =>
     await waitForDom(doc, "the running Send to be taken up", () => found && doc.querySelector("#app[aria-busy=false]"));
     assert.equal(found, 1);
     assert.equal(doc.querySelector("#content h1")?.textContent, "guard-kit wants to run code");
-    assert.deepEqual(titles(), ["Hook, after each use of Edit or Write", "Tool server, guard", "Tool server, reviewsRefused"]);
+    assert.deepEqual(titles(), ["Hook, after each use of Edit or Write", "MCP server, guard", "MCP server, reviewsRefused"]);
   } finally {
     requests["packdeck.send.cancel"]({ send: "still-running" });
     await running;

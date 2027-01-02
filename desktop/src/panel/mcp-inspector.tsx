@@ -28,7 +28,7 @@ export function McpInspector({ mcpId }: { mcpId: string }) {
   }, [state.reader])
   const secret = needs.flatMap((need) => need.kind === "secret" ? need.servers : []).find((server) => server.id === mcpId)
   const mcp = state.data ? (mcpServers.find((item) => item.id === mcpId) ?? null) : (state.mcpRead?.mcp ?? null)
-  if (!mcp) return <Missing name="Tool server not found" what="tool server" />
+  if (!mcp) return <Missing name="MCP server not found" what="MCP server" />
 
   const library = mcp.sourceKind === "library"
   const on = mcpIsOn(mcp)
@@ -43,7 +43,7 @@ export function McpInspector({ mcpId }: { mcpId: string }) {
       {library ? <ServerApproval mcp={mcp}>{runs}</ServerApproval> : (
         <>
           <StateBox title={on ? "On" : "Off"} testId="mcp-state" detail={mcp.stashed ? "Packdeck keeps its settings and puts them back when you switch it on." : mcp.readOnlyReason ? `Read-only: ${mcp.readOnlyReason}` : undefined}>
-            <PanelSwitch checked={on} focusKey="panel-switch" label={`Switch tool server ${mcp.name}`} disabled={state.busy || !canToggle} onChange={() => actions.toggleMcp(mcp.id, !on)} />
+            <PanelSwitch checked={on} focusKey="panel-switch" label={`Switch MCP server ${mcp.name}`} disabled={state.busy || !canToggle} onChange={() => actions.toggleMcp(mcp.id, !on)} />
           </StateBox>
           {runs}
         </>
@@ -132,7 +132,7 @@ function Connection({ mcp }: { mcp: McpServerRecord }) {
   const guide = buildMcpConnectionGuidance(mcp, agent, state.data ? mcpServers : undefined, labels)
   return (
     <div data-testid="mcp-check-in-agent" className="grid grid-cols-[minmax(0,1fr)] gap-3">
-      <p>Packdeck never starts or contacts a tool server, so only your agent can say whether it connects.</p>
+      <p>Packdeck never starts or contacts an MCP server, so only your agent can say whether it connects.</p>
       {mcp.harnesses.length > 1 ? (
         <div className="flex flex-wrap gap-1.5" role="group" aria-label="Select agent for connection guidance">
           {mcp.harnesses.map((h) => (

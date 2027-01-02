@@ -103,7 +103,7 @@ test("Home says each problem, its agent and how many there are, in the approved 
   const needs = healthNeeds({ health, mcpServers: [] });
   assert.deepEqual(said(needs), [
     ["unseen", "Codex cannot see 2 skills", "They sit in a folder it does not read"],
-    ["secret", "A password is saved in a file", "github tool server, Claude Code"],
+    ["secret", "A password is saved in a file", "github MCP server, Claude Code"],
     ["clipped", "A description is cut short", "test-first, in Claude Code"],
     ["unread", "Packdeck could not read ~/.codex/config.toml", "Problems in it are not listed here"],
     ["smaller", "2 smaller things", ""],
@@ -125,7 +125,7 @@ test("several credentials share one row, and a project's own server is not taken
   const github = { id: "claude-json:github", name: "github", sourceKind: "installed", harnesses: ["claude"], relativePath: ".claude.json" } as never;
   const [row, ...rest] = healthNeeds({ health: { error: "", report: report({ findings: [secret("github", "env.PASSWORD"), secret("github", "env.API_KEY"), secret("github", "env.TOKEN", "/work/api")] }) }, mcpServers: [github] });
   assert.deepEqual(rest, []);
-  assert.deepEqual([row.title, row.detail], ["3 passwords or keys are saved in a file", "github tool servers, Claude Code"]);
+  assert.deepEqual([row.title, row.detail], ["3 passwords or keys are saved in a file", "github MCP servers, Claude Code"]);
   assert.deepEqual(row.kind === "secret" && row.servers.map(({ id, project, fields }) => ({ id, project, fields })), [
     { id: "claude-json:github", project: undefined, fields: ["env.PASSWORD", "env.API_KEY"] },
     { id: undefined, project: "/work/api", fields: ["env.TOKEN"] },

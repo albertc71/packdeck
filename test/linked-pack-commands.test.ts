@@ -447,7 +447,7 @@ test("linked nested files and folders, manifest-declared paths, linked parent fo
         replaceWithLink(at("agents"), outside);
       },
       says: [
-        ["any commands, subagents, hooks and tool servers that need .claude-plugin/plugin.json", ".claude-plugin/plugin.json", "its JSON is broken"],
+        ["any commands, subagents, hooks and MCP servers that need .claude-plugin/plugin.json", ".claude-plugin/plugin.json", "its JSON is broken"],
         ["the command deploy.md", "commands/deploy.md", LINKED],
         ["any subagents in agents", "agents", LINKED],
       ],
@@ -481,7 +481,7 @@ test("linked nested files and folders, manifest-declared paths, linked parent fo
     // check. A link alone must add no warning at all.
     const exportWarnings = engine.exportProfiles().warnings.filter((line) => !brokenManifest || !line.startsWith("Packdeck 0.3.0 "));
     const expectedExport = brokenManifest
-      ? ["This export leaves out any hooks and tool servers that need .claude-plugin/plugin.json from team-pack; this computer could not read .claude-plugin/plugin.json (its JSON is broken)."]
+      ? ["This export leaves out any hooks and MCP servers that need .claude-plugin/plugin.json from team-pack; this computer could not read .claude-plugin/plugin.json (its JSON is broken)."]
       : [];
     assert.deepEqual(exportWarnings, expectedExport, `${shape}, export`);
     for (const rel of stillPublished) {

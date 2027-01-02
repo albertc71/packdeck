@@ -269,7 +269,7 @@ test('restore explains what happens to quarantined folders, hooks, tool servers 
   await until('the Restore window opens', () => restoreButton(doc));
   const text = doc.querySelector('[role="dialog"]')!.textContent ?? '';
   assert.ok(text.includes('returns quarantined folders'), text);
-  assert.ok(text.includes('removes hooks and tool servers from generated plugins and clears their approvals'), text);
+  assert.ok(text.includes('removes hooks and MCP servers from generated plugins and clears their approvals'), text);
   assert.ok(text.includes('Your library stays intact'), text);
 });
 
@@ -296,7 +296,7 @@ test('removing a pack shows the copies that still hold its parts', async t => {
   fs.writeFileSync(path.join(copy, '.mcp.json'), JSON.stringify({ mcpServers: { notes: { command: 'node', args: ['notes.js'] } } }));
   await nav('library'); await chooseMenu(doc, 'More for pstack', 'Remove pack'); button('Confirm remove').click(); await tick(); await tick();
   assert.ok(!doc.querySelector('#messages .error'));
-  assert.equal(doc.querySelector('#messages .notice:not(.info):not(.warn):not(.error) .text')?.textContent, `tool server notes without a current yes is still in ${path.join(copy, '.mcp.json')}; remove that copy or reinstall the plugin there to take it out`);
+  assert.equal(doc.querySelector('#messages .notice:not(.info):not(.warn):not(.error) .text')?.textContent, `MCP server notes without a current yes is still in ${path.join(copy, '.mcp.json')}; remove that copy or reinstall the plugin there to take it out`);
 });
 
 // Copy must not replace the clipboard with nothing after a file failed to load.
@@ -1616,7 +1616,7 @@ test('AI Studio builds a skill by copy and paste: the whole request, Save off wh
   const card = () => doc.querySelector('[aria-label=Request]')!;
   const text = card().querySelector('pre')!.textContent!;
   assert.match(text, /A skill that writes release notes from the git log/);
-  assert.match(card().textContent!, /build-skill v2/);
+  assert.match(card().textContent!, new RegExp(`build-skill v${getPrompt('build-skill').version}`));
   assert.match(card().textContent!, new RegExp(`sha256 ${createHash('sha256').update(text, 'utf8').digest('hex')}`));
   assert.match(card().textContent!, /What leaves: this text only; no files/);
   assert.ok(button('Copy prompt'));
@@ -1646,7 +1646,7 @@ test('AI Studio builds a skill by copy and paste: the whole request, Save off wh
   button('Add to profile').click();
   await until('the pack is in Daily', () => [...doc.querySelectorAll('button')].some(node => node.textContent?.trim() === 'In Daily'));
   assert.deepEqual(requests['packdeck.snapshot']().profiles.find((p: { name: string }) => p.name === 'Daily').members, [{ packId: 'built:release-notes' }]);
-  assert.match(doc.querySelector('[aria-label="Thread history"]')!.textContent!, /Request build-skill v2.*Reply checked.*Request fix-findings.*Reply checked.*Saved to the library as built:release-notes/s);
+  assert.match(doc.querySelector('[aria-label="Thread history"]')!.textContent!, new RegExp(`Request build-skill v${getPrompt('build-skill').version}.*Reply checked.*Request fix-findings.*Reply checked.*Saved to the library as built:release-notes`, 's'));
 
   await nav('installed');
   const built = [...doc.querySelectorAll('[data-skill-key]')].find(node => node.textContent?.includes('release-notes'));

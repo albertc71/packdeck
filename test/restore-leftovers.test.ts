@@ -252,10 +252,10 @@ test("POSIX preserves literal backslashes while Windows groups distinct copies u
   const byWin = new Map(win.folders.map((item) => [item.folder, item]));
   assert.equal(byWin.get(daily)?.parent, "C:\\Users\\demo\\.claude\\plugins\\cache\\packdeck");
   assert.equal(byWin.get(daily)?.relative, "pd-daily\\0.0.0");
-  assert.match(byWin.get(daily)?.summary ?? "", /hooks or tool servers/);
+  assert.match(byWin.get(daily)?.summary ?? "", /hooks or MCP servers/);
   assert.equal(byWin.get(work)?.parent, "C:\\Users\\demo\\.claude\\plugins\\cache\\packdeck");
   assert.equal(byWin.get(work)?.relative, "pd-work\\0.0.0");
-  assert.doesNotMatch(byWin.get(work)?.summary ?? "", /hooks or tool servers/, "manifest-only copy does not claim hooks or tool servers");
+  assert.doesNotMatch(byWin.get(work)?.summary ?? "", /hooks or MCP servers/, "manifest-only copy does not claim hooks or MCP servers");
   assert.match(byWin.get(work)?.summary ?? "", /unexpected plugin manifest/);
 });
 
@@ -363,7 +363,7 @@ test("engine.restore names each distinct cache copy once alongside blocked skill
     assert.equal(row.removable, true);
     assert.equal(row.parent, cacheDir);
     assert.equal(row.relative, rel);
-    assert.match(row.summary, /hooks or tool servers/);
+    assert.match(row.summary, /hooks or MCP servers/);
   }
   assert.ok(detail.details.length >= 30, `expected >= 30 full notices across both profiles, got ${detail.details.length}`);
   assert.ok(detail.details.some((line) => line.includes(mineDir!) && line.includes("already exists")));
@@ -399,7 +399,7 @@ test("Restore counts skills-only Claude cache versions alongside copies with hoo
   const plain = leftovers.folders.find((item) => item.folder === writing)!;
   assert.equal(plain.parent, cacheDir);
   assert.equal(plain.relative, path.join("pd-writing", "0.0.0"));
-  assert.doesNotMatch(plain.summary, /hooks|tool servers/);
+  assert.doesNotMatch(plain.summary, /hooks|MCP servers/);
 });
 
 // A cache name alone proves neither that a folder is a profile plugin nor that its contents can be discarded.
@@ -792,7 +792,7 @@ test("one-agent Restore names an old plugin copy without calling its approved pa
   assert.ok(leftovers);
   assert.deepEqual(leftovers.folders.map(({ folder, summary }) => ({ folder, summary })), [{
     folder: dailyCopy,
-    summary: "Claude Code kept this old plugin copy, still holding hooks or tool servers; you can remove this folder or delete the cache folder.",
+    summary: "Claude Code kept this old plugin copy, still holding hooks or MCP servers; you can remove this folder or delete the cache folder.",
   }]);
   const hook = `hook on PreToolUse is still in ${path.join(dailyCopy, "hooks", "hooks.json")}; remove that copy to take it out`;
   assert.ok(leftovers.details.includes(hook), leftovers.details.join("\n"));
@@ -889,11 +889,11 @@ test("a part record and a named server reference alone do not claim a hook or se
   fs.writeFileSync(agent, '---\nmcpServers: ["github"]\n---\nPrepare a release.\n');
   const { leftovers } = createPanelRequests(engine)["packdeck.restore"]({});
   assert.ok(leftovers);
-  assert.ok(leftovers.details.some((line) => line.includes("tool server reference github")));
+  assert.ok(leftovers.details.some((line) => line.includes("MCP server reference github")));
   assert.ok(leftovers.details.some((line) => line.includes(`is still in ${dailyCopy};`)));
   const row = leftovers.folders.find((item) => item.folder === dailyCopy);
   assert.ok(row);
-  assert.doesNotMatch(row.summary, /hooks or tool servers/);
+  assert.doesNotMatch(row.summary, /hooks or MCP servers/);
 });
 
 test("a blocked quarantined command Markdown file is counted as a leftover file, not a folder", (t) => {

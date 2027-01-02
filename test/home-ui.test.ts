@@ -591,7 +591,7 @@ test("a profile that brings a hook and a tool server names both as waiting, on e
     assert.equal(doc.querySelector('[role="dialog"] h2')!.textContent, `${verb} Shipping?`);
     const code = [...doc.querySelectorAll('[role="dialog"] [aria-label="Parts that run code"] li')].map((row) => row.textContent);
     assert.equal(code.length, 2, `${verb} names the hook and the tool server: ${code}`);
-    assert.ok(code.some((row) => /^Hook: PreToolUse matching Bash/.test(row!)) && code.some((row) => /^Tool server: notes-search/.test(row!)), `${code}`);
+    assert.ok(code.some((row) => /^Hook: PreToolUse matching Bash/.test(row!)) && code.some((row) => /^MCP server: notes-search/.test(row!)), `${code}`);
     assert.ok(code.every((row) => /Off until you say yes/.test(row!)), `${code}`);
     await confirmProfileImpact(doc, until);
   }
@@ -708,7 +708,7 @@ test("Home is drawn before it looks for problems, then lists each with one next 
   assert.equal(count(), "4");
   const text = (kind: string) => doc.querySelector(`[data-need="${kind}"]`)!.textContent!;
   assert.match(text("unseen"), /^Codex cannot see 2 skills/);
-  assert.match(text("secret"), /^A password is saved in a file.*github tool server, Claude Code/);
+  assert.match(text("secret"), /^A password is saved in a file.*github MCP server, Claude Code/);
   assert.match(text("clipped"), /^A description is cut short.*test-first, in Claude Code/);
 
   await press("unseen", "Show");
@@ -726,7 +726,7 @@ test("Home is drawn before it looks for problems, then lists each with one next 
   assert.equal(rows().length, 4);
 
   await press("secret", "Open");
-  await waitForDom(doc, "the tool server's settings", () => doc.querySelector('[data-testid="mcp-config"] [role="alert"]'));
+  await waitForDom(doc, "the MCP server's settings", () => doc.querySelector('[data-testid="mcp-config"] [role="alert"]'));
   assert.match(doc.querySelector('[data-testid="mcp-config"] [role="alert"]')!.textContent!, /env\.PASSWORD is written out in ~\/\.claude\.json\. Put it in an environment variable/);
   assert.ok(!doc.documentElement.outerHTML.includes("offline-example-2386"));
   assert.equal(asked.filter((name) => name === "packdeck.doctor").length, 1, "opening rows asks nothing again");
@@ -795,7 +795,7 @@ test("the first screen lists every problem but skills an agent cannot see, a lis
 
   // The repaired file can be checked now, and it holds a key of its own.
   await press("secret", "Show");
-  assert.match(words("secret"), /github and search tool servers/);
+  assert.match(words("secret"), /github and search MCP servers/);
   assert.ok(buttons("secret").length > 1);
   settings('"--region", "eu"');
   fs.writeFileSync(path.join(dir, "home", ".copilot/mcp-config.json"), '{ "mcpServers": {} }');
@@ -1375,7 +1375,7 @@ test("a clash says what agents do with each kind of item, on Home, in the skill'
     ["Two versions of tidy", "Daily and Review each have one. Agents load every one they get."],
     ["Two versions of hook pretooluse:Bash:echo hi", "Daily and Review each have one. Agents run every one they get."],
     ["Two versions of subagent reviewer", "Daily and Review each have one. Agents load every one they get."],
-    ["Two versions of tool server notes", "Daily and Review each have one. Claude Code uses each different one. Codex and Grok Build terminal use only one."],
+    ["Two versions of MCP server notes", "Daily and Review each have one. Claude Code uses each different one. Codex and Grok Build terminal use only one."],
     ["Two versions of command ship", "Daily and Review each have one. Agents load every one they get."],
   ]);
   await nav("installed");
@@ -1403,7 +1403,7 @@ test("a hook that two profiles share is said to run in each, and the other kinds
     ["Two profiles hold tidy", "Daily and Review hold the same one. Agents need it once."],
     ["Two profiles hold hook pretooluse:Bash:echo hi", "Daily and Review hold the same one. Agents run every one they get."],
     ["Two profiles hold subagent reviewer", "Daily and Review hold the same one. Agents need it once."],
-    ["Two profiles hold tool server notes", "Daily and Review hold the same one. Agents need it once."],
+    ["Two profiles hold MCP server notes", "Daily and Review hold the same one. Agents need it once."],
     ["Two profiles hold command ship", "Daily and Review hold the same one. Agents need it once."],
   ]);
   await openProfile(doc, "Daily");
@@ -1578,7 +1578,7 @@ test("after a failed check the Library says it could not read the library, whate
     assert.deepEqual(working.map((control) => control.getAttribute("aria-label") ?? control.textContent), [], `every switch and Allow waits for the check under ${type}`);
 
     await failedCheck();
-    assert.equal(doc.querySelector('[data-testid="library-unread"]')!.textContent, "Packdeck could not read your libraryYour skills, hooks and tool servers show here once it can.Try again", type);
+    assert.equal(doc.querySelector('[data-testid="library-unread"]')!.textContent, "Packdeck could not read your libraryYour skills, hooks and MCP servers show here once it can.Try again", type);
     assert.equal(Boolean(doc.querySelector("#skills-search")), false, `no unusable search box while snapshot failed under ${type}`);
     const addButton = doc.querySelector<HTMLButtonElement>("#open-add");
     assert.ok(addButton && !addButton.className.includes("bg-brand"), `Add stays outline beside filled Try again under ${type}`);
@@ -1586,7 +1586,7 @@ test("after a failed check the Library says it could not read the library, whate
     const expectedTabs = ["skills", "hooks", ...(type === "agents" || type === "mcp" || type === "commands" ? [type] : [])];
     assert.deepEqual(shownTabs, expectedTabs, `only Skills, Hooks and the open type stay while snapshot failed under ${type}`);
     assert.equal([...doc.querySelectorAll('[data-focus-key^="hub-tab:"]')].some((node) => /\d/.test(node.textContent ?? "")), false, `no type button shows a count under ${type}`);
-    assert.doesNotMatch(doc.querySelector("#content")!.textContent ?? "", /No (skills|hooks|subagents|tool servers|commands)|0 /, `no empty library or zero count under ${type}`);
+    assert.doesNotMatch(doc.querySelector("#content")!.textContent ?? "", /No (skills|hooks|subagents|MCP servers|commands)|0 /, `no empty library or zero count under ${type}`);
     assert.ok(!itemPanel(doc), `no item stays open under ${type}`);
     pass();
     press("read-again");

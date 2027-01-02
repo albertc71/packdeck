@@ -1460,7 +1460,7 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
   };
   const serversIn = (value: Record<string, unknown>, relative: string, kind: "mcpServers" | "lspServers", base: string[]) => {
     if (!value || typeof value !== "object" || Array.isArray(value)) return;
-    const what = kind === "mcpServers" ? "tool server" : "language server";
+    const what = kind === "mcpServers" ? "MCP server" : "language server";
     for (const [name, server] of Object.entries(value)) {
       step?.();
       if (!server || typeof server !== "object" || Array.isArray(server)) continue;

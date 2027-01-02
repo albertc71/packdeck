@@ -184,7 +184,7 @@ test("all 9 MCP sources, supported command folders, profile membership, hand-edi
   assert.ok(notices.some((n) => n.includes("added by hand") || n.includes("could not restore MCP server claude-json-srv")));
   assert.equal(JSON.parse(fs.readFileSync(cjPath, "utf8")).mcpServers["claude-json-srv"].command, "hand-edited-cmd");
 
-  // The built panel: a profile's page, Tool servers, a server's yes and no in its panel, Commands and Ctrl+K
+  // The built panel: a profile's page, MCP, a server's yes and no in its panel, Commands and Ctrl+K
   const handlers = createPanelRequests(engine);
   const called: string[] = [];
   mount(async (name, input) => {
@@ -198,16 +198,19 @@ test("all 9 MCP sources, supported command folders, profile membership, hand-edi
   await waitForDom(doc, "profiles nav", () => Boolean(doc.querySelector('[data-focus-key="nav:profiles"]') && called.includes("packdeck.snapshot")));
   assert.equal(called.includes("packdeck.parts"), false, "startup should reuse snapshot partSummaries instead of a second full audit");
 
-  // The profile's own page lists the tool server with the yes it waits for
+  // The profile's own page lists the MCP server with the yes it waits for
   await openProfile(doc, "Work");
   const waiting = [...doc.querySelectorAll('ul[aria-label="In Work"] li')].find((row) => row.textContent?.includes("safe-echo"));
   assert.match(waiting?.textContent ?? "", /Needs your yes/);
 
-  // Navigate to the tool servers & open safe-echo's panel
+  // Navigate to the MCP servers & open safe-echo's panel
   doc.querySelector<HTMLElement>('[data-focus-key="nav:skills"]')!.click();
   await waitForDom(doc, "MCP tab", () => Boolean(doc.querySelector('[data-focus-key="hub-tab:mcp"]')));
+  // The ask "Use MCP": the type's button says MCP, and a sentence says MCP servers, never a lowercased mcp.
+  assert.match(doc.querySelector('[data-focus-key="hub-tab:mcp"]')!.textContent ?? "", /^MCP/);
   doc.querySelector<HTMLElement>('[data-focus-key="hub-tab:mcp"]')!.click();
   await waitForDom(doc, "safe-echo row", () => Boolean(doc.querySelector(`[data-mcp-id="${safeEcho.id}"]`)));
+  assert.equal(doc.querySelector("#skills-search")!.getAttribute("placeholder"), "Search MCP servers");
   await openItem(doc, doc.querySelector(`[data-mcp-id="${safeEcho.id}"]`));
   await waitForDom(doc, "MCP approval panel", () => Boolean(doc.querySelector('[data-testid="mcp-approval-panel"]')));
   await openPart(doc, "files");
@@ -239,6 +242,19 @@ test("all 9 MCP sources, supported command folders, profile membership, hand-edi
   engine.toggleCommand("grok:command:deploy.md", false);
   await chooseMenu(doc, "View", "Refresh");
 
+  // The section's former name and Enter still open the section, not a server that the former words also find
+  doc.querySelector<HTMLElement>('[data-focus-key="open-palette"]')!.click();
+  await waitForDom(doc, "palette search by the former name", () => Boolean(doc.querySelector('input[aria-label="Command palette search"]')));
+  const formerInput = doc.querySelector<HTMLInputElement>('input[aria-label="Command palette search"]')!;
+  Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value")!.set!.call(formerInput, "tool server");
+  formerInput.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+  const options = () => [...doc.querySelectorAll('[role="option"] button')].map((b) => b.textContent ?? "");
+  await waitForDom(doc, "the former name's results", () => options().some((text) => text.includes("Go to MCP servers")));
+  assert.match(options()[0], /^Go to MCP servers/);
+  formerInput.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+  await waitForDom(doc, "the MCP section from Enter", () => doc.querySelector('[data-focus-key="hub-tab:mcp"]')?.getAttribute("aria-pressed") === "true");
+  assert.equal(Boolean(itemPanel(doc)), false, "Enter opened no server's panel");
+
   // Ctrl+K finds a tool server by what its state was called before, shows the state in the Library's words, and opens it
   doc.querySelector<HTMLElement>('[data-focus-key="open-palette"]')!.click();
   await waitForDom(doc, "palette search", () => Boolean(doc.querySelector('input[aria-label="Command palette search"]')));
@@ -250,6 +266,14 @@ test("all 9 MCP sources, supported command folders, profile membership, hand-edi
   await waitForDom(doc, "safe-echo palette result", () => result("safe-echo"));
   assert.match(result("safe-echo"), /Needs your yes/);
   assert.doesNotMatch(result("safe-echo"), /needs approval/i);
+  // Wording only: a search in the words the kind had before still finds the way in and the server.
+  setter.call(paletteInput, "tool servers");
+  paletteInput.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+  await waitForDom(doc, "the MCP view by its former name", () => result("Go to MCP servers"));
+  setter.call(paletteInput, "tool server needs approval");
+  paletteInput.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+  await waitForDom(doc, "safe-echo by its kind's former words", () => result("safe-echo"));
+  assert.match(result("safe-echo"), /MCP · Needs your yes/);
   paletteInput.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
   await waitForDom(doc, "MCP inspector from Ctrl+K Enter", () => Boolean(doc.querySelector('[data-testid="mcp-approval-panel"]')));
 
@@ -642,8 +666,8 @@ test("MCP Inspector Check in agent separates config state from Connection not ch
 });
 
 // VISION.md: a file Packdeck cannot read is left alone "and says so". A type the person has none of has no button, so
-// Tool servers has to stay while it holds the only notice about the record of the servers Packdeck switched off.
-test("the Tool servers button stays with no servers while its record cannot be read, and its notice names the failure", async (t) => {
+// the MCP button has to stay while it holds the only notice about the record of the servers Packdeck switched off.
+test("the MCP button stays with no servers while its record cannot be read, and its notice names the failure", async (t) => {
   let record = "";
   const { doc, nav, button, refresh } = await setup(t, undefined, (dir) => {
     record = path.join(dir, "packdeck", "disabled-mcp.json");
@@ -657,6 +681,6 @@ test("the Tool servers button stays with no servers while its record cannot be r
   await waitForDom(doc, "the MCP tab", mcpTab);
   assert.equal(doc.querySelector('[data-focus-key="hub-tab:commands"]') === null, true);
   mcpTab()!.click();
-  await waitForDom(doc, "the notice", () => /cannot read its record of the tool servers it switched off: .*corrupt/i.test(doc.querySelector('.skills-hub [role="alert"]')?.textContent ?? ""));
+  await waitForDom(doc, "the notice", () => /cannot read its record of the MCP servers it switched off: .*corrupt/i.test(doc.querySelector('.skills-hub [role="alert"]')?.textContent ?? ""));
   assert.equal(fs.readFileSync(record, "utf8"), "{corrupt", "the unreadable record is left alone");
 });

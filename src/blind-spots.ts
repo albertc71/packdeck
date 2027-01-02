@@ -401,7 +401,7 @@ function audit(homes: Homes, home: string, options: BlindSpotOptions): BlindSpot
   const skippedFolders = findSkippedFolders(loadout.agents, homes, home);
   const warnings = [...loadout.warnings];
   const records = scanMcpServers(homes, home, mcp, (file) => {
-    if (!warnings.some((warning) => warning.path === file)) warnings.push({ path: file, scope: "user", message: "Could not parse tool server settings" });
+    if (!warnings.some((warning) => warning.path === file)) warnings.push({ path: file, scope: "user", message: "Could not parse MCP server settings" });
   });
   const { clipped, budgets } = findClipping(loadout.agents, homes, home, options.contextWindowTokens, warnings);
   const bundledSkills = findBundled(home, mcp);
@@ -450,9 +450,9 @@ export function formatBlindSpotsText(audit: BlindSpotAudit): string {
   for (const item of audit.listingBudgets) {
     lines.push(`  ${item.display}: ${item.totalChars} characters against ${item.budgetChars} (${item.budgetBasis}); largest ${item.largest.map((l) => `${l.skill} ${l.chars}`).join(", ")}`);
   }
-  lines.push("", `Tool servers shipped with skills: ${audit.bundledSkills.length}`);
+  lines.push("", `MCP servers shipped with skills: ${audit.bundledSkills.length}`);
   for (const item of audit.bundledSkills) lines.push(`  ${item.server} (${item.config}): ${item.skills.join(", ")}`);
-  lines.push("", `Competing tool servers: ${audit.competingServers.length}`);
+  lines.push("", `Competing MCP servers: ${audit.competingServers.length}`);
   for (const item of audit.competingServers) {
     lines.push(`  ${item.display}: ${item.servers.length} active ${item.label.toLowerCase()} servers: ${item.servers.map((s) => s.name).join(", ")}`);
   }

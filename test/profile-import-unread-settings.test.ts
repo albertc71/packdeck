@@ -178,12 +178,12 @@ test("bounded check: whichever combination of plugin.json, hooks/hooks.json and 
   const srcParts = baseline.bundle.packs[0].parts;
   const guardId = srcParts.find((p) => p.label === "hook on PreToolUse matching Bash")!.id;
   const srcOnlyHookId = srcParts.find((p) => p.label === "hook on PreToolUse matching Write")!.id;
-  const notesId = srcParts.find((p) => p.label === "tool server notes")!.id;
-  const srcOnlyServerId = srcParts.find((p) => p.label === "tool server src-only")!.id;
+  const notesId = srcParts.find((p) => p.label === "MCP server notes")!.id;
+  const srcOnlyServerId = srcParts.find((p) => p.label === "MCP server src-only")!.id;
   const dstBaseline = exportPortableProfiles(dst.home);
   const dstParts = dstBaseline.bundle.packs[0].parts;
   const dstOnlyHookId = dstParts.find((p) => p.label === "hook on PreToolUse matching Edit")!.id;
-  const dstOnlyServerId = dstParts.find((p) => p.label === "tool server dst-only")!.id;
+  const dstOnlyServerId = dstParts.find((p) => p.label === "MCP server dst-only")!.id;
 
   saveProfiles(src.home, [
     { name: "Whole", on: false, members: [{ packId: "team-pack" }] },
@@ -309,12 +309,12 @@ test("bounded check: whichever combination of plugin.json, hooks/hooks.json and 
 
       // Pack-level unread notices must name every closed file on each side, even when neither side read any parts from it.
       const expectedNotices = [
-        ...(srcManifestClosed ? ["Any hooks and tool servers that need .claude-plugin/plugin.json from team-pack could not be compared; the exporting computer could not read .claude-plugin/plugin.json"] : []),
+        ...(srcManifestClosed ? ["Any hooks and MCP servers that need .claude-plugin/plugin.json from team-pack could not be compared; the exporting computer could not read .claude-plugin/plugin.json"] : []),
         ...(srcHooksClosed ? ["Any hooks declared in hooks/hooks.json from team-pack could not be compared; the exporting computer could not read hooks/hooks.json"] : []),
-        ...(srcServersClosed ? ["Any tool servers declared in .mcp.json from team-pack could not be compared; the exporting computer could not read .mcp.json"] : []),
-        ...(dstManifestClosed ? ["Any commands, subagents, hooks and tool servers that need .claude-plugin/plugin.json from team-pack could not be compared; this computer could not read .claude-plugin/plugin.json"] : []),
+        ...(srcServersClosed ? ["Any MCP servers declared in .mcp.json from team-pack could not be compared; the exporting computer could not read .mcp.json"] : []),
+        ...(dstManifestClosed ? ["Any commands, subagents, hooks and MCP servers that need .claude-plugin/plugin.json from team-pack could not be compared; this computer could not read .claude-plugin/plugin.json"] : []),
         ...(dstHooksClosed ? ["Any hooks declared in hooks/hooks.json from team-pack could not be compared; this computer could not read hooks/hooks.json"] : []),
-        ...(dstServersClosed ? ["Any tool servers declared in .mcp.json from team-pack could not be compared; this computer could not read .mcp.json"] : []),
+        ...(dstServersClosed ? ["Any MCP servers declared in .mcp.json from team-pack could not be compared; this computer could not read .mcp.json"] : []),
       ].sort();
       assert.deepEqual(preview.unreadFiles.map(stripErrno).sort(), expectedNotices, `${label}: unreadFiles`);
       for (const notice of preview.unreadFiles) {
@@ -572,17 +572,17 @@ test("two plugins in one pack, portable mcp.json, embedded skill hooks, missing 
   reopenPortDst();
   assert.deepEqual(
     labelsOf(portPreviewLocal, portPreviewLocal.partDifferences[0].missingLocally),
-    ["hook on PreToolUse matching Write", "tool server src-srv"],
+    ["MCP server src-srv", "hook on PreToolUse matching Write"],
     "missing hook and missing .mcp.json server stay missing when only portable plugin.json is closed",
   );
   assert.deepEqual(
     labelsOf(portPreviewLocal, portPreviewLocal.partDifferences[0].extraLocally),
-    ["hook on PreToolUse matching Edit", "tool server dst-srv"],
+    ["MCP server dst-srv", "hook on PreToolUse matching Edit"],
     "extra hook and extra .mcp.json server stay extra when only portable plugin.json is closed",
   );
   assert.deepEqual(
     portPreviewLocal.partDifferences[0].notCompared.map((n) => [n.label, stripErrno(n.reason)]),
-    [["tool server notes", "this computer could not read plugin.json"]],
+    [["MCP server notes", "this computer could not read plugin.json"]],
   );
   const reopenPortSrc = denyRead(srcPort.at("plugin.json"));
   const partialPort = exportPortableProfiles(srcPort.home);
@@ -590,17 +590,17 @@ test("two plugins in one pack, portable mcp.json, embedded skill hooks, missing 
   const portPreviewRemote = previewPortableProfileImport(dstPort.home, partialPort.json);
   assert.deepEqual(
     labelsOf(portPreviewRemote, portPreviewRemote.partDifferences[0].missingLocally),
-    ["hook on PreToolUse matching Write", "tool server src-srv"],
+    ["MCP server src-srv", "hook on PreToolUse matching Write"],
     "missing hook and missing .mcp.json server stay missing when exporting portable plugin.json is closed",
   );
   assert.deepEqual(
     labelsOf(portPreviewRemote, portPreviewRemote.partDifferences[0].extraLocally),
-    ["hook on PreToolUse matching Edit", "tool server dst-srv"],
+    ["MCP server dst-srv", "hook on PreToolUse matching Edit"],
     "extra hook and extra .mcp.json server stay extra when exporting portable plugin.json is closed",
   );
   assert.deepEqual(
     portPreviewRemote.partDifferences[0].notCompared.map((n) => [n.label, stripErrno(n.reason)]),
-    [["tool server notes", "the exporting computer could not read plugin.json"]],
+    [["MCP server notes", "the exporting computer could not read plugin.json"]],
   );
 });
 
@@ -666,7 +666,7 @@ test("a part listed only because an earlier manifest could not be read is not co
   const make = (prefix: string, matcher: string) => makePackHome(t, prefix, "two-agents", files(matcher), ["skills/sql-tuning"], daily("two-agents"));
   const [src, same, changed] = [make("packdeck-agents-src-", "Write"), make("packdeck-agents-same-", "Write"), make("packdeck-agents-dst-", "Edit")];
   const closed = [".claude-plugin/plugin.json"];
-  const blamed = (who: string) => ["hook on PreToolUse matching Read", "tool server notes"].map((label) => `${label}: ${who} could not read .claude-plugin/plugin.json`);
+  const blamed = (who: string) => ["MCP server notes", "hook on PreToolUse matching Read"].map((label) => `${label}: ${who} could not read .claude-plugin/plugin.json`);
   for (const [side, who] of [["this", "this computer"], ["exporting", "the exporting computer"]] as const) {
     assert.deepEqual(differences(previewWith(src, same, side, closed), same), { missing: [], extra: [], notCompared: blamed(who) }, `identical copies, closed on ${who}`);
   }
@@ -693,7 +693,7 @@ test("a part listed only because an earlier manifest could not be read is not co
   for (const [side, who] of [["this", "this computer"], ["exporting", "the exporting computer"]] as const) {
     assert.deepEqual(
       differences(previewWith(from, to, side, ["plugin.json"]), to),
-      { missing: [], extra: [], notCompared: [`tool server notes: ${who} could not read plugin.json`] },
+      { missing: [], extra: [], notCompared: [`MCP server notes: ${who} could not read plugin.json`] },
       `portable plugin.json closed on ${who}`,
     );
   }
@@ -745,7 +745,7 @@ test("a hook declared in a SKILL.md, command or subagent file that cannot be rea
       }, `${file} closed on ${who}`);
       assert.deepEqual(
         preview.unreadFiles.map(stripErrno),
-        [`Any hooks and tool servers declared in ${file} from team-pack could not be compared; ${who} could not read ${file}`],
+        [`Any hooks and MCP servers declared in ${file} from team-pack could not be compared; ${who} could not read ${file}`],
       );
     }
   }
@@ -756,7 +756,7 @@ test("a hook declared in a SKILL.md, command or subagent file that cannot be rea
   const reopen = denyRead(src.at("commands/deploy.md"));
   const { warnings } = exportPortableProfiles(src.home);
   reopen();
-  assert.deepEqual(warnings.filter((line) => line.startsWith("This export")).map(stripErrno), ["This export leaves out any hooks and tool servers declared in commands/deploy.md from team-pack; this computer could not read commands/deploy.md."]);
+  assert.deepEqual(warnings.filter((line) => line.startsWith("This export")).map(stripErrno), ["This export leaves out any hooks and MCP servers declared in commands/deploy.md from team-pack; this computer could not read commands/deploy.md."]);
 
   const closedFolder = previewWith(src, dst, "this", ["skills/sql-tuning"]);
   assert.equal(closedFolder.unreadFiles.length, 1, `one closed folder is named once, got ${closedFolder.unreadFiles.join(" | ")}`);
@@ -891,10 +891,10 @@ test("bounded check: whichever command, subagent and manifest files and folders 
     const about = (file: string) => {
       const pick = blamed.has(file) ? (file.startsWith("commands/") ? "commands" : "subagents") : null;
       if (is(file, "linked") || is(file, "too large")) return pick ? [couldNotCompare(`${pick} declared in`, file, is(file, "linked") ? LINK : " (it is larger than 5 MB)")] : [];
-      return is(file, "closed") ? [couldNotCompare(`${pick ? `${pick}, ` : ""}hooks and tool servers declared in`, file)] : [];
+      return is(file, "closed") ? [couldNotCompare(`${pick ? `${pick}, ` : ""}hooks and MCP servers declared in`, file)] : [];
     };
     const notices = is(manifest, "closed")
-      ? [couldNotCompare("commands, subagents, hooks and tool servers that need", manifest)]
+      ? [couldNotCompare("commands, subagents, hooks and MCP servers that need", manifest)]
       : [
           ...(is("commands", "linked") ? [couldNotCompare("commands in", "commands", LINK)] : [deploy, rollback].flatMap(about)),
           ...(is("agents", "linked") ? [couldNotCompare("subagents in", "agents", LINK)] : [tester, reviewer].flatMap(about)),
@@ -974,8 +974,8 @@ test("a picked command or subagent in a pack with two plugins is matched to its 
     unread: [DEPLOY_PICK, TESTER_PICK],
     unchecked: [],
     picks: [
-      couldNotCompare("commands, hooks and tool servers declared in", "plugins/web/commands/deploy.md"),
-      couldNotCompare("subagents, hooks and tool servers declared in", "plugins/web/agents/tester.md"),
+      couldNotCompare("commands, hooks and MCP servers declared in", "plugins/web/commands/deploy.md"),
+      couldNotCompare("subagents, hooks and MCP servers declared in", "plugins/web/agents/tester.md"),
     ],
   };
   assert.deepEqual(says("plugins/web/commands/deploy.md", "plugins/web/agents/tester.md"), both);

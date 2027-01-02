@@ -105,7 +105,7 @@ function PaletteDialog() {
             aria-controls={resultsId}
             aria-activedescendant={active}
             aria-label="Command palette search"
-            placeholder="Search skills, hooks, subagents, tool servers, commands, packs, profiles or actions…"
+            placeholder="Search skills, hooks, subagents, MCP servers, commands, packs, profiles or actions…"
             className="h-7 border-0 bg-transparent px-0 text-sm focus-visible:outline-none"
             value={query}
             onChange={(e) => { setQuery(e.target.value); select(0) }}

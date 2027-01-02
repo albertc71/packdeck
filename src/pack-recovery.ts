@@ -393,7 +393,7 @@ export function assertRestoredSkills(
         const parts = packParts(candidateFilesDir, { ...existing, skills: [] }, undefined, { allowPackageRunners: true });
         const hasPayload = parts.some((group) => group.commands.length > 0 || group.agents.length > 0 || group.hooks.length > 0 || group.servers.length > 0);
         if (!hasPayload) {
-          throw new PackdeckError(`${existing.id} cannot be restored because the source no longer holds any verifiable commands, subagents, hooks or tool servers; Packdeck left the library copy alone`, "REFUSED");
+          throw new PackdeckError(`${existing.id} cannot be restored because the source no longer holds any verifiable commands, subagents, hooks or MCP servers; Packdeck left the library copy alone`, "REFUSED");
         }
       }
     }

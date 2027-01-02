@@ -188,7 +188,7 @@ export async function updatePack(home: string, id: string, locked: <T>(run: () =
       ? gitContentsChanged(old, beforeRoot, legacy ?? pack, packFilesRoot(scratch, id), next, fresh !== digest)
       : before !== after;
     const saved = changed || !pack.refresh ? after : before;
-    const result: UpdateResult = { id, before, after: saved, changed, effects: [changed ? `Updated ${id} from ${before.slice(0, 12)} to ${after.slice(0, 12)}. Review changed hooks and tool servers before enabling them.` : `${id} is up to date at ${saved.slice(0, 12)}.`] };
+    const result: UpdateResult = { id, before, after: saved, changed, effects: [changed ? `Updated ${id} from ${before.slice(0, 12)} to ${after.slice(0, 12)}. Review changed hooks and MCP servers before enabling them.` : `${id} is up to date at ${saved.slice(0, 12)}.`] };
     const replacement = { ...next, skills: next.skills.map((skill) => ({ ...skill, directory: path.join(target, path.relative(from, skill.directory)) })) };
     savePack(scratch, replacement);
     const prepared = writeDigest(from);

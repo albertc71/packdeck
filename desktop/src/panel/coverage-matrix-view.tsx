@@ -31,7 +31,7 @@ import {
   type MatrixStatusFilter,
 } from "./coverage-matrix"
 import { COLUMN } from "./home-parts"
-import { typeLabel, type LibraryKind } from "./library-model"
+import { typeNoun, type LibraryKind } from "./library-model"
 import { ModsUnread } from "./mod-inspector"
 import { count, SHARED_FOLDER_WARNING } from "./model"
 import { modCounts } from "./mods-model"
@@ -281,7 +281,7 @@ export function CoverageMatrixView({
             </Toggle>
           ) : null}
           <div className="ml-auto flex items-center gap-1.5 text-[13px] text-muted-foreground">
-            <span role="status" className="tabular-nums">{(everyType ? [`${filtered.length} of every type`] : [`${filtered.length - filteredMods.length} ${typeLabel(kind).toLowerCase()}`, ...modCounts(filteredMods)]).concat(count(columns.length, "agent")).join(" · ")}</span>
+            <span role="status" className="tabular-nums">{(everyType ? [`${filtered.length} of every type`] : [`${filtered.length - filteredMods.length} ${typeNoun(kind)}`, ...modCounts(filteredMods)]).concat(count(columns.length, "agent")).join(" · ")}</span>
             {activeFilters ? <ClearFilters onClear={clearFilters} /> : null}
           </div>
         </div>

@@ -212,7 +212,7 @@ test("bounded check: nested skill files carry no unapproved hooks, tool servers 
           for (const file of grokNestedPaths) assert.equal(fs.readFileSync(file, "utf8"), stripped, `${label}: Grok nested file must match stripped text`);
           if (shape !== "plain") {
             assert.ok(
-              onReport.effects.some((line) => line.includes(`${placement} of the skill parent`) && line.includes("nested skill files do not carry hooks or tool servers")),
+              onReport.effects.some((line) => line.includes(`${placement} of the skill parent`) && line.includes("nested skill files do not carry hooks or MCP servers")),
               `${label}: missing unified nested notice: ${onReport.effects.join("\n")}`,
             );
             assert.equal(

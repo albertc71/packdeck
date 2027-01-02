@@ -2654,7 +2654,7 @@ test("bounded check: Antigravity Loadout excludes undelivered profile parts and 
 
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: entityAllowRoots(homes), registerWithCli: false });
   const added = engine.add(packDir, []);
-  const issuesPart = engine.parts().find((p) => p.kind === "server" && p.label === "tool server issues")!;
+  const issuesPart = engine.parts().find((p) => p.kind === "server" && p.command === "https://issues.example.test/api")!;
   assert.equal(issuesPart.status, "needs-yes");
   engine.allowPart(issuesPart.id, issuesPart.hash);
   engine.createProfile("Work");

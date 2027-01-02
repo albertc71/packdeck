@@ -48,7 +48,7 @@ packdeck restore                         # put your agents' settings back
 
 - **Agents:** Claude Code, Codex and the Grok Build terminal take whole profiles. The Grok Build desktop app, formerly Cursor, gets them through Claude Code. In Antigravity, Pi, GitHub Copilot CLI, Kimi Code CLI and OpenCode you switch skills one by one. [What works in each agent](docs/agents.md)
 - **Your files:** Packdeck does not edit the skill files you already have. It changes only its own entries in your agents' settings, or moves a skill's folder aside when an agent has no setting for it. [How a skill is switched](docs/switching.md)
-- **Your yes:** a hook or tool server from a pack runs only after you have read it and allowed that exact version. [Plugin parts](docs/plugin-parts.md)
+- **Your yes:** a hook or MCP server from a pack runs only after you have read it and allowed that exact version. [Plugin parts](docs/plugin-parts.md)
 
 ## Learn more
 

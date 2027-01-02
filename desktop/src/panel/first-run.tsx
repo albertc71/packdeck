@@ -155,7 +155,7 @@ export function FirstRun({ onImport }: { onImport: () => void }) {
   )
 }
 
-const KIND = { skill: "Skill", hook: "Hook", mcp: "Tool server", agent: "Subagent", command: "Command" } as Record<string, string>
+const KIND = { skill: "Skill", hook: "Hook", mcp: "MCP server", agent: "Subagent", command: "Command" } as Record<string, string>
 
 function CheckStep({ rows, reached, unreached, onBack }: { rows: CoverageRow[]; reached: AgentIdentity[]; unreached: AgentIdentity[]; onBack: () => void }) {
   const { state, set, run, profiles, agents } = usePanel()
@@ -183,7 +183,7 @@ function CheckStep({ rows, reached, unreached, onBack }: { rows: CoverageRow[]; 
   const others = (capture?.included ?? []).filter((item) => item.kind !== "skill")
   const unavailable = (capture?.omitted ?? []).filter((item) => item.kind === "folder")
   const otherOmitted = (capture?.omitted ?? []).filter((item) => item.kind !== "folder")
-  const otherNames = nameList(others.map((item) => `${(KIND[item.kind] ?? item.kind).toLowerCase()} ${item.name}`))
+  const otherNames = nameList(others.map((item) => `${item.kind === "mcp" ? KIND.mcp : (KIND[item.kind] ?? item.kind).toLowerCase()} ${item.name}`))
   const shown = skills.map((item) => ({ name: item.name, have: found.get(item.name) ?? new Set<string>() })).sort((a, b) => a.name.localeCompare(b.name))
   const picked = skills.filter((item) => !left.has(item.name))
   const id = `profile:${settled}`

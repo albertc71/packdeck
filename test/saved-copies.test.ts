@@ -406,7 +406,7 @@ test("withdrawing a package-runner part or hook still removes it from the genera
       const pack = engine.add(source);
       engine.setPackageRunners(true);
       const findPart = (label: string) => engine.parts().find((item) => "hash" in item && item.label === label) as { id: string; hash: string };
-      const runner = findPart("tool server github");
+      const runner = findPart("MCP server github");
       const hook = findPart("hook on PostToolUse matching Edit|Write");
       engine.allowPart(runner.id, runner.hash);
       engine.allowPart(hook.id, hook.hash);

@@ -45,7 +45,7 @@ test("Who has what says On, no yes only beside the agent whose copy holds the to
     fs.cpSync(held, folder, { recursive: true });
     nav("skills");
     await refresh();
-    await waitForDom(doc, "the Tool servers button", () => find('[data-focus-key="hub-tab:mcp"]'));
+    await waitForDom(doc, "the MCP servers button", () => find('[data-focus-key="hub-tab:mcp"]'));
     find('[data-focus-key="hub-tab:mcp"]')!.click();
     await waitForDom(doc, "the server's row", () => find(row));
     const shown: string[] = [];

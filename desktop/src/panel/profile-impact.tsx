@@ -97,7 +97,7 @@ export function ProfileImpact() {
       {code.length ? (
         <ul aria-label="Parts that run code" className="mt-3 list-none p-0">
           {code.map((part, index) => (
-            <SheetRow key={part.id ?? index} title={`${part.kind === "hook" ? "Hook" : "Tool server"}: ${partName(part)}`}
+            <SheetRow key={part.id ?? index} title={`${part.kind === "hook" ? "Hook" : "MCP server"}: ${partName(part)}`}
               detail={part.status === "allowed" ? "Allowed by you" : part.status === "refused" ? part.refused ?? "Refused, it stays off" : part.status === "changed" ? "Changed since you allowed it. Off until you say yes." : "Off until you say yes"}>
               {part.status !== "allowed" ? <Button variant="outline" className={SMALL} aria-label={`Review ${partName(part)}`} onClick={() => review(part)}>Review</Button> : null}
             </SheetRow>

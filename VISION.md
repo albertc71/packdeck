@@ -16,7 +16,7 @@ Restore puts back the exact bytes of a settings file that held nothing else, and
 
 ## Code runs only on a yes for its exact bytes
 
-A hook or tool server runs only after a person gives a yes for its exact config and files, typed for each part or given by one press on a pack's full list shown on screen, and a changed file needs a new yes.
+A hook or MCP server runs only after a person gives a yes for its exact config and files, typed for each part or given by one press on a pack's full list shown on screen, and a changed file needs a new yes.
 A pack part is refused when it starts through a program that downloads code, or through a wrapper such as env or cmd.
 A pack part that starts through a package runner is refused unless the person has turned package runners on in settings; the yes still binds its exact bytes.
 An interpreter runs only a script inside the pack, and a file outside the pack is refused.
@@ -49,4 +49,4 @@ It is not a sandbox: a program running as the same account can still edit what P
 Each pack is added by a person, from a link or a folder, and Packdeck updates it from its source only when the person turns that setting on, showing each update it takes.
 
 A change aligns when it makes a switch, a restore or an approval act only on entries that Packdeck can match to its own record.
-A change should be resisted when it writes into an agent's settings or a skill folder without a record of what Packdeck put there, or lets any hook, tool server, view or pack part run without a yes for its exact bytes.
+A change should be resisted when it writes into an agent's settings or a skill folder without a record of what Packdeck put there, or lets any hook, MCP server, view or pack part run without a yes for its exact bytes.
