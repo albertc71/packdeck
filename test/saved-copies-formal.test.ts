@@ -8,12 +8,12 @@ import path from "node:path";
 import test from "node:test";
 
 import { desktopLeftovers } from "../desktop/src/panel/home-model.ts";
-import { installedOn, withSavedCopies } from "../desktop/src/panel/hub-shared.ts";
-import { hasStatus, keptOn, skillEntry } from "../desktop/src/panel/library-model.ts";
+import { installedOn, savedOnlySkills, withSavedCopies } from "../desktop/src/panel/hub-shared.ts";
+import { canPick, hasStatus, keptOn, skillEntry } from "../desktop/src/panel/library-model.ts";
 import type { CatalogSkill, HarnessSkillState, HarnessSkillStateKind, InstalledSkill } from "../desktop/src/panel/model.ts";
 import { computeBlindSpots } from "../src/blind-spots.ts";
 import { defaultHomes, skillLinkName } from "../src/paths.ts";
-import { savedProfileCopies } from "../src/saved-copies.ts";
+import { newlyBehindSavedCopyEffects, savedProfileCopies } from "../src/saved-copies.ts";
 import type { HarnessId, SavedCopy } from "../src/types.ts";
 
 const product = <T extends Record<string, readonly unknown[]>>(axes: T) =>
@@ -172,5 +172,108 @@ test("bounded check: the desktop app is never said to be unable to see a skill a
     const given = one.folder === ".codex/skills" || one.copy === "holds";
     // An app that is not on this computer, or is paused, has no row at all.
     assert.deepEqual(unseen, given || one.app !== "found" ? [] : [one.name], JSON.stringify(one));
+  }
+});
+
+test("bounded check: every skill in an enabled saved copy stays visible as on for the desktop app without duplicating existing rows (144 cases)", () => {
+  const cases = product({
+    existing: ["none", "same", "recased", "colon"] as const,
+    first: ["none", "holds", "stale"] as const,
+    second: ["none", "holds", "stale"] as const,
+    kind: ["plain", "colon"] as const,
+    recasedFolder: [false, true] as const,
+  });
+  assert.equal(cases.length, 144);
+  for (const one of cases) {
+    const folder = one.kind === "colon"
+      ? (one.recasedFolder ? "Team-Notes" : "team-notes")
+      : (one.recasedFolder ? "Alpha" : "alpha");
+    const declared = one.kind === "colon" ? "team:notes" : undefined;
+    const expectedName = declared ?? folder;
+    const makeCopy = (profile: string, stateKind: "none" | "holds" | "stale"): SavedCopy[] => stateKind === "none" ? [] : [{
+      profile,
+      skills: [folder],
+      behind: stateKind === "stale" ? [folder] : [],
+      refresh: stateKind === "stale" ? [`claude plugin uninstall pd-${profile.toLowerCase()}@packdeck --scope user --keep-data`] : [],
+      ...(declared ? { names: { [folder]: declared } } : {}),
+    }];
+    const copies = [...makeCopy("Work", one.first), ...makeCopy("Play", one.second)];
+    const existingName = one.existing === "none" ? null
+      : one.existing === "same" ? (one.kind === "colon" ? "team:notes" : "alpha")
+      : one.existing === "recased" ? (one.kind === "colon" ? "TEAM:NOTES" : "ALPHA")
+      : (one.kind === "colon" ? "team-notes" : "other");
+    const existing = existingName ? [{ name: existingName }] : [];
+    const added = savedOnlySkills(existing, copies);
+    const which = JSON.stringify(one);
+    const held = one.first !== "none" || one.second !== "none";
+    const alreadyCovered = existingName !== null && !(one.kind === "plain" && one.existing === "colon");
+    if (!held || alreadyCovered) {
+      assert.deepEqual(added, [], which);
+      continue;
+    }
+    assert.equal(added.length, 1, which);
+    const record = { ...added[0], signature: "", searchText: "" } as CatalogSkill;
+    assert.equal(record.name, expectedName, which);
+    assert.equal(record.savedOnly, true, which);
+    const entry = skillEntry(record, undefined);
+    assert.equal(entry.on, true, which);
+    assert.equal(canPick(entry), false, which);
+    assert.equal(hasStatus(entry, DESKTOP, "on"), true, which);
+    assert.equal(hasStatus(entry, "all", "on"), true, which);
+    for (const off of ["off", "quarantined", "external-off", "idle"]) {
+      assert.equal(hasStatus(entry, DESKTOP, off), false, `${off} ${which}`);
+      assert.equal(hasStatus(entry, "all", off), false, `all ${off} ${which}`);
+    }
+    const staleCount = [one.first, one.second].filter((s) => s === "stale").length;
+    assert.equal(record.saved?.refresh.length, staleCount, which);
+  }
+});
+
+test("bounded check: newlyBehindSavedCopyEffects reports only skills newly behind or newly enabled per profile (180 cases)", () => {
+  const cases = product({
+    before: ["off", "fresh", "behind-a", "behind-ab"] as const,
+    after: ["off", "fresh", "behind-a", "behind-b", "behind-ab"] as const,
+    second: ["none", "already-behind", "newly-behind"] as const,
+    naming: ["folder", "declared", "known"] as const,
+  });
+  assert.equal(cases.length, 180);
+  const toBehind = (stateKind: "off" | "fresh" | "behind-a" | "behind-b" | "behind-ab"): string[] | null =>
+    stateKind === "off" ? null
+      : stateKind === "fresh" ? []
+      : stateKind === "behind-a" ? ["team-a"]
+      : stateKind === "behind-b" ? ["plain-b"]
+      : ["team-a", "plain-b"];
+  const makeCopy = (profile: string, behind: string[] | null, declared: boolean): SavedCopy[] => behind === null ? [] : [{
+    profile,
+    skills: ["team-a", "plain-b"],
+    behind,
+    refresh: behind.length ? [`claude plugin uninstall pd-${profile.toLowerCase()}@packdeck --scope user --keep-data`] : [],
+    ...(declared ? { names: { "team-a": "team:a" } } : {}),
+  }];
+  for (const one of cases) {
+    const declared = one.naming === "declared";
+    const known = one.naming === "known" ? ["team:a"] : [];
+    const before = [
+      ...makeCopy("Daily", toBehind(one.before), declared),
+      ...(one.second === "already-behind" ? makeCopy("Review", ["plain-b"], declared) : []),
+    ];
+    const after = [
+      ...makeCopy("Daily", toBehind(one.after), declared),
+      ...(one.second === "none" ? [] : makeCopy("Review", ["plain-b"], declared)),
+    ];
+    const effects = newlyBehindSavedCopyEffects(before, after, known);
+    const which = JSON.stringify(one);
+    const nameA = one.naming === "folder" ? "team-a" : "team:a";
+    const beforeDaily = new Set(toBehind(one.before) ?? []);
+    const afterDaily = toBehind(one.after) ?? [];
+    const expectedDaily = afterDaily.filter((f) => !beforeDaily.has(f)).map((f) => f === "team-a" ? nameA : f);
+    const expected: string[] = [];
+    if (expectedDaily.length) {
+      expected.push(`Grok Build desktop still loads ${expectedDaily.join(", ")} from Claude Code's saved copy of Daily. To take ${expectedDaily.length === 1 ? "it" : "them"} out, run \`claude plugin uninstall pd-daily@packdeck --scope user --keep-data\`.`);
+    }
+    if (one.second === "newly-behind") {
+      expected.push("Grok Build desktop still loads plain-b from Claude Code's saved copy of Review. To take it out, run `claude plugin uninstall pd-review@packdeck --scope user --keep-data`.");
+    }
+    assert.deepEqual(effects, expected, which);
   }
 });

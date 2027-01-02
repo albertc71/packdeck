@@ -3,7 +3,7 @@
 
 import type { AgentIdentity } from "@/components/harness-icons"
 import { agentName, HARNESSES } from "../../../src/harness-registry.ts"
-import { holdsSkill } from "../../../src/skill-folder.ts"
+import { copyHoldsFolders, holdsSkill, skillNameKey } from "../../../src/skill-folder.ts"
 import type { DedupeOverlap, DedupeReport } from "../../../src/dedupe"
 import type { HookDialect, HookTestPreview } from "../../../src/hook-runner"
 import type { AgentRecord, DuplicateStatus, HarnessId, HookRecord, McpServerRecord, SavedCopy, SlashCommandRecord, UnreadPackFile } from "../../../src/types"
@@ -858,11 +858,13 @@ export function summarizeContents(input: {
   }
 }
 
+export const SAVED_COPY_PACK_ID = "saved-copy"
+
 // The desktop app has what Claude Code's saved copy of a profile holds, whatever its folders and Packdeck's switches say,
 // so it is never shown as off for such a skill.
 export function withSavedCopies<T extends Omit<CatalogSkill, "signature" | "searchText">>(item: T, copies: SavedCopy[]): T {
   const desktop: HarnessId = "cursor"
-  const held = copies.filter((copy) => holdsSkill(copy.skills, item.name))
+  const held = copies.filter((copy) => copyHoldsFolders(copy.skills, copy.names, item.name))
   if (!held.length) return item
   const names = held.map((copy) => copy.profile)
   const through = `through the ${wordList(names)} ${names.length === 1 ? "profile" : "profiles"}`
@@ -880,7 +882,62 @@ export function withSavedCopies<T extends Omit<CatalogSkill, "signature" | "sear
     saved: {
       through,
       only: !folder,
-      refresh: held.filter((copy) => holdsSkill(copy.behind, item.name)).map((copy) => ({ profile: copy.profile, commands: copy.refresh })),
+      refresh: held.filter((copy) => copyHoldsFolders(copy.behind, copy.names, item.name)).map((copy) => ({ profile: copy.profile, commands: copy.refresh })),
     },
   }
+}
+
+// Skills still loaded by the desktop app from an enabled Claude Code saved copy after their pack or installed folder
+// is gone, so they stay visible in the Library with their renew commands until the copy is renewed.
+export function savedOnlySkills(
+  existing: ReadonlyArray<Pick<CatalogSkill, "name">>,
+  copies: SavedCopy[],
+): Array<Omit<CatalogSkill, "signature" | "searchText">> {
+  if (!copies.length) return []
+  const byKey = new Map<string, { name: string; folder: string }>()
+  for (const copy of copies) {
+    for (const folder of copy.skills) {
+      const declared = copy.names?.[folder]
+      const matched = existing.some((item) =>
+        holdsSkill([folder], item.name) || (declared !== undefined && item.name.toLowerCase() === declared.toLowerCase()),
+      )
+      if (matched) continue
+      const key = skillNameKey(declared ?? folder)
+      const prev = byKey.get(key)
+      if (!prev || (declared && prev.name === prev.folder)) byKey.set(key, { name: declared ?? folder, folder })
+    }
+  }
+  const pack = { id: SAVED_COPY_PACK_ID, author: "Claude Code", source: "Claude Code saved profile copies", skills: [] }
+  return [...byKey.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([key, { name, folder }]) => {
+      const plain: Omit<CatalogSkill, "signature" | "searchText"> = {
+        key: `${SAVED_COPY_PACK_ID}:${key}`,
+        name,
+        packId: SAVED_COPY_PACK_ID,
+        packTitle: "Claude Code saved copies",
+        folderName: folder,
+        sourceKind: "saved-copy",
+        sourceLabel: "Saved copy",
+        sourceHarness: "cursor",
+        compactPath: "Claude Code saved copy",
+        harnesses: [],
+        states: [],
+        system: false,
+        quarantined: false,
+        isSymlink: false,
+        canToggle: false,
+        isOn: false,
+        hasExternalOff: false,
+        tags: [],
+        copies: 1,
+        reach: [],
+        kept: [],
+        savedOnly: true,
+        pack,
+        skill: { name, packId: SAVED_COPY_PACK_ID, folderName: folder },
+      }
+      const held = withSavedCopies(plain, copies)
+      return { ...held, compactPath: held.saved ? `On ${held.saved.through}` : held.compactPath }
+    })
 }

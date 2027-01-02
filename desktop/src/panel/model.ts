@@ -13,8 +13,8 @@ import type { Reached, SwitchIndex } from "./skill-switches"
 import { HARNESSES, oldAgentNames } from "../../../src/harness-registry"
 import { harnessIconKeyFromPackId, type AgentIdentity, type HarnessIconKey } from "@/components/harness-icons"
 
-import { agentList, count, followsSwitch, HARNESS_LABELS, hubTabShown, inProfile, installedOn, isSkillMember, isWholePackMember, keptByLink, keptInPlace, lockReasons, NO_READER_NOTE, packSwitchState, profileActivity, readerless, restorable, skillSwitchText, unreadPackFilesForTab, unreadPackTitle, withSavedCopies, wordList } from "./hub-shared"
-export { agentList, followsSwitch, HARNESS_LABELS, hubTabShown, inProfile, installedOn, isSkillMember, isWholePackMember, keptByLink, keptInPlace, lockReasons, NO_READER_NOTE, packSwitchState, readerless, restorable, skillSwitchText, unreadPackFilesForTab, unreadPackTitle, wordList }
+import { agentList, count, followsSwitch, HARNESS_LABELS, hubTabShown, inProfile, installedOn, isSkillMember, isWholePackMember, keptByLink, keptInPlace, lockReasons, NO_READER_NOTE, packSwitchState, profileActivity, readerless, restorable, SAVED_COPY_PACK_ID, savedOnlySkills, skillSwitchText, unreadPackFilesForTab, unreadPackTitle, withSavedCopies, wordList } from "./hub-shared"
+export { agentList, followsSwitch, HARNESS_LABELS, hubTabShown, inProfile, installedOn, isSkillMember, isWholePackMember, keptByLink, keptInPlace, lockReasons, NO_READER_NOTE, packSwitchState, readerless, restorable, SAVED_COPY_PACK_ID, skillSwitchText, unreadPackFilesForTab, unreadPackTitle, wordList }
 export type { AgentRecord, DedupeReport, DuplicateStatus, GrokDedupeMode, HealthReport, HookDialect, HookLeftOut, HookRecord, HookSharedReaders, HookTestPreview, HookTestResult, McpDriftRecord, McpServerRecord, McpTransportKind, ProfileMemberKind, SkillDriftRecord, SlashCommandRecord, SnapshotDrift, TerminalTestTarget, UnreadPackFile }
 export type HookSourceRead = { hook: HookRecord; content: string; scriptPath?: string; scriptContent?: string; reach?: ReachCard }
 export type AgentSourceRead = { agent: AgentRecord; content: string; frontmatter?: Record<string, unknown>; body: string }
@@ -323,6 +323,7 @@ export function packTitle(pack: Pick<Pack, "sourceHarness" | "agent" | "id" | "a
 
 // How the panel names a pack in a sentence: an installed folder by its agent's title.
 export function packName({ packId, pack }: { packId: string; pack?: Pack }): string {
+  if (!pack && packId === SAVED_COPY_PACK_ID) return "Claude Code saved copies"
   return packTitle(pack ?? { id: packId, author: "", source: "" })
 }
 
@@ -377,7 +378,7 @@ export type CatalogSkill = {
   packTitle: string
   relativePath?: string
   folderName?: string
-  sourceKind: "installed" | "github" | "local"
+  sourceKind: "installed" | "github" | "local" | "saved-copy"
   sourceLabel: string
   sourceHarness: HarnessIconKey | null
   compactPath: string
@@ -404,6 +405,8 @@ export type CatalogSkill = {
   kept: HarnessId[]
   // The desktop app's line when Claude Code's saved copy of a profile holds the skill.
   saved?: SavedHold
+  // Held only by Claude Code's saved copy after its pack or installed folder is gone.
+  savedOnly?: true
   installed?: InstalledSkill
   crew?: CrewBadge
   pack: Pack
@@ -458,17 +461,17 @@ export function buildCatalogSkills(
 ): CatalogSkill[] {
   const out: CatalogSkill[] = []
   const packMap = new Map(packs.map((p) => [p.id, p]))
-  function add(plain: Omit<CatalogSkill, "signature" | "searchText">) {
-    const item = withSavedCopies(plain, savedCopies)
+  function push(item: Omit<CatalogSkill, "signature" | "searchText">) {
     // The row reads its own fields (including states), the installed path and the AI badge.
     // Including pack.skills here would serialize all siblings for every copy.
     const { pack, skill, installed, ...fields } = item
     const badge = crew?.badges[item.key]
     const signature = JSON.stringify([fields, badge, pack.builtWithAi, installed?.relativePath, Boolean(installed), installed?.unreadable, skill.studioKey, item.states.map((state) => labels[state.harness])])
-    const searchText = [item.name, item.folderName, item.packId, item.packTitle, item.sourceLabel, item.compactPath, ...item.tags, ...item.harnesses, ...oldAgentNames(item.harnesses), ...item.harnesses.map((id) => labels[id])]
-      .join(" ").toLowerCase()
+    const searchText = [item.name, item.folderName, item.packId, item.packTitle, item.sourceLabel, item.compactPath, item.saved?.through, ...item.tags, ...item.harnesses, ...oldAgentNames(item.harnesses), ...item.harnesses.map((id) => labels[id])]
+      .filter(Boolean).join(" ").toLowerCase()
     out.push({ ...item, crew: badge, signature, searchText })
   }
+  const add = (plain: Omit<CatalogSkill, "signature" | "searchText">) => push(withSavedCopies(plain, savedCopies))
 
   for (const item of installed) {
     const pack = packMap.get(item.packId) ?? {
@@ -565,6 +568,8 @@ export function buildCatalogSkills(
       })
     }
   }
+
+  for (const item of savedOnlySkills(out, savedCopies)) push(item)
 
   return out
 }

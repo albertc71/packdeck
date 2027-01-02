@@ -105,7 +105,7 @@ function SkillLine({ entry, id, tile }: { entry: Extract<LibraryEntry, { kind: "
 
 const Item = React.memo(function Item({ entry, tile, details, selected, open, position, size, set, latestActions, labels }: ItemProps) {
   const id = React.useId()
-  const testable = entry.kind === "skills" || entry.kind === "agents"
+  const testable = (entry.kind === "skills" && !entry.record.savedOnly) || entry.kind === "agents"
   const agents = entry.agents.map((agent) => ({ id: agent, display: labels[agent] ?? agent }))
   // Faded logos say off. A hook Packdeck only reads may well be running, as may a mod it cannot tell about.
   const faded = !entry.on && !(entry.kind === "hooks" && hookIsReadOnly(entry.record)) && !(entry.kind === "mods" && modState(entry.record) === "unknown")
@@ -134,7 +134,7 @@ const Item = React.memo(function Item({ entry, tile, details, selected, open, po
       >
         {entry.name}
       </button>
-      {entry.kind === "skills" ? <SkillLine entry={entry} id={`${id}-line`} tile={tile} /> : <Line entry={entry} id={`${id}-line`} tile={tile} />}
+      {entry.kind === "skills" && !entry.record.savedOnly ? <SkillLine entry={entry} id={`${id}-line`} tile={tile} /> : <Line entry={entry} id={`${id}-line`} tile={tile} />}
       {note ? <span title={entry.trouble?.why} className="block truncate text-[13px] leading-[18px] text-warning-foreground">{note}</span> : null}
       {preview ? <code className="mt-1 line-clamp-2 font-mono text-xs leading-[18px] text-muted-foreground [overflow-wrap:anywhere]">{preview}</code> : null}
       {details ? <EntryFacts entry={entry} labels={labels} /> : null}
@@ -204,7 +204,7 @@ export function LibraryList({ kind, entries, groups, heading, tiles, resetKey, o
     wantMany(shown.flatMap((index) => {
       const line = lines[index]
       const drawn = !line || line.type === "group" ? [] : line.type === "row" ? [line.entry] : line.entries
-      return drawn.flatMap((entry) => entry.kind === "skills" ? [{ pack: entry.packId, skill: entry.name, relativePath: entry.record.relativePath, studioKey: entry.record.skill.studioKey }] : [])
+      return drawn.flatMap((entry) => entry.kind === "skills" && !entry.record.savedOnly ? [{ pack: entry.packId, skill: entry.name, relativePath: entry.record.relativePath, studioKey: entry.record.skill.studioKey }] : [])
     }))
     return () => wantMany([])
   }, [kind, shown, lines, generation, wantMany])
