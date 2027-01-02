@@ -726,7 +726,7 @@ test("whether a skill's SKILL.md is a file or a link, opening the skill, switche
       if (path.basename(now) === "SKILL.md") continue;
       fs.renameSync(now, `${now}.gone`);
       assert.ok(read(input).files.includes("SKILL.md"), label);
-      assert.throws(() => read({ ...input, file: "SKILL.md" }), /^Error: no file SKILL\.md$/, label);
+      assert.throws(() => read({ ...input, file: "SKILL.md" }), /^PackdeckError: no file SKILL\.md$/, label);
       fs.renameSync(`${now}.gone`, now);
     }
     for (const undo of allow) undo();
