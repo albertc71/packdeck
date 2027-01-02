@@ -910,7 +910,7 @@ export function openEngine(options: EngineOptions) {
     const disabledRoot = path.join(base, "disabled");
     const inDisabled = mapped === null ? null : underResolved(disabledRoot, disabledRoot, mapped, base);
     if (inDisabled === null || inDisabled === disabledRoot) {
-      throw new PackdeckError(`quarantined skill copy ${entry.quarantinePath} does not belong to this Packdeck library`);
+      throw new PackdeckError(`quarantined skill copy ${entry.quarantinePath} does not belong to this Packdeck library`, "REFUSED");
     }
     return { ...entry, quarantinePath: inDisabled };
   };
@@ -946,7 +946,7 @@ export function openEngine(options: EngineOptions) {
       profileOutcome: (homes, profiles, worldPacks) => profileOutcome(options.home, options, homes, profiles, worldPacks, approvals, switches),
       profileClashes: (profiles, packs) => clashes(options.home, profiles, switches, packs),
       checkQuarantine: (id, only) => {
-        if (base === null) throw new PackdeckError(`${options.home} is reached through a link or could not be checked`);
+        if (base === null) throw new PackdeckError(`${options.home} is reached through a link or could not be checked`, "REFUSED");
         const held = orderQuarantineRestores(
           quarantine
             .filter((entry) => entry.packId === id && (!only || only.includes(entry.id)))

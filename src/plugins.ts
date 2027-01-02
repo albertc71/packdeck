@@ -991,7 +991,7 @@ export function readHistory(home: string): HistoryFile {
 
 function assertPlainHistoryFile(file: string): void {
   const info = fs.lstatSync(file, { throwIfNoEntry: false });
-  if (info && !info.isFile()) throw new PackdeckError(`${file} is not a plain file`);
+  if (info && !info.isFile()) throw new PackdeckError(`${file} is not a plain file`, "REFUSED");
 }
 
 // Called under the write lock before an Apply; what it returns says, once that Apply has stopped, whether nothing of its set
@@ -1087,7 +1087,7 @@ export function applyChangeSet(configuredHome: string, host: Host, set: ChangeSe
           ?? underResolved(home, home, entry.quarantinePath);
         const inDisabled = mapped === null ? null : underResolved(disabledRoot, disabledRoot, mapped, home);
         if (inDisabled === null || inDisabled === disabledRoot) {
-          throw new PackdeckError(`quarantined skill copy ${entry.quarantinePath} does not belong to this Packdeck library`);
+          throw new PackdeckError(`quarantined skill copy ${entry.quarantinePath} does not belong to this Packdeck library`, "REFUSED");
         }
         track(inDisabled);
       }
