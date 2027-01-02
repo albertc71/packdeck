@@ -906,12 +906,12 @@ test("real packdeck CLI profile edits, switches, harnesses, installed, dedupe --
     assert.ok(dedupeFix.stderr.includes(`Packdeck could not open ${claudeSkills} (EACCES)`), dedupeFix.stderr);
 
     const launchClosedSkill = runCli(root, ["launch-cmd", "--skill", "code-review", "--harness", "claude", "--cwd", root]);
-    assert.equal(launchClosedSkill.status, 1);
+    assert.equal(launchClosedSkill.status, 3);
     assert.ok(launchClosedSkill.stderr.includes(`no skill found: code-review; Packdeck could not open ${claudeSkills} (EACCES)`), launchClosedSkill.stderr);
     assert.doesNotMatch(launchClosedSkill.stderr, /, stat '/);
 
     const launchClosedPos = runCli(root, ["launch-cmd", "code-review", "--harness", "claude", "--cwd", root]);
-    assert.equal(launchClosedPos.status, 1);
+    assert.equal(launchClosedPos.status, 3);
     assert.ok(launchClosedPos.stderr.includes(`no skill or agent found: code-review; Packdeck could not open ${claudeSkills} (EACCES)`), launchClosedPos.stderr);
     assert.doesNotMatch(launchClosedPos.stderr, /, stat '/);
 
