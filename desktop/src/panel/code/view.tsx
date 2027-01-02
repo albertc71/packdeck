@@ -8,7 +8,7 @@ import { Button } from "@/components/ui/button"
 import type { LineFlag } from "../../../../src/checks.ts"
 import { request } from "../model"
 import { HIDDEN } from "./hidden"
-import { blocksOf, codeLines, colorable, crowded, HIDDEN_OR_RETURN, hiddenPieces, languageOf, pagesOf, PAGE_LINES, type Lang, type Piece } from "./text"
+import { blocksOf, codeLines, colorable, crowded, HIDDEN_OR_RETURN, hiddenPieces, languageOf, pagesOf, PAGE_LINES, withProgram, type Lang, type Piece } from "./text"
 
 export function Pieces({ pieces }: { pieces: Piece[] }) {
   return <>{pieces.map((piece, at) => piece.hidden !== undefined
@@ -152,9 +152,11 @@ export type CodeViewProps = {
   flags?: LineFlag[]
   // Name a carriage return before a line feed too, rather than reading the two as one line ending.
   showReturns?: boolean
+  // How many of a command's first characters name the program it starts.
+  program?: number
 }
 
-export function CodeView({ text, file, lang, checkAs = file ?? null, checked = text, startLine = 1, testId, label, tall, height = "max-h-80", boxRef, onScroll, followEnd, onTurnPage, showReturns, flags: given }: CodeViewProps) {
+export function CodeView({ text, file, lang, checkAs = file ?? null, checked = text, startLine = 1, testId, label, tall, height = "max-h-80", boxRef, onScroll, followEnd, onTurnPage, showReturns, flags: given, program = 0 }: CodeViewProps) {
   const language = React.useMemo(() => lang === undefined ? languageOf(file, checked) : lang, [lang, file, checked])
   const marks = showReturns ? HIDDEN_OR_RETURN : HIDDEN
   // A crowded text is cut into pages inside its lines, which the colored whole is not.
@@ -176,6 +178,7 @@ export function CodeView({ text, file, lang, checkAs = file ?? null, checked = t
     if (all) return all.slice(page.line - 1, page.line - 1 + PAGE_LINES)
     return codeLines(text.slice(page.from, page.to), null, showReturns, true)
   }, [all, page, text, showReturns])
+  const drawn = React.useMemo(() => program && at === 0 ? withProgram(rows, program) : rows, [rows, program, at])
   const asked = useFlags(given ? null : checkAs, checked)
   const flags = given ?? asked.flags
   const flagged = React.useMemo(() => new Set(flags.map((flag) => flag.line)), [flags])
@@ -195,7 +198,7 @@ export function CodeView({ text, file, lang, checkAs = file ?? null, checked = t
       <pre key={at} ref={boxRef} data-testid={testId} aria-label={label} tabIndex={0} className={`code-box ${tall ? "" : `${height} overflow-auto`}`}
         onScroll={onScroll ? (event) => onScroll(event.currentTarget, at === last) : undefined}
         style={{ "--code-gutter": `${digits}ch` } as React.CSSProperties} onCopy={(event) => copySource(event)} onKeyDown={selectAllWithin}>
-        {rows.map((pieces, row) => {
+        {drawn.map((pieces, row) => {
           const number = first + row
           return (
             <span key={row} className="code-line" data-n={row === 0 && page?.continued ? "" : number} data-flagged={flagged.has(number) ? "" : undefined}><Pieces pieces={pieces} /></span>

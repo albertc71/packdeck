@@ -8,7 +8,7 @@ export const HIDDEN_OR_RETURN = new RegExp(`\\r|${HIDDEN.source}`, HIDDEN.flags)
 
 // mixed is prose that holds fenced blocks and JSON, as a request, a reply or a program's output does.
 export type Lang = "bash" | "javascript" | "typescript" | "json" | "yaml" | "toml" | "python" | "powershell" | "ruby" | "perl" | "markdown" | "markup" | "diff" | "mixed"
-export type Kind = "comment" | "string" | "variable" | "keyword" | "function" | "flag" | "number" | "url" | "inserted" | "deleted"
+export type Kind = "comment" | "string" | "variable" | "keyword" | "function" | "flag" | "number" | "url" | "inserted" | "deleted" | "program"
 // hidden is the code point of a character that is drawn as a named mark; text then holds that name.
 export type Piece = { text: string; kind?: Kind; hidden?: number }
 
@@ -323,6 +323,22 @@ export function codeLines(text: string, lang: Lang | null, showReturns?: boolean
   }
   if (line.length) lines.push(line)
   return lines
+}
+
+// The first chars of a command's text are the program it starts, marked apart so that it is read first.
+export function withProgram(lines: Piece[][], chars: number): Piece[][] {
+  let left = chars
+  return lines.map((pieces) => pieces.flatMap((piece): Piece[] => {
+    if (left <= 0) return [piece]
+    if (piece.hidden !== undefined) {
+      left -= String.fromCodePoint(piece.hidden).length
+      return [piece]
+    }
+    const head: Piece = { text: piece.text.slice(0, left), kind: "program" }
+    const rest = piece.text.slice(left)
+    left -= head.text.length
+    return rest ? [head, { ...piece, text: rest }] : [head]
+  }))
 }
 
 export const PAGE_LINES = 1000

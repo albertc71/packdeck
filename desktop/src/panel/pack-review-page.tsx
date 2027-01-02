@@ -10,6 +10,7 @@ import { nameList } from "./home-model"
 import { BACK, BIG, PAGE, Refusal, ScreenHeading, SMALL } from "./home-parts"
 import { hookLine } from "./library-model"
 import { shown as word } from "./mcp-inspector"
+import { CodeView } from "./code/view"
 import { count, packTitle, request } from "./model"
 import { seen } from "./panel-parts"
 import { usePanel, viewOn } from "./panel-state"
@@ -159,7 +160,7 @@ function Row({ part, ticked, busy, held, onTick, onRefuse, onOpen }: { part: Rev
   // A server's program and arguments are each one word, an empty one included; a hook's command is a line as written.
   const words = part.kind === "server" && part.command ? [part.command, ...(part.args ?? [])].map(word) : [part.command ?? ""]
   const command = part.url ?? words.join(" ")
-  // The program's own word is coloured, so what starts is read first. An address has none.
+  // The program's own word has a color of its own, so what starts is read first. An address has none.
   const program = part.url !== undefined ? "" : part.kind === "server" ? words[0] : command.match(/^(?:"[^"]*"|'[^']*'|[^\s"'])*/)![0]
   const names = [...(part.envKeys ?? []), ...(part.headerKeys ?? [])]
   return (
@@ -170,7 +171,7 @@ function Row({ part, ticked, busy, held, onTick, onRefuse, onOpen }: { part: Rev
         {part.refused !== null ? <p className="text-[13px] text-destructive-foreground [overflow-wrap:anywhere]">{`Packdeck never lets this run: ${part.refused}.`}</p> : null}
         <p className="text-[13px] text-muted-foreground">{plain.join(" ")}</p>
         {warnings.length ? <p className="text-[13px] text-warning-foreground [overflow-wrap:anywhere]">{warnings.join(" ")}</p> : null}
-        {command ? <pre data-testid="pack-review-command" className="mt-0.5 rounded-lg bg-background px-3 py-2 font-mono text-xs leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere]"><span className="text-brand-foreground">{seen(program)}</span>{seen(command.slice(program.length))}</pre> : null}
+        {command ? <CodeView testId="pack-review-command" text={command} lang={part.url === undefined ? "bash" : null} checkAs={part.url === undefined ? "command.sh" : null} program={program.length} showReturns tall /> : null}
         {names.length ? <p className="text-[13px] text-muted-foreground [overflow-wrap:anywhere]">{`It is given ${nameList(names)}.`}</p> : null}
         <p className="flex flex-wrap items-baseline gap-x-3 text-xs text-muted-foreground">
           <span className="min-w-0 [overflow-wrap:anywhere]">{part.files.length ? part.files.map(seen).join(", ") : "No files of the pack"}</span>

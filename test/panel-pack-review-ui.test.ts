@@ -162,7 +162,7 @@ test("each command is shown as the pack writes it, with only its program marked"
   add(origin);
   written(path.join(dir, ".packdeck", "packs.json"));
   await open("odd-kit");
-  assert.deepEqual(rows().map((row) => [row.querySelector("pre")?.textContent ?? null, row.querySelector("pre > span")?.textContent ?? null]), [
+  assert.deepEqual(rows().map((row) => [row.querySelector("pre")?.textContent ?? null, row.querySelector(".code-program") && [...row.querySelectorAll(".code-program")].map((piece) => piece.textContent).join("")]), [
     [null, null],
     ['"${CLAUDE_PLUGIN_ROOT}/done.sh" --quiet', '"${CLAUDE_PLUGIN_ROOT}/done.sh"'],
     ['node ${CLAUDE_PLUGIN_ROOT}/notes.js ""', "node"],

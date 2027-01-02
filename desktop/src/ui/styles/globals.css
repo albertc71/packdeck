@@ -482,6 +482,9 @@
   .code-deleted {
     color: var(--code-deleted);
   }
+  .code-program {
+    color: var(--brand-foreground);
+  }
   .code-hidden {
     margin: 0 1px;
     border: 1px solid var(--warning-border);
