@@ -1956,6 +1956,10 @@ function resolvePreviewInternal(
     runnable = false;
     refusedReason = "Prompt hooks are evaluated by an LLM inside the harness and have no local script command to execute.";
     warnings.push(refusedReason);
+  } else if (hook.kind === "command" && hook.prompt) {
+    runnable = false;
+    refusedReason = "Agent hooks are evaluated by an LLM inside the harness and have no local script command to execute.";
+    warnings.push(refusedReason);
   } else if (hook.sourceKind === "library") {
     if (!part) {
       runnable = false;
@@ -2167,6 +2171,7 @@ function resolvePreviewInternal(
     v: 1,
     id: hook.id,
     kind: hook.kind,
+    prompt: Boolean(hook.prompt),
     sourceKind: hook.sourceKind,
     storage: hook.storage,
     sourceFile: hook.sourceFile,

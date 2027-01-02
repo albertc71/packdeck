@@ -337,6 +337,7 @@ export interface StashedHookEntry {
     command?: string;
     argv?: string[];
     explicitArgv?: boolean;
+    prompt?: true;
     url?: string;
     timeout?: number;
     failClosed?: boolean;
