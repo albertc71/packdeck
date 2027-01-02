@@ -1,10 +1,70 @@
-# AI routes and Send in detail
+# AI routes and Send
 
-The README's [AI routes and Send](../README.md#ai-routes-and-send) section gives the steps and the routes. This page holds the limits of a Send, how accounts are connected and kept, and how the Claude Code and Antigravity routes run their programs.
+With `packdeck send` you do not have to copy a request into your own AI app and paste the reply back. In the desktop app, Send beside Copy prompt does the same for the request on screen, using its sha256. Settings connects and disconnects the Codex and Grok Build accounts the way `packdeck account connect` does.
+
+| Request | Can be sent |
+| --- | --- |
+| A mix's request | Yes |
+| A build draft's build and fix requests | Yes; through Antigravity only when the draft is not a copy of a skill |
+| A build draft's review requests | Yes, through Claude Code, Codex or Grok Build; never Antigravity |
+| An import's review requests | Yes, through Claude Code, Codex or Grok Build; never Antigravity |
+| An import's own request | No: it is a list of choices with no prompt to send |
+| Create's revise requests | Yes, through Claude Code, Codex or Grok Build; never Antigravity, because a revised skill's files may be untrusted |
+| Create's Library Organizer request | Yes, through Claude Code, Codex or Grok Build; never Antigravity |
+| Create's Ask request | Yes, through Claude Code, Codex or Grok Build; never Antigravity |
+| Ask Packdeck's request | Yes, through Claude Code, Codex or Grok Build; never Antigravity |
+
+## Sending a request
+
+1. Read the request. Run `packdeck request <draft-id>` with the options that request takes: `--text <request>` for a mix, none for a build, or `--fix` or `--review security|compatibility`.
+   - A mix's request prints the full request text as `prompt` and its `sha256`.
+   - A build, fix or review request prints the prompt itself, followed on standard error by the `packdeck send` command with its sha256.
+   - `--json` prints both.
+2. Send it. Run `packdeck send <draft-id> --agent codex --request <sha256>` with the same options. Packdeck renders the request again and refuses if its sha256 differs, so it sends only the text you read.
+   - Once a draft has expired, its request is refused before anything is sent.
+   - A mix, fix or review request is also refused once the preview it was made from has changed.
+3. Packdeck sends it and applies the reply.
+   - On Codex and Grok Build, Packdeck makes one streamed call with no tools, with the built-in Send prompt as its system prompt.
+   - On Claude Code, it starts the program you installed once for one prompt, with its tools off.
+   - On Antigravity, it starts your `agy` once as `agy acp` for one prompt, as its own agent with its own tools, and asks you about each permission it requests. From a command line, run this Send yourself in a terminal.
+   - The reply goes through the same step as a pasted one: `validate` for a mix, build or fix reply and `check --review` for a review reply.
+   - Packdeck first renders the request again, so a reply is applied only while the draft still shows the request it answers. A reply refused there changes nothing.
+
+A Send is limited to ten minutes, and each reply to the size its paste step takes. Press Ctrl+C, or run `packdeck cancel <draft-id>` from another command, to stop a running Send. It then applies nothing. [Limits of a Send](#limits-of-a-send) gives the limits, and [What a Send records](#what-a-send-records) what each applied Send records.
+
+## Routes
+
+`packdeck routes` lists each agent's route and whether it is ready:
+
+| Agent | Route | Default model |
+| --- | --- | --- |
+| Codex | Your ChatGPT plan, through `chatgpt.com/backend-api/codex/responses` | `gpt-6.1-terra` |
+| Grok Build | Your SuperGrok or X plan, through `api.x.ai/v1/responses` | `grok-4.7` |
+| Claude Code | Your Claude plan, through the Claude Code program you installed and its own sign-in | `sonnet` |
+| Antigravity | Your Google plan, through the `agy` you installed and its own sign-in | Your `agy` setting |
+
+Use `--model` to ask for another model on the same route.
+
+The Codex and Grok Build routes are off until you connect an account with Packdeck's own sign-in. The Claude Code route uses the sign-in of the program you installed. The Antigravity route is ready when `agy` is found. Sign in by running `agy` yourself, since Packdeck never reads that sign-in. [The Antigravity route](#the-antigravity-route) explains what a Send does and what Google's terms ask.
+
+There is no paid fallback. Packdeck never reads the Codex or Grok programs' logins, `~/.pi`, or API-key variables such as `OPENAI_API_KEY` or `XAI_API_KEY`.
+
+## Accounts
+
+| Command | What it does |
+| --- | --- |
+| `packdeck account connect codex` | Signs in to ChatGPT the way the Codex program does, through the browser |
+| `packdeck account connect grok` | Signs in to xAI with a device code |
+| `packdeck account list` | Shows each connected account's email and expiry, never a token |
+| `packdeck account disconnect <id>` | Removes a connected account |
+
+A local code plugin can also [pick the backend and model](#code-routes) for a Send, and another can [read a link](importing-skills.md#link-source-parsers) for an import. Each shows what it chose before anything is sent or fetched.
+
+The sections below cover each sign-in, where accounts are kept, and exactly how the Claude Code and Antigravity programs are run.
 
 ## Limits of a Send
 
-The README gives the ten-minute limit and how to stop a Send. Each reply is limited to the size its paste step takes, and Packdeck stops reading a longer one as it arrives:
+[Sending a request](#sending-a-request) gives the ten-minute limit and how to stop a Send. Each reply is limited to the size its paste step takes, and Packdeck stops reading a longer one as it arrives:
 
 | Reply | Limit |
 | --- | --- |

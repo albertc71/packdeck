@@ -1,6 +1,22 @@
 # Building with AI
 
-The README's [Build with AI](../README.md#build-with-ai) section gives the steps. This page holds the rules for the AI's reply, fix replies and saving.
+`packdeck stage build` starts a draft for a new skill or plugin written by your own AI app, such as one on your AI subscription.
+
+| Option | Meaning |
+| --- | --- |
+| `--text` | What it should do |
+| `--for` | The agents it is for: `claude`, `codex`, `antigravity`, `grok`; all of them when left out |
+| `--kind` | `skill` (the default) or `plugin` |
+
+Then:
+
+1. Run `packdeck stage build --text <request>`.
+2. Run `packdeck request <draft-id>`. It prints the whole built-in build prompt, with your words and the agents in it, for you to read and copy. On standard error it also prints the `packdeck send` command that would send the prompt through a connected AI instead. Packdeck sends it only when you run that command (see [AI routes and Send](ai-routes.md)). The fix and review requests below work the same way.
+3. Save the AI's reply, unchanged, as a JSON file and run `packdeck validate <draft-id> --draft <json-file>`. Packdeck runs the built-in checks on it.
+4. If there are findings to fix, run `packdeck request <draft-id> --fix`. It prints the fix prompt with the current skill files and findings. Validate its reply, and repeat until the checks pass.
+5. Save it. Saving writes the checked files, and only those, as new files in a library pack named `built:<name>`. A build draft made through the `packdeck` command counts as agent-made, so you save it as [Build with your own agent](build-with-your-own-agent.md) describes. No profile holds the pack, so it is off until you add it to one.
+
+The reply is one JSON object with a `name`, a `description` and `files`. It can hold at most 40 UTF-8 text files, 128 KB each and 512 KB in total. The sections below give every rule for replies, fix replies and saving.
 
 ## The reply
 
@@ -87,7 +103,7 @@ A reply without the mark replaces the whole preview. So renaming a skill whose n
 
 You can repeat the fix until the checks pass. Saving then writes the checked files, and only those, as new files in a library pack named `built:<name>`, marked `builtWithAi` with the kind, agents, prompt version and number of rounds.
 
-- A build draft made through the `packdeck` command counts as agent-made. You save it with Save in the desktop app, or with `packdeck confirm` and its typed name when the app's Settings allow it, as [Build with your own agent](../README.md#build-with-your-own-agent) describes.
+- A build draft made through the `packdeck` command counts as agent-made. You save it with Save in the desktop app, or with `packdeck confirm` and its typed name when the app's Settings allow it, as [Build with your own agent](build-with-your-own-agent.md) describes.
 - No profile holds it, so it is off until you add it to one.
 - A plugin's commands, subagents, hooks and tool servers are kept in the pack and listed by the checks; a profile that holds a built plugin whole carries them as [Plugin parts](plugin-parts.md) describes, hooks and tool servers only after their own yes.
 - A built plugin with commands, subagents, hooks or tool servers but no skills can be added to a profile whole; one holding only a manifest stays in the library.
