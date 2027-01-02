@@ -713,32 +713,30 @@ test("whole held linked skills root, Kimi-only root, relocated root, closed pare
       beforeWrite: (file) => onWrite(file),
     });
     const claudeSkills = homes.skillRoots.find((item) => item.id === "claude")!.path;
-    const codexSkills = homes.skillRoots.find((item) => item.id === "codex")!.path;
     const dotfiles = path.join(root, "dotfiles");
     const real = path.join(dotfiles, "claude-skills");
     writeSkill(path.join(real, "code-review"), "code-review");
     fs.symlinkSync(real, claudeSkills, "dir");
-    // A Codex-only profile skill matching a Codex-disabled installed skill forces apply() rollback's dedupe read to
-    // keep the skill only when closedSkillFolders is left out there too.
-    writeSkill(path.join(codexSkills, "open-skill"), "open-skill");
 
+    // A Claude-only profile skill already shadowed by ~/.claude/skills/code-review keeps its omission during
+    // apply() rollback only when rollback leaves out closedSkillFolders so copiesOutOfSight preserves the record.
     const notes = path.join(root, "notes");
-    writeSkill(path.join(notes, "skills", "open-skill"), "open-skill");
+    writeSkill(path.join(notes, "skills", "code-review"), "code-review");
     const extra = path.join(root, "extra");
     writeSkill(path.join(extra, "skills", "triage"), "triage");
     engine.add(notes);
     engine.add(extra);
     engine.scan();
-    engine.toggleInstalledSkill({ packId: "installed:codex", relativePath: "open-skill", harness: "codex", enabled: false });
-    for (const harness of ["claude", "antigravity", "grok"] as const) {
-      engine.skillSwitch("open-skill", false, "notes", { harness });
+    for (const harness of ["codex", "antigravity", "grok"] as const) {
+      engine.skillSwitch("code-review", false, "notes", { harness });
     }
     engine.createProfile("Daily");
     engine.addToProfile("Daily", "notes");
     engine.on("Daily");
 
     const pdDaily = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-daily");
-    assert.equal(fs.existsSync(path.join(pdDaily, "codex-skills", "open-skill", "SKILL.md")), true, "open-skill emitted under codex-skills before failed edit");
+    assert.equal(fs.existsSync(path.join(pdDaily, "claude-skills", "code-review", "SKILL.md")), false, "code-review omitted before failed edit");
+    assert.equal(fs.existsSync(path.join(pdDaily, "skills", "code-review", "SKILL.md")), false, "code-review omitted from shared skills before failed edit");
     const beforeDailyFiles = fs.readdirSync(pdDaily, { recursive: true, encoding: "utf8" }).sort();
     const beforeClaude = fs.readFileSync(claudeSettings, "utf8");
     let reopen: (() => void) | undefined;
@@ -755,7 +753,7 @@ test("whole held linked skills root, Kimi-only root, relocated root, closed pare
       assert.deepEqual(
         fs.readdirSync(pdDaily, { recursive: true, encoding: "utf8" }).sort(),
         beforeDailyFiles,
-        "pd-daily plugin layout rolled back intact without dropping Codex disabled state",
+        "pd-daily rollback kept code-review omitted via copiesOutOfSight",
       );
       assert.equal(engine.status().profiles.find((p) => p.name === "Daily")!.members.length, 1, "Daily members rolled back");
     } finally {
