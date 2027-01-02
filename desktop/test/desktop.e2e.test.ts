@@ -2664,6 +2664,10 @@ journey("the pack review, Hooks, Plugins and a profile each name a mod, and none
     assert.match(await panelOf(page).getByTestId("mod-state").innerText(), /^Its plugin is off\b/);
     await settled(page);
     await shot(page, `mods-plugins-panel-${width}`);
+    // Asked for: a high contrast theme drops the grey fill that says which mod's panel is open, so an outline says it there.
+    await page.emulateMedia({ forcedColors: "active" });
+    assert.deepEqual(await card.locator("li:has([data-mod-id])").evaluateAll((rows) => rows.map((row) => getComputedStyle(row).outlineStyle)), ["solid", "none"]);
+    await page.emulateMedia({ forcedColors: null });
     await closeInspector(page);
 
     const work = await openProfile(page, "Work");

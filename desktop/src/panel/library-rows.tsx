@@ -64,7 +64,7 @@ export function entrySwitchLabel(entry: LibraryEntry) {
 
 const above = "relative z-10"
 // What its fill or ring says, with a high contrast theme. Wider than the keyboard's outline, so both show on one item.
-const marked = "forced-colors:outline-4 forced-colors:-outline-offset-4 forced-colors:outline-[Highlight]"
+export const marked = "forced-colors:outline-4 forced-colors:-outline-offset-4 forced-colors:outline-[Highlight]"
 // Hidden by opacity alone, so the space stays, Tab still reaches the control and a screen reader still names it.
 // Without a pointer that hovers, such as a touch screen, there is no way to ask, so it always shows.
 const onRequest = "opacity-0 group-hover/item:opacity-100 group-has-focus-visible/item:opacity-100 [@media(hover:none)]:opacity-100"

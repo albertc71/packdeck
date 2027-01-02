@@ -15,6 +15,7 @@ import { Spinner } from "@/components/ui/spinner"
 import { agentName, oldAgentNames } from "../../../src/harness-registry"
 import type { NativePluginAgent, NativePluginRecord, NativePluginReport, NativePluginState } from "../../../src/native-plugins"
 import { COLUMN } from "./home-parts"
+import { marked } from "./library-rows"
 import { request } from "./model"
 import { modCounts, modLabel, modLine, modPlace, modRecords, shownMods } from "./mods-model"
 import { usePanel } from "./panel-state"
@@ -98,7 +99,7 @@ function PluginMods({ plugin }: { plugin: NativePluginRecord }) {
       {mods.map(({ id, mod, folder }) => {
         const open = state.reader?.kind === "mod" && state.reader.modId === id
         return (
-          <li key={id}>
+          <li key={id} className={open ? `rounded-lg ${marked}` : undefined}>
             <button type="button" data-mod-id={id} data-focus-key={`mod-inspect:${id}`} aria-expanded={open} onClick={() => open ? actions.closeReader() : actions.openModInspector(id)}
               className={`flex min-h-8 w-full cursor-pointer items-center gap-2 rounded-lg px-1.5 py-1 text-left text-[13px] transition-colors duration-120 hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring ${open ? "bg-muted" : ""}`}>
               <Badge variant={mod.problem ? "warning" : "secondary"}>{modLabel(mod)}</Badge>
