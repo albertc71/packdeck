@@ -26,14 +26,28 @@ function stat(file: string): fs.Stats | undefined {
   return fs.lstatSync(file, { throwIfNoEntry: false });
 }
 
+const CHUNK = 1 << 20;
+
+// Read in pieces above a size, since Node reads no file of more than 2 GiB at once.
+function fileSum(file: string, size: number): string {
+  const hash = createHash("sha256");
+  if (size <= CHUNK) return hash.update(fs.readFileSync(file)).digest("hex");
+  const handle = fs.openSync(file, "r"), chunk = Buffer.allocUnsafe(CHUNK);
+  try {
+    for (let read; (read = fs.readSync(handle, chunk, 0, CHUNK, null)) > 0;) hash.update(chunk.subarray(0, read));
+  } finally {
+    fs.closeSync(handle);
+  }
+  return hash.digest("hex");
+}
+
 type Tree = string | Map<string, Tree>;
 
 function readTree(file: string, readChild: (file: string) => Tree = readTree): Tree {
   const info = stat(file);
   if (!info) return ABSENT;
-  const hash = createHash("sha256");
-  if (info.isSymbolicLink()) return `l:${hash.update(fs.readlinkSync(file)).digest("hex")}`;
-  if (info.isFile()) return `f:${hash.update(fs.readFileSync(file)).digest("hex")}`;
+  if (info.isSymbolicLink()) return `l:${createHash("sha256").update(fs.readlinkSync(file)).digest("hex")}`;
+  if (info.isFile()) return `f:${fileSum(file, info.size)}`;
   if (!info.isDirectory()) throw new ChangedOutside(`Packdeck cannot verify the file type at ${file}`);
   return new Map(fs.readdirSync(file).map((name) => [name, readChild(path.join(file, name))]));
 }
@@ -64,6 +78,15 @@ export function treeDigests(file: string, below: string[][]): { whole: string; b
 
 export function writeDigest(file: string): string {
   return treeDigest(readTree(file));
+}
+
+// The same with the permissions of each file, for a comparison that is never saved.
+export function digestWithModes(file: string): string {
+  const read = (at: string): Tree => {
+    const tree = readTree(at, read);
+    return typeof tree === "string" ? `${tree} ${stat(at)?.mode}` : tree;
+  };
+  return treeDigest(read(file));
 }
 
 // The digest of a folder a set reads and does not write. A file or folder in it that refuses to be read counts as that
