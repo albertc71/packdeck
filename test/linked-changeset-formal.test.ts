@@ -31,7 +31,7 @@ import { loadApprovals, saveApprovals } from "../src/approvals.ts";
 import { checkedLogo, logoHash, readLogo } from "../src/agent-logo.ts";
 import { openEngine } from "../src/engine.ts";
 import { validateImport } from "../src/import-draft.ts";
-import { defaultHomes, entityAllowRoots } from "../src/paths.ts";
+import { defaultHomes, entityAllowRoots, packFilesRoot } from "../src/paths.ts";
 import { applyChangeSet, undoNewest } from "../src/plugins.ts";
 import { writeDigest } from "../src/plugin-writes.ts";
 import { quarantineSkill } from "../src/quarantine.ts";
@@ -736,6 +736,67 @@ test("copying a linked Packdeck library and repointing ~/.packdeck keeps Undo in
       }
       assert.equal(writeDigest(realDisabled), beforeDisabled, "quarantine tree unchanged after linked case-alias refusal");
       assert.equal(fs.existsSync(piSkillDir), false, "external restore destination unchanged after linked case-alias refusal");
+
+      // An EACCES lookup error on a differently cased nested prefix must fail closed without escaping:
+      // quarantine removal refuses cleanly as unowned, and profileOmissions falls back without aborting the response.
+      const realLstat = fs.lstatSync;
+      const aliasDisabledResolved = path.resolve(aliasDisabled);
+      const aliasLibraryResolved = path.resolve(path.join(realTarget, "Library"));
+      const eaccesMock = t.mock.method(fs, "lstatSync", ((p: fs.PathLike, opts?: fs.StatSyncOptions) => {
+        const resolved = path.resolve(String(p));
+        if (resolved === aliasDisabledResolved || resolved === aliasLibraryResolved) {
+          throw Object.assign(new Error(`EACCES: permission denied, lstat '${resolved}'`), { code: "EACCES" });
+        }
+        return realLstat(p, opts as never);
+      }) as typeof fs.lstatSync);
+      try {
+        const set = { operations: [{ op: "remove" as const, id: "pack:installed:pi" }] };
+        const checked = fx.engine.plugins.check(set);
+        assert.equal(checked.ok, false);
+        assert.match(checked.refusals.map((r) => r.text).join("; "), /does not belong to this Packdeck library/);
+        assert.throws(
+          () => fx.engine.plugins.apply(set),
+          (error: unknown) => error instanceof PackdeckError && /does not belong to this Packdeck library/.test(error.message),
+        );
+      } finally {
+        eaccesMock.mock.restore();
+      }
+      assert.equal(writeDigest(realDisabled), beforeDisabled, "quarantine tree unchanged after EACCES lookup");
+
+      // Also verify profileOmissions keeps returning its response when a differently cased nested pack prefix hits EACCES.
+      const switchOn = { operations: [{ op: "switch" as const, id: "profile:Notes", enabled: true }] };
+      fx.engine.plugins.apply(switchOn, fx.engine.plugins.check(switchOn).digest);
+      const pubFile = path.join(realTarget, "generated", "published", "pd-notes.json");
+      const pub = JSON.parse(fs.readFileSync(pubFile, "utf8")) as { leftOut?: unknown[] };
+      const aliasedOmissionDir = path.join(
+        packFilesRoot(realTarget, fx.packId).replace(`${path.sep}library${path.sep}`, `${path.sep}Library${path.sep}`),
+        "summarize",
+      );
+      pub.leftOut = [{
+        packId: fx.packId,
+        name: "summarize",
+        directory: aliasedOmissionDir,
+        eligible: ["codex"],
+        missing: ["codex"],
+        reason: "unreadable",
+      }];
+      fs.writeFileSync(pubFile, JSON.stringify(pub, null, 2));
+      const activeNotes = loadProfiles(realTarget).find((p) => p.name === "Notes");
+      assert.ok(activeNotes?.on);
+
+      const eaccesOmissionsMock = t.mock.method(fs, "lstatSync", ((p: fs.PathLike, opts?: fs.StatSyncOptions) => {
+        if (path.resolve(String(p)) === aliasLibraryResolved) {
+          throw Object.assign(new Error(`EACCES: permission denied, lstat '${aliasLibraryResolved}'`), { code: "EACCES" });
+        }
+        return realLstat(p, opts as never);
+      }) as typeof fs.lstatSync);
+      try {
+        const omissions = fx.engine.profileOmissions(activeNotes, new Set(["codex"]));
+        assert.equal(omissions.length, 1, "profileOmissions must not abort when nested case alias hits EACCES");
+        assert.equal(omissions[0].directory, aliasedOmissionDir, "unverified nested alias keeps fallback spelling");
+      } finally {
+        eaccesOmissionsMock.mock.restore();
+      }
     }
   }
 
