@@ -684,7 +684,6 @@ const INLINE_HOOK_ID_PARTS = /^(.+):([0-9a-f]{8})(?::(\d+))?$/;
 interface PeerSlotCoord {
   gi: number;
   hi: number;
-  flatEntry?: boolean;
 }
 
 function stashedEntryTargetIdentity(entry: StashedHookEntry): { prefix: string; liveHash: string; targetOcc: number } | null {
@@ -745,7 +744,7 @@ function jsonPeerOrderBounds(
   let prevPeer: PeerSlotCoord | undefined;
   let nextPeer: PeerSlotCoord | undefined;
 
-  const visit = (matcher: string, rec: Record<string, unknown>, gi: number, hi: number, flatEntry: boolean) => {
+  const visit = (matcher: string, rec: Record<string, unknown>, gi: number, hi: number) => {
     const details = extractHookDetails(rec, { copilot });
     if (!details) return;
     const identity = buildHookIdentity(
@@ -762,9 +761,9 @@ function jsonPeerOrderBounds(
     while (reservedIds.has(occ === 0 ? targetBase : `${targetBase}:${occ}`)) occ += 1;
     seenCount = occ + 1;
     if (occ < target.targetOcc) {
-      prevPeer = { gi, hi, flatEntry };
+      prevPeer = { gi, hi };
     } else if (!nextPeer) {
-      nextPeer = { gi, hi, flatEntry };
+      nextPeer = { gi, hi };
     }
   };
 
@@ -775,10 +774,10 @@ function jsonPeerOrderBounds(
     if (Array.isArray(group.hooks)) {
       for (let hi = 0; hi < group.hooks.length; hi += 1) {
         const rec = group.hooks[hi];
-        if (isRecord(rec)) visit(matcher, rec, gi, hi, false);
+        if (isRecord(rec)) visit(matcher, rec, gi, hi);
       }
     } else {
-      visit(matcher, group, gi, 0, true);
+      visit(matcher, group, gi, 0);
     }
   }
   return { prevPeer, nextPeer };
@@ -918,19 +917,16 @@ function reinsertInlineJsonHook(
         targetGroup = eventList[groupIdx] as Record<string, unknown>;
         targetGroupIndex = groupIdx;
       } else {
-        let bestIdx = -1;
-        let bestDist = Infinity;
+        let foundIdx = -1;
         for (let gi = Math.max(0, minExistGi); gi <= Math.min(eventList.length - 1, maxExistGi); gi += 1) {
-          if (!matchesMatcher(eventList[gi])) continue;
-          const dist = Math.abs(gi - groupIdx);
-          if (dist < bestDist) {
-            bestDist = dist;
-            bestIdx = gi;
+          if (matchesMatcher(eventList[gi])) {
+            foundIdx = gi;
+            break;
           }
         }
-        if (bestIdx >= 0) {
-          targetGroup = eventList[bestIdx] as Record<string, unknown>;
-          targetGroupIndex = bestIdx;
+        if (foundIdx >= 0) {
+          targetGroup = eventList[foundIdx] as Record<string, unknown>;
+          targetGroupIndex = foundIdx;
         } else if (mustStayInSameGroup) {
           const same = eventList[prevPeer!.gi];
           if (isRecord(same) && Array.isArray(same.hooks)) {

@@ -1085,6 +1085,83 @@ test("identical Grok hooks keep ~/.grok/disabled-hooks switch state on the first
     assert.deepEqual(env.engine.hookGuardrails(afterFirst.id).map((c) => c.name), ["guard-first"], tc.name);
     assert.deepEqual(env.engine.hookGuardrails(afterSecond.id).map((c) => c.name), ["guard-second"], tc.name);
   }
+
+  // With identical hooks A and B and another hook X between them, switching A off, disabling X in
+  // ~/.grok/disabled-hooks, editing config.toml, and switching A on places A directly before B without shifting X.
+  const betweenForms = [
+    {
+      name: "nested-table [A, X, B]",
+      build: (cmd: string, otherCmd: string) => [
+        `[[hooks.PreToolUse]]\nmatcher = "Bash"\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(cmd)}\ntimeout = 11\n`,
+        `[[hooks.PreToolUse]]\nmatcher = "Read"\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(otherCmd)}\ntimeout = 99\n`,
+        `[[hooks.PreToolUse]]\nmatcher = "Bash"\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(cmd)}\ntimeout = 22\n`,
+      ].join("\n"),
+    },
+    {
+      name: "inline-array [A, X, B]",
+      build: (cmd: string, otherCmd: string) => [
+        `[[hooks.PreToolUse]]\nmatcher = "Bash"\nhooks = [{ type = "command", command = ${JSON.stringify(cmd)}, timeout = 11 }]\n`,
+        `[[hooks.PreToolUse]]\nmatcher = "Read"\nhooks = [{ type = "command", command = ${JSON.stringify(otherCmd)}, timeout = 99 }]\n`,
+        `[[hooks.PreToolUse]]\nmatcher = "Bash"\nhooks = [{ type = "command", command = ${JSON.stringify(cmd)}, timeout = 22 }]\n`,
+      ].join("\n"),
+    },
+    {
+      name: "table-array [A, X, B]",
+      build: (cmd: string, otherCmd: string) => [
+        "[hooks]",
+        `PreToolUse = [{ matcher = "Bash", hooks = [{ type = "command", command = ${JSON.stringify(cmd)}, timeout = 11 }] }, { matcher = "Read", hooks = [{ type = "command", command = ${JSON.stringify(otherCmd)}, timeout = 99 }] }, { matcher = "Bash", hooks = [{ type = "command", command = ${JSON.stringify(cmd)}, timeout = 22 }] }]`,
+        "",
+      ].join("\n"),
+    },
+    {
+      name: "direct block [A, X, B]",
+      build: (cmd: string, otherCmd: string) => [
+        `[[hooks.PreToolUse]]\nmatcher = "Bash"\ntype = "command"\ncommand = ${JSON.stringify(cmd)}\ntimeout = 11\n`,
+        `[[hooks.PreToolUse]]\nmatcher = "Read"\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(otherCmd)}\ntimeout = 99\n`,
+        `[[hooks.PreToolUse]]\nmatcher = "Bash"\ntype = "command"\ncommand = ${JSON.stringify(cmd)}\ntimeout = 22\n`,
+      ].join("\n"),
+    },
+  ];
+  for (const form of betweenForms) {
+    const env = openEnv(t, "packdeck-grok-between-x-");
+    const script = path.join(env.root, "scripts", "dup.mjs");
+    const otherScript = path.join(env.root, "scripts", "other.mjs");
+    write(script, "process.exit(0); // dup\n");
+    write(otherScript, "process.exit(0); // other\n");
+    const cmd = `${JSON.stringify(process.execPath)} ${JSON.stringify(script)}`;
+    const otherCmd = `${JSON.stringify(process.execPath)} ${JSON.stringify(otherScript)}`;
+    const cfg = path.join(env.homes.grok, "config.toml");
+    write(cfg, form.build(cmd, otherCmd));
+
+    const hooks0 = env.engine.hooks({ harness: "grok" });
+    const hookA = hooks0.find((h) => h.timeout === 11)!;
+    const hookX = hooks0.find((h) => h.timeout === 99)!;
+    const hookB = hooks0.find((h) => h.timeout === 22)!;
+    env.engine.saveHookGuardrail(hookA.id, { name: "guard-a", expect: "allow" });
+    env.engine.saveHookGuardrail(hookB.id, { name: "guard-b", expect: "deny" });
+    saveTags(env.homes.packdeck, { [hookTagKey(hookA)]: ["tag-a"], [hookTagKey(hookB)]: ["tag-b"] });
+
+    env.engine.toggleHook(hookA.id, false, "grok");
+    write(path.join(env.homes.grok, "disabled-hooks"), "user:pre_tool_use[0].hooks[0]\n");
+    write(cfg, `note = "kept"\n\n${fs.readFileSync(cfg, "utf8")}`);
+    env.engine.toggleHook(hookA.id, true, "grok");
+
+    const snap = env.panel["packdeck.snapshot"]();
+    const afterX = snap.hooks.find((h) => h.timeout === 99)!;
+    const afterA = snap.hooks.find((h) => h.timeout === 11)!;
+    const afterB = snap.hooks.find((h) => h.timeout === 22)!;
+    assert.equal(afterX.groupIndex, 0, `${form.name}: X stays at group 0`);
+    assert.equal(afterX.id, hookX.id, `${form.name}: X keeps ID`);
+    assert.equal(afterX.states[0].status, "off-external", `${form.name}: X stays off-external`);
+    assert.equal(afterA.groupIndex, 1, `${form.name}: A restores directly before B`);
+    assert.equal(afterB.groupIndex, 2, `${form.name}: B stays after A`);
+    assert.equal(afterA.id, hookA.id, `${form.name}: A keeps ID`);
+    assert.equal(afterB.id, hookB.id, `${form.name}: B keeps ID`);
+    assert.deepEqual(snap.tags[hookTagKey(afterA)], ["tag-a"], `${form.name}: A keeps tags`);
+    assert.deepEqual(snap.tags[hookTagKey(afterB)], ["tag-b"], `${form.name}: B keeps tags`);
+    assert.deepEqual(env.engine.hookGuardrails(afterA.id).map((c) => c.name), ["guard-a"], `${form.name}: A keeps guardrails`);
+    assert.deepEqual(env.engine.hookGuardrails(afterB.id).map((c) => c.name), ["guard-b"], `${form.name}: B keeps guardrails`);
+  }
 });
 
 test("identical HTTP and prompt hooks keep their own IDs, tags, and switch state across non-reverse and post-edit restores", (t) => {
@@ -1558,5 +1635,113 @@ test("hand-adding a third identical hook while the second is stashed restores th
     assert.deepEqual(snap.tags[hookTagKey(found)], [tag]);
     assert.deepEqual(env.engine.hookGuardrails(found.id).map((c) => c.name), [gname]);
     assert.equal(found.states[0].status, "on");
+  }
+});
+
+test("rejoining a shifted group with no identical sibling picks the first matching group in JSON and TOML", (t) => {
+  const cases = [
+    {
+      name: "claude settings.json",
+      harness: "claude" as const,
+      setup: (env: ReturnType<typeof openEnv>) => {
+        const file = path.join(env.homes.claude, "settings.json");
+        write(file, JSON.stringify({
+          hooks: {
+            PreToolUse: [
+              { matcher: "Read", hooks: [{ type: "command", command: "echo r1" }] },
+              { matcher: "Read", hooks: [{ type: "command", command: "echo r2" }] },
+              { matcher: "Bash", hooks: [{ type: "command", command: "echo a" }, { type: "command", command: "echo b" }] },
+              { matcher: "Bash", hooks: [{ type: "command", command: "echo x" }] },
+            ],
+          },
+        }, null, 2) + "\n");
+        return {
+          dropReadGroups: () => {
+            const doc = JSON.parse(fs.readFileSync(file, "utf8")) as { hooks: { PreToolUse: Array<{ matcher?: string }> } };
+            doc.hooks.PreToolUse = doc.hooks.PreToolUse.filter((g) => g.matcher !== "Read");
+            write(file, JSON.stringify(doc, null, 2) + "\n");
+          },
+        };
+      },
+    },
+    {
+      name: "grok config.toml nested-table",
+      harness: "grok" as const,
+      setup: (env: ReturnType<typeof openEnv>) => {
+        const file = path.join(env.homes.grok, "config.toml");
+        write(file, [
+          '[[hooks.PreToolUse]]\nmatcher = "Read"\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "echo r1"\n',
+          '[[hooks.PreToolUse]]\nmatcher = "Read"\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "echo r2"\n',
+          '[[hooks.PreToolUse]]\nmatcher = "Bash"\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "echo a"\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "echo b"\n',
+          '[[hooks.PreToolUse]]\nmatcher = "Bash"\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "echo x"\n',
+        ].join("\n"));
+        return {
+          dropReadGroups: () => {
+            write(file, [
+              '[[hooks.PreToolUse]]\nmatcher = "Bash"\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "echo b"\n',
+              '[[hooks.PreToolUse]]\nmatcher = "Bash"\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "echo x"\n',
+            ].join("\n"));
+          },
+        };
+      },
+    },
+    {
+      name: "grok config.toml inline-array",
+      harness: "grok" as const,
+      setup: (env: ReturnType<typeof openEnv>) => {
+        const file = path.join(env.homes.grok, "config.toml");
+        write(file, [
+          '[[hooks.PreToolUse]]\nmatcher = "Read"\nhooks = [{ type = "command", command = "echo r1" }]\n',
+          '[[hooks.PreToolUse]]\nmatcher = "Read"\nhooks = [{ type = "command", command = "echo r2" }]\n',
+          '[[hooks.PreToolUse]]\nmatcher = "Bash"\nhooks = [{ type = "command", command = "echo a" }, { type = "command", command = "echo b" }]\n',
+          '[[hooks.PreToolUse]]\nmatcher = "Bash"\nhooks = [{ type = "command", command = "echo x" }]\n',
+        ].join("\n"));
+        return {
+          dropReadGroups: () => {
+            write(file, [
+              '[[hooks.PreToolUse]]\nmatcher = "Bash"\nhooks = [{ type = "command", command = "echo b" }]\n',
+              '[[hooks.PreToolUse]]\nmatcher = "Bash"\nhooks = [{ type = "command", command = "echo x" }]\n',
+            ].join("\n"));
+          },
+        };
+      },
+    },
+    {
+      name: "grok config.toml table-array",
+      harness: "grok" as const,
+      setup: (env: ReturnType<typeof openEnv>) => {
+        const file = path.join(env.homes.grok, "config.toml");
+        write(file, [
+          "[hooks]",
+          'PreToolUse = [{ matcher = "Read", hooks = [{ type = "command", command = "echo r1" }] }, { matcher = "Read", hooks = [{ type = "command", command = "echo r2" }] }, { matcher = "Bash", hooks = [{ type = "command", command = "echo a" }, { type = "command", command = "echo b" }] }, { matcher = "Bash", hooks = [{ type = "command", command = "echo x" }] }]',
+          "",
+        ].join("\n"));
+        return {
+          dropReadGroups: () => {
+            write(file, [
+              "[hooks]",
+              'PreToolUse = [{ matcher = "Bash", hooks = [{ type = "command", command = "echo b" }] }, { matcher = "Bash", hooks = [{ type = "command", command = "echo x" }] }]',
+              "",
+            ].join("\n"));
+          },
+        };
+      },
+    },
+  ];
+
+  for (const tc of cases) {
+    const env = openEnv(t, "packdeck-first-match-group-");
+    const { dropReadGroups } = tc.setup(env);
+    const hookA = env.engine.hooks({ harness: tc.harness }).find((h) => h.command === "echo a")!;
+    env.engine.toggleHook(hookA.id, false, tc.harness);
+    dropReadGroups();
+    env.engine.toggleHook(hookA.id, true, tc.harness);
+
+    const hooksAfter = env.engine.hooks({ harness: tc.harness });
+    const aAfter = hooksAfter.find((h) => h.command === "echo a")!;
+    const bAfter = hooksAfter.find((h) => h.command === "echo b")!;
+    const xAfter = hooksAfter.find((h) => h.command === "echo x")!;
+    assert.equal(aAfter.groupIndex, bAfter.groupIndex, `${tc.name}: A returns beside B in the first Bash group`);
+    assert.notEqual(aAfter.groupIndex, xAfter.groupIndex, `${tc.name}: A does not jump into X's group`);
   }
 });

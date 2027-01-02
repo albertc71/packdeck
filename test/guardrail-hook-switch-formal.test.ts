@@ -469,7 +469,7 @@ test("bounded check: switching hooks off or on keeps every hook's saved guardrai
       }
 
       for (const offSeq of offSeqs) {
-        const restoreOrders: Array<{ name: string; order: number[]; partial?: boolean }> = offSeq.length === 2
+        const restoreOrders: Array<{ name: string; order: number[] }> = offSeq.length === 2
           ? [
               { name: "reverse", order: [...offSeq].reverse() },
               { name: "same-order", order: [...offSeq] },
@@ -487,14 +487,12 @@ test("bounded check: switching hooks off or on keeps every hook's saved guardrai
           }
 
           // While hooks are switched off, save a new guardrail on the first remaining live hook (if any).
-          if (!restore.partial) {
-            const survivor = env.engine.hooks({ harness: layout.harness }).find((h) => h.kind === "command" && !h.stashed);
-            if (survivor && survivor.timeout !== undefined) {
-              const extra = `added-while-off-${survivor.timeout}`;
-              env.engine.saveHookGuardrail(survivor.id, { name: extra, expect: "deny" });
-              expected.get(survivor.timeout)!.push(extra);
-              assertExpected(`${seqTag} after save while off`, expected);
-            }
+          const survivor = env.engine.hooks({ harness: layout.harness }).find((h) => h.kind === "command" && !h.stashed);
+          if (survivor && survivor.timeout !== undefined) {
+            const extra = `added-while-off-${survivor.timeout}`;
+            env.engine.saveHookGuardrail(survivor.id, { name: extra, expect: "deny" });
+            expected.get(survivor.timeout)!.push(extra);
+            assertExpected(`${seqTag} after save while off`, expected);
           }
 
           for (const idx of restore.order) {
