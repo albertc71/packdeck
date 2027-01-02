@@ -738,7 +738,7 @@ test("whole held linked skills root, Kimi-only root, relocated root, closed pare
     engine.on("Daily");
 
     const pdDaily = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-daily");
-    assert.equal(fs.existsSync(path.join(pdDaily, "skills", "open-skill", "SKILL.md")), true, "open-skill emitted for Codex before failed edit");
+    assert.equal(fs.existsSync(path.join(pdDaily, "codex-skills", "open-skill", "SKILL.md")), true, "open-skill emitted under codex-skills before failed edit");
     const beforeDailyFiles = fs.readdirSync(pdDaily, { recursive: true, encoding: "utf8" }).sort();
     const beforeClaude = fs.readFileSync(claudeSettings, "utf8");
     let reopen: (() => void) | undefined;
