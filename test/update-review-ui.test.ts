@@ -98,7 +98,7 @@ test("the review shows commands and changed lines in the shared code viewer, and
   fs.writeFileSync(path.join(dir, "matt", "hooks", "report.sh"), script);
   // Two more files its hooks run: one too long for a page, and one nothing but the scroll brings into view.
   fs.writeFileSync(path.join(dir, "matt", "hooks", "long.sh"), "echo ok\n".repeat(1_100));
-  fs.writeFileSync(path.join(dir, "matt", "hooks", "more.sh"), "echo more\n");
+  fs.writeFileSync(path.join(dir, "matt", "hooks", "more.sh"), "echo zzunseen\n");
   const run = (name: string) => ({ type: "command", command: `sh "\${CLAUDE_PLUGIN_ROOT}/hooks/${name}"` });
   fs.writeFileSync(path.join(dir, "matt", "hooks", "hooks.json"),
     JSON.stringify({ hooks: { Stop: [{ hooks: [run("report.sh"), run("long.sh"), run("more.sh")] }] } }));
@@ -116,6 +116,16 @@ test("the review shows commands and changed lines in the shared code viewer, and
     observe() { below.push(() => this.see([{ isIntersecting: true }])); }
     disconnect() {}
   } });
+  // Counts the panel's readings of the last file's text: drawing nothing of a file is not yet leaving it unread.
+  let scans = 0;
+  for (const [type, name] of [["String", "match"], ["String", "matchAll"], ["RegExp", "exec"], ["RegExp", "test"]]) {
+    const proto = (dom.window as unknown as Record<string, { prototype: Record<string, (...args: unknown[]) => unknown> }>)[type].prototype;
+    const real = proto[name];
+    proto[name] = function (this: unknown, ...args: unknown[]) {
+      if (String(type === "String" ? this : args[0]).includes("zzunseen")) scans++;
+      return real.apply(this, args);
+    };
+  }
   offered().click();
   const review = () => doc.querySelector<HTMLElement>("[data-update-review]")!;
   await waitForDom(doc, "the review opens", () => review() && doc.querySelector("#app[aria-busy=false]"));
@@ -129,17 +139,24 @@ test("the review shows commands and changed lines in the shared code viewer, and
   const changed = box("report.sh");
   assert.match(file("report.sh").textContent!, /Line 4 /);
   await waitForDom(doc, "the file boxes are watched", () => below.length === 4);
-  // The keyboard reaches a long file's page buttons before its box, and either one draws that file alone.
-  const next = file("long.sh").querySelector<HTMLButtonElement>('[aria-label="Next lines of hooks/long.sh"]')!;
-  assert.ok(next && next.compareDocumentPosition(box("long.sh")) & dom.window.Node.DOCUMENT_POSITION_FOLLOWING, "the page buttons come first");
-  next.focus();
-  await waitForDom(doc, "the keyboard draws a file from its buttons", () => drawn().length === 1);
+  assert.equal(scans, 0, "an unseen file is not read");
+  // The keyboard reaching a box draws that file alone. Coming from above, it is taken on to the page buttons it passed.
+  const next = () => file("long.sh").querySelector<HTMLButtonElement>('[aria-label="Next lines of hooks/long.sh"]');
+  assert.ok(!next(), "an unseen file has no pages yet");
+  review().querySelector<HTMLElement>("h1")!.focus();
+  box("long.sh").focus();
+  await waitForDom(doc, "focus moves to the page buttons", () => next() && doc.activeElement === next());
+  assert.ok(next()!.compareDocumentPosition(box("long.sh")) & dom.window.Node.DOCUMENT_POSITION_FOLLOWING, "the page buttons come first");
   assert.deepEqual(drawn(), ["long.sh"]);
+  // Coming from below, the buttons lie ahead of the box, so focus stays on it.
+  review().querySelector<HTMLElement>('[data-focus-key="update-apply"]')!.focus();
   changed.focus();
   await waitForDom(doc, "the keyboard draws a file from its box", () => drawn().length === 2);
   assert.deepEqual(drawn(), ["long.sh", "report.sh"]);
+  assert.ok(doc.activeElement === changed);
   for (const show of below) show();
   await waitForDom(doc, "the lines show once seen", () => drawn().length === 3);
+  assert.ok(scans > 0, "the count sees a file being read");
 
   review().querySelector<HTMLButtonElement>('[data-focus-key="update-read:hook:added"]')!.click();
   await waitForDom(doc, "the command shows", () => review().querySelector(".code-box .code-line"));
