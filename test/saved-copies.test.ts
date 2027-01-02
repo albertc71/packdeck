@@ -1,0 +1,203 @@
+// Intent (PACK-749, approved plan "Show which skills the app gets through Claude Code's saved copy of a profile"): the
+// Grok Build desktop app is shown a profile's skill while Claude Code's saved copy holds it, a switch that copy does not
+// follow names the commands that renew it, and the notice's button moves only what every other agent already has off.
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+import { clashEffect, desktopLeftovers, desktopServer } from "../desktop/src/panel/home-model.ts";
+import { openEngine } from "../src/engine.ts";
+import { createPanelRequests } from "../src/panel-requests.ts";
+import { defaultHomes } from "../src/paths.ts";
+
+const matt = fileURLToPath(new URL("fixtures/matt/", import.meta.url));
+const RENEW = ["claude plugin uninstall pd-daily@packdeck --scope user --keep-data", "claude plugin install pd-daily@packdeck --scope user"];
+
+function library(t: test.TestContext) {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-saved-copy-")));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const homes = defaultHomes(root);
+  for (const folder of [".claude", ".codex", ".cursor"]) fs.mkdirSync(path.join(root, folder), { recursive: true });
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
+  const generated = path.join(homes.packdeck, "generated", "marketplace", "plugins");
+  return {
+    root, homes, engine,
+    snapshot: () => createPanelRequests(engine)["packdeck.snapshot"](),
+    // What `claude plugin install` leaves behind for each profile (Claude Code 2.1.358): a copy of the plugin folder and
+    // its record.
+    install() {
+      const records = fs.readdirSync(generated).map((slug) => {
+        const cache = path.join(root, ".claude", "plugins", "cache", "packdeck", slug, "0.0.0");
+        fs.rmSync(cache, { recursive: true, force: true });
+        fs.cpSync(path.join(generated, slug), cache, { recursive: true });
+        return [`${slug}@packdeck`, [{ scope: "user", installPath: cache, version: "0.0.0", installedAt: "2026-12-28T14:58:37.046Z", lastUpdated: "2026-12-28T14:58:37.046Z" }]];
+      });
+      fs.writeFileSync(path.join(root, ".claude", "plugins", "installed_plugins.json"), JSON.stringify({ version: 2, plugins: Object.fromEntries(records) }));
+    },
+  };
+}
+
+test("a profile's skill stays on for the desktop app until Claude Code's saved copy is renewed", (t) => {
+  const { engine, snapshot, install } = library(t);
+  const pack = engine.add(matt);
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", pack.id, "tdd");
+  engine.addToProfile("Daily", pack.id, "grill-with-docs");
+  engine.on("Daily");
+  assert.deepEqual(snapshot().savedCopies, [], "nothing is saved before Claude Code installs the plugin");
+  install();
+  const installed = snapshot();
+  assert.deepEqual(installed.savedCopies, [{ profile: "Daily", skills: ["grill-with-docs", "tdd"], behind: [], refresh: [] }]);
+  assert.deepEqual(installed.skillsLoaded.cursor, ["grill-with-docs", "tdd"]);
+
+  const off = engine.skillSwitch("tdd", false, pack.id);
+  const line = off.effects.find((effect) => effect.startsWith("Grok Build desktop still loads tdd"));
+  assert.ok(line, off.effects.join("\n"));
+  for (const command of RENEW) assert.ok(line.includes(`\`${command}\``), line);
+  const stale = snapshot();
+  assert.deepEqual(stale.savedCopies[0].behind, ["tdd"]);
+  assert.deepEqual(stale.savedCopies[0].refresh, RENEW);
+  assert.ok(stale.skillsLoaded.cursor?.includes("tdd"), "the app still loads the saved copy");
+  assert.ok(!stale.skillsLoaded.claude?.includes("tdd"), "Claude Code reads Packdeck's folder, so it has the skill off");
+
+  install();
+  const renewed = snapshot();
+  assert.deepEqual(renewed.savedCopies[0].skills, ["grill-with-docs"]);
+  assert.deepEqual(renewed.savedCopies[0].behind, []);
+  assert.deepEqual(renewed.skillsLoaded.cursor, ["grill-with-docs"]);
+
+  engine.off("Daily");
+  assert.deepEqual(snapshot().savedCopies, [], "a plugin Claude Code has turned off loads nowhere");
+});
+
+// The same intents for a skill that is gone from its folder while a profile holds it: taking it out goes through, and the
+// commands name it, not its folder.
+test("a skill that is gone can be taken out of a profile the saved copy still holds it for", (t) => {
+  const { root, engine, install } = library(t);
+  const folder = path.join(root, ".codex", "skills", "notes");
+  fs.mkdirSync(folder, { recursive: true });
+  fs.writeFileSync(path.join(folder, "SKILL.md"), "---\nname: team:notes\ndescription: Team notes.\n---\nNotes.\n");
+  engine.scan();
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", "installed:codex", "team:notes");
+  engine.on("Daily");
+  install();
+  fs.rmSync(folder, { recursive: true });
+  engine.scan();
+
+  const { profile, report } = engine.removeFromProfile("Daily", "installed:codex", "team:notes");
+  assert.deepEqual(profile.members, []);
+  assert.ok(report!.effects.some((effect) => effect.startsWith("Grok Build desktop still loads team:notes from Claude Code's saved copy of Daily.")), report!.effects.join("\n"));
+});
+
+test("without the desktop app's folder, no saved copy is read", (t) => {
+  const { root, engine, snapshot, install } = library(t);
+  const pack = engine.add(matt);
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", pack.id, "tdd");
+  engine.on("Daily");
+  install();
+  fs.rmSync(path.join(root, ".cursor"), { recursive: true, force: true });
+  assert.deepEqual(snapshot().savedCopies, []);
+});
+
+test("profiles that cannot be read leave the saved copy's skills shown, and nothing is guessed to be off", (t) => {
+  const { root, homes, engine, snapshot, install } = library(t);
+  const notes = path.join(root, ".claude", "skills", "meeting-notes");
+  fs.mkdirSync(notes, { recursive: true });
+  fs.writeFileSync(path.join(notes, "SKILL.md"), "---\nname: meeting-notes\ndescription: Meeting notes.\n---\nNotes.\n");
+  const pack = engine.add(matt);
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", pack.id, "tdd");
+  engine.on("Daily");
+  engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: "meeting-notes", harness: "claude", enabled: false });
+  install();
+  fs.writeFileSync(path.join(homes.packdeck, "profiles.json"), "{");
+  const shown = snapshot();
+  assert.ok(shown.profilesError);
+  assert.deepEqual(shown.savedCopies.map((copy) => copy.skills), [["tdd"]], "Claude Code's files still say what the app loads");
+
+  // What the profiles give each agent is unknown, so the notice offers to move nothing.
+  assert.deepEqual(desktopLeftovers(shown.installed, shown.skillsLoaded, shown.agents), []);
+});
+
+test("the notice's press moves aside only the folders of skills every other agent has off", (t) => {
+  const { root, engine, snapshot } = library(t);
+  const skill = (name: string) => {
+    const folder = path.join(root, ".claude", "skills", name);
+    fs.mkdirSync(folder, { recursive: true });
+    fs.writeFileSync(path.join(folder, "SKILL.md"), `---\nname: ${name}\ndescription: ${name} notes.\n---\nNotes.\n`);
+    return folder;
+  };
+  const off = skill("meeting-notes"), on = skill("release-notes");
+  engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: "meeting-notes", harness: "claude", enabled: false });
+  const before = snapshot();
+  const left = desktopLeftovers(before.installed, before.skillsLoaded, before.agents);
+  assert.deepEqual(left.map((item) => item.name), ["meeting-notes"]);
+  assert.ok(fs.existsSync(path.join(off, "SKILL.md")), "nothing moves before the press");
+
+  engine.toggleInstalledMany({ items: left.map((item) => ({ packId: item.packId, relativePath: item.relativePath, harness: "cursor" })), enabled: false });
+  const after = snapshot();
+  assert.equal(fs.existsSync(off), false);
+  assert.ok(fs.existsSync(path.join(on, "SKILL.md")));
+  assert.deepEqual(desktopLeftovers(after.installed, after.skillsLoaded, after.agents), []);
+  assert.ok(!after.skillsLoaded.cursor?.includes("meeting-notes"));
+});
+
+// Intent (PACK-749, "keep Packdeck's words about shared tool servers true for this app"): the app, which has Claude Code's
+// copy of each profile plugin, starts a program once for each plugin that has it and uses a web address once.
+test("a shared tool server's words say how the desktop app uses it", (t) => {
+  const { snapshot } = library(t);
+  const agents = snapshot().agents;
+  const clash = { kind: "mcp" as const, name: "notes", profiles: ["Daily", "Review"] };
+  const profiles = ["Daily", "Review", "Spare"].map((name) => ({ name, on: true, members: [] }));
+  // Spare is not in the clash, so the server of the same name it holds changes nothing.
+  const words = (held: { name: string; command?: string; url?: string }, with_ = agents) =>
+    clashEffect(clash, desktopServer(clash, with_, profiles, (profile) => ({ servers: [profile.name === "Spare" ? { name: "notes", command: "uvx" } : held] })));
+  const program = words({ name: "notes", command: "npx" });
+  assert.match(program, /Grok Build desktop starts it once for each profile that has it\./);
+  assert.match(program, /^Claude Code uses each different one\./);
+  const address = words({ name: "Notes", url: "https://mcp.invalid/sse" });
+  assert.match(address, /^Claude Code and Grok Build desktop use each different one\./);
+  assert.doesNotMatch(address, /once for each/);
+  for (const gone of ["cursor", "claude"]) {
+    const without = agents.filter((agent) => agent.id !== gone);
+    assert.doesNotMatch(words({ name: "notes", command: "npx" }, without), /Grok Build desktop/, `without ${gone}`);
+  }
+});
+
+// Intent (PACK-749, "show the app as On through the named profile while the copy holds the skill" and "name the step that
+// refreshes the copy"): a skill taken out of a profile stays in the saved copy as a switched off one does, and a skill is
+// named as the person knows it even when no folder can hold that name.
+test("taking a skill out of a profile, and switching off one whose folder is not its name, name the commands too", (t) => {
+  const { root, engine, snapshot, install } = library(t);
+  const source = path.join(root, "kit");
+  for (const [folder, name] of [["notes", "team:notes"], ["plain", "plain"]]) {
+    fs.mkdirSync(path.join(source, "skills", folder), { recursive: true });
+    fs.writeFileSync(path.join(source, "skills", folder, "SKILL.md"), `---\nname: ${name}\ndescription: ${name} notes.\n---\nNotes.\n`);
+  }
+  const pack = engine.add(source);
+  for (const profile of ["Daily", "Review"]) {
+    engine.createProfile(profile);
+    engine.addToProfile(profile, pack.id, "team:notes");
+    engine.addToProfile(profile, pack.id, "plain");
+    engine.on(profile);
+  }
+  install();
+  assert.deepEqual(snapshot().skillsLoaded.cursor, ["plain", "team:notes"]);
+
+  const names = (effects: string[], skill: string, profile: string) =>
+    assert.ok(effects.some((effect) => effect.startsWith(`Grok Build desktop still loads ${skill} from Claude Code's saved copy of ${profile}.`)), `${skill} in ${profile}: ${effects.join("\n")}`);
+  const removed = engine.removeFromProfile("Daily", pack.id, "plain").report!.effects;
+  names(removed, "plain", "Daily");
+  assert.ok(removed.some((effect) => effect.includes(`\`${RENEW[0]}\``)), removed.join("\n"));
+  assert.ok(snapshot().skillsLoaded.cursor?.includes("plain"), "the app still loads the saved copy");
+  // Daily's copy already lags on the same skill.
+  names(engine.removeFromProfile("Review", pack.id, "plain").report!.effects, "plain", "Review");
+  names(engine.removeFromProfile("Review", pack.id, "team:notes").report!.effects, "team:notes", "Review");
+
+  names(engine.skillSwitch("team:notes", false, pack.id).effects, "team:notes", "Daily");
+});
