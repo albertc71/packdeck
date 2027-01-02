@@ -332,6 +332,8 @@ test("bounded check: a switch and its undo move their own file beside another en
   const entries = JSON.parse(switchFiles()) as EntityQuarantineEntry[];
   const recorded = () => JSON.parse(fs.readFileSync(record, "utf8"));
   const toggle = (entry: EntityQuarantineEntry, on: boolean) => entry.entityKind === "command" ? engine.toggleCommand(entry.id, on) : engine.toggleAgent(entry.id, on);
+  // The code sets the command's exit status, which docs/commands.md gives as 5 for a conflict.
+  const refused = { message: /another copy is already switched off/, cliCode: "CONFLICT" };
   for (const entry of entries.filter((item) => !item.isSymlink)) {
     const file = own[entry.name], damaged = { ...entry, originalPath: 3 };
     const wrong = { ...entry, sha256: "0".repeat(64) }, rows = [...entries, wrong], left = rows.filter((other) => other !== entry);
@@ -339,7 +341,7 @@ test("bounded check: a switch and its undo move their own file beside another en
     checkedMove(homes.packdeck, { ...entry, targetPath: file }, { enabled: true }, [root])!()!();
     assert.deepEqual([fs.existsSync(file), recorded()], [false, rows], entry.name);
     toggle(entry, true);
-    assert.throws(() => toggle(entry, false), entry.entityKind === "command" ? /Conflict: / : /another copy is already switched off/);
+    assert.throws(() => toggle(entry, false), entry.entityKind === "command" ? /Conflict: / : refused);
     assert.deepEqual([fs.readFileSync(file, "base64"), recorded()], [whole.get(file), left], entry.name);
     fs.mkdirSync(path.dirname(entry.quarantinePath), { recursive: true });
     fs.renameSync(file, entry.quarantinePath);
@@ -382,7 +384,7 @@ test("bounded check: a switch and its undo move their own file beside another en
   const other = path.join(root, "work", "other.md");
   fs.copyFileSync(path.join(root, "work", "planner.md"), other);
   fs.symlinkSync(other, own.planner);
-  assert.throws(() => toggle(link, false), /another copy is already switched off/);
+  assert.throws(() => toggle(link, false), refused);
   assert.deepEqual([fs.readlinkSync(own.planner), recorded()], [other, entries]);
   fs.rmSync(own.planner);
   toggle(link, true);
