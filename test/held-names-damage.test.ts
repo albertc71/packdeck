@@ -36,15 +36,6 @@ test("bounded check: a damaged held-names.json is named with recovery advice and
   await t.test("JSON with the wrong shape", () => {
     for (const value of wrongShape) rejects(JSON.stringify(value), `held-names.json is not a list of held skill names; ${advice}`);
   });
-  await t.test("a link that leads nowhere", () => {
-    const away = path.join(home, "away.json");
-    fs.rmSync(file);
-    try { fs.symlinkSync(away, file); } catch (error) { if (process.platform === "win32") return; throw error; }
-    const error = { name: "PackdeckError", message: `held-names.json is reached through a link that leads nowhere; ${advice}` };
-    assert.throws(() => settleHeldNames(home, []), error);
-    assert.throws(() => loadHeldNames(home, profiles), error);
-    assert.equal(fs.readlinkSync(file), away);
-  });
   await t.test("missing, empty and working records still load", () => {
     const noNames = [{ ...entry, names: [] }];
     fs.rmSync(file, { force: true });

@@ -417,7 +417,9 @@ const HELD_NAMES_FILE = "held-names.json";
 function readHeldNames(home: string): HeldNames[] {
   const isHeldNames = (value: unknown): value is HeldNames[] => isListOf((entry) => isObject(entry) && isText(entry.profile)
     && isText(entry.packId) && isListOf(isText)(entry.names))(value);
-  return parseSaved(home, HELD_NAMES_FILE, readText(path.join(home, HELD_NAMES_FILE)), orNull(isHeldNames), "a list of held skill names", FIX_OR_PUT_BACK) ?? [];
+  const text = readText(path.join(home, HELD_NAMES_FILE));
+  // A link that leads nowhere counts as no names: saving profiles reads these after writing them, and would stop halfway.
+  return text === null ? [] : parseSaved(home, HELD_NAMES_FILE, text, orNull(isHeldNames), "a list of held skill names", FIX_OR_PUT_BACK) ?? [];
 }
 
 function saveHeldNames(home: string, held: HeldNames[]): void {
