@@ -156,3 +156,36 @@ test("hooks names the rejected Antigravity file without breaking JSON output, an
   fs.unlinkSync(own);
   assert.equal(cli("--harness", "antigravity").stderr, "");
 });
+
+test("dedupe --check ignores a rejected Antigravity hooks.json and reports duplicates again once fixed", (t) => {
+  const { own } = fixture(t);
+  const home = path.dirname(path.dirname(path.dirname(own)));
+  const dedupe = (...args: string[]) => spawnSync(process.execPath, [path.resolve("src/bin.js"), "dedupe", ...args], {
+    cwd: home, env: fileOnlyEnv(home), encoding: "utf8",
+  });
+  const good = handler("stop");
+
+  fs.writeFileSync(own, JSON.stringify({ lifecycle: { Stop: [{ hooks: [good] }] }, guard }));
+  const rejected = dedupe("--check");
+  assert.ifError(rejected.error);
+  assert.equal(rejected.status, 0, rejected.stdout + rejected.stderr);
+  assert.match(rejected.stdout, /Active duplicates: 0/);
+  const rejectedJson = dedupe("--check", "--json");
+  assert.equal(rejectedJson.status, 0);
+  const rejectedReport = JSON.parse(rejectedJson.stdout);
+  assert.equal(rejectedReport.activeDuplicates.length, 0);
+  assert.equal(rejectedReport.clean, true);
+
+  fs.writeFileSync(own, JSON.stringify({ lifecycle: { Stop: [good] }, guard }));
+  const accepted = dedupe("--check");
+  assert.ifError(accepted.error);
+  assert.equal(accepted.status, 1, accepted.stdout + accepted.stderr);
+  assert.match(accepted.stdout, /Active duplicates: 1/);
+  assert.match(accepted.stdout, /duplicate \[antigravity\/hook\]/);
+
+  fs.writeFileSync(own, JSON.stringify({ lifecycle: { Stop: [good] }, guard: { PreToolUse: [{ matcher: "run_command", hooks: [handler("guard")] }] } }));
+  const resolved = dedupe("--check");
+  assert.ifError(resolved.error);
+  assert.equal(resolved.status, 0, resolved.stdout + resolved.stderr);
+  assert.match(resolved.stdout, /Active duplicates: 0/);
+});
