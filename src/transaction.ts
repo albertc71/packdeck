@@ -60,6 +60,10 @@ function ownsLock(target: string, token: string): boolean {
 // the write, even when another library is being written while a yielding operation waits.
 const writingHome = new AsyncLocalStorage<string>();
 
+export function lockedWriteHome(): string | undefined {
+  return writingHome.getStore();
+}
+
 function alive(pid: number): boolean {
   if (!Number.isSafeInteger(pid) || pid <= 0) return true;
   try {
@@ -152,9 +156,9 @@ export const LOCK_WARNING = "Packdeck could not finish releasing its write lock;
 // the write that named it carries on and learns why, since the recovery records stay for a later write. A later
 // recovery restores a file only while it still holds the bytes the set wrote, so it cannot bring back what the
 // carried-on write changed.
-export function withWriteLock<T>(home: string, operation: () => T, onReleaseTrouble?: (result: T) => T, onRecoveryTrouble?: (error: unknown) => void, beforeRecovery?: () => void): T {
+export function withWriteLock<T>(home: string, operation: () => T, onReleaseTrouble?: (result: T) => T, onRecoveryTrouble?: (error: unknown) => void, beforeRecovery?: (lockHome: string) => void): T {
   return withLibraryLock(home, (candidate, lockHome) => {
-    beforeRecovery?.();
+    beforeRecovery?.(lockHome);
     prepareWrite(lockHome, candidate, onRecoveryTrouble);
     return writingHome.run(lockHome, operation);
   }, onReleaseTrouble);

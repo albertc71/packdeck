@@ -4,6 +4,7 @@ import path from "node:path";
 import { crc32 } from "node:zlib";
 import { SaxesParser } from "saxes";
 import { fetchPublic, type NetworkOptions } from "./net-guard.ts";
+import { resolvedPlace } from "./paths.ts";
 import { checkWriteRoute, ensurePluginDirectory, replacePluginPath } from "./plugin-writes.ts";
 import { atomicWrite } from "./transaction.ts";
 
@@ -95,7 +96,9 @@ export const logoHash = (uri: string) => createHash("sha256").update(uri).digest
 
 export function readLogo(home: string, id: string, hash: string): string | undefined {
   try {
-    const file = logoPath(home, id);
+    const base = resolvedPlace(home);
+    if (base === null) return undefined;
+    const file = logoPath(base, id);
     checkWriteRoute(file);
     const stat = fs.lstatSync(file);
     if (!stat.isFile() || stat.size > LOGO_LIMIT) return;
@@ -105,12 +108,16 @@ export function readLogo(home: string, id: string, hash: string): string | undef
 }
 
 export function saveLogo(home: string, id: string, uri?: string): void {
-  const file = logoPath(home, id);
+  const base = resolvedPlace(home);
+  if (base === null) throw new Error(`${home} is reached through a link or could not be checked`);
+  const file = logoPath(base, id);
   checkWriteRoute(file);
   if (!uri) {
     if (fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) replacePluginPath(file);
     return;
   }
   ensurePluginDirectory(path.dirname(file));
-  atomicWrite(file, Buffer.from(uri.slice(uri.indexOf(",") + 1), "base64"));
+  atomicWrite(file, Buffer.from(uri.slice(uri.indexOf(",") + 1), "base64"), () => {
+    if (resolvedPlace(home) !== base) throw new Error(`${home} is reached through a link or moved while Packdeck was writing it`);
+  });
 }
