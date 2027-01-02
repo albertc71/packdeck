@@ -233,11 +233,12 @@ const WRITES = ["writeFileSync", "renameSync", "rmSync", "mkdirSync", "cpSync", 
   "copyFileSync", "linkSync", "writeSync", "ftruncateSync", "mkdtempSync", "fsyncSync", "chownSync"] as const;
 const fault = () => Object.assign(new Error("ENOSPC: no space left on device, write"), { code: "ENOSPC" });
 
-// Runs a switch in which one write or agent command fails, and says which one it was, or null when it made fewer.
+// Runs a switch in which one write or agent command fails, and says which one it was, or null when it made fewer, and
+// whether an agent command was left that may still run.
 // onward: all after it fail too. short: a file is written half before that, as on a full disk. apart: the agents'
 // folders are on another disk than Packdeck's, so a skill is moved as a copy.
 function failing(t: TestContext, lab: ReturnType<typeof library>, run: (engine: Engine) => { effects: string[] }, how: { at: number; onward?: boolean; short?: boolean; apart?: boolean }) {
-  let count = 0, place: string | null = null, inside = false;
+  let count = 0, place: string | null = null, running = false, inside = false;
   const alone = <T>(go: () => T): T => {
     inside = true;
     try { return go(); } finally { inside = false; }
@@ -250,7 +251,10 @@ function failing(t: TestContext, lab: ReturnType<typeof library>, run: (engine: 
   };
   const real = commands(lab.homes);
   const engine = lab.open({ run: (command, args) => {
-    if (turn(`${command} ${args.slice(1, 3).join(" ")}`)) throw new CommandStillRunning(command, lab.homes[command as "claude" | "codex"]);
+    if (turn(`${command} ${args.slice(1, 3).join(" ")}`)) {
+      running = true;
+      throw new CommandStillRunning(command, lab.homes[command as "claude" | "codex"]);
+    }
     return alone(() => real.run(command, args));
   } });
   const mocks = WRITES.map((name) => {
@@ -270,9 +274,9 @@ function failing(t: TestContext, lab: ReturnType<typeof library>, run: (engine: 
   });
   try {
     const { effects } = run(engine);
-    return { place, error: null, effects };
+    return { place, running, error: null, effects };
   } catch (error) {
-    return { place, error: error as Error, effects: [] };
+    return { place, running, error: error as Error, effects: [] };
   } finally {
     for (const mock of mocks) mock.mock.restore();
   }
@@ -298,7 +302,7 @@ for (const [what, { run, first, bySettings, inner, libraryOnly, outcome }] of Ob
       if (libraryOnly && "apart" in how) continue;
       for (let at = 1; ; at++) {
         lab.back();
-        const { place, error, effects } = failing(t, lab, run, { at, ...how });
+        const { place, running, error, effects } = failing(t, lab, run, { at, ...how });
         if (place === null) break;
         const now = lab.loads(), label = `${way}: ${place}: ${error?.message}`;
         const changed = NAMES.filter((name) => !isDeepStrictEqual(now[name], before[name]));
@@ -310,10 +314,8 @@ for (const [what, { run, first, bySettings, inner, libraryOnly, outcome }] of Ob
           if (!("onward" in how) && !("apart" in how) && changed.length > 0) assert.match(error.message, /^The switch went through for | is switched on at .+, but removal of /, label);
           if (changed.length === 0) for (const [folder, { mode }] of access) assert.equal(fs.lstatSync(folder).mode & 0o777, mode, `${folder}: ${label}`);
         } else assert.deepEqual(now, after, `${label}${effects.join(" | ")}`);
-        if (!error || error.message.startsWith("The switch went through")) {
-          const busy = error instanceof AggregateError && error.errors[0] instanceof CommandStillRunning;
-          assert.deepEqual(renewed(error?.message ?? effects.join("\n"), { busy }), lab.left(), label);
-        }
+        // Agent commands run only once the settings stand, so after one the switch went through whatever the error says.
+        if (!error || running || error.message.startsWith("The switch went through")) assert.deepEqual(renewed(error?.message ?? effects.join("\n"), { busy: running }), lab.left(), label);
         assert.deepEqual(lab.lost(), [], label);
         for (const name of lab.folders.flatMap((folder) => fs.readdirSync(folder))) assert.ok(NAMES.includes(name) || error?.message.includes(name), `${name} left behind: ${label}`);
         seen[!error ? "wentThrough" : !changed.length ? "undone" : error.message.startsWith("The switch went through") ? "finished" : "kept"]++;
