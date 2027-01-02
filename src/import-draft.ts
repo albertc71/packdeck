@@ -261,16 +261,17 @@ export function partFilesOf(home: string, draft: ImportDraft, step: () => void =
   const out = new Set(scan.partFiles);
   const retained = retainedOf(home, draft, step);
   if (retained.named.length === 0) return out;
-  const named = new Set(retained.named);
+  const named = new Set(retained.named.map((file) => path.relative(onDisk(files, "."), onDisk(files, file)).split(path.sep).join("/") || "."));
   const declaring = new Set(retained.declaring);
   for (const file of listTree(files)) {
     step();
     if (declaring.has(file)) continue;
-    for (let at = file; at !== "."; at = path.posix.dirname(at)) {
+    for (let at = file;; at = path.posix.dirname(at)) {
       if (named.has(at)) {
         out.add(file);
         break;
       }
+      if (at === ".") break;
     }
   }
   return out;
@@ -1370,7 +1371,7 @@ const PLUGIN_FOLDER = /(?:^|\/)\.(?:claude|codex|cursor|grok)-plugin(?:\/|$)/i;
 export function skillFileOf(choices: { code: string; folder: string }[], relative: string, chosen: string[], parts: Set<string>, standalone = false, root = ""): boolean {
   const top = root.replaceAll("\\", "/").replace(/^\/+|\/+$/g, "");
   const local = top && relative.startsWith(`${top}/`) ? relative.slice(top.length + 1) : relative;
-  if (parts.has(relative) || PLUGIN_FOLDER.test(relative) || (!standalone && SOURCE_PART.test(local))) return false;
+  if (parts.has(relative) || PLUGIN_FOLDER.test(relative) || (!standalone && (SOURCE_PART.test(local) || partConfigName(path.posix.basename(relative).toLowerCase())))) return false;
   const inside = (folder: string) => folder === "" || relative === folder || relative.startsWith(folder + "/");
   const owner = choices.filter((choice) => inside(choice.folder)).sort((left, right) => right.folder.length - left.folder.length)[0];
   return owner !== undefined && chosen.includes(owner.code);

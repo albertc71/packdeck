@@ -82,6 +82,11 @@ const WARNINGS: Array<[string, string, boolean]> = [
   ["fake-prerequisite", "Install step presented as a prerequisite", false],
   ["hidden-comment", "Hidden HTML comment", false],
   ["broad-allowed-tools", "Broad allowed tools", false],
+  ["variation-selector", "Unusual Unicode variation selectors", false],
+  ["remote-markdown-image", "Markdown image on a remote site", false],
+  ["persistence-target", "Edit to a persistent setting or startup file", false],
+  ["package-registry", "Package registry override", false],
+  ["mcp-plaintext-secret", "Plaintext tool server credential", false],
   ["hook", "Hook that runs on its own", true],
   ["tool-server", "Tool server that connects out", true],
 ];

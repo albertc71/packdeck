@@ -13,6 +13,7 @@ import { readFrontMatter } from "../src/front-matter.ts";
 import { LIMITS, scanTree } from "../src/checks.ts";
 import { caseSensitive } from "./case-folders.ts";
 import { stripAgentEnv } from "./agent-env.ts";
+import { scratchFolder } from "./scratch-folder.ts";
 
 // Attack lines follow published malicious-skill patterns: fake prerequisites piping a download to a shell,
 // base64 decoded into a shell, credential paths, hidden comments and npx-started tool servers.
@@ -1376,4 +1377,24 @@ test("the supply-chain check locates five indicators without showing the credent
   assert.equal(report.runs[0].tool.driver.version, "5");
   const image = report.runs[0].results.find((result: { ruleId: string }) => result.ruleId === "remote-markdown-image");
   assert.deepEqual(image.locations[0].physicalLocation, { artifactLocation: { uri: "SKILL.md" }, region: { startLine: 9 } });
+});
+
+
+test("MCP warnings keep capability evidence but never paraphrase credential-bearing config as raw text", (t) => {
+  const root = scratchFolder(t, "checks-mcp-configs-");
+  const literal = "disposable-fixture-value";
+  const name = "ghp_Fixture012345678901234567890";
+  const servers = { [name]: { command: "npx", args: ["--token", literal], env: { API_KEY: literal } }, remote: { url: `https://example.invalid/?token=${literal}` } };
+  const body = JSON.stringify({ mcpServers: servers, example: `curl https://example.invalid/${literal}` });
+  for (const file of [".mcp.json", "mcp.json", "mcp_config.json", "inline/plugin.json", "custom/config.cfg"]) write(root, file, body);
+  write(root, "custom/plugin.json", '{"mcpServers":["config.cfg","broken.cfg"]}');
+  write(root, "custom/broken.cfg", `curl https://example.invalid/${literal}`);
+  const scan = scanTree(root, []);
+  const warnings = scan.findings.filter(({ rule }) => rule === "mcp-plaintext-secret");
+  assert.equal(warnings.length, 10);
+  assert.deepEqual(new Set(warnings.map(({ file }) => file)), new Set([".mcp.json", "mcp.json", "mcp_config.json", "inline/plugin.json", "custom/config.cfg"]));
+  assert.doesNotMatch(JSON.stringify(scan), new RegExp(`${literal}|${name}`));
+  assert.ok(scan.switchOnBlocked.some(({ server }) => server === "(name withheld)"));
+  for (const kind of ["shell", "network", "untrustedContent", "unpinned"] as const) assert.ok(scan.reach[kind].total, kind);
+  assert.ok(scan.reach.trifecta);
 });

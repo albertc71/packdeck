@@ -39,7 +39,12 @@ Warnings never block saving:
 - broad `allowed-tools`
 - hidden HTML comments
 - a skill name already in the library
-- hooks and tool servers, each with the exact command it starts, including those a kept command's, subagent's or skill's front matter declares
+- unusual Unicode variation selectors that can hide text
+- Markdown images that load from a remote site
+- edits to agent instructions, Packdeck settings, Git hooks or shell startup files
+- package registry overrides
+- plaintext credentials in MCP tool server settings
+- hooks and tool servers, including those a kept command's, subagent's or skill's front matter declares, with the command or address unless it contains plaintext credentials
 
 By default, a tool server started through a package runner such as `npx` or `uvx` is listed under `switchOnBlocked`, and Packdeck will not switch it on. If you turn on Allow package runners in Settings (`packdeck setting package-runners on`), you can review direct `npx`, `uvx`, `bunx`, `pnpm dlx` and `pipx run` invocations pinned to an exact version for exact-byte approval. Wrappers, downloaders, unpinned versions and other runners stay blocked. A server started in a way Packdeck cannot follow is listed there too and marked `unverified`. [Tool servers](#tool-servers) lists every case.
 
@@ -91,7 +96,7 @@ An anchor, alias or tag is not read as text.
 
 ## Tool servers
 
-Hooks and tool servers are listed as warnings, each with the exact command it starts, including those a kept command's, subagent's or skill's front matter declares, which say that only Claude Code runs a skill's hooks, while that skill is in use, and that no agent runs the rest. Packdeck also keeps some tool servers from being switched on.
+Hooks and tool servers are listed as warnings, with the command they start or the address they contact. For an MCP server with plaintext credentials, the draft report and SARIF withhold the command or address and still describe what the server can reach. Warnings include declarations in a kept command's, subagent's or skill's front matter: only Claude Code runs a skill's hooks while it is in use, and no agent runs the rest. Packdeck also keeps some tool servers from being switched on.
 
 ### `switchOnBlocked`
 

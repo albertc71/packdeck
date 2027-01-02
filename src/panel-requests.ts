@@ -251,6 +251,18 @@ function importSessions(engine: Engine, counted: Counted) {
         });
       });
     },
+    folder(source: string) {
+      const draft = engine.stageFolder(/^~[\\/]/.test(source) ? os.homedir() + source.slice(1) : source);
+      engine.threads.create(draft.id, "import", source);
+      const controller = new AbortController();
+      reviewing.set(draft.id, controller);
+      const done = counted(() => engine.reviewImported(draft, controller.signal)).catch(() => undefined).finally(() => {
+        reviewing.delete(draft.id);
+        running.delete(draft.id);
+      });
+      running.set(draft.id, done);
+      return draft;
+    },
     async wait(id: string): Promise<unknown> {
       await running.get(id);
       return engine.inspectDraft(id);
@@ -606,11 +618,15 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     "packdeck.plugins.staged.decide": ({ id, decision, digest }: { id: string; decision: "apply" | "discard"; digest?: string }) => engine.stagedSets.decide({ id, decision, digest, person: true }),
     "packdeck.plugins.staged.undo": ({ id }: { id: string }) => engine.stagedSets.undo({ id }),
     "packdeck.plugins.staged.close": ({ id }: { id: string }) => engine.stagedSets.close({ id }),
-    "packdeck.add": ({ source, folders }: { source: string; folders: string[] }) => tracked("packdeck.add", {}, async (signal) => {
+    "packdeck.add": ({ source, folders }: { source: string; folders: string[] }) => {
       const pack = engine.add(source, folders);
-      const automaticSafety = await engine.reviewAdded(pack, signal);
-      return { ...pack, ...(automaticSafety ? { automaticSafety } : {}) };
-    }),
+      try { if (!engine.automaticSafetyEnabled()) return pack; }
+      catch { /* The review explains why an unreadable setting prevented a send. */ }
+      return tracked("packdeck.add", {}, async (signal) => {
+        const automaticSafety = await engine.reviewAdded(pack, signal);
+        return automaticSafety ? { ...pack, automaticSafety } : pack;
+      });
+    },
     // Refresh and Scan read every skill file again, whatever its times say.
     "packdeck.scan": () => {
       reads.forget();
@@ -1024,12 +1040,8 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     "packdeck.route.choose": ({ id, route, text, fix, review }: { id: string; route: string; text?: string; fix?: boolean; review?: "security" | "compatibility" }) =>
       tracked("packdeck.route.choose", {}, (signal) => engine.routeChoice(id, { route, text, fix, review, signal })),
     "packdeck.draft.wait": ({ id }: { id: string }) => imports.wait(id),
-    "packdeck.draft.folder": ({ path }: { path: string }) => tracked("packdeck.draft.folder", {}, async (signal) => {
-      // A path typed into the app reaches no shell, so ~ is expanded here as a shell would.
-      const draft = engine.stageFolder(/^~[\\/]/.test(path) ? os.homedir() + path.slice(1) : path);
-      engine.threads.create(draft.id, "import", path);
-      return engine.reviewImported(draft, signal);
-    }),
+    // A path typed into the app reaches no shell, so the folder session expands ~.
+    "packdeck.draft.folder": ({ path }: { path: string }) => imports.folder(path),
     "packdeck.draft.mix": ({ name, profiles }: { name: string; profiles: string[] }) => {
       const draft = engine.stageMix(name, profiles ?? []);
       engine.threads.create(draft.id, "mix", `Mix: ${name}`);
@@ -1060,6 +1072,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     "packdeck.draft.confirm": ({ id, hash }: { id: string; hash?: string }) => {
       // Started before the step, as a saved draft is gone and no longer names its kind and title.
       engine.threads.ensure(id);
+      imports.stopReview(id);
       const saved = engine.confirmDraft(id, { person: true, via: "app", ...(hash === undefined ? {} : { hash }) }) as { id?: string; name?: string };
       engine.threads.close(id, "saved", saved.id ? `Saved to the library as ${saved.id}` : `Saved as profile ${saved.name ?? ""}`);
       return saved;

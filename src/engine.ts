@@ -170,6 +170,8 @@ import { accountsHomeFromEnv, isRoute, openAccounts, type AccountStore } from ".
 import { connectCodex, connectGrok, stopReason, type Endpoints, type SignInOptions } from "./sign-in.ts";
 import { createRunner } from "./ai-runner.ts";
 import { applyChangeSet, checkChangeSet, describeHistory, isOff, linkSourceId, listAll, loadPlugins, mutedReport, parseChangeSet, pluginEffects, undoNewest, type Applied, type ChangeSet, type Checked, type Host, type Library, type Operation, type Plugin } from "./plugins.ts";
+import { scanTree } from "./checks.ts";
+import { spelledOnDisk } from "./update-review.ts";
 import { createShownChecks } from "./shown-checks.ts";
 import { assertPersonApply, assertStageRoom, closeStaged, decideStaged, listStaged, readStaged, stageSet, undoStaged } from "./staged-sets.ts";
 import { onChangedWhileWaiting, onWithdrawnRecovery, readDigest, writeDigest, releasePluginRecovery, peekRecoveryNotes, takeRecoveryNotes, pluginRecoveryPending, waitingRecord } from "./plugin-writes.ts";
@@ -1770,9 +1772,10 @@ export function openEngine(options: EngineOptions) {
       },
     };
   };
+  const automaticSafetyEnabled = () => loadSettings(options.home).automaticSafety === "on";
   const reviewAutomatically = (operation: "import" | "update", request: () => DraftRequest, signal?: AbortSignal) => automaticSafety({
     operation,
-    enabled: () => loadSettings(options.home).automaticSafety === "on",
+    enabled: automaticSafetyEnabled,
     routeOn: (route) => loadPlugins(options.home).plugins.some((plugin) => plugin.id === `route:${route}` && plugin.enabled),
     backend: (route) => runner().backend(route),
     audit: () => accountStore().privateFiles("safety-requests"),
@@ -1780,27 +1783,39 @@ export function openEngine(options: EngineOptions) {
     request,
     signal,
   });
-  const reviewPackFiles = (pack: PackRecord, root: string, operation: "import" | "update", paths?: string[], signal?: AbortSignal) =>
+  const reviewPackFiles = (saved: PackRecord, root: string, operation: "import" | "update", paths?: string[], signal?: AbortSignal) =>
     reviewAutomatically(operation, () => {
-      // Only paths belonging to a selected skill can leave, as in the manual safety review. Never send source configs.
+      const pack = spelledOnDisk(root, saved);
       const relative = (file: string) => path.relative(root, file).split(path.sep).join("/");
       const selected = pack.skills.map(({ directory }) => relative(directory));
       const files = listTree(root);
-      const owners = files.filter((file) => path.posix.basename(file) === "SKILL.md").map((file) => {
+      const skills = files.filter((file) => path.posix.basename(file) === "SKILL.md").map((file) => {
         const folder = path.posix.dirname(file);
-        return { folder: folder === "." ? "" : folder, code: folder === "." ? "" : folder };
+        return { folder: folder === "." ? "" : folder, key: folder, folderName: folder === "." ? null : path.posix.basename(folder) };
       });
-      const parts = new Set<string>();
+      const parts = new Set(scanTree(root, skills).partFiles);
+      const base = fs.realpathSync.native(root);
       const named = new Set<string>();
       for (const group of packParts(root, pack, undefined, { allowPackageRunners: false })) {
         for (const config of group.declarations) parts.add(relative(path.join(group.root, config)));
         for (const part of [...group.hooks, ...group.servers]) {
-          for (const file of [...part.support.keys(), ...part.named]) named.add(relative(path.join(group.root, file)));
+          for (const file of [...part.support.keys(), ...part.named]) {
+            const target = path.join(group.root, file);
+            const local = !reachedThroughLink(target, root) && fs.existsSync(target)
+              ? path.relative(base, fs.realpathSync.native(target)).split(path.sep).join("/") : relative(target);
+            named.add(local || ".");
+          }
         }
       }
-      const wanted = (paths ?? files).filter((file) => {
+      const changed = paths && new Set(paths);
+      const owners = skills.map(({ folder }) => ({ folder, code: folder }));
+      const wanted = files.filter((file) => {
+        if (changed && !changed.has(file)) return false;
         if (!skillFileOf(owners, file, selected, parts, false, pack.sourceSubpath)) return false;
-        for (let at = file; at !== "."; at = path.posix.dirname(at)) if (named.has(at)) return false;
+        for (let at = file;; at = path.posix.dirname(at)) {
+          if (named.has(at)) return false;
+          if (at === ".") break;
+        }
         return !reachedThroughLink(path.join(root, file), root);
       });
       const found = shareFiles(root, wanted);
@@ -1853,9 +1868,10 @@ export function openEngine(options: EngineOptions) {
         return finishRequest(home, draft.id, "security", "security-review", { findings: findingsText(found.draft.checks, found.shared.map(({ path }) => path)), files: filesText(found.shared) }, found.shared, found.omitted, "", found.draft.publicSource ? [] : [found.draft.source], {});
       }, signal);
       if (!review || signal?.aborted) return draft;
-      try { return shownDraft(keepImportSafety(home, draft.id, draft, review)); }
+      try { return draftStep("keep the safety review", () => signal?.aborted ? draft : shownDraft(keepImportSafety(home, draft.id, draft, review))); }
       catch { return draft; }
     },
+    automaticSafetyEnabled,
     reviewAdded(pack: PackRecord, signal?: AbortSignal) {
       if (isBuiltinSource(pack.source) || pack.manifestHome || pack.builtWithAi) return undefined;
       return reviewPackFiles(pack, packFilesRoot(options.home, pack.id), "import", undefined, signal);

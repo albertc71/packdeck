@@ -36,11 +36,11 @@ export function UpdateCheckButton() {
               const title = pack ? packTitle(pack) : item.id
               return <li key={item.id} className="flex min-h-9 items-center justify-between gap-3 py-1 [overflow-wrap:anywhere]">
                 <span className="min-w-0">{safetyText(title)}</span>
-                {item.status === "available" ? <Button variant="ghost" className="h-auto shrink-0 px-1 py-1 text-xs font-normal text-warning-foreground" aria-label={allowed ? `Review update for ${title}` : `Enable updates to review ${title}`} onClick={() => {
+                {item.status === "available" ? <Button variant="ghost" className="h-auto shrink-0 px-1 py-1 text-xs font-normal text-warning-foreground" aria-label={allowed ? `Review update for ${title}` : `Enable pack updates to review ${title}`} onClick={() => {
                   setOpen(false)
                   if (allowed) actions.updatePack(item.id, title)
                   else actions.go("settings")
-                }}>{allowed ? "Review update" : "Update available"}</Button>
+                }}>{allowed ? "Review update" : "Enable pack updates"}</Button>
                   : <span className="max-w-[52%] shrink-0 text-right text-xs text-muted-foreground">{item.status === "current" ? "Up to date" : item.reason}</span>}
               </li>
             })}

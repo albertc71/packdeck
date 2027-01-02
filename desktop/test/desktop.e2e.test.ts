@@ -692,11 +692,8 @@ journey("pack safety settings, findings and read-only update discovery", { timeo
   await page.getByRole("combobox", { name: "Pack to update" }).selectOption(pack.id);
   await click(page, "Update");
   await page.getByRole("heading", { name: "Update update-sample?" }).waitFor();
-  await page.getByRole("button", { name: /^Safety check/ }).click();
-  const safety = page.getByRole("dialog", { name: "Safety check" });
-  await safety.getByText("Rendering this image can send information to a remote site.").waitFor();
-  await safety.getByRole("button", { name: "Close panel" }).click();
-  await safety.waitFor({ state: "detached" });
+  await page.getByText("Rendering this image can send information to a remote site.").waitFor();
+  await page.getByText("Connect Codex or Grok to run automatic safety checks.", { exact: true }).waitFor();
   await click(page, "Not now");
   assert.deepEqual(fs.readFileSync(saved), before);
 
@@ -707,10 +704,8 @@ journey("pack safety settings, findings and read-only update discovery", { timeo
   await page.click("#open-add");
   await page.locator("#input-source").fill(incoming);
   await click(page, "Stage for review");
-  await page.getByRole("button", { name: /^Safety check/ }).click();
-  await safety.getByText("This line appears to edit agent instructions, Packdeck settings, Git hooks or shell startup files.").waitFor();
-  await safety.getByRole("button", { name: "Close panel" }).click();
-  await safety.waitFor({ state: "detached" });
+  await page.getByText("This line appears to edit agent instructions, Packdeck settings, Git hooks or shell startup files.").waitFor();
+  await page.getByRole("region", { name: "Automatic AI safety check" }).getByText("Connect Codex or Grok to run automatic safety checks.", { exact: true }).waitFor();
   await click(page, "Check choices");
   // The refreshed draft can arrive after the app-wide busy flag clears.
   await page.locator('[data-focus-key="save-draft"]:enabled').waitFor();

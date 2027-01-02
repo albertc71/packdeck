@@ -13,7 +13,7 @@ import { EndingMark } from "./diff-view"
 import { COLUMN, MEDIUM, QUIET } from "./home-parts"
 import { holdsText } from "./item-panel"
 import { shownView, usePanel, type PendingUpdate } from "./panel-state"
-import { SafetyFindings, SideDrawer } from "./safety-drawer"
+import { SafetyFindings } from "./safety-drawer"
 import { VIEW_NAMES } from "./shell"
 
 const HIDDEN = new RegExp(`(${INVISIBLE.source})`)
@@ -151,16 +151,12 @@ function Files({ files, title }: { files: ReviewFile[]; title: string }) {
 export function UpdateReviewPage({ pending }: { pending: PendingUpdate }) {
   const { state, actions } = usePanel()
   const { review, title, stale } = pending
-  const [safetyOpen, setSafetyOpen] = React.useState(false)
-  const modWarnings = review.warnings.filter((warning) => warning.mod)
-  const safety = [...review.warnings.filter((warning) => !warning.mod), ...(review.automaticSafety?.findings ?? [])]
-  const safetyCount = safety.length
   const heading = React.useRef<HTMLHeadingElement>(null)
   // A review redrawn because something changed is read from its top again.
   React.useEffect(() => { heading.current?.focus() }, [review.stamp])
   // Heard from anywhere in the window, so Escape also works after a click on empty space.
   const escape = React.useRef<() => void>(() => undefined)
-  escape.current = () => { if (safetyOpen) setSafetyOpen(false); else if (!state.busy) actions.closeUpdate() }
+  escape.current = () => { if (!state.busy) actions.closeUpdate() }
   React.useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.defaultPrevented || holdsText(event.target)) return
@@ -187,11 +183,11 @@ export function UpdateReviewPage({ pending }: { pending: PendingUpdate }) {
             <ul className="divide-y rounded-xl border">
               {partGroups(review.parts).map((group) => <Parts key={`${review.stamp}:${group.kind}:${group.change}`} group={group} />)}
               {review.access.map((access) => <Row key={access.kind} icon={ACCESS_ICONS[access.kind]} {...accessLine(access)} />)}
-              {modWarnings.length ? (
-                <Row icon={TriangleAlertIcon} title={warningsLine(modWarnings)}>
+              {review.warnings.length || review.warningsCut ? (
+                <Row icon={TriangleAlertIcon} title={review.warnings.length ? warningsLine(review.warnings) : "Warnings"} note={review.warningsCut ? CUT_WARNINGS : undefined}>
                   {review.modWarning ? <p className="mt-2 pl-11 text-[13px]">{review.modWarning}</p> : null}
                   <ul className="mt-2 flex flex-col gap-1.5 pl-11 text-[13px] [overflow-wrap:anywhere]">
-                    {modWarnings.map((warning, index) => (
+                    {review.warnings.map((warning, index) => (
                       <li key={index}>
                         {warningPlace(warning) ? <span className="block font-mono text-xs text-muted-foreground"><Shown text={warningPlace(warning)} /></span> : null}
                         <Shown text={warning.message} />
@@ -200,22 +196,17 @@ export function UpdateReviewPage({ pending }: { pending: PendingUpdate }) {
                   </ul>
                 </Row>
               ) : null}
+              {review.automaticSafety ? (
+                <Row icon={TriangleAlertIcon} title="Automatic AI safety check" note={review.automaticSafety.message}>
+                  {review.automaticSafety.findings.length ? <div className="mt-2 pl-11 text-[13px]"><SafetyFindings findings={review.automaticSafety.findings} /></div> : null}
+                </Row>
+              ) : null}
               <Files key={review.stamp} files={review.files} title={filesLine(review)} />
             </ul>
-            {safetyCount || review.warningsCut || review.automaticSafety ? (
-              <Button variant="ghost" className={`${QUIET} w-fit`} onClick={() => setSafetyOpen(true)}>
-                Safety check{safetyCount ? ` (${safetyCount})` : ""}<ChevronRightIcon data-icon="inline-end" />
-              </Button>
-            ) : null}
             {review.files.filter((file) => run.has(file.path)).map((file) => <Lines key={`${review.stamp}:${file.path}`} file={file} />)}
           </div>
         </div>
       </div>
-      {safetyOpen ? <SideDrawer title="Safety check" description={title} onClose={() => setSafetyOpen(false)}>
-        {review.automaticSafety ? <p className="mb-3 text-xs text-muted-foreground">{review.automaticSafety.message}</p> : null}
-        {review.warningsCut ? <p className="mb-3 text-xs text-muted-foreground">{CUT_WARNINGS}</p> : null}
-        <SafetyFindings findings={safety} />
-      </SideDrawer> : null}
       {/* Below the scrolled review, so both choices stay in reach however long it is. */}
       <div className="shrink-0 border-t">
         <div className={`${COLUMN} py-3`}>

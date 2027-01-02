@@ -292,7 +292,6 @@ async function main(): Promise<void> {
     }
   }
   if (command === "update" && rest.includes("--check")) {
-    if (rest.length !== 1) throw new PackdeckError("usage: packdeck update --check", "INVALID_USAGE");
     const packs = await checkPackUpdates(homesFromEnv(process.env).packdeck);
     if (asJson) emit({ readOnly: true, packs });
     else if (packs.length === 0) console.log("No library packs to check.");
@@ -307,7 +306,11 @@ async function main(): Promise<void> {
       const word = rest[index];
       if (word === "--check") continue;
       if (word === "--format") {
-        if (sarif || asJson || rest[++index] !== "sarif") throw new PackdeckError("--format takes sarif once, without --json", "INVALID_USAGE");
+        const value = rest[index + 1];
+        if (sarif) throw new PackdeckError("--format is given more than once", "INVALID_USAGE");
+        if (value !== "sarif") throw new PackdeckError(`--format needs a value of sarif${notThis(value)}`, "INVALID_USAGE");
+        if (asJson) throw new PackdeckError("--format sarif cannot be used with --json", "INVALID_USAGE");
+        index += 1;
         sarif = true;
         continue;
       }

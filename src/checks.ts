@@ -1022,8 +1022,13 @@ export function scanTree(root: string, skills: ScanSkill[], options: ScanOptions
   }
   const spelled = onDisk(root, files);
   const texts = new Map<string, string>();
+  const mcpConfigs = new Set<string>();
+  // A manifest can name an MCP config anything. Read those declarations before emitting text excerpts.
+  const manifests: Walked[] = [];
+  const others: Walked[] = [];
+  for (const file of files) (path.posix.basename(file.relative).toLowerCase() === "plugin.json" ? manifests : others).push(file);
   const skillBytes = new Map<string, number>();
-  for (const file of files) {
+  for (const file of [...manifests, ...others]) {
     options.step?.();
     if (file.link) continue;
     const skill = skillOf(file.relative);
@@ -1063,8 +1068,16 @@ export function scanTree(root: string, skills: ScanSkill[], options: ScanOptions
       sink.add({ rule: "script", severity: "warning", file: file.relative, line: shebang ? 1 : null, message: "The file is a script an agent could run.", skill });
     }
     if (text === null) continue;
-    if (base.toLowerCase().endsWith(".json")) texts.set(file.relative, text);
-    scanText(sink, file.relative, text, instruction, skill, skills, spelled);
+    if (base.toLowerCase() === "plugin.json") {
+      const named = parseConfig(text)?.mcpServers;
+      for (const item of Array.isArray(named) ? named : [named]) {
+        options.step?.();
+        if (typeof item === "string" && item.trim()) mcpConfigs.add(spelled(configPath(configRoot(file.relative), item)));
+      }
+    }
+    const config = mcpConfigs.has(file.relative) || MCP_FILES.has(base.toLowerCase());
+    if (base.toLowerCase().endsWith(".json") || config) texts.set(file.relative, text);
+    scanText(sink, file.relative, text, instruction && !config, skill, skills, spelled, config);
     if (reachRead(file.relative, skill, shebang || SCRIPT.test(base))) {
       addReachText(out.reach, label(file.relative), text, /\.(?:md|markdown)$/i.test(base), options.step);
     }
@@ -1073,7 +1086,7 @@ export function scanTree(root: string, skills: ScanSkill[], options: ScanOptions
   for (const [skill, total] of skillBytes) {
     if (total > LIMITS.skillBytes) sink.add({ rule: "oversize", severity: "blocker", file: skills.find((item) => item.key === skill)!.folder || ".", line: null, message: `The skill holds ${total} bytes; the limit is ${LIMITS.skillBytes}.`, skill });
   }
-  scanPluginParts(sink, out, texts, files.filter((file) => !file.link).map((file) => file.relative), skillOf, options.parts, label, options.step, false, options.allowPackageRunners === true);
+  scanPluginParts(sink, out, texts, files.filter((file) => !file.link).map((file) => file.relative), skillOf, options.parts, label, options.step, false, options.allowPackageRunners === true, spelled);
   return { findings: out.findings, truncated: out.truncated, switchOnBlocked: out.switchOnBlocked, parts: [...out.parts], partFiles: [...out.partFiles].sort(), reach: out.reach.card(), reachWhats: out.reach.whats() };
 }
 
@@ -1127,9 +1140,8 @@ function fencedLines(lines: string[]): Set<number> {
   return inside;
 }
 
-function scanText(out: Sink, relative: string, text: string, instruction: boolean, skill: string | null, skills: ScanSkill[], spelled: (target: string) => string): void {
+function scanText(out: Sink, relative: string, text: string, instruction: boolean, skill: string | null, skills: ScanSkill[], spelled: (target: string) => string, config = false): void {
   const lines = text.split("\n");
-  const config = path.posix.basename(relative) === ".mcp.json";
   const detail = (line: string, found: RegExpExecArray) => config ? "." : `: "${around(line, found)}"`;
   const own = skills.find((item) => item.key === skill) ?? null;
   const prerequisiteLines = new Set<number>();
@@ -1258,7 +1270,8 @@ function checkSkillMd(out: Sink, relative: string, text: string, skill: ScanSkil
   }
 }
 
-const PART_FILES = new Set([".mcp.json", "mcp.json", "mcp_config.json", ".lsp.json", "hooks.json", "plugin.json"]);
+const MCP_FILES = new Set([".mcp.json", "mcp.json", "mcp_config.json", "plugin.json"]);
+const PART_FILES = new Set([...MCP_FILES, ".lsp.json", "hooks.json"]);
 // Configs a plugin loads from its root without naming them in plugin.json.
 const CONVENTIONAL: [string, "hooks" | "mcpServers" | "lspServers"][] = [[".mcp.json", "mcpServers"], [".lsp.json", "lspServers"], ["hooks/hooks.json", "hooks"]];
 const HOOK_LIMITS = { depth: 12, nodes: 5000 };
@@ -1342,7 +1355,13 @@ export function partConfigName(name: string): boolean {
   return PART_FILES.has(name);
 }
 
-function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>, inventory: string[], skillOf: (relative: string) => string | null, scope: ScanOptions["parts"], label: (relative: string) => string, step?: () => void, includeUnopened = false, allowPackageRunners = false): Set<string> {
+const configPath = (base: string, item: string) => path.posix.normalize(path.posix.join(base, posix(item).replace(/^\$\{CLAUDE_PLUGIN_ROOT\}\/?/, "")));
+const configRoot = (relative: string) => {
+  const folder = path.posix.dirname(relative);
+  return folder !== "." && path.posix.basename(folder).startsWith(".") ? path.posix.dirname(folder) : folder;
+};
+
+function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>, inventory: string[], skillOf: (relative: string) => string | null, scope: ScanOptions["parts"], label: (relative: string) => string, step?: () => void, includeUnopened = false, allowPackageRunners = false, spelled = (file: string) => file): Set<string> {
   // One file may be named for more than one role, such as hooks and tool servers; each role is read once.
   const seen = new Set<string>();
   const parsed = new Map<string, Record<string, unknown> | null>();
@@ -1368,12 +1387,11 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
     items.push({ kept, at });
     placed.set(finding.file!, items);
   };
-  const resolve = (base: string, item: string) => path.posix.normalize(path.posix.join(base === "." ? "" : base, posix(item).replace(/^\$\{CLAUDE_PLUGIN_ROOT\}\/?/, "")));
   // The files and folders parts name, for the build's list of plugin part files. They are gathered here and matched
   // in one pass over the inventory once every config is walked, so a config naming many paths costs no inventory walk
   // per path.
   const partTargets = new Set<string>();
-  const markAt = (target: string) => { if (target !== ".." && !target.startsWith("../")) partTargets.add(target); };
+  const markAt = (target: string) => { if (target !== ".." && !target.startsWith("../")) partTargets.add(spelled(target)); };
   const known = new Set(inventory);
   // Every file and folder the inventory holds, built once on first use so a config naming many paths
   // looks each one up instead of walking the inventory for each.
@@ -1389,23 +1407,24 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
         for (let at = file; at !== "." && !present.has(at); at = path.posix.dirname(at)) present.add(at);
       }
     }
-    return present.has(target);
+    return present.has(spelled(target));
   };
-  const visit = (relative: string, kind: ConfigKind) => {
+  const visit = (target: string, kind: ConfigKind) => {
+    const relative = spelled(target);
     // Checked before the seen test too: a config may name the same file many times.
     step?.();
-    const base = path.posix.basename(relative);
+    const base = path.posix.basename(relative).toLowerCase();
     const role = kind !== "any" ? kind : base === "plugin.json" ? "manifest" : base === "hooks.json" ? "hooks" : base === ".lsp.json" ? "lspServers" : "mcpServers";
     if (seen.has(`${relative}\0${role}`)) return;
     seen.add(`${relative}\0${role}`);
     if (includeUnopened || known.has(relative)) markAt(relative);
     const folder = path.posix.dirname(relative);
-    const pluginRoot = path.posix.basename(folder).startsWith(".") ? path.posix.dirname(folder) : folder;
+    const pluginRoot = configRoot(relative);
     // A manifest makes its own folder, such as .claude-plugin, and its root's hook, command and subagent folders plugin
     // parts, even when it cannot be read.
     if (role === "manifest" && known.has(relative)) {
       if (folder !== pluginRoot) markAt(folder);
-      for (const part of ["hooks", "commands", "agents"]) markAt(resolve(pluginRoot, part));
+      for (const part of ["hooks", "commands", "agents"]) markAt(configPath(pluginRoot, part));
     }
     const text = texts.get(relative);
     if (text === undefined) return;
@@ -1417,7 +1436,7 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
       items.forEach((item, index) => {
         step?.();
         const where = Array.isArray(declared) ? [as, String(index)] : [as];
-        if (typeof item === "string" && item.trim()) visit(resolve(pluginRoot, item), as);
+        if (typeof item === "string" && item.trim()) visit(configPath(pluginRoot, item), as);
         else if (item && typeof item === "object") {
           if (as === "hooks") hooksIn(item, relative, where);
           else serversIn(item as Record<string, unknown>, relative, as, where);
@@ -1435,15 +1454,15 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
         const named: string[] = [];
         for (const item of Array.isArray(declared) ? declared : [declared]) {
           step?.();
-          if (typeof item === "string" && item.trim() !== "") named.push(resolve(pluginRoot, item));
+          if (typeof item === "string" && item.trim() !== "") named.push(configPath(pluginRoot, item));
         }
         for (const target of named) markAt(target);
-        if (inline || [...named, resolve(pluginRoot, part)].some(holdsFiles)) out.parts.add(part);
+        if (inline || [...named, configPath(pluginRoot, part)].some(holdsFiles)) out.parts.add(part);
       }
       if (record.hooks) follow(record.hooks, "hooks");
       if (record.mcpServers) follow(record.mcpServers, "mcpServers");
       if (record.lspServers) follow(record.lspServers, "lspServers");
-      for (const [file, as] of CONVENTIONAL) visit(resolve(pluginRoot, file), as);
+      for (const [file, as] of CONVENTIONAL) visit(configPath(pluginRoot, file), as);
       return;
     }
     if (role === "hooks") hooksIn(record.hooks ?? record, relative, record.hooks ? ["hooks"] : []);
@@ -1497,8 +1516,7 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
       step?.();
       if (!server || typeof server !== "object" || Array.isArray(server)) continue;
       const record = server as Record<string, unknown>;
-      const secretFields = kind === "mcpServers" && path.posix.basename(relative) === ".mcp.json" ? plaintextSecretFields(record) : [];
-      const concealed = secretFields.length > 0;
+      const concealed = kind === "mcpServers" && (plaintextSecretFields(record).length > 0 || plaintextSecretFields({ [name]: null }).length > 0);
       const serverLabel = concealed ? shownName(name) : name;
       if (concealed) emit({ rule: "mcp-plaintext-secret", severity: "warning", file: relative, line: null, message: "This tool server contains a plaintext credential. Use an environment variable reference instead.", skill: skillOf(relative) }, [...base, name, ...["command", "url", "serverUrl", "httpUrl"].filter((key) => typeof record[key] === "string").slice(0, 1)]);
       if (typeof record.command === "string" && record.command.trim()) {
@@ -1531,8 +1549,8 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
         const optedIn = optIn?.allowed === true;
         const restricted = optedIn ? false : Boolean(launch.runner) || launch.unverified;
         counts(kind);
-        if (!ignoredThere) out.reach.server(label(relative), concealed ? undefined : record.command, concealed ? [] : args, undefined, passedNames(record));
-        if (restricted) out.blockSwitchOn({ file: label(relative), kind, server: name });
+        if (!ignoredThere) out.reach.server(label(relative), record.command, args, undefined, passedNames(record));
+        if (restricted) out.blockSwitchOn({ file: label(relative), kind, server: serverLabel });
         emit({
           rule: "tool-server",
           severity: "warning",
@@ -1562,7 +1580,7 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
         if (!field) continue;
         const url = record[field] as string;
         counts(kind);
-        if (!ignoredThere) out.reach.server(label(relative), undefined, [], concealed ? undefined : url, passedNames(record));
+        if (!ignoredThere) out.reach.server(label(relative), undefined, [], url, passedNames(record));
         emit({ rule: "tool-server", severity: "warning", file: relative, line: null, message: concealed ? `The ${what} ${serverLabel} connects to an address with credentials withheld` : `The ${what} ${serverLabel} connects to ${url}`, skill: skillOf(relative), ...(concealed ? {} : { command: url }), server: serverLabel }, [...base, name, field]);
       }
     }
@@ -1571,7 +1589,7 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
   const entries: string[] = [];
   for (const file of texts.keys()) {
     step?.();
-    if (PART_FILES.has(path.posix.basename(file)) && (!under || file === under || file.startsWith(under + "/"))) entries.push(file);
+    if (partConfigName(path.posix.basename(file).toLowerCase()) && (!under || file === under || file.startsWith(under + "/"))) entries.push(file);
   }
   for (const file of [...new Set([...entries, ...(scope?.also ?? []).map(posix)])].sort()) visit(file, "any");
   if (partTargets.size > 0) {

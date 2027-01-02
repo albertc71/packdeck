@@ -17,6 +17,7 @@ const REF_LIMIT_BYTES = 4 * 1024 * 1024;
 
 function sourceOf(pack: PackRecord): { remote: string; plugin: string; defaultTip: boolean } | null {
   const entry = pack.refresh?.entry;
+  if (entry !== undefined && !pack.source.endsWith(`#${entry}`)) return null;
   const source = entry === undefined ? pack.source : pack.source.slice(0, -entry.length - 1);
   try {
     const parsed = parseLink(source);
@@ -25,7 +26,9 @@ function sourceOf(pack: PackRecord): { remote: string; plugin: string; defaultTi
     if (pack.refresh?.gitRemote) return { remote: pack.refresh.gitRemote, plugin, defaultTip: false };
     if (parsed.kind === "marketplace") {
       const repo = marketplaceRepository(parsed.url, entry ?? "");
-      if (repo) return { remote: repo.remote, plugin, defaultTip: !repo.refpath };
+      const id = pack.id.toLowerCase();
+      const catalog = repo?.packBase.toLowerCase();
+      if (repo && (id === catalog || id.startsWith(`${catalog}/`))) return { remote: repo.remote, plugin, defaultTip: !repo.refpath };
     }
     if (parsed.kind === "skills-sh") {
       // The saved id comes from the repository the listing selected, which need not match its display URL.
@@ -84,7 +87,7 @@ export async function checkPackUpdates(home: string, network?: NetworkOptions, s
   };
   const check = async (pack: PackRecord): Promise<UpdateCheck> => {
     const { id, commit, branch, refKind } = pack;
-    if (typeof commit !== "string" || !SHA.test(commit) || typeof pack.source !== "string" || pack.source === BUILTIN_SOURCE || path.isAbsolute(pack.source) || pack.manifestHome || pack.builtWithAi || pack.refresh?.kind === "parser") {
+    if (typeof commit !== "string" || !SHA.test(commit) || typeof pack.source !== "string" || pack.source === BUILTIN_SOURCE || path.isAbsolute(pack.source) || pack.manifestHome || pack.builtWithAi || pack.disabledOnSave || pack.refresh?.kind === "parser") {
       return { id, status: "not-tracked", reason: "No tracked Git revision" };
     }
     if (refKind === "commit" || (!refKind && (!branch || (SHA.test(branch) && branch === commit)))) return { id, status: "pinned", reason: "Pinned to a commit" };

@@ -18,7 +18,7 @@ const MEMBER = "--pack= --skill= --hook= --agent= --mcp= --command=";
 // What README.md gives each command, and --preset, another name for --event: how many words it reads, then its flags, with
 // = after one that takes a value.
 const FORMS: Record<string, [number, string?]> = {
-  add: [1, "--skills="], update: [1, "--apply="], remove: [1], list: [0], scan: [0], status: [0], fingerprint: [0], routes: [0], harnesses: [0], restore: [0, "--dry-run --hash= --agent= --switched-off"],
+  add: [1, "--skills="], update: [1, "--check --apply="], remove: [1], list: [0], scan: [0], status: [0], fingerprint: [0], routes: [0], harnesses: [0], restore: [0, "--dry-run --hash= --agent= --switched-off"],
   "native-plugins": [0], instructions: [0], on: [1], off: [1], "pack on": [1], "pack off": [1],
   "profile create": [1], "profile add": [1, MEMBER], "profile remove": [1, MEMBER], "profile export": [0, "--profile= --out="], "profile import": [1, "--preview --apply --mode= --digest= --use="],
   bind: [2], "bind list": [0], "bind add": [2], "bind resolve": [1], "bind remove": [1],
@@ -43,15 +43,15 @@ const FORMS: Record<string, [number, string?]> = {
   "organize send": [0, "--page= --agent= --request= --snapshot= --model="],
   "organize apply": [0, "--page= --request= --snapshot= --picks= --from-reply"],
   schema: [2], help: [2], version: [0],
-  inspect: [1], check: [1, "--review= --reply="], prompts: [1], confirm: [1], cancel: [1], validate: [1, "--draft= --folder="],
+  inspect: [1], check: [1, "--review= --reply= --format="], prompts: [1], confirm: [1], cancel: [1], validate: [1, "--draft= --folder="],
   request: [1, "--text= --fix --review= --route="], send: [1, "--agent= --route= --request= --destination= --text= --fix --review= --model="],
   "account connect": [1], "account list": [0], "account disconnect": [1],
 };
 // These read their words in order and stop at the first wrong one, a flag given twice included, with messages of their own.
 const IN_ORDER: Record<string, [number, string]> = {
-  use: [1, "--dir= --stack --dry-run"], doctor: [0, "--check --threshold="], "blind-spots": [0, "--workspace= --context-window="], "trigger test": [1, "--expect= --agent="],
+  use: [1, "--dir= --stack --dry-run"], doctor: [0, "--check --threshold= --format="], "blind-spots": [0, "--workspace= --context-window="], "trigger test": [1, "--expect= --agent="],
 };
-const VALUES: Record<string, string> = { "--threshold=": "0.5", "--context-window=": "200000" };
+const VALUES: Record<string, string> = { "--threshold=": "0.5", "--context-window=": "200000", "--format=": "sarif" };
 // Any text may follow these, so what comes next is never a flag.
 const FREE = ["--text=", "--prompt=", "--stdin="];
 const UNKNOWN = ["--bogus", "-x", "--bogus=1"];
@@ -177,6 +177,10 @@ test("a flag that is read only beside another, or never beside one that is given
   });
   const lines: Array<[string, string]> = [
     ...withList,
+    ["update --check demo/pack", "update does not take demo/pack with --check"],
+    ["update demo/pack --check", "update does not take demo/pack with --check"],
+    ["update --check --apply digest", "update does not take --apply with --check"],
+    ["update --apply digest --check", "update does not take --apply with --check"],
     ["launch-cmd reviewer --preview-hash 0a11b801", "--preview-hash goes with --launch"],
     ["launch-cmd reviewer --prompt --launch --preview-hash 0a11b801", "--preview-hash goes with --launch"],
     ["hooks test stop-hook --preview-hash 0a11b801", "--preview-hash goes with --run"],

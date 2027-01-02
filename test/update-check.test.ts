@@ -42,6 +42,11 @@ test("checking every pack leaves active profiles, approvals and all library byte
   pack("demo/pinned", { branch: null, refKind: "commit" });
   pack("demo/peeled", { source: "https://github.com/demo/branch/tree/release", branch: "release", refKind: "tag", commit: latest });
   pack("demo/malformed");
+  const catalog = "https://github.com/demo/catalog/blob/main/.claude-plugin/marketplace.json";
+  pack("demo/catalog/local", { source: `${catalog}#local`, refresh: { kind: "import", entry: "local", digest: previous } });
+  pack("demo/external", { source: `${catalog}#entry`, refresh: { kind: "import", entry: "entry", digest: previous } });
+  pack("demo/mismatched", { source: `${catalog}#other`, refresh: { kind: "import", entry: "entry", digest: previous } });
+  pack("demo/recovery", { disabledOnSave: ["claude"] });
   const seen: string[] = [];
   for (const active of [false, true]) for (const approved of [false, true]) {
     saveProfiles(home, [{ name: "Daily", on: active, members: [{ packId: "demo/branch" }] }]);
@@ -55,15 +60,15 @@ test("checking every pack leaves active profiles, approvals and all library byte
         assert.equal(url.search, "?service=git-upload-pack");
         const status = url.pathname.includes("/fail.") ? 404 : 200;
         const refs = url.pathname.includes("/malformed.") ? "not a packet" : advertised(packet(`${latest} HEAD\0symref=HEAD:refs/heads/main\n`) +
-          packet(`${latest} refs/heads/release\n`) + packet(`${previous} refs/tags/release\n`) + packet(`${latest} refs/tags/release^{}\n`));
+          packet(`${latest} refs/heads/main\n`) + packet(`${latest} refs/heads/release\n`) + packet(`${previous} refs/tags/release\n`) + packet(`${latest} refs/tags/release^{}\n`));
         return { status, headers: {}, close() {}, body: (async function* () { yield Buffer.from(refs); })() };
       },
     });
     assert.deepEqual(reports.map(({ id, status }) => [id, status]), [
-      ["demo/branch", "available"], ["demo/current", "current"], ["demo/deleted", "unavailable"], ["demo/fail", "unavailable"],
-      ["demo/local", "not-tracked"], ["demo/malformed", "unavailable"], ["demo/peeled", "current"], ["demo/pinned", "pinned"],
+      ["demo/branch", "available"], ["demo/catalog/local", "available"], ["demo/current", "current"], ["demo/deleted", "unavailable"], ["demo/external", "not-tracked"], ["demo/fail", "unavailable"],
+      ["demo/local", "not-tracked"], ["demo/malformed", "unavailable"], ["demo/mismatched", "not-tracked"], ["demo/peeled", "current"], ["demo/pinned", "pinned"], ["demo/recovery", "not-tracked"],
     ]);
-    assert.equal(seen.length, 4, "one ref advertisement per remote, none for pins or folders");
+    assert.equal(seen.length, 5, "one ref advertisement per remote, none for pins or folders");
     assert.deepEqual(snapshot(home), before);
   }
 });

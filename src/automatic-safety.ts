@@ -47,6 +47,8 @@ export async function automaticSafety(options: ReviewOptions): Promise<Automatic
   const model = DEFAULT_MODELS[route];
   const entry = { kind: "automatic-safety", operation: options.operation, at: Date.now(), route, model, system: system.text, request };
   let audit: PrivateFiles;
+  const write = (status: string, usedModel = model) => audit.locked(options.signal, () =>
+    audit.write(id, JSON.stringify({ ...entry, status, model: usedModel }), options.signal));
   const permitted = () => {
     options.signal?.throwIfAborted();
     if (!options.enabled() || !options.routeOn(route)) throw new Error("Automatic safety check is off");
@@ -54,7 +56,7 @@ export async function automaticSafety(options: ReviewOptions): Promise<Automatic
   try {
     permitted();
     audit = options.audit();
-    await audit.write(id, JSON.stringify({ ...entry, status: "requested" }), options.signal);
+    await write("requested");
   } catch {
     return unavailable("The automatic safety request could not be recorded, so nothing was sent.");
   }
@@ -80,11 +82,11 @@ export async function automaticSafety(options: ReviewOptions): Promise<Automatic
     const shared = new Set(request.shared.map(({ path }) => path));
     const findings = parseSecurityReply(reviewReply(answer.text), request.prompt.version).findings
       .filter(({ file }) => file === null || shared.has(file));
-    try { await audit.write(id, JSON.stringify({ ...entry, status: "reviewed", model: answer.model }), options.signal); }
+    try { await write("reviewed", answer.model); }
     catch { return unavailable("The automatic safety result could not be recorded."); }
     return { status: "reviewed", message: "Automatic AI safety check finished. Findings are advisory.", findings };
   } catch {
-    try { await audit.write(id, JSON.stringify({ ...entry, status: "not-completed" })); } catch { /* The request record already exists. */ }
+    if (!options.signal?.aborted) try { await write("not-completed"); } catch { /* The request record already exists. */ }
     return unavailable("The automatic AI safety check did not finish. Built-in checks still apply.");
   }
 }

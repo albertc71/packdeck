@@ -4,7 +4,7 @@
 import { joinNotices } from "./notice-rule"
 import * as React from "react"
 
-import { ChevronDownIcon, ChevronRightIcon, FileIcon, LinkIcon, MessageSquareIcon, PlusIcon, ShuffleIcon, SparklesIcon, TagIcon, Trash2Icon, XIcon } from "@/components/icons"
+import { ChevronDownIcon, FileIcon, LinkIcon, MessageSquareIcon, PlusIcon, ShuffleIcon, SparklesIcon, TagIcon, Trash2Icon, XIcon } from "@/components/icons"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
@@ -30,7 +30,7 @@ import { draftSending, SendCard } from "./live-reply"
 import { Cap, ListPane, Note, Row, Rows } from "./parts"
 import { HARNESSES } from "../../../src/harness-registry"
 import { ignoredLinkPartNotice } from "../../../src/ignored-link-part"
-import { SafetyFindings, SideDrawer } from "./safety-drawer"
+import { SafetyFindings } from "./safety-drawer"
 import type { ReachCard } from "../../../src/checks"
 import type { DraftMod } from "../../../src/import-draft"
 import { CapabilityReach } from "./reach-card"
@@ -501,7 +501,6 @@ function ReviewCard({ id, kind, draft, checks: report, busy, compared = true, on
 }) {
   const { run, packFor } = usePanel()
   const [revise, setRevise] = React.useState("")
-  const [safetyOpen, setSafetyOpen] = React.useState(false)
   const checks = report ?? NO_CHECKS
   const preview = kind === "build" ? draft.preview : draft
   const choices: Array<{ code: string; label: string; detail: string }> = (preview?.choices ?? []).map((c: any) => (
@@ -514,17 +513,15 @@ function ReviewCard({ id, kind, draft, checks: report, busy, compared = true, on
   React.useEffect(() => { if (checkedSelection) setChosen(checkedSelection) }, [selectionKey])
   const choicesChecked = saveAllowed(kind, NO_CHECKS, checkedSelection, chosen)
   const canSave = compared && saveAllowed(kind, report, checkedSelection, chosen)
-  const findings: Finding[] = [...checks.findings, ...checks.aiFindings, ...(kind === "import" ? draft.automaticSafety?.findings ?? [] : [])]
+  const findings: Finding[] = [...checks.findings, ...checks.aiFindings]
   const files = [...new Set(findings.map((f) => f.file ?? ""))]
   const commit = kind === "import" ? (draft.commit ? String(draft.commit).slice(0, 12) : draft.version ?? (draft.publicSource ? "" : "local folder, not pinned")) : ""
   return (
     <Card size="sm" aria-label="Review" className="gap-3 px-3.5 py-3">
       <div className="flex flex-wrap items-center gap-2">
         <Cap>Review</Cap>
-        {kind === "import" ? <span className="text-xs text-muted-foreground">{count(checks.blockers, "blocker")} · {count(checks.warnings, "warning")}</span> : <>
-          <Badge variant={checks.blockers ? "warning" : "success"}>{count(checks.blockers, "blocker")}</Badge>
-          <Badge variant="secondary">{count(checks.warnings, "warning")}</Badge>
-        </>}
+        <Badge variant={checks.blockers ? "warning" : "success"}>{count(checks.blockers, "blocker")}</Badge>
+        <Badge variant="secondary">{count(checks.warnings, "warning")}</Badge>
         {kind !== "mix" ? <Button className="ml-auto" variant="outline" size="sm" onClick={onFiles}><FileIcon data-icon="inline-start" />Open files</Button> : null}
       </div>
       {kind === "import" ? (
@@ -538,43 +535,12 @@ function ReviewCard({ id, kind, draft, checks: report, busy, compared = true, on
         <div className="text-xs"><Badge variant="brand">{draft.improvedFrom && !draft.improvedFrom.contentReply ? "Local copy" : <><SparklesIcon />Built with AI</>}</Badge> <span className="text-muted-foreground">{`${preview?.name ?? ""}: ${preview?.description ?? ""}`}</span></div>
       ) : null}
 
-      {kind === "import" ? <>
-        <Button variant="ghost" size="sm" className="w-fit" onClick={() => setSafetyOpen(true)}>
-          Safety check{findings.length ? ` (${findings.length})` : ""}<ChevronRightIcon data-icon="inline-end" />
-        </Button>
-        {safetyOpen ? <SideDrawer title="Safety check" onClose={() => setSafetyOpen(false)}>
-          {draft.automaticSafety ? <p className="mb-3 text-xs text-muted-foreground">{draft.automaticSafety.message}</p> : null}
-          {checks.reach ? <div className="mb-3 text-xs text-muted-foreground"><CapabilityReach reach={checks.reach} scope="This describes everything scanned in the draft, including items not chosen." /></div> : null}
-          <SafetyFindings findings={findings} />
-        </SideDrawer> : null}
-      </> : <>
-        {checks.reach ? (
-          <section className="flex flex-col gap-1.5">
-            <Cap>Safety check</Cap>
-            <div className="rounded-md border px-2.5 py-2 text-xs text-muted-foreground"><CapabilityReach reach={checks.reach} scope="This describes everything scanned in the draft, including items not chosen." /></div>
-          </section>
-        ) : null}
-
-        <section aria-label="Findings" className="flex flex-col gap-1.5">
-          <Cap>Findings by file and line</Cap>
-          {findings.length ? files.map((file) => (
-            <div key={file} className="rounded-md border px-2.5 py-1.5 text-xs">
-              <div className="font-mono text-[11px] font-semibold">{file || "Whole draft"}</div>
-              <ul className="m-0 mt-1 flex list-none flex-col gap-1 p-0">
-                {findings.filter((f) => (f.file ?? "") === file).map((f, i) => (
-                  <li key={i} className="flex flex-wrap items-baseline gap-1.5">
-                    <Badge variant={f.severity === "blocker" && f.blocking !== false ? "warning" : "secondary"} className="text-[10.5px]">{f.severity === "blocker" ? (f.blocking === false ? "Blocker, not chosen" : "Blocker") : "Warning"}</Badge>
-                    {f.line ? <span className="font-mono text-[11px]">{`line ${f.line}`}</span> : null}
-                    <span className="font-mono text-[11px] text-muted-foreground">{f.rule}</span>
-                    {f.source === "ai" ? <Badge variant="brand" className="text-[10.5px]">AI review</Badge> : null}
-                    <span className="basis-full">{f.message}</span>
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )) : <span className="text-xs text-muted-foreground">No findings.</span>}
+      {checks.reach ? (
+        <section className="flex flex-col gap-1.5">
+          <Cap>Safety check</Cap>
+          <div className="rounded-md border px-2.5 py-2 text-xs text-muted-foreground"><CapabilityReach reach={checks.reach} scope="This describes everything scanned in the draft, including items not chosen." /></div>
         </section>
-      </>}
+      ) : null}
 
       {preview?.mods?.length ? (
         <section aria-label="Mods" className="flex flex-col gap-1.5 text-xs">
@@ -598,6 +564,34 @@ function ReviewCard({ id, kind, draft, checks: report, busy, compared = true, on
         </section>
       ) : null}
 
+
+      <section aria-label="Findings" className="flex flex-col gap-1.5">
+        <Cap>Findings by file and line</Cap>
+        {findings.length ? files.map((file) => (
+          <div key={file} className="rounded-md border px-2.5 py-1.5 text-xs">
+            <div className="font-mono text-[11px] font-semibold">{file || "Whole draft"}</div>
+            <ul className="m-0 mt-1 flex list-none flex-col gap-1 p-0">
+              {findings.filter((f) => (f.file ?? "") === file).map((f, i) => (
+                <li key={i} className="flex flex-wrap items-baseline gap-1.5">
+                  <Badge variant={f.severity === "blocker" && f.blocking !== false ? "warning" : "secondary"} className="text-[10.5px]">{f.severity === "blocker" ? (f.blocking === false ? "Blocker, not chosen" : "Blocker") : "Warning"}</Badge>
+                  {f.line ? <span className="font-mono text-[11px]">{`line ${f.line}`}</span> : null}
+                  <span className="font-mono text-[11px] text-muted-foreground">{f.rule}</span>
+                  {f.source === "ai" ? <Badge variant="brand" className="text-[10.5px]">AI review</Badge> : null}
+                  <span className="basis-full">{f.message}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )) : <span className="text-xs text-muted-foreground">No findings.</span>}
+      </section>
+
+      {kind === "import" && draft.automaticSafety ? (
+        <section aria-label="Automatic AI safety check" className="flex flex-col gap-1.5">
+          <Cap>Automatic AI safety check</Cap>
+          <p className="text-xs text-muted-foreground">{draft.automaticSafety.message}</p>
+          {draft.automaticSafety.findings.length ? <SafetyFindings findings={draft.automaticSafety.findings} /> : null}
+        </section>
+      ) : null}
 
       {checks.compatibility?.agents?.length ? (
         <section aria-label="Works in" className="flex flex-col gap-1.5">
