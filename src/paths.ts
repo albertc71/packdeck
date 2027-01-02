@@ -841,29 +841,6 @@ export function sameSpelling(place: string): string {
   return process.platform === "win32" || process.platform === "darwin" ? place.normalize("NFC").toLowerCase() : place;
 }
 
-// The place target names, as the file system spells it, so two spellings of one folder, such as another letter case on
-// a volume that ignores it or a path through a link, are one key. A place not made yet is named under the nearest
-// folder that is there, resolved, so a link on the way to it is followed now rather than recorded and followed again
-// later. null when something on the way is there but cannot be resolved, such as a link that leads nowhere.
-export function resolvedPlace(target: string): string | null {
-  const rest: string[] = [];
-  const missing = (error: unknown) => ["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "");
-  for (let current = path.resolve(target); ; current = path.dirname(current)) {
-    try {
-      return path.join(fs.realpathSync.native(current), ...rest);
-    } catch (error) {
-      if (!missing(error) || path.dirname(current) === current) return null;
-      try {
-        fs.lstatSync(current);
-        return null;
-      } catch (entryError) {
-        if (!missing(entryError)) return null;
-      }
-      rest.unshift(path.basename(current));
-    }
-  }
-}
-
 export function sameResolvedDirectory(candidate: string, base: string): boolean {
   const resolvedCandidate = resolvedPlace(candidate);
   const resolvedBase = resolvedPlace(base);
