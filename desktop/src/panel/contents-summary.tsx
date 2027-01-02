@@ -87,11 +87,11 @@ export function ContentsSummary({
                     type="button"
                     variant="outline"
                     size="xs"
-                    className="h-auto gap-1.5 py-1 text-left font-normal"
+                    className="h-auto max-w-full gap-1.5 py-1 text-left font-normal whitespace-normal"
                     onClick={() => actions.openMcpInspector(m.id)}
                   >
                     <ServerIcon className="size-3 text-muted-foreground" />
-                    <span>{m.name}</span>
+                    <span className="min-w-0 [overflow-wrap:anywhere]">{m.name}</span>
                     {m.refused || m.approvalStatus === "refused" ? (
                       <Badge variant="destructive">Refused</Badge>
                     ) : m.approvalStatus === "allowed" ? (
@@ -136,11 +136,11 @@ export function ContentsSummary({
                     type="button"
                     variant="outline"
                     size="xs"
-                    className="h-auto gap-1.5 py-1 text-left font-normal"
+                    className="h-auto max-w-full gap-1.5 py-1 text-left font-normal whitespace-normal"
                     onClick={() => actions.openHookInspector(h.id)}
                   >
                     <WebhookIcon className="size-3 text-muted-foreground" />
-                    <span>{hookTitle(h)}</span>
+                    <span className="min-w-0 [overflow-wrap:anywhere]">{hookTitle(h)}</span>
                     {h.refused || h.approvalStatus === "refused" ? (
                       <Badge variant="destructive">Refused</Badge>
                     ) : h.approvalStatus === "allowed" ? (

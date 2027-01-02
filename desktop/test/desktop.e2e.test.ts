@@ -6917,7 +6917,12 @@ if (payload.includes("rm -rf")) {
   await page.locator('[data-focus-key^="hook-review:"]').first().click();
   // The person reads what it runs before the yes, in the panel itself.
   assert.match(await page.locator('[data-testid="runs-exactly"]').innerText(), /scripts\/check\.mjs/);
-  await openPart(page, "files");
+  const source = await openPart(page, "files");
+  // The pack's contents show what becomes of each hook beside its name, also when the two do not fit on one line.
+  await source.locator('[data-focus-key^="pack-contents-toggle:"]').click();
+  const held = source.locator('[data-testid^="contents:"]');
+  await held.getByText("Needs your yes", { exact: true }).waitFor();
+  assert.equal(await held.getByText("Needs your yes", { exact: true }).evaluate((state) => state.getBoundingClientRect().right <= state.closest("section")!.getBoundingClientRect().right), true, "the hook's state is not cut off");
   const hashText = (await page.locator('[data-testid="hook-approval-hash"]').innerText()).trim();
   assert.match(hashText, /^[0-9a-f]{64}$/);
   await page.locator('[data-focus-key="hook-approve"]').click();
