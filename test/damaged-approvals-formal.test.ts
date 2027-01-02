@@ -355,8 +355,13 @@ for (const { name, field, damaged, readable } of both) {
   test(`bounded check: a Restore of one agent or of the switched-off items leaves a damaged ${name} as it is and keeps every yes`, (t) => {
     const { engine, at, files, runs, lint, inSettings } = library(t);
     const file = at(name), saved = fs.readFileSync(file, "utf8"), given = fs.readFileSync(at(APPROVALS), "utf8");
+    const switchedOffHooks = () => (JSON.parse(fs.readFileSync(at(STASH), "utf8")) as StashedHookEntry[]).map((item) => item.id);
     for (const scope of [{ kind: "agent", agent: "claude" }, { kind: "switched-off" }] as const) {
       for (const [what, text, error] of damaged.filter(whole)) {
+        // Every case starts with the hook switched off, also after one that put it back.
+        fs.writeFileSync(file, saved);
+        if (inSettings("npm run lint")) engine.toggleHook(lint, false);
+        assert.deepEqual([inSettings("npm run lint"), switchedOffHooks()], [false, [lint]]);
         fs.writeFileSync(file, text);
         const before = files(), plan = engine.restorePlan(scope), words = `${scope.kind}, ${what}`;
         assert.deepEqual(files(), before, `${words}: the list changes nothing`);
@@ -365,7 +370,9 @@ for (const { name, field, damaged, readable } of both) {
         assert.deepEqual([fs.readFileSync(file, "utf8"), ledger || fs.readFileSync(at(APPROVALS), "utf8") === given], [text, true], words);
         assert.deepEqual(notices.filter((line) => line.includes(name) || /every yes|no yes/.test(line)), ledger ? [] : [`Packdeck could not restore stashed hooks: ${error}`], words);
         assert.deepEqual([runs("pd-daily"), engine.status().profiles.filter((profile) => profile.on).length], [["Stop"], 1], words);
-        if (!ledger) assert.ok(!inSettings("npm run lint"), words);
+        // The hook needs its own record and no yes. Grok Build reads the same settings file, so a Restore of Claude Code alone leaves it.
+        const back = ledger && scope.kind === "switched-off";
+        assert.deepEqual([inSettings("npm run lint"), ledger ? switchedOffHooks() : []], [back, ledger && !back ? [lint] : []], words);
       }
     }
     fs.writeFileSync(file, saved);

@@ -925,9 +925,9 @@ const unopenedLine = ({ where }: { where: string }) => `Packdeck could not check
 
 const bareLine = (item: { id: string; where: string; kept?: true; unchecked?: true }) => item.kept ? keptLine(item) : `${item.id} is still in ${item.where}; Packdeck has no verified plugin to replace that copy with, so remove it to take it out`;
 
-// A settings file Restore could not read is named apart from what became of the yeses, which it saw to before reading
-// anything else, and so is all the cleanup it then left: without the file Restore cannot know which plugins and copies it
-// may change. A Restore of less than everything keeps the yeses, so yeses is null and only the file is named.
+// A settings file Restore could not read stops its cleanup, since without the file Restore cannot know which plugins and
+// copies it may change. Only a Restore of all agents tries to take the yeses back first, so its error opens with what
+// became of them. For any smaller one yeses is null, and the error says that the approvals are unchanged.
 const unreadSettings = (yeses: string | null, what: string, error: unknown) => {
   const why = `Packdeck could not read ${what} (${(error as NodeJS.ErrnoException).code ?? errorMessage(error)})`;
   return new PackdeckError(yeses === null
