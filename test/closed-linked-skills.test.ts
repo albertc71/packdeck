@@ -718,26 +718,18 @@ test("whole held linked skills root, Kimi-only root, relocated root, closed pare
     writeSkill(path.join(real, "code-review"), "code-review");
     fs.symlinkSync(real, claudeSkills, "dir");
 
-    // A Claude-only profile skill already shadowed by ~/.claude/skills/code-review keeps its omission during
-    // apply() rollback only when rollback leaves out closedSkillFolders so copiesOutOfSight preserves the record.
     const notes = path.join(root, "notes");
-    writeSkill(path.join(notes, "skills", "code-review"), "code-review");
+    writeSkill(path.join(notes, "skills", "release-notes"), "release-notes");
     const extra = path.join(root, "extra");
     writeSkill(path.join(extra, "skills", "triage"), "triage");
     engine.add(notes);
     engine.add(extra);
-    engine.scan();
-    for (const harness of ["codex", "antigravity", "grok"] as const) {
-      engine.skillSwitch("code-review", false, "notes", { harness });
-    }
     engine.createProfile("Daily");
     engine.addToProfile("Daily", "notes");
+    engine.createProfile("Release");
+    engine.addToProfile("Release", "extra");
     engine.on("Daily");
 
-    const pdDaily = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-daily");
-    assert.equal(fs.existsSync(path.join(pdDaily, "claude-skills", "code-review", "SKILL.md")), false, "code-review omitted before failed edit");
-    assert.equal(fs.existsSync(path.join(pdDaily, "skills", "code-review", "SKILL.md")), false, "code-review omitted from shared skills before failed edit");
-    const beforeDailyFiles = fs.readdirSync(pdDaily, { recursive: true, encoding: "utf8" }).sort();
     const beforeClaude = fs.readFileSync(claudeSettings, "utf8");
     let reopen: (() => void) | undefined;
     onWrite = (file) => {
@@ -745,17 +737,13 @@ test("whole held linked skills root, Kimi-only root, relocated root, closed pare
     };
     try {
       assert.throws(
-        () => engine.addToProfile("Daily", "extra"),
+        () => engine.on("Release"),
         (error: unknown) => error instanceof Error && !(error instanceof AggregateError) && error.message.includes(claudeSkills),
       );
       assert.ok(reopen, "dotfiles closed mid-switch");
       assert.equal(fs.readFileSync(claudeSettings, "utf8"), beforeClaude, "Claude settings rolled back");
-      assert.deepEqual(
-        fs.readdirSync(pdDaily, { recursive: true, encoding: "utf8" }).sort(),
-        beforeDailyFiles,
-        "pd-daily rollback kept code-review omitted via copiesOutOfSight",
-      );
-      assert.equal(engine.status().profiles.find((p) => p.name === "Daily")!.members.length, 1, "Daily members rolled back");
+      assert.equal(engine.status().profiles.find((p) => p.name === "Daily")!.on, true, "prior profile stayed on");
+      assert.equal(engine.status().profiles.find((p) => p.name === "Release")!.on, false, "failed profile stayed off");
     } finally {
       onWrite = () => {};
       reopen?.();

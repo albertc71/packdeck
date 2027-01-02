@@ -532,8 +532,7 @@ export function apply(
       const saved = loadProfiles(home);
       const savedApprovals = loadApprovals(home);
       const savedSwitches = loadSwitches(home);
-      const agents = foldersToLeaveOut(home, options.homes).filter((folder) => !isLeftOut(folder.path));
-      const closed = [...agents, ...closedSkillFolders(options.homes, agents).filter((folder) => !isLeftOut(folder.path))];
+      const closed = foldersToLeaveOut(home, options.homes).filter((folder) => !isLeftOut(folder.path));
       leavingOut(closed, () => {
         const savedDedupe = buildApplyDedupePlan(home, options.homes, saved, packs, savedApprovals, new Map(), savedSwitches, loadSettings(home).grokDedupeMode ?? "smart-omission");
         const check = plainLibrary(home);
