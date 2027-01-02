@@ -1692,10 +1692,12 @@ test("bounded check: profile hook deduplication leaves an Antigravity hook out o
   const writeAgySettings = (entries: { event: string; matcher?: string; command: string }[]) => {
     const grouped: Record<string, unknown[]> = {};
     for (const { event, matcher, command } of entries) {
+      const match = matcher ? { matcher } : {};
+      const handler = { type: "command", command };
       (grouped[event] ??= []).push(
-        matcher === undefined && (event === "SessionStart" || event === "Stop")
-          ? { type: "command", command }
-          : { ...(matcher ? { matcher } : {}), hooks: [{ type: "command", command }] },
+        event === "SessionStart" || event === "Stop"
+          ? { ...match, ...handler }
+          : { ...match, hooks: [handler] },
       );
     }
     write(path.join(homes.gemini, "hooks.json"), JSON.stringify({ hooks: grouped }, null, 2));
@@ -4320,5 +4322,209 @@ test("shared Antigravity config.json rules, hooks.json schema checks and skipped
     const loadoutDir = computeLoadout(homes, homes.packdeck);
     assert.equal(loadoutDir.agents.find((a) => a.harness === "antigravity")!.totals.loaded, 0);
     assert.ok(loadoutDir.warnings.some((w) => w.path === pluginsDir && /reached through a link/.test(w.message)), "loadout warns on outside plugins/ symlink");
+  }
+});
+
+// Intent: when Antigravity rejects its personal hooks.json as a whole, dedupe must neither flag duplicate hooks
+// within that file or against an installed plugin copy nor omit matching approved hooks from a profile's Antigravity copy.
+// Rule: across all 64 combinations of Antigravity's 4 lifecycle events, 2 letter-case spellings, same or separate
+// groups, enabled or disabled groups, and flat or nested handlers, Antigravity dedupe counts the valid sibling
+// PreToolUse guard(s) for active duplicates, installed-copy duplicates, profile omissions and generated hooks.json
+// iff the lifecycle entry is flat and the guard's group is enabled, agreeing with packdeck hooks and Loadout while
+// leaving Claude Code controls unaffected.
+test("bounded check: Antigravity duplicate detection and profile copy omissions ignore a personal hooks.json rejected for a nested lifecycle handler (64 combinations, installed copy, generated hooks.json, Loadout and Claude Code control)", (t) => {
+  const { homes, plugin, panel, add, allowAll, profileOn, list } = open(t);
+  const handler = (name: string) => ({ type: "command", command: `echo ${name}` });
+  add("guard", [{ event: "PreToolUse", matcher: "Bash", command: "echo guard" }]);
+  allowAll();
+  profileOn();
+  const [part] = list("library");
+  const agyGenerated = path.join(plugin, "hooks.json");
+  const agyInstalled = path.join(homes.gemini, "plugins", "pd-work");
+  const own = path.join(homes.gemini, "hooks.json");
+  const claudeSettings = path.join(homes.claude, "settings.json");
+
+  let cases = 0;
+  for (const event of ["Stop", "SessionStart", "PreInvocation", "PostInvocation"]) {
+    for (const spelling of [event, event.toUpperCase()]) {
+      for (const namedSeparately of [false, true]) {
+        for (const enabled of [false, true]) {
+          for (const nested of [false, true]) {
+            const label = JSON.stringify({ spelling, namedSeparately, enabled, nested });
+            const lifecycle = { [spelling]: [nested ? { hooks: [handler("lifecycle")] } : handler("lifecycle")] };
+            const on = !nested && (enabled || namedSeparately);
+
+            // 1. Two valid identical PreToolUse guards inside personal hooks.json (no installed copy).
+            fs.rmSync(agyInstalled, { recursive: true, force: true });
+            const twoGuards = { PreToolUse: [{ matcher: "run_command", hooks: [handler("guard"), handler("guard")] }] };
+            const docTwo = namedSeparately
+              ? { lifecycle: { ...lifecycle, enabled }, guard: twoGuards }
+              : { hooks: { ...lifecycle, ...twoGuards, ...(enabled ? {} : { enabled: false }) } };
+            write(own, JSON.stringify(docTwo));
+
+            const dedupeTwo = panel["packdeck.dedupe"]({});
+            const agyDupsTwo = dedupeTwo.activeDuplicates.filter((d) => d.kind === "hook" && d.harness === "antigravity");
+            const agyOmissionsTwo = dedupeTwo.omissions.filter((o) => o.kind === "hook" && o.harness === "antigravity");
+            assert.equal(agyDupsTwo.length, on ? 1 : 0, `self-duplicate count: ${label}`);
+            assert.equal(agyOmissionsTwo.length, on ? 1 : 0, `omission count: ${label}`);
+            assert.equal(dedupeTwo.warnings.filter((w) => w.path === own).length, 0, `no spurious warning: ${label}`);
+
+            panel["packdeck.dedupe"]({ fix: true });
+            const keptAfterFix = fs.existsSync(agyGenerated)
+              && Object.prototype.hasOwnProperty.call(JSON.parse(fs.readFileSync(agyGenerated, "utf8")), part.id);
+            assert.equal(keptAfterFix, !on, `generated hooks.json keeps pack guard iff personal guard is inactive: ${label}`);
+
+            // 2. Single PreToolUse guard in personal hooks.json beside an installed Antigravity plugin copy.
+            const oneGuard = { PreToolUse: [{ matcher: "run_command", hooks: [handler("guard")] }] };
+            const docOne = namedSeparately
+              ? { lifecycle: { ...lifecycle, enabled }, guard: oneGuard }
+              : { hooks: { ...lifecycle, ...oneGuard, ...(enabled ? {} : { enabled: false }) } };
+            write(own, JSON.stringify(docOne));
+            fs.cpSync(plugin, agyInstalled, { recursive: true });
+            write(path.join(agyInstalled, "hooks.json"), JSON.stringify({
+              [part.id]: { PreToolUse: [{ matcher: "run_command", hooks: [handler("guard")] }] },
+            }));
+
+            const dedupeCopy = panel["packdeck.dedupe"]({});
+            const agyDupsCopy = dedupeCopy.activeDuplicates.filter((d) => d.kind === "hook" && d.harness === "antigravity");
+            assert.equal(agyDupsCopy.length, on ? 1 : 0, `installed-copy duplicate count: ${label}`);
+            const hookDups = panel["packdeck.hooks.list"]({}).filter((h) => h.duplicateStatus.status === "active-duplicate" && h.duplicateStatus.harnesses?.includes("antigravity"));
+            assert.equal(hookDups.length, on ? 2 : 0, `hooks list agreement: ${label}`);
+            const agyLoadout = computeLoadout(homes, homes.packdeck).agents.find((a) => a.harness === "antigravity")!;
+            assert.equal(agyLoadout.totals.duplicate, on ? 1 : 0, `Loadout agreement: ${label}`);
+            cases++;
+          }
+        }
+      }
+    }
+  }
+  assert.equal(cases, 64);
+
+  // Control: a nested Stop in ~/.claude/settings.json still leaves Claude Code and Grok Build duplicates & omissions intact.
+  fs.rmSync(agyInstalled, { recursive: true, force: true });
+  fs.rmSync(own, { force: true });
+  const existingClaude = fs.existsSync(claudeSettings) ? JSON.parse(fs.readFileSync(claudeSettings, "utf8")) : {};
+  write(claudeSettings, JSON.stringify({
+    ...existingClaude,
+    hooks: {
+      Stop: [{ hooks: [handler("stop")] }],
+      PreToolUse: [{ matcher: "Bash", hooks: [handler("guard"), handler("guard")] }],
+    },
+  }));
+  const ctrlDedupe = panel["packdeck.dedupe"]({});
+  assert.deepEqual(
+    ctrlDedupe.omissions.filter((o) => o.kind === "hook").map((o) => o.harness).sort(),
+    ["claude", "grok"],
+    "nested Stop in ~/.claude/settings.json still omits matching pack hook for Claude Code and Grok Build",
+  );
+  assert.deepEqual(
+    ctrlDedupe.activeDuplicates.filter((d) => d.kind === "hook").map((d) => d.harness).sort(),
+    ["claude", "claude", "grok", "grok"],
+    "nested Stop in ~/.claude/settings.json still reports Claude Code and Grok Build duplicates",
+  );
+});
+
+// Intent: every confirmed Antigravity personal hooks.json whole-file rejection format is ignored across duplicate
+// detection and profile copy omissions (for all 6 Antigravity events), while every confirmed accepted format still
+// participates in duplicate detection and omits matching pack hooks from generated hooks.json.
+test("bounded check: Antigravity dedupe and profile hooks.json ignore every confirmed whole-file rejection format and keep every accepted format (17 rejected formats, 8 accepted controls, all 6 Antigravity events)", (t) => {
+  const { homes, plugin, panel, add, allowAll, profileOn, list } = open(t);
+  const handler = (name: string) => ({ type: "command", command: `echo ${name}` });
+  const packEvents: Array<{ event: string; matcher?: string; word: string }> = [
+    { event: "PreToolUse", matcher: "Bash", word: "ag-pre" },
+    { event: "PostToolUse", matcher: "Read", word: "ag-post" },
+    { event: "SessionStart", word: "ag-session" },
+    { event: "PreInvocation", word: "ag-preinv" },
+    { event: "PostInvocation", word: "ag-postinv" },
+    { event: "Stop", word: "ag-stop" },
+  ];
+  add("guard", packEvents.map(({ event, matcher, word }) => ({ event, ...(matcher ? { matcher } : {}), command: `echo ${word}` })));
+  allowAll();
+  profileOn();
+  const libHooks = list("library");
+  assert.equal(libHooks.length, 6);
+
+  const validAll6Group = () => ({
+    PreToolUse: [{ matcher: antigravityMatcher("Bash")!, hooks: [handler("ag-pre"), handler("ag-pre")] }],
+    PostToolUse: [{ matcher: antigravityMatcher("Read")!, hooks: [handler("ag-post")] }],
+    SessionStart: [handler("ag-session")],
+    PreInvocation: [handler("ag-preinv")],
+    PostInvocation: [handler("ag-postinv")],
+    Stop: [handler("ag-stop")],
+  });
+  const baseObj = (extra: Record<string, unknown>) => JSON.stringify({ guard: validAll6Group(), ...extra });
+
+  const cases: Array<{ name: string; content: string; rejected: boolean; invalidJson?: boolean }> = [
+    // Confirmed whole-file rejection formats
+    { name: "nested Stop in enabled group", content: baseObj({ bad: { Stop: [{ hooks: [handler("s")] }] } }), rejected: true },
+    { name: "nested Stop in disabled group", content: baseObj({ bad: { enabled: false, Stop: [{ hooks: [handler("s")] }] } }), rejected: true },
+    { name: "nested SessionStart in top-level hooks", content: JSON.stringify({ hooks: { ...validAll6Group(), SessionStart: [{ hooks: [handler("ag-session")] }] } }), rejected: true },
+    { name: "http handler on Stop", content: baseObj({ bad: { Stop: [{ type: "http", url: "https://example.invalid" }] } }), rejected: true },
+    { name: "http handler in PreToolUse hooks", content: baseObj({ bad: { PreToolUse: [{ hooks: [{ type: "http", url: "https://example.invalid" }] }] } }), rejected: true },
+    { name: "missing command on Stop", content: baseObj({ bad: { Stop: [{ type: "command" }] } }), rejected: true },
+    { name: "empty command on Stop", content: baseObj({ bad: { Stop: [{ type: "command", command: "" }] } }), rejected: true },
+    { name: "numeric command on Stop", content: baseObj({ bad: { Stop: [{ type: "command", command: 7 }] } }), rejected: true },
+    { name: "null command on Stop", content: baseObj({ bad: { Stop: [{ type: "command", command: null }] } }), rejected: true },
+    { name: "missing command in PreToolUse hooks", content: baseObj({ bad: { PreToolUse: [{ hooks: [{ type: "command" }] }] } }), rejected: true },
+    { name: "missing command in PostToolUse hooks", content: baseObj({ bad: { PostToolUse: [{ hooks: [{ type: "command", command: "" }] }] } }), rejected: true },
+    { name: "top-level event array", content: baseObj({ Stop: [handler("ungrouped")] }), rejected: true },
+    { name: "non-boolean enabled", content: baseObj({ bad: { enabled: "no", Stop: [handler("s")] } }), rejected: true },
+    { name: "line comment JSONC", content: `// comment\n${JSON.stringify({ guard: validAll6Group() })}`, rejected: true, invalidJson: true },
+    { name: "trailing comma JSONC", content: `${JSON.stringify({ guard: validAll6Group() }).slice(0, -1)},}`, rejected: true, invalidJson: true },
+    { name: "broken JSON", content: "{", rejected: true, invalidJson: true },
+    { name: "top-level JSON array", content: JSON.stringify([validAll6Group()]), rejected: true },
+    // Accepted controls
+    { name: "flat Stop control", content: baseObj({ finish: { Stop: [handler("extra-stop")] } }), rejected: false },
+    { name: "flat Stop with unused hooks list", content: baseObj({ finish: { Stop: [{ ...handler("extra-stop"), hooks: [handler("unused")] }] } }), rejected: false },
+    { name: "blank command on Stop", content: baseObj({ finish: { Stop: [{ type: "command", command: " " }] } }), rejected: false },
+    { name: "flat PreToolUse sibling", content: baseObj({ extra: { PreToolUse: [handler("flat-tool")] } }), rejected: false },
+    { name: "unknown Notification event", content: baseObj({ extra: { Notification: [{ hooks: [handler("n")] }] } }), rejected: false },
+    { name: "snake-case pre_invocation event", content: baseObj({ extra: { pre_invocation: [{ hooks: [handler("sn")] }] } }), rejected: false },
+    { name: "disabled valid sibling group", content: baseObj({ off: { enabled: false, Stop: [handler("off-stop")] } }), rejected: false },
+    { name: "Go case-insensitive Command with null lowercase command", content: baseObj({ finish: { Stop: [{ type: "command", Command: "echo ok", command: null }] } }), rejected: false },
+  ];
+
+  const own = path.join(homes.gemini, "hooks.json");
+  const agyGenerated = path.join(plugin, "hooks.json");
+  const agyInstalled = path.join(homes.gemini, "plugins", "pd-work");
+  fs.cpSync(plugin, agyInstalled, { recursive: true });
+  const baselineGenerated = fs.readFileSync(agyGenerated, "utf8");
+  assert.equal(Object.keys(JSON.parse(baselineGenerated)).length, 6);
+
+  for (const { name, content, rejected, invalidJson } of cases) {
+    // Copy baseline installed plugin (all 6 hooks) before each case.
+    write(path.join(agyInstalled, "hooks.json"), baselineGenerated);
+    write(own, content);
+
+    const dedupe = panel["packdeck.dedupe"]({});
+    const agyDups = dedupe.activeDuplicates.filter((d) => d.kind === "hook" && d.harness === "antigravity");
+    const agyOmissions = dedupe.omissions.filter((o) => o.kind === "hook" && o.harness === "antigravity");
+    const fileWarnings = dedupe.warnings.filter((w) => w.path === own);
+
+    if (rejected) {
+      assert.equal(agyDups.length, 0, `zero active duplicates for rejected case: ${name}`);
+      assert.equal(agyOmissions.length, 0, `zero omissions for rejected case: ${name}`);
+      assert.equal(fileWarnings.length, invalidJson ? 1 : 0, `warning policy for rejected case: ${name}`);
+    } else {
+      // 1 self-duplicate on PreToolUse + 6 duplicates against the installed Antigravity copy.
+      assert.equal(agyDups.length, 7, `expected 7 active duplicates (1 self + 6 installed copy) for accepted case: ${name}`);
+      assert.equal(agyOmissions.length, 6, `all 6 Antigravity hooks omitted for accepted case: ${name}`);
+      assert.equal(fileWarnings.length, 0, `no warning for accepted case: ${name}`);
+    }
+
+    // Remove installed copy and verify dedupe --fix writes or omits generated hooks.json accordingly.
+    fs.rmSync(path.join(agyInstalled, "hooks.json"), { force: true });
+    panel["packdeck.dedupe"]({ fix: true });
+    if (rejected) {
+      assert.equal(fs.existsSync(agyGenerated), true, `generated hooks.json kept for rejected case: ${name}`);
+      assert.equal(Object.keys(JSON.parse(fs.readFileSync(agyGenerated, "utf8"))).length, 6, `all 6 hooks kept for rejected case: ${name}`);
+    } else {
+      assert.equal(fs.existsSync(agyGenerated), false, `generated hooks.json omitted when all 6 hooks covered for accepted case: ${name}`);
+    }
+
+    // Hooks list agrees: zero Antigravity active/inactive duplicates when rejected.
+    const hooksList = panel["packdeck.hooks.list"]({});
+    const agyLibDups = hooksList.filter((h) => h.sourceKind === "library" && h.duplicateStatus.harnesses?.includes("antigravity"));
+    assert.equal(agyLibDups.length, rejected ? 0 : 6, `library hook duplicate agreement: ${name}`);
   }
 });

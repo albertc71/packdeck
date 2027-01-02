@@ -17,7 +17,7 @@ import { normalizeHookEvent } from "./hook-blocking.ts";
 import { plainlyQuoted, readHookHome, unknownHome, withoutComments, type HomeReading, type HookHome } from "./hook-home.ts";
 import { antigravityPluginStates, type AntigravityPluginInspection, type AntigravityPluginState, resolveManifestSubpath, resolveWithinPlugin } from "./native-plugins.ts";
 import { insideRoot, insideSource, isPluginSlug, linkedTargets, lstatOrAbsent, packFilesRoot, pluginSlug, readRegularBytes, readRegularText, resolveHarnessHomes, skillLinkName, skillNameKey } from "./paths.ts";
-import { ANTIGRAVITY_EVENTS, askedProgram, CODEX_EVENTS, COMMAND_SKILL_FILE_RE, COMMANDS_RECORD, firstLineProgram, gateFrontMatter, installedAt, isSafeRelativeCommandPath, packParts, PARTS_RECORD, PLAIN_WORD, readCommandRecord, ROOT_WORD, targetEntry, withoutQuestion, type Inventory } from "./plugin-parts.ts";
+import { ANTIGRAVITY_EVENTS, antigravityHookGrouped, askedProgram, CODEX_EVENTS, COMMAND_SKILL_FILE_RE, COMMANDS_RECORD, firstLineProgram, gateFrontMatter, installedAt, isSafeRelativeCommandPath, packParts, PARTS_RECORD, PLAIN_WORD, readCommandRecord, ROOT_WORD, targetEntry, withoutQuestion, type Inventory } from "./plugin-parts.ts";
 import type { PlannedFile, PlannedSkills } from "./planned-skills.ts";
 import { parkedNames } from "./plugin-writes.ts";
 import { profileOwnFile } from "./quarantine.ts";
@@ -1625,11 +1625,58 @@ export function enabledAntigravityGroup(group: unknown): group is Record<string,
 // Antigravity ignores a hook on any other, so it runs from no place.
 // A session of agy 1.6.4 took a name in its own form in any letter case and one in an Agent Plugins file only as spelled
 // here. Neither took one with "_", "-" or a space, so normalizeHookEvent, which drops the first two, cannot decide this.
-const ANTIGRAVITY_RUNS = new Set([...ANTIGRAVITY_EVENTS].map((event) => event.toLowerCase()));
+const ANTIGRAVITY_EVENTS_BY_LOWER = new Map([...ANTIGRAVITY_EVENTS].map((event) => [event.toLowerCase(), event]));
 const AGENT_PLUGIN_RUNS = new Set(["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop"]);
 
 export function antigravityRuns(event: string): boolean {
-  return ANTIGRAVITY_RUNS.has(event.toLowerCase());
+  return ANTIGRAVITY_EVENTS_BY_LOWER.has(event.toLowerCase());
+}
+
+function antigravityField(record: unknown, field: string): unknown {
+  if (!antigravityGroup(record)) return undefined;
+  // Go decodes these scalar fields case-insensitively and leaves the previous value alone on null.
+  return Object.entries(record).findLast(([key, value]) => key.toLowerCase() === field && value !== null)?.[1];
+}
+
+function antigravityCommandRejection(handler: unknown, at: string, flat = false): string | undefined {
+  const type = antigravityField(handler, "type");
+  if (type === "http") return `${at}: HTTP hooks are not supported`;
+  if (type != null && type !== "" && type !== "command") return undefined;
+  const command = antigravityField(handler, "command");
+  if (typeof command === "string" && command !== "") return undefined;
+  if (command !== undefined && typeof command !== "string") return `${at}: command must be a string`;
+  return flat ? `${at}: put a command directly in the entry, not inside a hooks list` : `${at}: a command is required`;
+}
+
+// In agy 1.6.5 a malformed supported handler rejects the whole file, even inside a disabled group.
+// This detects confirmed rejections, not every setting the agent might validate or every hook that can run.
+export function antigravityGroupRejection(doc: Record<string, unknown>): string | undefined {
+  for (const [name, group] of Object.entries(doc)) {
+    const at = JSON.stringify(name);
+    if (Array.isArray(group)) return `${at}: put the event inside a named hook group`;
+    if (!antigravityGroup(group)) continue;
+    const enabled = antigravityField(group, "enabled");
+    if (enabled != null && typeof enabled !== "boolean") return `${at}: enabled must be true or false`;
+    for (const [event, entries] of Object.entries(group)) {
+      const canonical = ANTIGRAVITY_EVENTS_BY_LOWER.get(event.toLowerCase());
+      if (!canonical || !Array.isArray(entries)) continue;
+      const grouped = antigravityHookGrouped(canonical);
+      for (const [i, entry] of entries.entries()) {
+        const slot = `${at} ${event}[${i}]`;
+        const handlers = antigravityField(entry, "hooks");
+        if (grouped && Array.isArray(handlers)) {
+          for (const [j, handler] of handlers.entries()) {
+            const reason = antigravityCommandRejection(handler, `${slot}.hooks[${j}]`);
+            if (reason) return reason;
+          }
+        } else if (!grouped) {
+          const reason = antigravityCommandRejection(entry, slot, Array.isArray(handlers));
+          if (reason) return reason;
+        }
+      }
+    }
+  }
+  return undefined;
 }
 
 // Codex 0.180.0 lists a hook in its hooks.json only inside a group ({ matcher?, hooks: [...] }) on one of its own
@@ -2737,7 +2784,7 @@ function readRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, rea
   if (codexParsed) extractHooksFromObject({ hooks: runHooks(Object(codexParsed.hooks), codexRuns) }, "codex", codexHooks, items, homes.codex, hookHome);
 
   const geminiHooks = path.join(homes.gemini, "hooks.json");
-  const geminiParsed = readJsonSafe(geminiHooks, warnings, "antigravity", homeScope);
+  const geminiParsed = readJsonSafe(geminiHooks, warnings, "antigravity", homeScope, undefined, { accept: (_text, parsed) => !antigravityGroupRejection(parsed) });
   if (geminiParsed) extractAntigravityHooksFromObject(geminiParsed, "gemini", geminiHooks, items, homes.gemini, hookHome);
 
   for (const [rootId, dir, harness] of [
