@@ -21,6 +21,8 @@ export const BIG = "h-11 px-6"
 export const MENU = "w-[248px] rounded-xl p-1.5"
 export const MENU_ITEM = "h-9 gap-2.5 rounded-lg px-2.5"
 export const QUIET = "h-auto rounded-lg px-1 py-1 text-sm font-medium text-muted-foreground hover:bg-transparent hover:text-foreground hover:underline dark:hover:bg-transparent"
+// The way from a page under Home back to it, which takes no room from the title below.
+export const BACK = `${QUIET} -mt-2.5 mb-1.5 -ml-1.5 h-6 gap-0.5 py-0 pr-1.5 pl-0 text-[13px] font-normal`
 
 export function Fold({ title, open, children }: { title: string; open?: boolean; children: React.ReactNode }) {
   const details = React.useRef<HTMLDetailsElement>(null)

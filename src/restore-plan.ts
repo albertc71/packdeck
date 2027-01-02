@@ -145,6 +145,8 @@ export class RestoreRun {
   private readonly caches = new Set<string>();
   readonly copyAliases = new Map<string, string>();
   private auditFailed = false;
+  // What the sha256 covers beyond the rows, where a row shows only part of a saved record.
+  private readonly covered: string[][] = [];
 
   // Only the engine knows an added agent's name, so it says what this Restore put back.
   private readonly restored: string | undefined;
@@ -212,6 +214,10 @@ export class RestoreRun {
     this.changes.push(change);
   }
 
+  cover(...identity: string[]): void {
+    this.covered.push(identity);
+  }
+
   exists(file: string): boolean {
     const held = this.files.get(path.resolve(file));
     return held === undefined ? fs.existsSync(file) : held !== null;
@@ -260,7 +266,7 @@ export class RestoreRun {
 
   plan(extra?: { agents?: HarnessId[]; untouched?: RestoreUntouched }): RestorePlan {
     // Bind scope into the digest so a hash listed under one scope cannot authorize a different scope.
-    const sha256 = createHash("sha256").update(JSON.stringify({ scope: this.scope, changes: this.changes })).digest("hex");
+    const sha256 = createHash("sha256").update(JSON.stringify({ scope: this.scope, changes: this.changes, covered: this.covered })).digest("hex");
     return {
       changes: [...this.changes],
       sha256,

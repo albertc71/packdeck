@@ -156,6 +156,8 @@ export type State = {
   stagedError: string
   // The profile whose own page is open on Home, or none for the profiles themselves.
   profileOpen: string
+  // The pack whose list waiting for a yes is open on Home, or none.
+  packReview: string
   // What the last switch did, shown at the bottom for a few seconds with the switches that take it back.
   undo: Undo | null
   // The copies the last change left alone on purpose, which Home folds away.
@@ -266,7 +268,7 @@ const initial: State = {
   selectedKeys: [], paletteOpen: false, addOpen: false, addThread: "", captureProfileOpen: false, customRootInput: "", loadoutWorkspace: "",
   create: false,
   name: "", error: "", notice: "", reload: [], busy: true, activity: "", readerRefreshing: false, confirmPack: "", confirmOff: null, sharedSwitch: null, profileImpact: null, focusConnections: false, focusAgents: false, focusStaged: false, staged: null, stagedError: "",
-  profileOpen: "", undo: null, skipped: [], firstDone: null, restoreOpen: false, health: { report: null, error: "" }, refusalsShown: [],
+  profileOpen: "", packReview: "", undo: null, skipped: [], firstDone: null, restoreOpen: false, health: { report: null, error: "" }, refusalsShown: [],
   fingerprints: null, reader: null, readerError: "", refusedChange: null, files: [], file: "", text: null, skillDetails: null, hookRead: null, openHook: null, agentRead: null, mcpRead: null, commandRead: null,
   terminalTarget: null, lastTerminalCwd: "",
   routes: null, routesError: "", sending: {}, sent: {}, signIn: null, copyFailed: null, organizer: null, organizerSelections: {},
@@ -618,7 +620,7 @@ function usePanelState() {
         const nextData = done.data ?? s.data
         const nextDrafts = done.drafts ?? s.drafts
         const sending = attached ? { ...s.sending, ...attached } : s.sending
-        const nav = restored.length && deferredTrayCommands.current.length === 0 && s.view === "profiles" && !s.profileOpen && !s.confirmOff && !s.sharedSwitch && !s.profileImpact && !s.reader
+        const nav = restored.length && deferredTrayCommands.current.length === 0 && s.view === "profiles" && !s.profileOpen && !s.packReview && !s.confirmOff && !s.sharedSwitch && !s.profileImpact && !s.reader
           ? initialSendViewPatch(restored, nextData, nextDrafts, s)
           : {}
         return applySnapshotPatch(s, {
@@ -1261,7 +1263,7 @@ function usePanelState() {
         focusConnections: false,
         focusAgents: false,
         focusStaged: false,
-        ...(view === "profiles" ? { profileOpen: "" } : {}),
+        ...(view === "profiles" ? { profileOpen: "", packReview: "" } : {}),
       }))
       if (view === "plugins" || view === "profiles") askStaged()
     },
@@ -1346,7 +1348,8 @@ function usePanelState() {
       const change: ChangeSet = { operations: switches.map((item) => ({ op: "switch", id: `profile:${item.name}`, enabled: item.enabled })) }
       void run(() => applyChecked(change).catch(actions.refreshAfterSwitchRefusal), "Undoing the switch", undoOf("Undone", back.profiles))
     },
-    openProfile: (name: string) => set({ view: "profiles", profileOpen: name, selected: name, target: name, reader: null, create: false, confirmPack: "", sharedSwitch: null }),
+    openPackReview: (packId: string) => set({ view: "profiles", packReview: packId, profileOpen: "", reader: null, create: false, confirmPack: "", sharedSwitch: null }),
+    openProfile: (name: string) => set({ view: "profiles", packReview: "", profileOpen: name, selected: name, target: name, reader: null, create: false, confirmPack: "", sharedSwitch: null }),
     addMember: (name: string, pack: string, skill: string, relativePath?: string) => {
       void run(
         () => request("packdeck.profile.add", { name, pack, skill, ...(relativePath ? { relativePath } : {}) }),
