@@ -80,6 +80,15 @@ export function writeDigest(file: string): string {
   return treeDigest(readTree(file));
 }
 
+// The same with the permissions of each file, for a comparison that is never saved.
+export function digestWithModes(file: string): string {
+  const read = (at: string): Tree => {
+    const tree = readTree(at, read);
+    return typeof tree === "string" ? `${tree} ${stat(at)?.mode}` : tree;
+  };
+  return treeDigest(read(file));
+}
+
 // The digest of a folder a set reads and does not write. A file or folder in it that refuses to be read counts as that
 // refusal, so the set can still be shown, and one shown before the file could be read again no longer matches. A folder can
 // refuse only its listing: what named holds, which Packdeck opens without one, is then read on its own.

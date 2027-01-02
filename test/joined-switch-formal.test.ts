@@ -447,14 +447,15 @@ for (const [other, from] of [["sql-review", "the library"], ["code-review", "Cla
 // A profile refuses a second such skill, and a second of one name, but takes one that turns up in a folder it holds whole.
 // Once the first goes off the second takes its place: the folder stays, and only the skill in it is another one. A plugin
 // keeps an agent's own skill while that is off, so the second gets the place when every skill goes off too.
-const places: Record<string, { first: string; second: string | null; same?: boolean }> = {
+const places: Record<string, { first: string; second: string | null; same?: boolean; runs?: boolean }> = {
   "two names": { first: "lint:sql", second: "lint-sql" },
   "two names, one only from its folder": { first: "lint:sql", second: null },
   "one name": { first: "lint-sql", second: "lint-sql" },
   "one name and one text": { first: "lint-sql", second: "lint-sql", same: true },
+  "one name and one text, and only the second's helper can run": { first: "lint-sql", second: "lint-sql", same: true, runs: true },
 };
-for (const [names, { first, second, same }] of Object.entries(places)) test(`a refused switch names the skills that changed places in one folder of a plugin: ${names}`, (t) => {
-  const lab = library(t, true), state = path.join(lab.homes.packdeck, "state.json"), { mkdirSync, renameSync } = fs;
+for (const [names, { first, second, same, runs }] of Object.entries(places)) test(`a refused switch names the skills that changed places in one folder of a plugin: ${names}`, { skip: runs && process.platform === "win32" && "Windows keeps no such permission" }, (t) => {
+  const lab = library(t, true), state = path.join(lab.homes.packdeck, "state.json"), { mkdirSync, readFileSync, renameSync } = fs;
   // With two names the first is in an agent's folder too. Grok Build terminal reads that one itself, so its plugin has none.
   // With one, Claude Code would have neither, which names the skill by itself, so here this computer is without it.
   const shared = first === "lint:sql";
@@ -463,7 +464,7 @@ for (const [names, { first, second, same }] of Object.entries(places)) test(`a r
   const write = (folder: string, name: string | null, order: string, description = `Checks a query, ${order} first`) => {
     fs.mkdirSync(folder, { recursive: true });
     fs.writeFileSync(path.join(folder, "SKILL.md"), `---\n${name ? `name: ${name}\n` : ""}description: ${description}\n---\n\nFollow order.md.\n`);
-    fs.writeFileSync(path.join(folder, "order.md"), order);
+    fs.writeFileSync(path.join(folder, "order.md"), runs ? "any" : order, { mode: runs && order === "locks" ? 0o755 : 0o644 });
   };
   for (const folder of [path.join(source, "skills"), ...(shared ? [lab.cursor] : [])]) write(path.join(folder, "sql"), first, "schema");
   write(path.join(added, "explain"), "explain-sql", "plan");
@@ -475,13 +476,18 @@ for (const [names, { first, second, same }] of Object.entries(places)) test(`a r
   engine.scan();
   const own = path.join(lab.homes.packdeck, "generated", "marketplace", "plugins", "pd-daily");
   const order = (plugin: string, agent: HarnessId) => ["skills", `${agent}-skills`].map((root) => path.join(plugin, root, "lint-sql", "order.md")).filter((file) => fs.existsSync(file))
-    .map((file) => fs.readFileSync(file, "utf8")).join();
+    .map((file) => runs ? (fs.statSync(file).mode & 0o100 ? "locks" : "schema") : fs.readFileSync(file, "utf8")).join();
   const orders = () => ({ codex: order(own, "codex"), grok: order(path.join(lab.homes.grok, "plugins", "pd-daily"), "grok") });
   const before = { codex: "schema", grok: shared ? "" : "schema" };
   assert.deepEqual(orders(), before);
   // The record cannot be saved, and then Packdeck's own copy of the plugin cannot be written again.
-  let refused = false;
+  let refused = false, moving = false, compared = false;
+  t.mock.method(fs, "readFileSync", ((file: fs.PathLike, options?: BufferEncoding) => {
+    compared ||= !moving && /pd-daily.+order\.md$/.test(String(file));
+    return readFileSync(file, options);
+  }) as never);
   t.mock.method(fs, "renameSync", ((from: fs.PathLike, to: fs.PathLike) => {
+    moving ||= String(from).startsWith(lab.cursor);
     if (refused || to !== state || orders().codex !== "locks") return renameSync(from, to);
     refused = true;
     throw fault();
@@ -493,6 +499,8 @@ for (const [names, { first, second, same }] of Object.entries(places)) test(`a r
   let refusal = "";
   try { shared ? lab.open().skillSwitch(first, false) : lab.open().allPacksOff(); } catch (error) { refusal = (error as Error).message; }
   t.mock.restoreAll();
+  // All the files of a skill in a plugin are read only when its text does not tell which of two it is.
+  assert.equal(compared, !shared);
   assert.deepEqual(orders(), { ...before, codex: "locks" }, refusal);
   assert.deepEqual([...new Set(told(refusal))].sort(), [...new Set([first, "lint-sql", ...(shared ? [] : [SHARED, "sql-review"])])].sort(), refusal);
   assert.deepEqual(steps(refusal), [...(shared ? [reload("claude")] : []), reload("codex")].sort(), refusal);

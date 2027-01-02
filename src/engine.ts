@@ -79,8 +79,9 @@ import { partReach } from "./checks.ts";
 import { PACKDECK_WRITES, PACKDECK_WRITES_IN_TEXT } from "./compatibility.ts";
 import { MOD_LEFT_OUT } from "./mod-words.ts";
 import { modsBesideParts, packMods, type ListedMod } from "./mods.ts";
+import { SKILL_MD_BYTES } from "./front-matter.ts";
 import { gateFrontMatter, packParts, shownEntries, SOURCE_LIMITS, unlistedFolder, unreadMayBe, unreadMayHold, unreadPackFileReason, type ExecPart, type Inventory, type PartKind, type UnreadPart } from "./plugin-parts.ts";
-import { fingerprint, frontmatter, isGone, linkedInsideDetail, linkedParentDetail, linksBefore, listSkillFiles, readSkillFile, readSkillText, skillTextFile, unopenedInsideDetail, unreadableDetail, type DiscoverOptions } from "./skills.ts";
+import { fingerprint, frontmatter, isGone, linkedInsideDetail, linkedParentDetail, linksBefore, listSkillFiles, readHead, readSkillFile, readSkillText, skillTextFile, unopenedInsideDetail, unreadableDetail, type DiscoverOptions } from "./skills.ts";
 import {
   parseSource,
   cliCodeOf,
@@ -171,7 +172,7 @@ import { createRunner } from "./ai-runner.ts";
 import { applyChangeSet, checkChangeSet, describeHistory, isOff, linkSourceId, listAll, loadPlugins, mutedReport, parseChangeSet, pluginEffects, undoNewest, type Applied, type ChangeSet, type Checked, type Host, type Library, type Operation, type Plugin } from "./plugins.ts";
 import { createShownChecks } from "./shown-checks.ts";
 import { assertPersonApply, assertStageRoom, closeStaged, decideStaged, listStaged, readStaged, stageSet, undoStaged } from "./staged-sets.ts";
-import { onChangedWhileWaiting, onWithdrawnRecovery, readDigest, writeDigest, releasePluginRecovery, peekRecoveryNotes, takeRecoveryNotes, pluginRecoveryPending, waitingRecord } from "./plugin-writes.ts";
+import { onChangedWhileWaiting, onWithdrawnRecovery, digestWithModes, readDigest, writeDigest, releasePluginRecovery, peekRecoveryNotes, takeRecoveryNotes, pluginRecoveryPending, waitingRecord } from "./plugin-writes.ts";
 import { digest, type Target } from "./snapshot.ts";
 import { parseLink } from "./link-source.ts";
 import { ANTIGRAVITY_SENDS, findAgy, type AgyProgram, type BuildFolder, type SendPurpose } from "./antigravity.ts";
@@ -1591,17 +1592,25 @@ export function openEngine(options: EngineOptions) {
   // Codex take theirs from Packdeck's own copy, and Grok Build terminal has one in its own folder. A folder that cannot be
   // read holds none, as a switch must not stop for it here. Two skills can have one folder there, as lint:sql and lint-sql
   // do, and the first that is on gets it. Its text says which it holds, or has no name when that skill has its own folder's.
-  // When it can still be several, all its files tell whether it holds the same one.
+  // Only when it can still be several are all its files read, to tell whether it holds the same one.
   const inPlugins = (skills: SkillRecord[], missing: ReadonlySet<HarnessId>) => loadProfiles(options.home).filter(({ on }) => on).flatMap(({ name, members }) => {
     const slug = pluginSlug(name), own = path.join(options.home, "generated", "marketplace", "plugins", slug);
     const held = skills.filter(({ packId }) => members.some((member) => member.packId === packId));
-    const holds = (directory: string, folder: string) => {
+    const look = (directory: string, folder: string) => {
       let name: string | null = null, files = "";
-      try { name = frontmatter(readSkillText({ directory }).toString("utf8"), "name"); files = writeDigest(directory); } catch {}
+      try { name = frontmatter(readHead(path.join(directory, "SKILL.md"), SKILL_MD_BYTES), "name"); } catch {}
       const sharing = held.filter((skill) => skillLinkName(skill.name) === folder);
       const unnamed = sharing.filter((skill) => [skill.directory, skill.relativePath ?? ""].some((place) => path.basename(place) === skill.name));
       const those = name ? sharing.filter((skill) => skill.name === name) : unnamed.length > 0 ? unnamed : sharing;
-      return { folder, names: those.length > 0 ? [...new Set(those.map((skill) => skill.name))] : [name ?? folder], ...(those.length > 1 ? { files } : {}) };
+      if (those.length > 1) try { files = digestWithModes(directory); } catch {}
+      return { folder, names: those.length > 0 ? [...new Set(those.map((skill) => skill.name))] : [name ?? folder], files };
+    };
+    // Claude Code and Codex share a folder of Packdeck's own copy, which is looked at once.
+    const seen = new Map<string, ReturnType<typeof look>>();
+    const holds = (directory: string, folder: string) => {
+      const found = seen.get(directory) ?? look(directory, folder);
+      seen.set(directory, found);
+      return found;
     };
     const copies: Array<[HarnessId, string]> = [["claude", own], ["codex", own], ["grok", path.join(options.homes.grok, "plugins", slug)]];
     return copies.filter(([harness]) => !missing.has(harness)).flatMap(([harness, copy]) => ["skills", `${harness}-skills`].flatMap((root) => {
