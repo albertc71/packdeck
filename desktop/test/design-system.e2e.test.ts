@@ -1,10 +1,10 @@
 // Checks the design system's Packdeck changes in the built gallery (npm run test:ui), from the approved plan for
 // adopting shadcn/ui and the one for the calm look: the slim sidebar stays in the window at the 760 px minimum
 // with a name under each icon and collapses to an icon rail, Input and Textarea keep 14 px text there, a switch
-// shows its three states apart, also disabled and with a high contrast theme, quiet controls show on every fill,
-// the control under the keyboard has the look's ring, scroll bars are thin, the bundled Geist font loads, and
-// nothing the design system needs is packed into the installer. It needs no engine, so it is also the check of
-// these on Windows and macOS.
+// shows its three states apart, also disabled and with a high contrast theme, such a theme also shows what is chosen
+// and where the keyboard is, quiet controls show on every fill, the control under the keyboard has the look's ring,
+// scroll bars are thin, the bundled Geist font loads, and nothing the design system needs is packed into the
+// installer. It needs no engine, so it is also the check of these on Windows and macOS.
 import { offlineArgs } from "../platform/offline.ts";
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -15,7 +15,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { chromium, type Browser, type Page } from "playwright-core";
+import { chromium, type Browser, type Locator, type Page } from "playwright-core";
 import { stripAgentEnv } from "../../test/agent-env.ts";
 import { offDesktopBus } from "./electron-cleanup.ts";
 
@@ -172,19 +172,22 @@ test("a switch shows on, allowed but not active, and off apart in both themes, l
   await off.click();
 });
 
+// What a high contrast theme makes of the system's own colours.
+const systemColours = (...names: string[]) => page.evaluate((names) => names.map((name) => {
+  const swatch = document.body.appendChild(document.createElement("i"));
+  swatch.style.color = name;
+  const { color } = getComputedStyle(swatch);
+  swatch.remove();
+  return color;
+}), names);
+
 // The calm look plan keeps the three switch states apart, and its review found them one empty outline with a high contrast
 // theme, which draws every colour but the system's own as the page's.
 test("a switch shows on, allowed but not active, and off apart with a high contrast theme, also disabled", async () => {
   try {
     for (const colorScheme of ["light", "dark"] as const) {
       await page.emulateMedia({ colorScheme, forcedColors: "active" });
-      const [on, onKnob, line, gray, behind] = await page.evaluate(() => ["Highlight", "HighlightText", "ButtonText", "GrayText", "Canvas"].map((name) => {
-        const swatch = document.body.appendChild(document.createElement("i"));
-        swatch.style.color = name;
-        const { color } = getComputedStyle(swatch);
-        swatch.remove();
-        return color;
-      }));
+      const [on, onKnob, line, gray, behind] = await systemColours("Highlight", "HighlightText", "ButtonText", "GrayText", "Canvas");
       const looks = {
         "On": { knob: "right", gaps: [3, 3, 3], fill: on, edge: line, thumb: onKnob },
         "Allowed, not active": { knob: "right", gaps: [5, 5, 5], fill: "none", edge: line, thumb: line },
@@ -197,6 +200,74 @@ test("a switch shows on, allowed but not active, and off apart with a high contr
         const { knob, gaps, fill, edge, thumb } = await drawnSwitch("light", label);
         assert.deepEqual({ knob, gaps, fill, edge, thumb }, look, `${label} with a ${colorScheme} high contrast theme`);
       }
+    }
+  } finally {
+    await page.emulateMedia({ colorScheme: null, forcedColors: null });
+  }
+});
+
+// The colours in the picture of a control's words, the most common first, which is what lies behind them. A picture,
+// because with a high contrast theme the browser can lay a plate behind words that no style names.
+async function drawnWords(control: Locator) {
+  await control.scrollIntoViewIfNeeded();
+  const clip = await control.evaluate(async (element) => {
+    await Promise.all(element.getAnimations({ subtree: true }).map((animation) => animation.finished.catch(() => undefined)));
+    const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT), words = document.createRange();
+    words.selectNode(walker.nextNode()!);
+    const { x, y, width, height } = words.getBoundingClientRect();
+    return { x, y, width, height };
+  });
+  const picture = await page.screenshot({ clip, scale: "css" });
+  return page.evaluate(async (png) => {
+    const bitmap = await createImageBitmap(new Blob([Uint8Array.from(atob(png), (letter) => letter.charCodeAt(0))]));
+    const context = new OffscreenCanvas(bitmap.width, bitmap.height).getContext("2d")!;
+    context.drawImage(bitmap, 0, 0);
+    const { data } = context.getImageData(0, 0, bitmap.width, bitmap.height), counts = new Map<string, number>();
+    for (let at = 0; at < data.length; at += 4) {
+      const colour = `rgb(${data[at]}, ${data[at + 1]}, ${data[at + 2]})`;
+      counts.set(colour, (counts.get(colour) ?? 0) + 1);
+    }
+    return [...counts].sort((a, b) => b[1] - a[1]).map(([colour]) => colour);
+  }, picture.toString("base64"));
+}
+
+// Asked for: with a high contrast theme "a person can see which page, Library type, tab and toggle is chosen" and "which
+// sidebar item has the keyboard". Such a theme drops the fills that say so, and drew an outline around every item.
+test("with a high contrast theme what is chosen stands out with its words readable, and only the item under the keyboard has an outline", async () => {
+  const items = page.locator("[data-slot=sidebar-menu-button]");
+  const light = page.locator("[data-theme=light]");
+  const pairs: Record<string, [Locator, Locator]> = {
+    "sidebar page": [items.nth(0), items.nth(1)],
+    "toggle": [light.getByRole("button", { name: "Only installed" }), light.getByRole("button", { name: "Show hidden" })],
+    "toggle in a group": [light.getByRole("button", { name: "All", exact: true }), light.getByRole("button", { name: "Off", exact: true })],
+    "tab": [light.getByRole("tab", { name: "SKILL.md" }), light.getByRole("tab", { name: "Files" })],
+  };
+  const outlined = (selector: string) => page.locator(selector).evaluateAll((all) => all.filter((item) => getComputedStyle(item).outlineStyle !== "none").map((item) => item === document.activeElement));
+  try {
+    for (const colorScheme of ["light", "dark"] as const) {
+      await page.emulateMedia({ colorScheme, forcedColors: "active" });
+      const [ground] = await systemColours("Canvas");
+      for (const [what, [chosen, other]] of Object.entries(pairs)) {
+        const [fill, ...rest] = await drawnWords(chosen);
+        const [plain] = await drawnWords(other);
+        assert.equal(plain, ground, `a ${what} that is not chosen has no fill in ${colorScheme}`);
+        assert.ok(contrast(fill, ground) >= 3, `the chosen ${what} is filled with ${fill} on ${ground}`);
+        const words = Math.max(...rest.map((colour) => contrast(colour, fill)));
+        assert.ok(words >= 4.5, `the words of the chosen ${what} are ${words.toFixed(2)}:1 on ${fill}`);
+      }
+      assert.deepEqual(await outlined("[data-slot^=sidebar-]"), [], `no part of the sidebar has an outline in ${colorScheme}`);
+      await page.keyboard.press("Tab");
+      for (const at of [0, 1]) {
+        await items.nth(at).focus();
+        assert.deepEqual(await outlined("[data-slot^=sidebar-]"), [true], `only the item under the keyboard has an outline in ${colorScheme}`);
+      }
+      await light.getByRole("button", { name: "More" }).press("Enter");
+      await page.getByRole("menuitem", { name: "Copy" }).waitFor();
+      await page.keyboard.press("ArrowDown");
+      assert.deepEqual(await outlined("[role=menuitem]"), [true], `only the menu's item under the keyboard has an outline in ${colorScheme}`);
+      await page.keyboard.press("Escape");
+      await page.getByRole("menu").waitFor({ state: "detached" });
+      await page.evaluate(() => (document.activeElement as HTMLElement).blur());
     }
   } finally {
     await page.emulateMedia({ colorScheme: null, forcedColors: null });
@@ -243,6 +314,8 @@ test("a list's scroll bar is thinner than the system's own, has no arrows and ta
     const own = box.offsetWidth - box.clientWidth;
     box.remove();
     const pane = document.querySelector<HTMLElement>("[data-slot=sidebar-inset] > div")!;
+    // A test before this one can leave the list scrolled, and then a press that does nothing would pass.
+    pane.scrollTo({ top: 0, behavior: "instant" });
     const { right, bottom } = pane.getBoundingClientRect();
     return {
       own,
@@ -260,6 +333,9 @@ test("a list's scroll bar is thinner than the system's own, has no arrows and ta
   assert.deepEqual(bars.colours, ["rgb(211, 211, 217)", "rgb(61, 61, 69)"]);
   if (!bars.own) return assert.equal(bars.pane, 0);
   assert.ok(bars.pane < bars.own && bars.pane > 0, `${bars.pane}px beside the system's ${bars.own}px`);
+  // A press meets the bar as it was last drawn, which can still be scrolled or have a high contrast theme's arrows. A
+  // picture draws it again first.
+  await page.screenshot();
   // An arrow there would move the list by a few lines; the bar itself moves it by most of a page.
   await page.mouse.click(bars.end.x, bars.end.y);
   await page.waitForFunction((least) => document.querySelector("[data-slot=sidebar-inset] > div")!.scrollTop >= least, bars.page / 2, { timeout: 5000 })

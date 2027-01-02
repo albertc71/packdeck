@@ -170,7 +170,7 @@ export function Library() {
                     className="flex h-7 cursor-pointer items-center gap-[7px] rounded-lg px-[11px] text-[13px] text-muted-foreground transition-colors duration-120 hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring aria-pressed:bg-accent aria-pressed:font-semibold aria-pressed:text-foreground">
                     {label}
                     {count !== null && (id === hubTab || state.showDetails) ? <span className="font-normal text-muted-foreground tabular-nums">{[...(count || !mods ? [count] : []), ...(mods ?? [])].join(" · ")}</span> : null}
-                    {dot ? <span role="img" aria-label={dot} title={dot} className="size-[7px] rounded-full bg-warning" /> : null}
+                    {dot ? <span role="img" aria-label={dot} title={dot} className="size-[7px] rounded-full bg-warning mark-dot" /> : null}
                   </button>
                 )
               })}

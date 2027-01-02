@@ -22,7 +22,7 @@ const sub = "mt-[3px] text-muted-foreground"
 const acts = "mt-[22px] flex flex-wrap items-center gap-[18px]"
 
 const DOT = {
-  have: ["bg-switch border-switch", "has it"],
+  have: ["bg-switch border-switch mark-dot", "has it"],
   will: ["border-2 border-dashed border-brand bg-brand-soft", "will get it"],
   none: ["border-switch-off", "does not have it"],
 } as const

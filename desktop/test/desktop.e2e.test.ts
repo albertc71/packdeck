@@ -2748,6 +2748,10 @@ journey("the pack review, Hooks, Plugins and a profile each name a mod, and none
     assert.match(await panelOf(page).getByTestId("mod-state").innerText(), /^Its plugin is off\b/);
     await settled(page);
     await shot(page, `mods-plugins-panel-${width}`);
+    // Asked for: a high contrast theme drops the grey fill that says which mod's panel is open, so an outline says it there.
+    await page.emulateMedia({ forcedColors: "active" });
+    assert.deepEqual(await card.locator("li:has([data-mod-id])").evaluateAll((rows) => rows.map((row) => getComputedStyle(row).outlineStyle)), ["solid", "none"]);
+    await page.emulateMedia({ forcedColors: null });
     await closeInspector(page);
 
     const work = await openProfile(page, "Work");
@@ -6917,6 +6921,25 @@ if (payload.includes("rm -rf")) {
   // 3. Hooks: a yes for a pack's hook and taking it back, then Try it on an installed one
   await page.locator('[data-focus-key="hub-tab:hooks"]').click();
   await page.locator("[data-hook-id]").first().waitFor();
+  // Asked for: with a high contrast theme, which draws no colour but the system's own, a person can see "which types need
+  // their yes", and which one is chosen.
+  await page.emulateMedia({ forcedColors: "active" });
+  for (const type of ["hooks", "skills", "hooks"]) {
+    await page.locator(`[data-focus-key="hub-tab:${type}"]`).click();
+    await settled(page);
+    const drawn = await page.evaluate((type) => {
+      const at = (id: string) => document.querySelector(`[data-focus-key="hub-tab:${id}"]`)!;
+      const fill = (element: Element) => getComputedStyle(element).backgroundColor;
+      const swatch = document.body.appendChild(document.createElement("i"));
+      const system = (name: string) => { swatch.style.color = name; return getComputedStyle(swatch).color; };
+      const names = Object.fromEntries(["Highlight", "HighlightText", "CanvasText"].map((name) => [system(name), name]));
+      swatch.remove();
+      const look = (element: Element) => names[fill(element)] ?? "none";
+      return { chosen: look(at(type)), other: look(at(type === "hooks" ? "skills" : "hooks")), dot: look(at("hooks").querySelector("[role=img]")!) };
+    }, type);
+    assert.deepEqual(drawn, { chosen: "Highlight", other: "none", dot: type === "hooks" ? "HighlightText" : "CanvasText" }, `with ${type} chosen`);
+  }
+  await page.emulateMedia({ forcedColors: null });
   await page.locator('[data-focus-key^="hook-review:"]').first().click();
   // The person reads what it runs before the yes, in the panel itself.
   assert.match(await page.locator('[data-testid="runs-exactly"]').innerText(), /scripts\/check\.mjs/);

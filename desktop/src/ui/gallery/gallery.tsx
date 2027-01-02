@@ -470,7 +470,7 @@ function Gallery() {
                 <SidebarMenu>
                   {nav.map((item, index) => (
                     <SidebarMenuItem key={item.title}>
-                      <SidebarMenuButton isActive={index === 0} tooltip={item.title}>
+                      <SidebarMenuButton isActive={index === 0} aria-current={index === 0 ? "page" : undefined} tooltip={item.title}>
                         <item.icon />
                         <SidebarMenuName>{item.title}</SidebarMenuName>
                       </SidebarMenuButton>
