@@ -811,9 +811,11 @@ for (const on of [false, true]) for (const system of systems) moveTest(`no entry
     if (awaited === undefined) return;
     [theirs, awaited] = [path.join(made, awaited), undefined];
     const { mode } = fs.lstatSync(theirs);
+    // Made ahead of the removal, since unlike NTFS, ext4 gives the number of an entry that is gone to the next one made.
+    fs.mkdirSync(`${theirs}-new`, mode);
     if (process.platform === "win32") fs.rmSync(theirs, { recursive: true });
     else fs.rmdirSync(theirs);
-    fs.mkdirSync(theirs, mode);
+    fs.renameSync(`${theirs}-new`, theirs);
     put = theirsAt(theirs);
   });
   const folders = ["", ...(process.platform === "win32" ? (fs.readdirSync(from, { recursive: true, withFileTypes: true })).filter((entry) => entry.isDirectory()).map((entry) => path.relative(from, path.join(entry.parentPath, entry.name))) : [])];
