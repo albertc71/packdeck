@@ -113,18 +113,17 @@ function Rows({ path, rows, flags = NO_FLAGS, later = false }: { path: string; r
   const [turned, setTurned] = React.useState(0)
   const at = Math.max(0, Math.min(turned, pages.length - 1))
   // A file is cut into pages only once it is read, so its page buttons can appear after the keyboard is already on its
-  // box. Coming from above, focus then goes to the button it would have met first.
-  const ahead = React.useRef(false)
+  // box. Where Tab brought it there from above, releasing the key goes on to the button it would have met first. A click
+  // or other direct focus stays where it was put.
+  const passed = React.useRef(false)
   const next = React.useRef<HTMLButtonElement>(null)
-  React.useLayoutEffect(() => {
-    if (!seen || !ahead.current) return
-    ahead.current = false
-    next.current?.focus()
-  }, [seen])
   const enter = (event: React.FocusEvent<HTMLElement>) => {
     const from = event.relatedTarget as Node | null
-    ahead.current = !seen && !!from && !!(from.compareDocumentPosition(event.currentTarget) & 4 /* Node.DOCUMENT_POSITION_FOLLOWING */)
+    passed.current = !seen && !!from && !!(from.compareDocumentPosition(event.currentTarget) & 4 /* Node.DOCUMENT_POSITION_FOLLOWING */)
     ready()
+  }
+  const arrived = (event: React.KeyboardEvent) => {
+    if (event.key === "Tab" && !event.shiftKey && passed.current) next.current?.focus()
   }
   const flagged = new Set(flags.map((flag) => flag.line))
   const digits = String(Math.max(0, ...rows.map((row) => (row.right ?? row.left)!.n))).length
@@ -138,7 +137,7 @@ function Rows({ path, rows, flags = NO_FLAGS, later = false }: { path: string; r
         </div>
       ) : null}
       {read?.note ? <p className="px-3 py-1 text-xs text-muted-foreground">{read.note}</p> : null}
-      <div key={at} ref={box} onFocus={enter} role="group" aria-label={`Changed lines of ${path}`} tabIndex={0} className="code-text max-h-72 overflow-auto py-1 outline-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
+      <div key={at} ref={box} onFocus={enter} onKeyUp={arrived} role="group" aria-label={`Changed lines of ${path}`} tabIndex={0} className="code-text max-h-72 overflow-auto py-1 outline-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
         style={{ "--code-gutter": `${digits}ch`, minHeight: read ? undefined : `min(${rows.length * 1.5}em, 18rem)` } as React.CSSProperties} onCopy={(event) => copySource(event)} onKeyDown={selectAllWithin}>
         {read && read.pages[at].map(({ row, from, to }, index) => {
           const line = (row.right ?? row.left)!
