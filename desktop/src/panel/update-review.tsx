@@ -92,10 +92,26 @@ const SIGN = { removed: ["-", "text-warning-foreground", "Removed line"], added:
 
 const NO_FLAGS: LineFlag[] = []
 
-function Rows({ path, rows, flags = NO_FLAGS }: { path: string; rows: DiffRow[]; flags?: LineFlag[] }) {
-  const { gaps, colors, note, pages } = React.useMemo(() => readRows(rows, path), [rows, path])
+// A box below the fold reads and draws its lines once it comes into view, so however many files a pack runs, opening the
+// review draws only those on screen.
+function useSeen(later: boolean) {
+  const box = React.useRef<HTMLDivElement>(null)
+  const [seen, setSeen] = React.useState(() => !later || typeof IntersectionObserver === "undefined")
+  React.useEffect(() => {
+    if (seen) return
+    const observer = new IntersectionObserver((entries) => { if (entries.some((entry) => entry.isIntersecting)) setSeen(true) })
+    observer.observe(box.current!)
+    return () => observer.disconnect()
+  }, [seen])
+  return { box, seen }
+}
+
+function Rows({ path, rows, flags = NO_FLAGS, later = false }: { path: string; rows: DiffRow[]; flags?: LineFlag[]; later?: boolean }) {
+  const { box, seen } = useSeen(later)
+  const read = React.useMemo(() => seen ? readRows(rows, path) : null, [rows, path, seen])
   const [turned, setTurned] = React.useState(0)
-  const at = Math.min(turned, pages.length - 1)
+  const pages = read?.pages ?? []
+  const at = Math.max(0, Math.min(turned, pages.length - 1))
   const flagged = new Set(flags.map((flag) => flag.line))
   const digits = String(Math.max(0, ...rows.map((row) => (row.right ?? row.left)!.n))).length
   return (
@@ -107,29 +123,30 @@ function Rows({ path, rows, flags = NO_FLAGS }: { path: string; rows: DiffRow[];
           <span aria-live="polite">{`Page ${at + 1} of ${pages.length}`}</span>
         </div>
       ) : null}
-      {note ? <p className="px-3 py-1 text-xs text-muted-foreground">{note}</p> : null}
-      <div key={at} role="group" aria-label={`Changed lines of ${path}`} tabIndex={0} className="code-text max-h-72 overflow-auto py-1 outline-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
-        style={{ "--code-gutter": `${digits}ch` } as React.CSSProperties} onCopy={(event) => copySource(event)} onKeyDown={selectAllWithin}>
-        {pages[at].map(({ row, from, to }, index) => {
+      {read?.note ? <p className="px-3 py-1 text-xs text-muted-foreground">{read.note}</p> : null}
+      <div key={at} ref={box} role="group" aria-label={`Changed lines of ${path}`} tabIndex={0} className="code-text max-h-72 overflow-auto py-1 outline-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
+        style={{ "--code-gutter": `${digits}ch`, minHeight: read ? undefined : `min(${rows.length * 1.5}em, 18rem)` } as React.CSSProperties} onCopy={(event) => copySource(event)} onKeyDown={selectAllWithin}>
+        {pages[at]?.map(({ row, from, to }, index) => {
           const line = (row.right ?? row.left)!
+          const ending = line.end === "no line break" ? "none" : line.end ?? "LF"
           const marked = !!row.right && flagged.has(row.right.n)
           const endings = row.kind === "same" && row.left?.end !== row.right?.end ? `${row.left?.end ?? "LF"} now ${row.right?.end ?? "LF"}` : row.kind !== "same" ? line.end : undefined
           const [sign, tone, said] = SIGN[row.kind]
           return (
             <React.Fragment key={index}>
-              {gaps.has(row) && !from ? <div data-skip className="px-3 text-muted-foreground select-none">…</div> : null}
+              {read!.gaps.has(row) && !from ? <div data-skip className="px-3 text-muted-foreground select-none">…</div> : null}
               {/* A flagged line keeps the warning tint, which the side's own tint would cover. */}
               <div data-line={row.kind} data-flagged={marked ? "" : undefined} className={`code-cell flex gap-2 px-3 ${marked ? "" : TINT[row.kind]}`}>
                 <span className="code-number-cell min-w-[var(--code-gutter)] shrink-0 text-right text-muted-foreground tabular-nums select-none" data-n={from ? "" : line.n} />
                 <span aria-hidden="true" data-skip className={`w-2 shrink-0 select-none ${tone}`}>{sign}</span>
                 {said ? <span data-skip className="sr-only select-none">{said}</span> : null}
                 <span className="min-w-0 flex-1">
-                  <Pieces pieces={(to - from === line.text.length && colors.get(row)) || hiddenPieces(line.text.slice(from, to))} />
+                  <Pieces pieces={(to - from === line.text.length && read!.colors.get(row)) || hiddenPieces(line.text.slice(from, to))} />
                   {to === line.text.length ? (
                     <>
-                      {/* What is said about an ending is not copied; the line's own ending is. */}
-                      {endings ? <span data-skip><EndingMark end={endings} /></span> : null}
-                      <span data-ending={line.end === "no line break" ? "none" : line.end ?? "LF"}>{"\n"}</span>
+                      {/* Whatever the mark says about the ending, it copies as the line's own. */}
+                      {endings ? <EndingMark end={endings} source={ending} /> : null}
+                      <span data-ending={ending}>{"\n"}</span>
                     </>
                   ) : null}
                 </span>
@@ -144,12 +161,12 @@ function Rows({ path, rows, flags = NO_FLAGS }: { path: string; rows: DiffRow[];
 }
 
 // bare leaves out the box and the path, for a list row that already names the file.
-function Lines({ file, bare = false }: { file: ReviewFile; bare?: boolean }) {
+function Lines({ file, bare = false, later }: { file: ReviewFile; bare?: boolean; later?: boolean }) {
   return (
     <div className={bare ? undefined : "overflow-hidden rounded-xl border"} data-review-file={file.path}>
       {bare ? null : <div className="border-b bg-muted/60 px-3 py-1.5 font-mono text-xs text-muted-foreground [overflow-wrap:anywhere]"><Shown text={file.path} /></div>}
       {file.note ? <p className="px-3 py-2 text-[13px] text-muted-foreground">{file.note}</p> : null}
-      {file.rows?.length ? <Rows path={file.path} rows={file.rows} flags={file.flags} /> : null}
+      {file.rows?.length ? <Rows path={file.path} rows={file.rows} flags={file.flags} later={later} /> : null}
       {file.hidden ? <p className={`${bare ? "" : "border-t "}px-3 py-2 text-[13px] text-muted-foreground`}>{`${file.hidden} more changed lines are not shown.`}</p> : null}
     </div>
   )
@@ -186,7 +203,7 @@ function Parts({ group }: { group: ReturnType<typeof partGroups>[number] }) {
     <Row icon={group.kind === "hook" ? WebhookIcon : ServerIcon} title={group.title} note={group.note}
       action={<Button variant="outline" size="sm" aria-expanded={open} aria-controls={id} aria-label={`Read ${group.title}`} data-focus-key={`update-read:${group.kind}:${group.change}`} onClick={() => setOpen(!open)}>Read</Button>}>
       <ul id={id} hidden={!open} className="mt-2 flex flex-col gap-2 pl-11">
-        {group.parts.map((part, index) => <Part key={index} part={part} />)}
+        {open ? group.parts.map((part, index) => <Part key={index} part={part} />) : null}
       </ul>
     </Row>
   )
@@ -296,7 +313,7 @@ export function UpdateReviewPage({ pending }: { pending: PendingUpdate }) {
               ) : null}
               <Files key={review.stamp} files={review.files} title={filesLine(review)} />
             </ul>
-            {review.files.filter((file) => run.has(file.path)).map((file) => <Lines key={`${review.stamp}:${file.path}`} file={file} />)}
+            {review.files.filter((file) => run.has(file.path)).map((file) => <Lines key={`${review.stamp}:${file.path}`} file={file} later />)}
           </div>
         </div>
       </div>

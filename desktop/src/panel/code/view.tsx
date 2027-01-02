@@ -43,8 +43,10 @@ export function selectedSource(root: Element, range: Range, row?: string): strin
     const ending = node.parentElement!.closest("[data-ending]")
     if (ending) {
       const real = ENDINGS[ending.getAttribute("data-ending")!] ?? ""
-      out += real
-      ended = real !== ""
+      // A drawn line feed after the ending's mark stands for the same ending.
+      const feed = node.data === "\n"
+      if (!(feed && ended)) out += real
+      ended = !feed && real !== ""
       continue
     }
     const mark = node.parentElement!.closest("[data-cp]")

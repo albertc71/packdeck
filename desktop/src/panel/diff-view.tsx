@@ -17,8 +17,8 @@ const SIDE_CLASS = {
 
 // An ending is drawn as a boxed mark, never as characters, so that no file text, such as a typed ␍ or "[CRLF]", can
 // pass for one.
-export const EndingMark = ({ end }: { end: string }) => (
-  <span data-ending={end} className="ml-1 rounded border px-1 text-muted-foreground">{end}</span>
+export const EndingMark = ({ end, source = end }: { end: string; source?: string }) => (
+  <span data-ending={source} className="ml-1 rounded border px-1 text-muted-foreground">{end}</span>
 )
 
 // A long text is drawn this many lines at a time, and fewer where they are long or full of hidden characters: a file

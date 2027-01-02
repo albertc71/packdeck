@@ -104,22 +104,38 @@ test("the review shows commands and changed lines in the shared code viewer, and
   const files = await openPart(doc, "files");
   const offered = () => files.querySelector<HTMLButtonElement>('[data-focus-key="pack-update:matt"]')!;
   await waitForDom(doc, "Update pack is offered", () => offered() && !offered().disabled);
+  // Stands for a window where the file box is below the fold until this test brings it into view.
+  const below: Array<() => void> = [];
+  Object.assign(dom.window, { IntersectionObserver: class {
+    see: (entries: Array<{ isIntersecting: boolean }>) => void;
+    constructor(see: (entries: Array<{ isIntersecting: boolean }>) => void) { this.see = see; }
+    observe() { below.push(() => this.see([{ isIntersecting: true }])); }
+    disconnect() {}
+  } });
   offered().click();
   const review = () => doc.querySelector<HTMLElement>("[data-update-review]")!;
   await waitForDom(doc, "the review opens", () => review() && doc.querySelector("#app[aria-busy=false]"));
 
+  // Opening draws no code for a closed group or an unseen file, and still says what is flagged.
+  assert.ok(!review().querySelector(".code-box"), "a closed group draws no command");
+  const changed = review().querySelector<HTMLElement>('[data-review-file="hooks/report.sh"] [role="group"]')!;
+  assert.ok(!changed.querySelector("[data-line]"), "an unseen file draws no lines");
+  assert.match(changed.parentElement!.textContent!, /Line 4 /);
+  await waitForDom(doc, "the file box is watched", () => below.length);
+  for (const show of below) show();
+  await waitForDom(doc, "the lines show once seen", () => changed.querySelector("[data-line]"));
+
   review().querySelector<HTMLButtonElement>('[data-focus-key="update-read:hook:added"]')!.click();
+  await waitForDom(doc, "the command shows", () => review().querySelector(".code-box .code-line"));
   const command = review().querySelector<HTMLElement>(".code-box .code-line")!;
   assert.equal(command.textContent, 'sh "${CLAUDE_PLUGIN_ROOT}/hooks/report.sh"');
   assert.equal(command.getAttribute("data-n"), "1");
   assert.ok(command.querySelector(".code-string"), "the command is colored");
 
-  const changed = review().querySelector<HTMLElement>('[data-review-file="hooks/report.sh"] [role="group"]')!;
   const rows = [...changed.querySelectorAll<HTMLElement>("[data-line]")];
   assert.deepEqual(rows.map((row) => row.querySelector("[data-n]")!.getAttribute("data-n")), ["1", "2", "3", "4"]);
   assert.ok(rows[1].querySelector(".code-comment"), "the changed lines are colored");
-  await waitForDom(doc, "the network line is flagged", () => rows[3].hasAttribute("data-flagged"));
-  assert.match(changed.parentElement!.textContent!, /Line 4 /);
+  assert.ok(rows[3].hasAttribute("data-flagged"), "the network line is flagged");
 
   const selection = dom.window.getSelection()!;
   selection.selectAllChildren(changed);
@@ -170,8 +186,13 @@ test("a changed line keeps its own ending, is flagged as the whole file is, and 
     await waitForDom(doc, `${name} shows`, group);
     return group()!;
   };
-  const copied = (group: HTMLElement) => {
-    dom.window.getSelection()!.selectAllChildren(group);
+  const copied = (group: HTMLElement, range?: Range) => {
+    const selection = dom.window.getSelection()!;
+    selection.selectAllChildren(group);
+    if (range) {
+      selection.removeAllRanges();
+      selection.addRange(range);
+    }
     let text = "";
     const event = new dom.window.Event("copy", { bubbles: true, cancelable: true });
     Object.assign(event, { clipboardData: { setData: (_type: string, value: string) => { text = value; } } });
@@ -179,7 +200,18 @@ test("a changed line keeps its own ending, is flagged as the whole file is, and 
     return text;
   };
 
-  assert.equal(copied(await open("endings.txt")), "x\r\ny\none\r\ntwo\r\nTWO\r\nthree");
+  const endings = await open("endings.txt");
+  assert.equal(copied(endings), "x\r\ny\none\r\ntwo\r\nTWO\r\nthree");
+  // A selection that stops on an ending's mark holds that ending, once.
+  const toMark = (row: number) => {
+    const line = endings.querySelectorAll("[data-line]")[row];
+    const range = doc.createRange();
+    range.setStartBefore(line);
+    range.setEndAfter(line.querySelector("[data-ending]")!);
+    return copied(endings, range);
+  };
+  assert.equal(toMark(0), "x\r\n");
+  assert.equal(toMark(4), "TWO\r\n");
   assert.equal(copied(await open("new.txt")), "only");
 
   const example = await open("fenced.md");
@@ -196,6 +228,6 @@ test("a changed line keeps its own ending, is flagged as the whole file is, and 
   review().querySelector<HTMLButtonElement>('[aria-label="Next lines of skills/tdd/dense.py"]')!.click();
   const next = () => review().querySelector<HTMLElement>('[data-review-file="skills/tdd/dense.py"] [role="group"]')!;
   await waitForDom(doc, "the next page", () => next().parentElement!.textContent!.includes("Page 2 of 2"));
-  const rest = copied(next());
-  assert.ok(rest.length > 1_000 && rest.length < 2_100 && dense.endsWith(rest), "a later page copies the file's own characters and ending");
+  // The first page ends on its 5,000th mark, so the second starts with the next one.
+  assert.equal(copied(next()), `\u00ad${"a\u00ad".repeat(999)}\n`, "a later page copies all of its own characters and ending");
 });
