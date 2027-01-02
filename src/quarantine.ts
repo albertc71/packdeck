@@ -650,11 +650,13 @@ export function restoreQuarantinedSkill(home: string, entry: QuarantineEntry, al
       }
     };
     const check = () => same(folders.map(beside));
-    const checkRoute = (inner: string) => same([...folders.flatMap((rel) => [beside(rel), within(rel)]), inner]);
+    // Without those that the outer skill lacks, until they are made.
+    const checkRoute = (...inner: string[]) => same([...folders.map(beside), ...folders.map(within).filter((folder) => kept.get(folder)), ...inner]);
     const inside: string[] = [], createdDirs: string[] = [];
     const putIn = () => {
       for (const folder of folders.map(within)) {
         if (kept.get(folder)) continue;
+        checkRoute();
         fs.mkdirSync(folder);
         createdDirs.push(folder);
         kept.set(folder, identity(folder));
@@ -676,6 +678,7 @@ export function restoreQuarantinedSkill(home: string, entry: QuarantineEntry, al
         inside.pop();
       }
       for (const folder of [...createdDirs].reverse()) {
+        checkRoute();
         fs.rmdirSync(folder);
         kept.delete(folder);
         createdDirs.pop();

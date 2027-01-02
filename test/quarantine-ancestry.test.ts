@@ -388,9 +388,16 @@ const other = (folder: string) => { fs.renameSync(folder, `${folder}-before`); f
 const linked = (folder: string, to: string) => { fs.renameSync(folder, `${folder}-before`); fs.symlinkSync(to, folder, linkType); return folder; };
 const made = (folder: string) => { fs.mkdirSync(folder, { recursive: true }); return folder; };
 const early = "the skills inside are still to go in", undoes = ["its record cannot be saved", "what follows its record fails"], returns = "its way back off fails", off = "it goes back off", over = "it went through";
+const stuck = "the first of them cannot go in", emptied = ["they came out again as its record could not be saved", "they came out again as what follows its record failed"];
 type Places = { kept: string; own: string; held: string; elsewhere: string };
 const fresh = "the kept folder holds a new one", inner = path.join("ops", "notes");
-const swaps: Record<string, { put: (places: Places) => string; when: string[] }> = {
+const around = ({ own }: Places) => {
+  fs.renameSync(own, `${own}-before`);
+  skill(own, "triage", "support");
+  if (fs.existsSync(path.join(`${own}-before`, "ops"))) fs.renameSync(path.join(`${own}-before`, "ops"), path.join(own, "ops"));
+  return own;
+};
+const swaps: Record<string, { put: (places: Places) => string; when: string[]; bare?: boolean }> = {
   "the kept folder is another one": { put: ({ kept }) => other(kept), when: [early, ...undoes, off, over] },
   "the kept folder is a link": { put: ({ kept, elsewhere }) => linked(kept, elsewhere), when: [...undoes, off, over] },
   "the kept folder holds another one": { put: ({ kept }) => other(path.join(kept, "ops")), when: [...undoes, off, over] },
@@ -399,22 +406,17 @@ const swaps: Record<string, { put: (places: Places) => string; when: string[] }>
   [fresh]: { put: ({ kept }) => { made(path.join(kept, "ops", "drafts")); return kept; }, when: [over] },
   "the kept folder holds a new one where the skill inside goes": { put: ({ kept }) => made(path.join(kept, inner)), when: undoes },
   "the skill around it holds a link": { put: ({ own, elsewhere }) => linked(path.join(own, "ops"), path.join(elsewhere, "ops")), when: [...undoes, returns] },
-  "the skill around it is another one": {
-    put: ({ own }) => {
-      fs.renameSync(own, `${own}-before`);
-      skill(own, "triage", "support");
-      fs.renameSync(path.join(`${own}-before`, "ops"), path.join(own, "ops"));
-      return own;
-    },
-    when: [early, ...undoes, returns],
-  },
+  "the skill around it is another one": { put: around, when: [early, ...undoes, returns] },
   "the skill around it holds a new one where the skill inside goes": { put: ({ own }) => made(path.join(own, inner)), when: [returns] },
   "the skill inside is another one": { put: ({ own }) => other(path.join(own, inner)), when: undoes },
   "the skill inside is a link": { put: ({ own, elsewhere }) => linked(path.join(own, inner), path.join(elsewhere, inner)), when: undoes },
   "a new one is where the skill around it goes": { put: ({ held }) => made(held), when: undoes },
   "a new one is where the kept folder goes": { put: ({ own }) => made(own), when: [off] },
+  // Git keeps no empty folder, so the one that the skills inside go in can be missing until Packdeck makes it.
+  "the skill around it, off without a folder for them, is another one": { put: around, when: [early, ...emptied, returns], bare: true },
+  "the folder made for them is another one": { put: ({ own }) => other(path.join(own, "ops")), when: [stuck, ...emptied], bare: true },
 };
-for (const [what, { put, when }] of Object.entries(swaps)) for (const moment of when) {
+for (const [what, { put, when, bare }] of Object.entries(swaps)) for (const moment of when) {
   test(`a switch back on around two skills that are on leaves alone and names what somebody put there: ${what} when ${moment}`, (t) => {
     const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-swapped-")));
     t.after(() => fs.rmSync(base, { recursive: true, force: true }));
@@ -430,6 +432,7 @@ for (const [what, { put, when }] of Object.entries(swaps)) for (const moment of 
     for (const place of ["release", "triage/ops/notes", "triage/ops/plan", "triage"]) turn(place, false);
     for (const place of ["triage/ops/notes", "triage/ops/plan"]) turn(place, true);
     const held = loadQuarantine(homes.packdeck).find(({ name }) => name === "triage")!.quarantinePath;
+    if (bare) fs.rmdirSync(path.join(held, "ops"));
     // Every folder and file beside the skills, on or off, and in the folder a link leads to, each with what makes it the same one.
     const all = () => [path.dirname(own), elsewhere, held].filter((root) => fs.existsSync(root)).flatMap((root) => [root, ...(fs.readdirSync(root, { recursive: true }) as string[]).map((name) => path.join(root, name))])
       .map((file) => `${file} ${fs.lstatSync(file, { bigint: true }).ino}`).sort();
@@ -443,18 +446,19 @@ for (const [what, { put, when }] of Object.entries(swaps)) for (const moment of 
     };
     const mock = t.mock.method(fs, "renameSync", (from: string, to: string) => {
       const record = to === path.join(homes.packdeck, "disabled", "manifest.json");
-      if (!failed && moment !== early && moment !== over && (moment === undoes[0] ? record : saved)) {
+      if (!failed && ![early, stuck, over].includes(moment) && ([undoes[0], emptied[0]].includes(moment) ? record : saved)) {
         failed = true;
         if (undoes.includes(moment)) arrive();
         throw new Error("no space left");
       }
-      if (moment === returns && to === held) {
+      if (moment === returns && to === held || moment === stuck && to === path.join(own, inner)) {
         arrive();
         throw new Error("folder in use");
       }
       rename(from, to);
       saved ||= record;
-      if (moment === over ? saved : to === (moment === early ? own : held)) arrive();
+      // The first to go in is the last to come out.
+      if (moment === over ? saved : emptied.includes(moment) ? failed && from === path.join(own, inner) : to === (moment === early ? own : held)) arrive();
     });
     assert.throws(() => turn("triage", true), (error: Error) => {
       // Once the record is saved, an undo first looks at the folder around it.
@@ -462,8 +466,8 @@ for (const [what, { put, when }] of Object.entries(swaps)) for (const moment of 
         swapped === own && moment === undoes[1] ? "Cannot switch triage: its folder or a parent changed" : `${swapped} is no longer the same folder, so Packdeck left it alone`;
       assert.ok(error.message.includes(said), error.message);
       // The skills inside are in the kept folder by then, so that is named too.
-      if ([early, returns, off].includes(moment)) assert.ok(error.message.includes(kept), error.message);
-      if (moment !== early) assert.match(error.message, moment === over ? /triage is switched on at/ : /no space left/);
+      if ([early, stuck, ...emptied, returns, off].includes(moment)) assert.ok(error.message.includes(kept), error.message);
+      if (moment !== early) assert.match(error.message, moment === over ? /triage is switched on at/ : moment === stuck ? /folder in use/ : /no space left/);
       const named = /could not switch (.+?) back/.exec(error.message)?.[1].split(/, | and /).sort() ?? [];
       assert.deepEqual(named, moment === over ? [] : [["notes", path.join(own, inner), true], ["plan", path.join(own, "ops", "plan"), true], ["triage", own, false]]
         .filter(([, folder, was]) => fs.existsSync(path.join(String(folder), "SKILL.md")) !== was).map(([name]) => name), error.message);
@@ -474,7 +478,7 @@ for (const [what, { put, when }] of Object.entries(swaps)) for (const moment of 
     const stays = (file: string) => moment === early && swapped === kept ? file.startsWith(kept) : !file.includes(".packdeck-merge-") || swapped.includes(".packdeck-merge-") || !undoes.includes(moment);
     assert.deepEqual(all().filter(stays), left.filter(stays));
     assert.equal(read(moment === off || moment === early && swapped === kept ? held : own), text("triage", "support"));
-    assert.equal(loadQuarantine(homes.packdeck).some(({ name }) => name === "triage"), [early, undoes[0], off].includes(moment));
+    assert.equal(loadQuarantine(homes.packdeck).some(({ name }) => name === "triage"), [early, stuck, undoes[0], emptied[0], off].includes(moment));
   });
 }
 
