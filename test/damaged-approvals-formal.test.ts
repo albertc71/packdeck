@@ -699,6 +699,25 @@ test("beside a damaged disabled-hooks.json a case an older version saved for the
   assert.deepEqual(names(hook.id), ["older"]);
 });
 
+test("beside a damaged disabled-hooks.json neither of two identical hooks still listed is said to have no saved guardrail", (t) => {
+  const { engine, homes, root, at } = library(t);
+  const script = path.join(root, "work", "guard.mjs"), stash = at(STASH), [, text, error] = both[1].damaged.at(-1)!;
+  fs.writeFileSync(script, "process.exit(0);\n");
+  const command = `${JSON.stringify(process.execPath)} ${JSON.stringify(script)}`;
+  const [file, settings] = MOVED["Claude Code's settings"](homes, [command, command, command]);
+  fs.writeFileSync(file, settings);
+  const ids = () => engine.hooks().filter((item) => item.command === command && !item.stashed).map((item) => item.id);
+  const names = (id: string) => engine.hookGuardrails(id).map((item) => item.name);
+  const [first, second, third] = ids();
+  engine.saveHookGuardrail(second, { name: "second", expect: "allow" });
+  engine.toggleHook(first, false);
+  assert.deepEqual([second, third].map(names), [["second"], []]);
+  fs.writeFileSync(stash, text);
+  // The second hook now has the first's ID, and the third has the second's, under which the case was saved.
+  assert.deepEqual(ids(), [first, second]);
+  for (const id of ids()) assert.throws(() => names(id), { message: error });
+});
+
 // The window's Enable takes every hook ticked, those already on too, which a switch of each alone passes over.
 test("a selection in the window goes through beside a damaged disabled-hooks.json when no hook in it needs the file", (t) => {
   const { engine, requests, homes, at, remind, inSettings } = library(t);
