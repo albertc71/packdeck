@@ -58,7 +58,7 @@ async function setupHub(t: import("node:test").TestContext, opts: { emptySkills?
       ? `setTimeout(() => {}, 30_000);\n`
       : `import fs from "node:fs";
 const payload = fs.readFileSync(0, "utf8");
-process.stderr.write("guard stderr line\\n");
+process.stderr.write("guard stderr line, \\"retry\\" 2\\n");
 fs.writeFileSync("hook-audit.txt", "audit log entry\\n", "utf8");
 if (payload.includes("rm -rf")) {
   process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: "Blocked destructive command" } }) + "\\n");
@@ -448,7 +448,8 @@ test("A hook's panel supports a hash-bound yes, taking it back and an interactiv
   assert.match(doc.querySelector('[data-testid="hook-stderr"]')!.textContent!, /guard stderr line/);
   // The JSON a hook prints is colored; a plain line it prints is not.
   assert.ok([...doc.querySelectorAll('[data-testid="hook-stdout"] .code-function')].some((piece) => piece.textContent === '"permissionDecision"'));
-  assert.equal(doc.querySelector('[data-testid="hook-stderr"] :is(.code-function, .code-keyword, .code-string)'), null);
+  // Every colored piece is an element of its own. Only whether one is there is compared, never the element.
+  assert.ok(!doc.querySelector('[data-testid="hook-stderr"] .code-line span'), "the plain line it prints stays plain");
   assert.match(doc.querySelector('[data-testid="hook-scratch-diff"]')!.textContent!, /hook-audit\.txt/);
   assert.match(doc.querySelector('[data-testid="hook-scratch-diff"]')!.textContent!, /Scratch cleaned up/);
   assert.equal(loadApprovals(packdeckHome).length, 0, "Test Run never mutates approvals.json");
