@@ -2463,12 +2463,11 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions,
       const refusedCodex = !hook.enforced && harness === "codex" && isRefusedCodexHook(hook);
       const ignored =
         !refusedCodex &&
-        ((harness === "antigravity" && !hook.enforced && hook.storage === "inline-json" && !antigravityRuns(writtenEvent)) ||
+        ((harness === "antigravity" && hook.storage === "inline-json" && !antigravityRuns(writtenEvent)) ||
           (harness === "codex" &&
-            !hook.enforced &&
             (hook.storage === "inline-json" || isCodexConfigTomlHook(hook)) &&
             !codexRuns(writtenEvent)) ||
-          (harness === "claude" && !hook.enforced && hook.storage === "inline-json" && !claudeRuns(writtenEvent)) ||
+          (harness === "claude" && hook.storage === "inline-json" && !claudeRuns(writtenEvent)) ||
           (harness === "grok" &&
             (hook.storage === "inline-json" || hook.storage === "inline-toml" || hook.storage === "policy") &&
             !grokRuns(writtenEvent)));

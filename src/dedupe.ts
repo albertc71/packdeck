@@ -2365,11 +2365,10 @@ const GROK_EVENT_CANONICAL: Record<string, string> = {
 const GROK_SUBAGENT_END_SPELLINGS = new Set(["subagent_end", "SubagentEnd", "subagentEnd"]);
 const GROK_KNOWN_NORMALIZED = new Set(Object.keys(GROK_EVENT_CANONICAL).map(normalizeHookEvent));
 
-// Grok Build runs a settings hook on a documented event only under one of its accepted spellings (snake_case,
-// PascalCase, camelCase, SubagentEnd and Cursor aliases); unknown events stay as they are.
+// Grok Build runs a settings hook on a documented event only under one of the 54 spellings in GROK_EVENT_CANONICAL
+// (excluding spellings such as userPromptSubmit or Posttooluse); unknown events stay as they are.
 export function grokRuns(event: string): boolean {
-  if (Object.hasOwn(GROK_EVENT_CANONICAL, event)) return true;
-  return !GROK_KNOWN_NORMALIZED.has(normalizeHookEvent(event)) && documentedEvent("grok", event) === event;
+  return Object.hasOwn(GROK_EVENT_CANONICAL, event) || !GROK_KNOWN_NORMALIZED.has(normalizeHookEvent(event));
 }
 
 export function grokEventSpec(rawEvent: string): { canonical: string; bucket: string } | null {

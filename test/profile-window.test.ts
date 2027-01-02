@@ -374,8 +374,9 @@ test("a Codex window omits hooks from a refused ~/.codex/hooks.json while keepin
   assert.deepEqual(await outsideHooks(), ["PreToolUse:Bash:echo codex-extra"]);
 });
 
-// Claude Code ignores settings hooks on misspelled documented events in settings.json and settings.local.json, so the
-// profile window omits them from "Also loaded from outside the profile" while keeping exact accepted and unknown events.
+// Claude Code ignores settings hooks on unaccepted spellings of documented events in settings.json and
+// settings.local.json, so the profile window omits them from "Also loaded from outside the profile" while keeping exact
+// accepted and unknown events.
 test("a Claude Code window omits ignored-event hooks in settings.json and settings.local.json while keeping exact and unknown events", async (t) => {
   const { write, open } = setup(t);
   const g = (command: string, matcher?: string) => ({ ...(matcher ? { matcher } : {}), hooks: [{ type: "command", command }] });

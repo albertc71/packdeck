@@ -27,7 +27,9 @@ import { scanNativePlugins } from "../src/native-plugins.ts";
 import { defaultHomes, entityAllowRoots } from "../src/paths.ts";
 import { antigravityMatcher, PARTS_RECORD } from "../src/plugin-parts.ts";
 import { denyEntry, denyList, denyRead, readsEverything } from "./deny-read.ts";
+import { DOCUMENTED_CLAUDE_EVENTS } from "./documented-claude-events.ts";
 import { scopeExecutableSearch, scopeHomeFolder, writeExecutableStandIn } from "./executable-stand-in.ts";
+import { DOCUMENTED_GROK_EVENTS } from "./grok-loader-oracle.ts";
 import { canLinkFiles } from "./link-swap.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
@@ -2196,13 +2198,9 @@ test("bounded check: Loadout counts an eligible grouped Codex settings hook as l
   assert.equal(cursorOnly.totals.disabled, 0);
   fs.rmSync(cursorFile);
 
-  // Claude Code ignores misspelled documented Claude Code events too, while leaving unknown events untouched.
-  const CLAUDE_DOC_IN_SET = new Set([
-    "PreToolUse", "PermissionRequest", "PostToolUse", "PreCompact", "PostCompact", "SessionStart", "SessionEnd",
-    "UserPromptSubmit", "SubagentStart", "SubagentStop", "Stop", "Interrupt", "PostToolUseFailure", "Notification",
-    "TeammateIdle", "TaskCompleted",
-  ]);
-  const claudeExpectedLoaded = spellings.filter(({ event, spelling }) => !CLAUDE_DOC_IN_SET.has(event) || spelling === event).length;
+  // Claude Code ignores unaccepted spellings of documented Claude Code events too, while leaving unknown events untouched.
+  const CLAUDE_DOC = new Set(DOCUMENTED_CLAUDE_EVENTS);
+  const claudeExpectedLoaded = spellings.filter(({ event, spelling }) => !CLAUDE_DOC.has(event) || spelling === event).length;
   write(claudeFile, declared(spelledTwice));
   const claudeReport = computeLoadout(homes, homes.packdeck);
   const claudeOnly = claudeReport.agents.find((a) => a.harness === "claude")!;
@@ -3683,33 +3681,8 @@ test("Antigravity copy reader anchors routes below gemini home, bounds traversal
 // keeps ignored spellings disabled with the written event name, and leaves coexisting approved profile hooks active
 // beside ignored spellings while unknown events stay as they are.
 test("bounded check: Loadout excludes ignored Claude Code and Grok Build settings hook event spellings across user, local, TOML, policy, shared and workspace files, preserves documented aliases and unknown events, and keeps coexisting profile hooks active", (t) => {
-  const CLAUDE_DOC = new Set([
-    "SessionStart", "Setup", "UserPromptSubmit", "UserPromptExpansion", "PreSkillShellCommand",
-    "PreToolUse", "PermissionRequest", "PermissionDenied", "PostToolUse", "PostToolUseFailure",
-    "PostToolBatch", "Notification", "MessageDisplay", "SubagentStart", "SubagentStop",
-    "TaskCreated", "TaskCompleted", "Stop", "StopFailure", "Interrupt", "TeammateIdle",
-    "InstructionsLoaded", "ConfigChange", "CwdChanged", "DirectoryAdded", "FileChanged",
-    "WorktreeCreate", "WorktreeRemove", "PreCompact", "PostCompact", "PreModelSwitch",
-    "PostModelSwitch", "Elicitation", "ElicitationResult", "SessionEnd",
-  ]);
-  const GROK_ACCEPTED = new Set([
-    "session_start", "SessionStart", "sessionStart",
-    "user_prompt_submit", "UserPromptSubmit", "beforeSubmitPrompt",
-    "pre_tool_use", "PreToolUse", "preToolUse", "beforeShellExecution", "beforeMCPExecution", "beforeReadFile",
-    "post_tool_use", "PostToolUse", "postToolUse", "afterShellExecution", "afterMCPExecution", "afterFileEdit", "afterAgentResponse", "afterAgentThought",
-    "post_tool_use_failure", "PostToolUseFailure", "postToolUseFailure",
-    "stop", "Stop",
-    "stop_failure", "StopFailure", "stopFailure",
-    "stop_cancelled", "StopCancelled", "stopCancelled",
-    "notification", "Notification",
-    "permission_denied", "PermissionDenied", "permissionDenied",
-    "subagent_start", "SubagentStart", "subagentStart",
-    "subagent_stop", "SubagentStop", "subagentStop",
-    "subagent_end", "SubagentEnd", "subagentEnd",
-    "pre_compact", "PreCompact", "preCompact",
-    "post_compact", "PostCompact", "postCompact",
-    "session_end", "SessionEnd", "sessionEnd",
-  ]);
+  const CLAUDE_DOC = new Set(DOCUMENTED_CLAUDE_EVENTS);
+  const GROK_ACCEPTED = new Set(DOCUMENTED_GROK_EVENTS.flatMap(([, , spellings]) => spellings));
   assert.equal(CLAUDE_DOC.size, 35);
   assert.equal(GROK_ACCEPTED.size, 54);
   const wrongCaseOf = (event: string) =>

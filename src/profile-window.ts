@@ -157,9 +157,7 @@ export function profileWindow(home: string, options: ApplyOptions, request: Prof
   name("Skills in this folder", skillsDirs.flatMap(skillFolders));
   name("Hooks", outsideParts(scanHooks(homes, home).filter((record) =>
     runs(record, agent)
-    && (agent === "claude"
-      ? record.storage !== "inline-json" || claudeRuns(record.rawEvent ?? record.event)
-      : !isRefusedCodexHook(record)),
+    && (agent === "claude" ? claudeRuns(record.rawEvent ?? record.event) : !isRefusedCodexHook(record)),
   ), "hook"));
   name("MCP servers", outsideParts(scanMcpServers(homes, home).filter((record) => record.enabled !== false && runs(record, agent)), "mcp"));
   name("Subagents", outsideParts(scanAgents(homes, home).filter((record) => runs(record, agent)), "agent"));

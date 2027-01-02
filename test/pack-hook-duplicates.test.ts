@@ -21,7 +21,9 @@ import { loadState, saveState } from "../src/store.ts";
 import { closed, passesThrough } from "./agent-folders.ts";
 import { readsEverything } from "./deny-read.ts";
 import { fileOnlyEnv } from "./agent-env.ts";
+import { DOCUMENTED_CLAUDE_EVENTS } from "./documented-claude-events.ts";
 import { scopeExecutableSearch, scopeHomeFolder, writeExecutableStandIn } from "./executable-stand-in.ts";
+import { DOCUMENTED_GROK_EVENTS } from "./grok-loader-oracle.ts";
 import { canLinkFiles } from "./link-swap.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
@@ -2967,22 +2969,12 @@ test("bounded check: an unusable PreToolUse spelling does not displace the appro
 // on a spelling that agent ignores must never displace or mark as duplicate a matching approved hook on an accepted
 // spelling in either order, while documented aliases stay accepted and unknown events remain untouched.
 test("bounded check: wrong-case spellings of all documented Claude Code and Grok Build events never displace accepted hooks, while documented aliases and unknown events stay intact", async (t) => {
-  // Independent event tables from https://code.claude.com/docs/en/hooks (35 events) and
-  // xai-org/grok-build xai-grok-hooks/src/event.rs (16 PascalCase names including SubagentEnd).
-  const claudeDocumented = new Set([
-    "SessionStart", "Setup", "UserPromptSubmit", "UserPromptExpansion", "PreSkillShellCommand",
-    "PreToolUse", "PermissionRequest", "PermissionDenied", "PostToolUse", "PostToolUseFailure",
-    "PostToolBatch", "Notification", "MessageDisplay", "SubagentStart", "SubagentStop",
-    "TaskCreated", "TaskCompleted", "Stop", "StopFailure", "Interrupt", "TeammateIdle",
-    "InstructionsLoaded", "ConfigChange", "CwdChanged", "DirectoryAdded", "FileChanged",
-    "WorktreeCreate", "WorktreeRemove", "PreCompact", "PostCompact", "PreModelSwitch",
-    "PostModelSwitch", "Elicitation", "ElicitationResult", "SessionEnd",
-  ]);
-  const grokDocumented = new Set([
-    "SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure",
-    "PermissionDenied", "Stop", "StopFailure", "StopCancelled", "Notification",
-    "SubagentStart", "SubagentStop", "SubagentEnd", "PreCompact", "PostCompact", "SessionEnd",
-  ]);
+  // Independent event tables from test/documented-claude-events.ts (35 events) and
+  // test/grok-loader-oracle.ts (16 PascalCase names including SubagentEnd).
+  const claudeDocumented = new Set(DOCUMENTED_CLAUDE_EVENTS);
+  const grokDocumented = new Set(
+    DOCUMENTED_GROK_EVENTS.flatMap(([, , spellings]) => spellings.filter((s) => /^[A-Z]/.test(s))),
+  );
   const allDocumented = [...new Set([...claudeDocumented, ...grokDocumented])];
   const wrongCaseOf = (event: string) =>
     /[A-Z]/.test(event.slice(1)) ? event[0] + event.slice(1).toLowerCase() : event.toUpperCase();
@@ -4757,44 +4749,20 @@ test("bounded check: Antigravity dedupe and profile hooks.json ignore every conf
 // agent accepts the written event spelling (including documented Grok Build aliases), while unknown events stay as
 // they are.
 test("bounded check: ignored settings hook event spellings never hide approved pack hooks or mark duplicates for Claude Code or Grok Build, while documented aliases and unknown events stay intact (35 Claude events, 54 Grok spellings, all settings files, disabled-hooks alignment, standby and after-switch)", async (t) => {
-  // Independent tables from https://code.claude.com/docs/en/hooks (35 events) and Grok Build 2.0.15
-  // (test/grok-loader-oracle.ts: 54 accepted spellings across 15 canonical events / 16 PascalCase names + Cursor aliases).
-  const CLAUDE_DOC = new Set([
-    "SessionStart", "Setup", "UserPromptSubmit", "UserPromptExpansion", "PreSkillShellCommand",
-    "PreToolUse", "PermissionRequest", "PermissionDenied", "PostToolUse", "PostToolUseFailure",
-    "PostToolBatch", "Notification", "MessageDisplay", "SubagentStart", "SubagentStop",
-    "TaskCreated", "TaskCompleted", "Stop", "StopFailure", "Interrupt", "TeammateIdle",
-    "InstructionsLoaded", "ConfigChange", "CwdChanged", "DirectoryAdded", "FileChanged",
-    "WorktreeCreate", "WorktreeRemove", "PreCompact", "PostCompact", "PreModelSwitch",
-    "PostModelSwitch", "Elicitation", "ElicitationResult", "SessionEnd",
-  ]);
-  const GROK_CORE_SPELLINGS: ReadonlyArray<readonly [pascal: string, accepted: readonly string[]]> = [
-    ["SessionStart", ["session_start", "SessionStart", "sessionStart"]],
-    ["UserPromptSubmit", ["user_prompt_submit", "UserPromptSubmit"]],
-    ["PreToolUse", ["pre_tool_use", "PreToolUse", "preToolUse"]],
-    ["PostToolUse", ["post_tool_use", "PostToolUse", "postToolUse"]],
-    ["PostToolUseFailure", ["post_tool_use_failure", "PostToolUseFailure", "postToolUseFailure"]],
-    ["Stop", ["stop", "Stop"]],
-    ["StopFailure", ["stop_failure", "StopFailure", "stopFailure"]],
-    ["StopCancelled", ["stop_cancelled", "StopCancelled", "stopCancelled"]],
-    ["Notification", ["notification", "Notification"]],
-    ["PermissionDenied", ["permission_denied", "PermissionDenied", "permissionDenied"]],
-    ["SubagentStart", ["subagent_start", "SubagentStart", "subagentStart"]],
-    ["SubagentStop", ["subagent_stop", "SubagentStop", "subagentStop"]],
-    ["SubagentEnd", ["subagent_end", "SubagentEnd", "subagentEnd"]],
-    ["PreCompact", ["pre_compact", "PreCompact", "preCompact"]],
-    ["PostCompact", ["post_compact", "PostCompact", "postCompact"]],
-    ["SessionEnd", ["session_end", "SessionEnd", "sessionEnd"]],
-  ];
-  const GROK_CURSOR_ALIASES = [
-    "beforeSubmitPrompt",
-    "beforeShellExecution", "beforeMCPExecution", "beforeReadFile",
-    "afterShellExecution", "afterMCPExecution", "afterFileEdit", "afterAgentResponse", "afterAgentThought",
-  ] as const;
-  const GROK_ACCEPTED = new Set([
-    ...GROK_CORE_SPELLINGS.flatMap(([, accepted]) => accepted),
-    ...GROK_CURSOR_ALIASES,
-  ]);
+  // Independent tables from test/documented-claude-events.ts (35 events) and
+  // test/grok-loader-oracle.ts (54 accepted spellings across 15 canonical events / 16 PascalCase names + Cursor aliases).
+  const CLAUDE_DOC = new Set(DOCUMENTED_CLAUDE_EVENTS);
+  const norm = (event: string) => event.replace(/[_-]/g, "").toLowerCase();
+  const GROK_CORE_SPELLINGS = DOCUMENTED_GROK_EVENTS.map(([, bucket, spellings]) => {
+    const pascal = spellings.find((s) => /^[A-Z]/.test(s))!;
+    const target = norm(bucket);
+    return [pascal, spellings.filter((s) => norm(s) === target)] as const;
+  });
+  const GROK_CURSOR_ALIASES = DOCUMENTED_GROK_EVENTS.flatMap(([, bucket, spellings]) => {
+    const target = norm(bucket);
+    return spellings.filter((s) => norm(s) !== target);
+  });
+  const GROK_ACCEPTED = new Set(DOCUMENTED_GROK_EVENTS.flatMap(([, , spellings]) => spellings));
   assert.equal(CLAUDE_DOC.size, 35);
   assert.equal(GROK_ACCEPTED.size, 54);
 
@@ -4926,7 +4894,6 @@ test("bounded check: ignored settings hook event spellings never hide approved p
     const grokToml = path.join(box.homes.grok, "config.toml");
     const cursorJson = path.join(box.homes.cursor, "hooks.json");
 
-    // Pack holds one hook per accepted Grok core spelling (45) + unknown controls (5) + Cursor-test hook.
     const coreCases = GROK_CORE_SPELLINGS.flatMap(([pascal, accepted]) =>
       accepted.map((spelling, idx) => ({ pascal, spelling, matcher: `G${pascal}${idx}`, command: `echo g-${spelling}` })),
     );
@@ -4959,14 +4926,12 @@ test("bounded check: ignored settings hook event spellings never hide approved p
     ]);
     box.allowAll();
 
-    // 1. Test ~/.grok/hooks/own.json with all 45 accepted core spellings, all 9 Cursor aliases (paired twice for
-    // self-duplicate check), ignored spellings (including wrong-case Cursor aliases), unknown events, AND
-    // disabled-hooks alignment when an ignored event precedes disabled valid group 0 and enabled valid group 1.
+    // 1. ~/.grok/hooks/own.json covers all 45 accepted core spellings, all 9 Cursor aliases (paired twice for
+    // self-duplicate checks), ignored spellings (including wrong-case Cursor aliases), and unknown events.
     const jsonHooks: Record<string, unknown[]> = {};
     const pushGroup = (event: string, matcher: string | undefined, command: string) => {
       (jsonHooks[event] ??= []).push({ ...(matcher ? { matcher } : {}), hooks: [{ type: "command", command }] });
     };
-    // Put ignored Posttooluse FIRST in the file before valid PostToolUse groups!
     pushGroup("Posttooluse", "DisOff", "echo grok-disabled-zero");
     for (const [, spelling] of ignoredGrokSpellings) {
       const idx = ignoredGrokSpellings.findIndex(([, s]) => s === spelling);
@@ -4995,7 +4960,7 @@ test("bounded check: ignored settings hook event spellings never hide approved p
       },
     }, null, 2));
 
-    // 2. Test ~/.grok/config.toml with ignored event before disabled valid group 0 and enabled valid group 1.
+    // 2. ~/.grok/config.toml checks disabled-hooks alignment when an ignored event precedes valid groups.
     write(grokToml, [
       "[[hooks.Pretooluse]]",
       'matcher = "TomlDisOff"',
@@ -5017,15 +4982,14 @@ test("bounded check: ignored settings hook event spellings never hide approved p
       "",
     ].join("\n"));
 
-    // Disable only group 0 in dis.json and group 0 in config.toml.
     write(path.join(box.homes.grok, "disabled-hooks"), [
       "global/dis:post_tool_use[0].hooks[0]",
       "user:pre_tool_use[0].hooks[0]",
       "",
     ].join("\n"));
 
-    // 3. Test shared ~/.cursor/hooks.json with two identical ignored Posttooluse entries (so Cursor marks them
-    // active-duplicate in Cursor, exposing any Reading/hookIds leak to the library pack row) and accepted post_tool_use.
+    // 3. Two identical ignored Posttooluse entries force a Cursor active-duplicate so any Reading/hookIds leak
+    // to the library pack row is visible on the installed rows.
     write(cursorJson, declared([
       { event: "Posttooluse", matcher: "CursorIgn", command: "echo cursor-ign" },
       { event: "Posttooluse", matcher: "CursorIgn", command: "echo cursor-ign" },
@@ -5036,26 +5000,21 @@ test("bounded check: ignored settings hook event spellings never hide approved p
     const grokPlugin = JSON.parse(fs.readFileSync(path.join(box.homes.grok, "plugins", "pd-work", "hooks", "hooks.json"), "utf8")).hooks as Record<string, Array<{ matcher?: string }>>;
     const hasGrok = (event: string, matcher: string) => (grokPlugin[event] ?? []).some((g) => g.matcher === matcher);
 
-    // Every one of the 45 accepted core spellings omitted its pack hook in Grok.
     for (const { pascal, spelling, matcher } of coreCases) {
       assert.equal(hasGrok(pascal, matcher), false, `accepted Grok spelling ${spelling} omits ${pascal}`);
     }
-    // Every ignored Grok spelling kept its pack hook in Grok.
     for (let idx = 0; idx < ignoredGrokSpellings.length; idx += 1) {
       const [pascal, spelling] = ignoredGrokSpellings[idx];
       assert.equal(hasGrok(pascal, `Ign${idx}`), true, `ignored Grok spelling ${JSON.stringify(spelling)} keeps ${pascal}`);
     }
-    // Unknown events stayed untouched (still omitted).
     for (const event of unknownEvents) {
       assert.equal(hasGrok(event, "Unk"), false, `unknown ${event} stays untouched in Grok`);
     }
-    // disabled-hooks alignment: disabled group 0 keeps pack hook, enabled group 1 omits pack hook (both JSON and TOML).
     assert.equal(hasGrok("PostToolUse", "DisOff"), true, "disabled valid JSON group keeps pack hook despite preceding ignored Posttooluse");
     assert.equal(hasGrok("PostToolUse", "DisOn"), false, "enabled valid JSON group still omits pack hook despite preceding ignored Posttooluse");
     assert.equal(hasGrok("PreToolUse", "TomlDisOff"), true, "disabled valid TOML group keeps pack hook despite preceding ignored Pretooluse");
     assert.equal(hasGrok("PreToolUse", "TomlDisOn"), false, "enabled valid TOML group still omits pack hook despite preceding ignored Pretooluse");
 
-    // Shared ~/.cursor/hooks.json: ignored Posttooluse keeps pack hook & isolates hookIds; accepted post_tool_use omits it.
     assert.equal(hasGrok("PostToolUse", "CursorIgn"), true, "ignored Posttooluse in ~/.cursor/hooks.json keeps Grok pack hook");
     assert.equal(hasGrok("PostToolUse", "CursorOk"), false, "accepted post_tool_use in ~/.cursor/hooks.json omits Grok pack hook");
 
@@ -5072,7 +5031,6 @@ test("bounded check: ignored settings hook event spellings never hide approved p
     const cursorOkPack = libRows.find((r) => r.matcher === "CursorOk")!;
     assert.deepEqual([cursorOkPack.duplicateStatus.status, cursorOkPack.duplicateStatus.harnesses], ["inactive-duplicate", ["grok"]]);
 
-    // All 9 Cursor aliases still self-duplicate in Grok, while all 9 wrong-case Cursor aliases do NOT!
     const grokActiveDups = box.panel["packdeck.dedupe"]({}).activeDuplicates.filter((d) => d.kind === "hook" && d.harness === "grok");
     assert.equal(grokActiveDups.length, GROK_CURSOR_ALIASES.length, "exactly the 9 accepted Cursor aliases self-duplicate in Grok");
     for (const alias of GROK_CURSOR_ALIASES) {
@@ -5084,7 +5042,6 @@ test("bounded check: ignored settings hook event spellings never hide approved p
       assert.ok(badRows.every((r) => r.duplicateStatus.status === "unique"), `wrong-case Cursor alias ${alias} stays unique`);
     }
 
-    // Verify ignored TOML hooks in ~/.grok/config.toml never self-duplicate either.
     write(grokToml, [
       "[[hooks.Posttooluse]]",
       'matcher = "TomlSelf"',
