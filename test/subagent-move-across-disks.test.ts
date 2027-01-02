@@ -197,6 +197,9 @@ const rewriteAlike = (file: string) => {
   fs.writeFileSync(file, "x".repeat(size));
   fs.utimesSync(file, atime, mtime);
 };
+// Nobody gets into the closed folder without opening it, which the kernel reports. A test that does, by a path it knows, leaves
+// Packdeck only the change time to tell of its edit, and where file times step, that can be the same as that of the last write.
+const afterAStep = () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
 const failWith = (code: string) => { throw Object.assign(new Error(`${code}: refused by the disk`), { code }); };
 
 // Runs something right before and right after the record of what is switched off is saved or, when nothing is, removed.
@@ -293,7 +296,7 @@ const mishaps: Mishap[] = [
   { what: "loses a file on the way", copied: ({ hidden }) => fs.rmSync(path.join(hidden, "templates", "minor.md")), place: { hidden: whole.filter((file) => file !== "templates/minor.md") }, byHand: ["hidden/templates"], says: new RegExp(`^${mismatch}\\. ${leftIn("/templates")}`) },
   { what: "has a file put in its hidden folder", copied: ({ hidden }) => fs.writeFileSync(path.join(hidden, "notes.md"), "Kept by hand"), place: { hidden: [...whole, "notes.md"].sort() }, byHand: ["hidden/notes.md"], says: new RegExp(`^${mismatch}\\. ${leftIn("/notes.md")}`) },
   // agent.md would be among the last to go, so a removal that starts before Packdeck notices the change shows.
-  { what: "has a file in its hidden folder rewritten with its length and time", copied: ({ hidden }) => rewriteAlike(path.join(hidden, "agent.md")), place: { hidden: whole }, byHand: ["hidden/agent.md"], says: new RegExp(`^${mismatch}\\. ${leftIn("/agent.md")}`) },
+  { what: "has a file in its hidden folder rewritten with its length and time", copied: ({ hidden }) => { afterAStep(); rewriteAlike(path.join(hidden, "agent.md")); }, place: { hidden: whole }, byHand: ["hidden/agent.md"], says: new RegExp(`^${mismatch}\\. ${leftIn("/agent.md")}`) },
   { what: "has a file in its hidden folder moved within it", copied: ({ hidden }) => fs.renameSync(path.join(hidden, "agent.md"), path.join(hidden, "references", "agent.md")), place: { hidden: whole.map((file) => file === "agent.md" ? "references/agent.md" : file).sort() }, byHand: ["hidden/references/agent.md"], says: new RegExp(`^${mismatch}\\. ${leftIn("/references(/agent.md)?")}`) },
   { what: "has a file in its hidden folder edited", copied: ({ hidden }) => fs.appendFileSync(path.join(hidden, "templates", "minor.md"), "\nKept by hand\n"), place: { hidden: whole }, byHand: ["hidden/templates/minor.md"], says: new RegExp(`^${mismatch}\\. ${leftIn("/templates/minor.md")}`) },
   { what: "has a file in its hidden folder edited where the scan does not look", copied: ({ hidden }) => fs.appendFileSync(path.join(hidden, ".git", "config"), "\nKept by hand\n"), place: { hidden: whole }, byHand: ["hidden/.git/config"], says: new RegExp(`^Cannot switch planner: \\S+config was moved, changed or replaced, or could not be checked\\. ${leftIn("/.git/config")}`) },
