@@ -2511,6 +2511,9 @@ function historicalPositionsForHook(
   return positions;
 }
 
+// How far down an event's hooks an older saved position is looked for.
+const MAX_EVENT_POSITION = 64;
+
 interface GuardrailHookIndex {
   hooks: readonly HookRecord[];
   keyOf: Map<HookRecord, string>;
@@ -2520,6 +2523,8 @@ interface GuardrailHookIndex {
   byIdBase: Map<string, HookRecord[]>;
   uniqueDeclarationHooks: Set<HookRecord>;
   eventBounds: Map<string, number>;
+  // Why disabled-hooks.json cannot be read, while it cannot.
+  stashError?: string;
 }
 
 function addHookBucket(map: Map<string, HookRecord[]>, key: string, hook: HookRecord): void {
@@ -2542,7 +2547,8 @@ function indexGuardrailHooks(hooks: readonly HookRecord[], home: string): Guardr
   const eventStats = new Map<string, { count: number; maxGi: number; maxHi: number; stashed: number }>();
 
   const stashedByEvent = new Map<string, StashedHookEntry[]>();
-  for (const entry of readStashedHooks(home).entries) {
+  const stash = readStashedHooks(home);
+  for (const entry of stash.entries) {
     const scope = eventScopeKey(entry.rootId, entry.sourceFile, entry.event);
     const list = stashedByEvent.get(scope);
     if (list) list.push(entry);
@@ -2623,10 +2629,10 @@ function indexGuardrailHooks(hooks: readonly HookRecord[], home: string): Guardr
 
   const eventBounds = new Map<string, number>();
   for (const [scope, stat] of eventStats) {
-    eventBounds.set(scope, Math.min(Math.max(stat.count - 1, stat.maxGi + stat.maxHi) + stat.stashed, 64));
+    eventBounds.set(scope, Math.min(Math.max(stat.count - 1, stat.maxGi + stat.maxHi) + stat.stashed, MAX_EVENT_POSITION));
   }
 
-  return { hooks, keyOf, byCurrentKey, byLegacyKey, byId, byIdBase, uniqueDeclarationHooks, eventBounds };
+  return { hooks, keyOf, byCurrentKey, byLegacyKey, byId, byIdBase, uniqueDeclarationHooks, eventBounds, stashError: stash.error };
 }
 
 const AMBIGUOUS_GUARDRAIL_MESSAGE = "A saved guardrail matches more than one hook declaration; Packdeck left saved cases unchanged.";
@@ -2710,18 +2716,47 @@ function resolveGuardrailFixture(
   return { status: "ambiguous", candidates };
 }
 
+// Packdeck switches a hook in an agent's settings file off by moving it to disabled-hooks.json (Antigravity's stay where they
+// are). Without that record an identical hook still on takes the ID and key of the one that is off, and a hook that never had
+// an identical one looks just the same. So whose a saved case is stays unknown, and this is the reason to give.
+function ownerUnread({ stashError }: GuardrailHookIndex, hook: HookRecord): PackdeckError | undefined {
+  const held = (hook.storage === "inline-json" || hook.storage === "inline-toml") && hook.rootId !== "gemini";
+  return held && stashError !== undefined ? new PackdeckError(stashError) : undefined;
+}
+
+// Every key a case of this hook or of an identical one can have, whichever of them are off.
+function keysOfIdentical(hook: HookRecord): Set<string> {
+  const base = guardrailDeclarationBase(hook, hook.matcher);
+  const keys = new Set<string>();
+  for (let slot = 0; slot <= MAX_EVENT_POSITION; slot += 1) keys.add(guardrailSlotKey(base, slot));
+  const matchers = new Set([hook.matcher, legacyHookRefOf(hook)?.legacyMatcher ?? hook.matcher]);
+  const sources = new Set([hook.sourceFile, guardrailSourceFile(hook.sourceFile)]);
+  for (const matcher of matchers) {
+    for (const source of sources) {
+      for (let gi = 0; gi <= MAX_EVENT_POSITION; gi += 1) {
+        for (let hi = 0; hi <= MAX_EVENT_POSITION - gi; hi += 1) keys.add(legacyPositionalGuardrailKey(hook, matcher, gi, hi, source));
+      }
+    }
+  }
+  return keys;
+}
+
 function guardrailsForHook(
   index: GuardrailHookIndex,
   target: HookRecord,
   fixtures: readonly HookGuardrail[],
 ): HookGuardrail[] {
   const owned: HookGuardrail[] = [];
+  const unread = ownerUnread(index, target);
+  const unsure = unread && fixtures.length ? keysOfIdentical(target) : undefined;
   for (const fixture of fixtures) {
     const resolved = resolveGuardrailFixture(index, fixture);
+    const own = resolved.status === "unique" && resolved.hook === target;
+    if (unsure && (own || unsure.has(fixture.hookKey))) throw unread;
     if (resolved.status === "ambiguous" && resolved.candidates.includes(target)) {
       throw new PackdeckError(AMBIGUOUS_GUARDRAIL_MESSAGE, "CONFLICT");
     }
-    if (resolved.status === "unique" && resolved.hook === target) owned.push(fixture);
+    if (own) owned.push(fixture);
   }
   return owned;
 }
@@ -2783,13 +2818,13 @@ export function saveHookGuardrail(homes: Homes, home: string, hookId: string, in
   }
   if (input.event !== undefined && typeof input.event !== "string") throw new PackdeckError("Guardrail event must be text.", "INVALID_USAGE");
   const options = { dialect: input.dialect, event: input.event, stdinJson: input.stdinJson, baseEnv };
-  // Two alike hooks are told apart by the one Packdeck switched off, so without its record a change could reach the other's cases.
-  loadStashedHooks(home);
   const fixtures = readGuardrails(home);
   const target = guardrailTarget(homes, home, hookId, fixtures);
   const { preview, hooks: previewHooks, rawHook } = resolvePreviewInternal(homes, home, target.id, options);
-  requireLocalGuardrail(preview);
   const index = indexGuardrailHooks(previewHooks, home);
+  const unread = ownerUnread(index, rawHook);
+  if (unread) throw unread;
+  requireLocalGuardrail(preview);
   const siblings = guardrailsForHook(index, rawHook, fixtures);
   const hookKey = index.keyOf.get(rawHook)!;
   const ownerCheck = resolveGuardrailFixture(index, { hookKey, hookId: preview.hook.id });
@@ -2807,13 +2842,11 @@ export function saveHookGuardrail(homes: Homes, home: string, hookId: string, in
 }
 
 export function removeHookGuardrail(homes: Homes, home: string, hookId: string, caseId: string): void {
-  // As for saveHookGuardrail.
-  loadStashedHooks(home);
   const fixtures = readGuardrails(home);
   const target = guardrailTarget(homes, home, hookId, fixtures);
   const owned = new Set(guardrailsForHook(target.index, target.hook, fixtures).map((fixture) => fixture.id));
   const remaining = fixtures.filter((fixture) => !owned.has(fixture.id) || fixture.id !== caseId);
-  if (remaining.length === fixtures.length) throw new PackdeckError("No saved guardrail with that ID belongs to this hook.", "NOT_FOUND");
+  if (remaining.length === fixtures.length) throw ownerUnread(target.index, target.hook) ?? new PackdeckError("No saved guardrail with that ID belongs to this hook.", "NOT_FOUND");
   writeGuardrails(home, remaining);
 }
 
@@ -2821,7 +2854,7 @@ function previewHookGuardrailsInternal(homes: Homes, home: string, hookId: strin
   const all = readGuardrails(home);
   const target = guardrailTarget(homes, home, hookId, all);
   const fixtures = guardrailsForHook(target.index, target.hook, all);
-  if (!fixtures.length) throw new PackdeckError("Save a guardrail for this hook before verifying it.", "REFUSED");
+  if (!fixtures.length) throw ownerUnread(target.index, target.hook) ?? new PackdeckError("Save a guardrail for this hook before verifying it.", "REFUSED");
   const cases = fixtures.map((fixture) => {
     const { dialect, event, stdinJson } = fixture;
     const { preview, hooks: previewHooks, rawHook } = resolvePreviewInternal(homes, home, target.id, { dialect, event, stdinJson, baseEnv });
