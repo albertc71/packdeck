@@ -4370,7 +4370,7 @@ test("spec check replay: recovery orders from written finite-state spec against 
   }
 });
 
-test("bounded check: left-out ~/.grok (emptied, linked-emptied, linked-missing, linked-parent-missing, plain-missing, waiting-record) stops compat hook switches and Restore across all three compat files while unrelated hooks still work and recovery honors real disabled-hooks", (t) => {
+test("bounded check: left-out ~/.grok (emptied, linked-emptied, linked-missing, linked-parent-missing, waiting-record; and plain-missing on Restore) stops compat hook switches and Restore across all three compat files while unrelated hooks still work and recovery honors real disabled-hooks", (t) => {
   const junction = (target: string, place: string) =>
     fs.symlinkSync(target, place, process.platform === "win32" ? "junction" : "dir");
   const subagent = "---\nname: helper\ndescription: Helper subagent.\n---\nHelp.\n";
@@ -4510,6 +4510,8 @@ test("bounded check: left-out ~/.grok (emptied, linked-emptied, linked-missing, 
   for (const spec of COMPAT_FILES) {
     const disLine = `global/${spec.stem}:pre_tool_use[0].hooks[1]`;
     for (const mode of MODES) {
+      // foldersToLeaveOut leaves out a plainly missing ~/.grok only for Restore (not switches), so switches are checked
+      // for the five modes that leave ~/.grok out during switches, while Restore and restorePlan are checked for all six.
       const switchesLeaveOut = mode !== "plain-missing";
 
       // 1. Switch-off + single/batch/app refusal while ~/.grok is left out (with a real disabled-hooks entry waiting on the drive),

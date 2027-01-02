@@ -1146,8 +1146,10 @@ test("packdeck hooks with --harness refuses a change Grok Build may also read wh
 });
 
 // Intent: two of the maintainer's rulings that meet here. A switch for one agent in the app names every agent that reads
-// the hook's file and changes nothing until confirmed, and a hook switch goes on beside a folder Packdeck cannot use. Grok
-// Build reads the file again once its folder is back, so the app must still name it.
+// the hook's file and changes nothing until confirmed, and a hook switch goes on beside a folder Packdeck cannot use —
+// except for hooks Grok Build also reads from Claude Code's settings or ~/.cursor/hooks.json while ~/.grok is left out,
+// where the app still names Grok Build first and then refuses once confirmed because ~/.grok/disabled-hooks cannot be
+// read. The closed ~/.cursor selection below still shows the switch going on beside a closed folder.
 test("in the app, a hook switch for one agent still asks about Grok Build while its folder is closed or emptied, and a selection leaves out a hook in a closed folder", { skip }, (t) => {
   for (const deny of [denyRead, dropOut]) {
     const { home, engine } = profilesOff(t);

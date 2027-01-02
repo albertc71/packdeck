@@ -412,7 +412,7 @@ test("Grok Build: sibling switches and Undo work while its folder links onto a m
   putBack();
   assert.deepEqual(agentFiles(drive), applied, "the absent folder stayed untouched");
   assert.deepEqual(named(engine.restore()), []);
-  // Restoring a stashed inline hook pretty-prints the originally minified JSON written by agentFolders.
+  // Restoring a stashed inline hook pretty-prints the originally minified .codex/hooks.json written in laidOut above.
   const afterRestore = agentFiles(home);
   assert.deepEqual(JSON.parse(afterRestore.get(".codex/hooks.json")!), JSON.parse(original.get(".codex/hooks.json")!));
   afterRestore.delete(".codex/hooks.json");
