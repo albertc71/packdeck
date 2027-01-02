@@ -106,7 +106,7 @@ test("Hooks, Plugins, the pack review and a profile each show a mod, and nothing
     if (row.textContent!.startsWith("greeter")) {
       assert.ok(panel.querySelector('[data-testid="mod-state"]')!.textContent!.includes(MOD_LEFT_OUT));
       assert.match(panel.textContent!, /hooks\/register\.jsPackdeck's copy of the pack does not hold it\./);
-      assert.equal(panel.querySelector('[data-testid="mod-problem"]'), null);
+      assert.ok(!panel.querySelector('[data-testid="mod-problem"]'));
     } else assert.match((await openPart(doc, "files")).textContent!, /@local/);
     await closePanel(doc);
   }

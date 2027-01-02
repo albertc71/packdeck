@@ -125,8 +125,8 @@ test("Settings -> Command line shows calm borderless Agent tools pack row and in
 
   const section = await until("Command line section", () => doc.querySelector('[data-testid="settings-cli-shim"]')) as HTMLElement;
   // Calm Settings look: no framed Card and no Badge pills inside Command line.
-  assert.equal(section.querySelector('[data-slot="card"]'), null, "Command line must not render a framed Card");
-  assert.equal(section.querySelector('[data-slot="badge"]'), null, "Command line must not render Badge pills");
+  assert.ok(!section.querySelector('[data-slot="card"]'), "Command line must not render a framed Card");
+  assert.ok(!section.querySelector('[data-slot="badge"]'), "Command line must not render Badge pills");
 
   const heading = section.querySelector("h3");
   assert.equal(heading?.textContent?.trim(), "Command line");

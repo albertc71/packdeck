@@ -224,7 +224,7 @@ test("a hook's panel says its file is shared and stays open after Escape, three 
   const claudeOrig = fs.readFileSync(claudeFile, "utf8");
   const grokOrig = fs.readFileSync(grokFile, "utf8");
   const agentsOrig = fs.readFileSync(agentsFile, "utf8");
-  assert.equal(findRow("echo shared"), undefined, "~/.agents/hooks.json is not listed as an active personal hook");
+  assert.ok(!findRow("echo shared"), "~/.agents/hooks.json is not listed as an active personal hook");
 
   findRow("echo guard").querySelector<HTMLButtonElement>('[data-focus-key^="hook-inspect:"]')!.click();
   await waitForDom(doc, "the hook's panel", () => itemPanel(doc)?.querySelector("h2"));
@@ -349,7 +349,7 @@ test("Undo after a confirmed shared hook switch reverses it for every agent that
   const grokSwitch = async () => (await agentSwitch("echo guard", "grok")).click();
   const confirm = async () => {
     const open = await waitDialog();
-    assert.equal(message(), null, "nothing to undo before Confirm");
+    assert.ok(!message(), "nothing to undo before Confirm");
     open.querySelector<HTMLButtonElement>('[data-focus-key="confirm-shared-hook"]')!.click();
     await waitNoDialog();
   };
@@ -357,7 +357,7 @@ test("Undo after a confirmed shared hook switch reverses it for every agent that
     assert.equal(message()?.textContent, `${said}Undo`);
     clickButton(message()!, "Undo");
     await waitForDom(doc, "undone", () => !message() && doc.querySelector('#app[aria-busy="false"]'));
-    assert.equal(dialog(), null, "Undo asks nothing again");
+    assert.ok(!dialog(), "Undo asks nothing again");
     assert.doesNotMatch(doc.body.textContent!, /Cannot undo|does not apply/);
   };
 
