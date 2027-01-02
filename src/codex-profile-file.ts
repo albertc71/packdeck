@@ -91,7 +91,7 @@ function redefines(rest: string, mine: string): boolean {
 function read(file: string): string | null {
   const stat = fs.lstatSync(file, { throwIfNoEntry: false });
   if (!stat) return null;
-  const refused = () => new PackdeckError(`${file} is not a plain file with one name`);
+  const refused = () => new PackdeckError(`${file} is not a plain file with one name`, "REFUSED");
   if (!stat.isFile() || stat.nlink !== 1) throw refused();
   const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
   try {
@@ -113,7 +113,7 @@ function holds(file: string, text: string): boolean {
 }
 
 const unchanged = (place: string, roots: string[], text: string | null) => () => {
-  if (settingsPlace(place, roots) !== place || read(place) !== text) throw new PackdeckError(`${place} changed as Packdeck was writing it; nothing was written there`);
+  if (settingsPlace(place, roots) !== place || read(place) !== text) throw new PackdeckError(`${place} changed as Packdeck was writing it; nothing was written there`, "CONFLICT");
 };
 
 // Writes text's tables to Codex's profile file, keeping whatever else a file Packdeck made now holds. Returns why it
@@ -183,7 +183,7 @@ export function removeProfileFiles(home: string, roots: string[], run?: RestoreR
     // A file in a folder left out reads as gone, and its record is what removes it once the folder is back.
     if (isLeftOut(file)) continue;
     try {
-      if (settingsPlace(file, roots) !== file) throw new PackdeckError(`${file} is no longer where Packdeck wrote it`);
+      if (settingsPlace(file, roots) !== file) throw new PackdeckError(`${file} is no longer where Packdeck wrote it`, "CONFLICT");
       const current = read(file);
       if (current !== null) {
         const rest = texts.includes(current) ? "" : texts.map((written) => withoutOwnTables(current, written)).find((value) => value !== null);

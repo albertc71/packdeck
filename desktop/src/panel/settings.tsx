@@ -9,6 +9,7 @@ import { Input } from "@/components/ui/input"
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table"
 
+import { PACKDECK_TOOLS_ID, type BuiltinPackStatus } from "../../../src/builtin-pack-contract"
 import { CREW_ID, CREW_LABEL, CREW_LIMITS, CREW_UNKNOWN } from "../../../src/crew-reader-contract"
 import { EDGE } from "./home-parts"
 import { harnessCapabilities, isUpdatablePack } from "./hub-shared"
@@ -166,8 +167,20 @@ function KeepInTray() {
   )
 }
 
+function CalmRow({ title, detail, testId, children }: { title: string; detail: string; testId?: string; children: React.ReactNode }) {
+  return (
+    <div data-testid={testId} className="flex flex-wrap items-center gap-x-4 gap-y-2 py-0.5">
+      <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+        <span className="text-sm font-medium text-foreground">{title}</span>
+        <span className="text-xs text-muted-foreground [overflow-wrap:anywhere]">{detail}</span>
+      </div>
+      <div className="flex shrink-0 items-center gap-2.5">{children}</div>
+    </div>
+  )
+}
+
 function CommandLineTool() {
-  const { set } = usePanel()
+  const { state, set, run, actions } = usePanel()
   const bridge = window.packdeckCliShim
   const [status, setStatus] = React.useState<CliShimStatus | null>(null)
   const [working, setWorking] = React.useState(false)
@@ -181,8 +194,9 @@ function CommandLineTool() {
     )
     return () => { active = false }
   }, [bridge])
-  if (!bridge) return null
+
   const apply = (action: "install" | "remove") => {
+    if (!bridge) return
     setWorking(true)
     setError("")
     void (action === "install" ? bridge.install() : bridge.remove()).then(
@@ -202,50 +216,116 @@ function CommandLineTool() {
     try { await navigator.clipboard.writeText(hint); set({ notice: "Copied the PATH line." }) }
     catch (err) { setError(message(err)) }
   }
-  const badge = (() => {
-    if (!status) return { variant: "secondary" as const, label: "Checking…" }
-    if (status.state === "installed") return { variant: "success" as const, label: "Installed" }
-    if (status.state === "installed-stale") return { variant: "warning" as const, label: "Update needed" }
-    if (status.state === "modified" || status.state === "conflict") return { variant: "warning" as const, label: "Blocked" }
-    return { variant: "secondary" as const, label: "Not installed" }
+
+  const shimTone = (() => {
+    if (!status) return { className: "text-muted-foreground", label: "Checking…" }
+    if (status.state === "installed") return { className: "text-success-foreground", label: "Installed" }
+    if (status.state === "installed-stale") return { className: "text-warning-foreground", label: "Update needed" }
+    if (status.state === "modified" || status.state === "conflict") return { className: "text-warning-foreground", label: "Blocked" }
+    return { className: "text-muted-foreground", label: "Not installed" }
   })()
-  const detail = status?.shimPath
-    ? `Per-user command for terminals and built-in skills without Node.js or a repository clone. Path: ${status.shimPath}`
-    : "Per-user packdeck command for terminals and built-in skills without Node.js or a repository clone."
+  const shimDetail = status?.shimPath
+    ? `Per-user command for terminals and built-in skills without Node.js. Path: ${status.shimPath}`
+    : "Per-user packdeck command for terminals and built-in skills without Node.js."
+
+  const agentTools: BuiltinPackStatus = state.data?.agentTools ?? (() => {
+    const existing = state.data?.packs.find((pack) => pack.id === PACKDECK_TOOLS_ID)
+    return existing
+      ? { id: PACKDECK_TOOLS_ID, state: "installed", installedVersion: existing.version ?? null, shippedVersion: existing.version ?? "", skills: existing.skills.map((s) => s.name) }
+      : { id: PACKDECK_TOOLS_ID, state: "not-installed", installedVersion: null, shippedVersion: "", skills: ["packdeck-build", "packdeck-change"] }
+  })()
+  const installOrUpdateTools = () => {
+    const actionLabel = agentTools.state === "update-available"
+      ? "Updating Agent tools pack"
+      : agentTools.state === "files-missing"
+        ? "Restoring Agent tools pack files"
+        : "Installing Agent tools pack"
+    void run(async () => {
+      const pack = await request("packdeck.add", { source: PACKDECK_TOOLS_ID, folders: [] })
+      const text = pack?.updated
+        ? "Updated Agent tools pack in your library."
+        : "Installed Agent tools pack in your library. Add it to a profile to share it with your agents."
+      return { effects: [text] }
+    }, actionLabel)
+  }
+
   return (
-    <section className="flex flex-col gap-2" data-testid="settings-cli-shim">
-      <Cap>Command line</Cap>
-      <Card size="sm" className="gap-0 py-0">
-        <Setting title="packdeck command" detail={detail}>
-          <Badge variant={badge.variant} data-testid="cli-shim-badge">{badge.label}</Badge>
-          {status?.canInstall ? (
-            <Button variant="outline" size="sm" disabled={working} onClick={() => apply("install")}>
-              {status.state === "installed-stale" ? "Update command" : "Install command"}
-            </Button>
+    <section className="flex flex-col gap-4" data-testid="settings-cli-shim">
+      <h3 className="text-[13px] font-medium text-muted-foreground">Command line</h3>
+      <div className="flex flex-col gap-4">
+        <div className="flex flex-col gap-1.5">
+          <CalmRow
+            testId="settings-agent-tools"
+            title="Agent tools pack"
+            detail="Lets coding agents stage drafts and changes for your review."
+          >
+            {agentTools.state === "installed" ? (
+              <>
+                <span data-testid="agent-tools-status" className="text-xs font-medium text-success-foreground">Installed</span>
+                <Button variant="outline" size="sm" disabled={state.busy} onClick={() => actions.showPack(PACKDECK_TOOLS_ID)}>
+                  Show in Library
+                </Button>
+              </>
+            ) : agentTools.state === "update-available" ? (
+              <>
+                <span data-testid="agent-tools-status" className="text-xs font-medium text-warning-foreground">Update available</span>
+                <Button variant="brand" size="sm" disabled={state.busy} onClick={installOrUpdateTools}>
+                  Update
+                </Button>
+              </>
+            ) : agentTools.state === "files-missing" ? (
+              <>
+                <span data-testid="agent-tools-status" className="text-xs font-medium text-warning-foreground">Files missing</span>
+                <Button variant="brand" size="sm" disabled={state.busy} onClick={installOrUpdateTools}>
+                  Restore files
+                </Button>
+              </>
+            ) : agentTools.state === "problem" ? (
+              <span data-testid="agent-tools-status" className="text-xs font-medium text-warning-foreground">Blocked</span>
+            ) : (
+              <Button variant="brand" size="sm" disabled={state.busy || state.unchecked} onClick={installOrUpdateTools}>
+                Install
+              </Button>
+            )}
+          </CalmRow>
+          {agentTools.message ? (
+            <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]" data-testid="agent-tools-message">{agentTools.message}</p>
           ) : null}
-          {status?.canRemove ? (
-            <Button variant="outline" size="sm" disabled={working} onClick={() => apply("remove")}>
-              Remove command
-            </Button>
-          ) : null}
-        </Setting>
-        {status?.message ? (
-          <p className="border-t px-3.5 py-2.5 text-xs text-muted-foreground [overflow-wrap:anywhere]" data-testid="cli-shim-message">{status.message}</p>
-        ) : null}
-        {status?.pathHint ? (
-          <div className="flex flex-wrap items-center gap-2 border-t px-3.5 py-2.5 text-xs" data-testid="cli-shim-path-hint">
-            <span className="text-muted-foreground">Add this folder to your shell PATH:</span>
-            <code className="min-w-0 flex-1 rounded bg-muted px-2 py-1 font-mono text-[11px] [overflow-wrap:anywhere]">{status.pathHint}</code>
-            <Button variant="outline" size="xs" onClick={() => void copyHint(status.pathHint!)}>Copy</Button>
+        </div>
+        {bridge ? (
+          <div className="flex flex-col gap-2">
+            <CalmRow title="packdeck command" detail={shimDetail}>
+              <span data-testid="cli-shim-badge" className={`text-xs font-medium ${shimTone.className}`}>{shimTone.label}</span>
+              {status?.canInstall ? (
+                <Button variant="outline" size="sm" disabled={working} onClick={() => apply("install")}>
+                  {status.state === "installed-stale" ? "Update command" : "Install command"}
+                </Button>
+              ) : null}
+              {status?.canRemove ? (
+                <Button variant="outline" size="sm" disabled={working} onClick={() => apply("remove")}>
+                  Remove command
+                </Button>
+              ) : null}
+            </CalmRow>
+            {status?.message ? (
+              <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]" data-testid="cli-shim-message">{status.message}</p>
+            ) : null}
+            {status?.pathHint ? (
+              <div className="flex flex-wrap items-center gap-2 text-xs" data-testid="cli-shim-path-hint">
+                <span className="text-muted-foreground">Add this folder to your shell PATH:</span>
+                <code className="min-w-0 flex-1 rounded bg-muted px-2 py-1 font-mono text-[11px] [overflow-wrap:anywhere]">{status.pathHint}</code>
+                <Button variant="outline" size="xs" onClick={() => void copyHint(status.pathHint!)}>Copy</Button>
+              </div>
+            ) : null}
+            {status && status.platform === "win32" && status.state === "installed" && status.addedToUserPath && status.inPath ? (
+              <p className="text-xs text-muted-foreground">Added to your Windows user PATH. New terminals are sure to find it once you sign in to Windows again. Remove command undoes this entry.</p>
+            ) : null}
+            {error ? (
+              <p className="text-xs text-destructive-foreground [overflow-wrap:anywhere]" role="alert" data-testid="cli-shim-error">{error}</p>
+            ) : null}
           </div>
         ) : null}
-        {status && status.platform === "win32" && status.state === "installed" && status.addedToUserPath && status.inPath ? (
-          <p className="border-t px-3.5 py-2.5 text-xs text-muted-foreground">Added to your Windows user PATH. New terminals are sure to find it once you sign in to Windows again. Remove command undoes this entry.</p>
-        ) : null}
-        {error ? (
-          <p className="border-t px-3.5 py-2.5 text-xs text-destructive-foreground [overflow-wrap:anywhere]" role="alert" data-testid="cli-shim-error">{error}</p>
-        ) : null}
-      </Card>
+      </div>
     </section>
   )
 }

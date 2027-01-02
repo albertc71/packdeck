@@ -1,5 +1,6 @@
 // What the panel reads from the engine's snapshot, and the wording rules shared by its screens.
 
+import type { BuiltinPackStatus } from "../../../src/builtin-pack-contract"
 import type { CliShimStatus } from "../cli-shim"
 import type { ReachCard, skillDetails } from "../../../src/checks"
 import type { CrewBadge, CrewSource, CrewState } from "../../../src/crew-reader-contract"
@@ -86,7 +87,7 @@ export type Skill = { studioKey?: string; name: string; packId: string; director
 export type Pack = {
   agent?: AgentIdentity
   sourceHarness?: HarnessIconKey
-  id: string; author: string; source: string; commit?: string; libraryOnly?: boolean; disabledOnSave?: string[]; skills: Skill[]
+  id: string; author: string; source: string; commit?: string; version?: string; libraryOnly?: boolean; disabledOnSave?: string[]; skills: Skill[]
   refresh?: { kind: "add" | "import" | "parser" }
   manifestHome?: string
   // An agent's own skills folder, not a copy in the library.
@@ -107,6 +108,7 @@ export type Clash = { name: string; profiles: string[]; kind?: ProfileMemberKind
 export type Snapshot = {
   agents?: AgentIdentity[]
   packs: Pack[]
+  agentTools?: BuiltinPackStatus
   installed?: InstalledSkill[]
   unopenedFolders?: UnopenedFolder[]
   unreadPackFiles?: UnreadPackFile[]
@@ -216,7 +218,7 @@ declare global {
 }
 
 import type { TrayCommand } from "../tray"
-export type { CliShimStatus, TrayCommand }
+export type { BuiltinPackStatus, CliShimStatus, TrayCommand }
 export type TrayKeep = { on: boolean; available: boolean }
 export const request = (name: string, input?: unknown) => window.packdeckRequest(name, input)
 // Reads a plain outcome across Electron's context bridge and builds any Error in the panel so custom detail survives.
@@ -617,7 +619,7 @@ function sameHookDeclaration(a: HookRecord, b: HookRecord): boolean {
 }
 
 // Inline hook IDs include a short hash of script bytes, so an external edit rotates hook.id;
-// fall back to a unique declaration match (mirroring guardrailHookKey) instead of showing Hook not found.
+// fall back to a unique declaration match instead of showing Hook not found.
 export function findOpenHook(hooks: readonly HookRecord[], hookId: string, previous?: HookRecord | null): HookRecord | null {
   const exact = hooks.find((item) => item.id === hookId)
   if (exact) return exact

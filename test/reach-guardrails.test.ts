@@ -172,8 +172,8 @@ test("PACK-393 CLI binds saved guardrails to the reviewed fixtures and script by
   hook(["--save-case", "Inspect branch", "--expect", "allow", "--stdin", toolInput("git status --short")]);
   const first = JSON.parse(hook(["--verify", "--json"]).stdout).previewHash;
   hook(["--save-case", "Block force push", "--expect", "deny", "--stdin", toolInput("git push --force")]);
-  assert.match(hook(["--verify", "--run", "--preview-hash", first], 1).stderr, /changed since preview/);
-  assert.match(hook(["--verify", "--run"], 1).stderr, /needs --preview-hash/);
+  assert.match(hook(["--verify", "--run", "--preview-hash", first], 5).stderr, /changed since preview/);
+  assert.match(hook(["--verify", "--run"], 64).stderr, /needs --preview-hash/);
   assert.deepEqual(executions(root), [], "saving and refused verification do not run the hook");
   const second = JSON.parse(hook(["--verify", "--json"]).stdout).previewHash;
   const verification = hook(["--verify", "--run", "--preview-hash", second]);
@@ -182,7 +182,7 @@ test("PACK-393 CLI binds saved guardrails to the reviewed fixtures and script by
   assert.deepEqual(executions(root), ["git status --short", "git push --force"]);
   fs.rmSync(path.join(root, "hook-executions.txt"));
   write(script, guardSource(root).replace("? 2 : 0", "? 1 : 0"));
-  assert.match(hook(["--verify", "--run", "--preview-hash", second], 1).stderr, /changed since preview/);
+  assert.match(hook(["--verify", "--run", "--preview-hash", second], 5).stderr, /changed since preview/);
   assert.deepEqual(executions(root), [], "the old preview cannot run edited script bytes");
   const third = JSON.parse(hook(["--verify", "--json"]).stdout).previewHash;
   const regression = hook(["--verify", "--run", "--preview-hash", third], 1);

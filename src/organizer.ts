@@ -324,7 +324,7 @@ async function organizerLines(home: string, skills: OrganizerSkill[], page: numb
     observed += entry.entries;
   }
   const pages = batches.length;
-  if (!Number.isInteger(page) || page < 0 || page >= pages) throw new PackdeckError(`this library has ${pages} batch${pages === 1 ? "" : "es"} of skills; batch ${page + 1} does not exist`);
+  if (!Number.isInteger(page) || page < 0 || page >= pages) throw new PackdeckError(`this library has ${pages} batch${pages === 1 ? "" : "es"} of skills; batch ${page + 1} does not exist`, "INVALID_USAGE");
   // A row id carries a digest of the whole reviewed batch: each target's key, folder, revision and fingerprint and every
   // field shown for it. A reply written for another page, or for this page before a tag edit, a replaced target or a
   // changed row, names ids this request does not have instead of landing on different skills.
@@ -358,7 +358,7 @@ function renderBatch(entries: OrganizerEntry[], page: number, copies: PromptCopi
   const rendered = renderPrompt("organize", { skills: lines.map((line) => JSON.stringify(line)).join("\n") }, copies);
   const text = lines.length === 0 ? "" : visible(rendered.text);
   const bytes = Buffer.byteLength(text, "utf8");
-  if (bytes > ORGANIZER_LIMITS.bytes) throw new PackdeckError("the request is larger than the Organizer byte limit");
+  if (bytes > ORGANIZER_LIMITS.bytes) throw new PackdeckError("the request is larger than the Organizer byte limit", "REFUSED");
   assertNoCredential(text, "the request");
   return {
     prompt: { id: "organize" as const, version: rendered.version, text },
@@ -426,7 +426,7 @@ function readOrganizerRecord(file: string, home: string, limit: number): string 
     throw error;
   }
   const seen = routeLeaf(file, home);
-  if (!seen?.isFile() || seen.nlink !== 1n || seen.size > BigInt(limit)) throw new PackdeckError("the retained Organizer record is not a bounded plain file");
+  if (!seen?.isFile() || seen.nlink !== 1n || seen.size > BigInt(limit)) throw new PackdeckError("the retained Organizer record is not a bounded plain file", "REFUSED");
   return readPlain(file, home, seen, (fd) => {
     const bytes = Buffer.alloc(Math.min(Number(seen.size) + 1, limit + 1));
     let count = 0;
@@ -435,7 +435,7 @@ function readOrganizerRecord(file: string, home: string, limit: number): string 
       if (!read) break;
       count += read;
     }
-    if (count !== Number(seen.size)) throw new PackdeckError("the retained Organizer record changed while it was read");
+    if (count !== Number(seen.size)) throw new PackdeckError("the retained Organizer record changed while it was read", "CONFLICT");
     return bytes.toString("utf8", 0, count);
   });
 }
@@ -457,14 +457,14 @@ export async function keepOrganizerReply(home: string, batch: string, ids: Organ
   const folder = repliesFolder(home);
   fs.mkdirSync(folder, { recursive: true });
   const seen = routeLeaf(folder, home);
-  if (!seen?.isDirectory()) throw new PackdeckError("the retained Organizer replies are not in a plain folder");
+  if (!seen?.isDirectory()) throw new PackdeckError("the retained Organizer replies are not in a plain folder", "REFUSED");
   const byKey = new Map(Object.entries(ids).map(([id, key]) => [key, id]));
   const groups = (items: AuditGroup[]) => items.map(({ keys, why }) => ({ ids: keys.map((key) => byKey.get(key)), why }));
   const saved = JSON.stringify({ tags: reply.tags.map(({ key, add }) => ({ id: byKey.get(key), add })), duplicates: groups(reply.duplicates), drift: groups(reply.drift) });
   await atomicWriteYielding(replyFile(home, batch), saved, () => {
     const now = routeLeaf(folder, home);
     // Staging changes the folder's times, so compare its identity, not its timestamps.
-    if (!now?.isDirectory() || seen.dev !== now.dev || seen.ino !== now.ino) throw new PackdeckError("the Organizer reply folder changed before the reply was saved");
+    if (!now?.isDirectory() || seen.dev !== now.dev || seen.ino !== now.ino) throw new PackdeckError("the Organizer reply folder changed before the reply was saved", "CONFLICT");
     beforePublish();
   }, settle);
   if (!used || !ORGANIZER_ROUTES.includes(used.route)) return;
@@ -478,7 +478,7 @@ export async function keepOrganizerReply(home: string, batch: string, ids: Organ
 }
 
 function fail(message: string): never {
-  throw new PackdeckError(`invalid reply: ${message}`);
+  throw new PackdeckError(`invalid reply: ${message}`, "INVALID_USAGE");
 }
 
 function only(value: unknown, where: string, keys: string[]): Record<string, unknown> {

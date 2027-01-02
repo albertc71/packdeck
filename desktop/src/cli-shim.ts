@@ -122,8 +122,8 @@ export function buildShimContent(target: DesktopTarget, platform: NodeJS.Platfor
     ].join("\r\n");
   }
   // On Linux, Chromium otherwise initializes X11 during startup and kills long-running CLI commands like
-  // interactive `packdeck confirm` when DISPLAY is unset.
-  const headlessFlags = platform === "linux" ? ["--ozone-platform=headless", "--disable-gpu"] : [];
+  // interactive `packdeck confirm` when DISPLAY is unset, or writes [PID:...:ERROR] noise onto stderr.
+  const headlessFlags = platform === "linux" ? ["--ozone-platform=headless", "--disable-gpu", "--log-level=3"] : [];
   const command = [target.executable, ...headlessFlags, ...target.args].map(quotePosix).join(" ");
   return [
     "#!/bin/sh",

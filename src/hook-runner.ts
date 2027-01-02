@@ -41,7 +41,7 @@ import { detectHookPluginRoot, legacyHookRefOf, loadStashedHooks, parseJsonOrJso
 import { classifyClaudeToolMatcher, HOOK_MATCHER_MAX } from "./hook-trigger-preview.ts";
 import { DIFF_MAX_LINES, splitLines } from "./line-diff.ts";
 import { expandV6 } from "./net-guard.ts";
-import { entityAllowRoots, insideRoot, packFilesRoot, reachedThroughLink } from "./paths.ts";
+import { entityAllowRoots, insideRoot, packFilesRoot, reachedThroughLink, resolvedPlace } from "./paths.ts";
 import { CODEX_EVENTS, packParts, type ExecPart, type Inventory } from "./plugin-parts.ts";
 import { removeTree } from "./remove-tree.ts";
 import { resolveLinks } from "./resolve-links.ts";
@@ -49,7 +49,7 @@ import type { DiscoverOptions } from "./skills.ts";
 import { loadEntityQuarantine, loadPacks, packageRunnersAllowed, PackdeckError, StopNotConfirmed } from "./store.ts";
 import { parseTomlHooks, stashedTomlHookText } from "./toml-edit.ts";
 import { atomicWrite } from "./transaction.ts";
-import type { Homes, HookFailureAction, HookKind, HookRecord } from "./types.ts";
+import type { Homes, HookFailureAction, HookKind, HookRecord, StashedHookEntry } from "./types.ts";
 
 export { isSensitiveEnvVar } from "./hook-env.ts";
 
@@ -1846,21 +1846,24 @@ function resolvePreviewInternal(
   rawHttpHeaders: Record<string, string>;
   scriptBytesSha256: string | null;
   part: ExecPart | null;
+  hooks: HookRecord[];
+  rawHook: HookRecord;
 } {
   if (typeof id !== "string" || !id.trim()) {
-    throw new PackdeckError("hook test requires a hook id");
+    throw new PackdeckError("hook test requires a hook id", "INVALID_USAGE");
   }
   if (options.envOptIn !== undefined && (!Array.isArray(options.envOptIn) || !options.envOptIn.every((item) => typeof item === "string"))) {
-    throw new PackdeckError("envOptIn must be an array of environment variable names");
+    throw new PackdeckError("envOptIn must be an array of environment variable names", "INVALID_USAGE");
   }
   if (options.extraEnv !== undefined && (!isRecord(options.extraEnv) || !Object.values(options.extraEnv).every((v) => typeof v === "string"))) {
-    throw new PackdeckError("extraEnv must be an object of string values");
+    throw new PackdeckError("extraEnv must be an object of string values", "INVALID_USAGE");
   }
-  const hook = scanHooks(homes, home).find((item) => item.id === id);
-  if (!hook) throw new PackdeckError(`no hook found with id ${id}`);
+  const hooks = scanHooks(homes, home);
+  const hook = hooks.find((item) => item.id === id);
+  if (!hook) throw new PackdeckError(`no hook found with id ${id}`, "NOT_FOUND");
 
   const dialect: HookDialect = options.dialect !== undefined
-    ? (isHookDialect(options.dialect) ? options.dialect : (() => { throw new PackdeckError(`unsupported hook dialect "${String(options.dialect)}"; expected ${HOOK_DIALECTS.join(", ")}`); })())
+    ? (isHookDialect(options.dialect) ? options.dialect : (() => { throw new PackdeckError(`unsupported hook dialect "${String(options.dialect)}"; expected ${HOOK_DIALECTS.join(", ")}`, "INVALID_USAGE"); })())
     : inferHookDialect(hook);
 
   const userHome = homes.userHome ?? os.homedir();
@@ -1876,10 +1879,10 @@ function resolvePreviewInternal(
     try {
       stat = fs.statSync(resolvedCwd);
     } catch {
-      throw new PackdeckError(`selected working directory does not exist: ${resolvedCwd}`);
+      throw new PackdeckError(`selected working directory does not exist: ${resolvedCwd}`, "NOT_FOUND");
     }
     if (!stat.isDirectory()) {
-      throw new PackdeckError(`selected working directory is not a folder: ${resolvedCwd}`);
+      throw new PackdeckError(`selected working directory is not a folder: ${resolvedCwd}`, "INVALID_USAGE");
     }
     cwdMode = "custom";
     previewCwd = resolvedCwd;
@@ -1903,7 +1906,7 @@ function resolvePreviewInternal(
     ? options.stdinJson
     : `${JSON.stringify(presetObj.payload, null, 2)}\n`;
   if (Buffer.byteLength(stdinJson, "utf8") > MAX_STDIN_BYTES) {
-    throw new PackdeckError(`stdin JSON payload exceeds the ${MAX_STDIN_BYTES / 1024} KiB limit`);
+    throw new PackdeckError(`stdin JSON payload exceeds the ${MAX_STDIN_BYTES / 1024} KiB limit`, "INVALID_USAGE");
   }
   let stdinValidJson = true;
   try {
@@ -2247,6 +2250,8 @@ function resolvePreviewInternal(
     rawHttpHeaders,
     scriptBytesSha256: scriptSha256,
     part,
+    hooks,
+    rawHook: hook,
   };
 }
 
@@ -2368,7 +2373,7 @@ function readGuardrails(home: string): HookGuardrail[] {
     cases.push({ id, hookId, hookKey, name, expect, dialect, event, stdinJson });
     ids.add(id);
     const total = (byHook.get(hookKey) ?? 0) + 1;
-    if (total > MAX_GUARDRAILS_PER_HOOK) throw new PackdeckError("A hook has too many saved guardrails.");
+    if (total > MAX_GUARDRAILS_PER_HOOK) throw new PackdeckError("A hook has too many saved guardrails.", "REFUSED");
     byHook.set(hookKey, total);
   }
   return cases;
@@ -2376,17 +2381,17 @@ function readGuardrails(home: string): HookGuardrail[] {
 
 function writeGuardrails(home: string, cases: HookGuardrail[]): void {
   const contents = JSON.stringify({ version: 1, cases }, null, 2) + "\n";
-  if (Buffer.byteLength(contents, "utf8") > MAX_GUARDRAIL_STORE_BYTES) throw new PackdeckError("Saved guardrails exceed the local storage size limit; remove an old case first.");
+  if (Buffer.byteLength(contents, "utf8") > MAX_GUARDRAIL_STORE_BYTES) throw new PackdeckError("Saved guardrails exceed the local storage size limit; remove an old case first.", "REFUSED");
   atomicWrite(path.join(home, STORE_NAME), contents, undefined, undefined, 0o600);
 }
 
 // Keep saved guardrails reachable for Grok hooks that previously stored positional grokHookName keys (with raw event
 // spelling and config.toml/global/<stem> prefixes) before Grok hooks switched to hash-based stable ids.
-function guardrailGrokName(hook: HookRecord): string | undefined {
+function guardrailGrokName(hook: HookRecord, groupIndex = hook.groupIndex, hookIndex = hook.hookIndex): string | undefined {
   if (hook.rootId !== "grok" && hook.rootId !== "grok-system") return hook.grokHookName;
   const rawEvent = hook.rawEvent ?? hook.event;
-  const gi = hook.groupIndex ?? 0;
-  const hi = hook.hookIndex ?? 0;
+  const gi = groupIndex ?? 0;
+  const hi = hookIndex ?? 0;
   const base = path.basename(hook.sourceFile);
   if (hook.rootId === "grok-system") {
     const src = base === "managed_config.toml" ? "system_managed" : "requirements/system";
@@ -2410,39 +2415,218 @@ function guardrailGrokName(hook: HookRecord): string | undefined {
   return hook.grokHookName;
 }
 
-function guardrailHookKeyWithMatcher(hook: HookRecord, matcher: string): string {
-  // A runner ID can change with the script bytes. Keep the case tied to the same declaration, not the old bytes or a different command at that position.
-  // Antigravity numbers hooks within each named group, so the group name tells two groups' hooks apart.
+// An inline hook's ID ends in a short hash of its declaration and script bytes, plus a count when two are alike (see
+// makeStableInlineId in hooks.ts), so each script edit gives it a new ID. What comes before names its root, file and event.
+const INLINE_ID_HASH = /:[0-9a-f]{8}(?::\d+)?$/;
+const INLINE_ID_PARTS = /:([0-9a-f]{8})(?::(\d+))?$/;
+const INLINE_ID_BASE = /^(.+:[0-9a-f]{8})(?::\d+)?$/;
+const GROK_POSITIONAL_ID = /:([^:[\]]+)\[(\d+)\]\.hooks\[(\d+)\]$/;
+
+function inlineIdBase(id: string): string | null {
+  return INLINE_ID_BASE.exec(id)?.[1] ?? null;
+}
+
+function guardrailSourceFile(sourceFile: string): string {
+  const dir = resolvedPlace(path.dirname(sourceFile));
+  return dir ? path.join(dir, path.basename(sourceFile)) : sourceFile;
+}
+
+function guardrailDeclarationBase(hook: HookRecord, matcher: string): string {
+  // Tie saved guardrails to the hook declaration without group/hook positions or script bytes,
+  // so switching another hook off/on or editing the script keeps each hook's guardrails in place.
   return sha256Text(JSON.stringify([
-    hook.rootId, hook.sourceFile, hook.groupName, hook.partId, hook.rawEvent ?? hook.event, matcher,
-    hook.groupIndex, hook.hookIndex, guardrailGrokName(hook), hook.kind, hook.command, hook.argv,
+    "guardrail-v2",
+    hook.rootId,
+    guardrailSourceFile(hook.sourceFile),
+    hook.groupName,
+    hook.partId,
+    hook.rawEvent ?? hook.event,
+    matcher,
+    hook.shell,
+    hook.kind,
+    hook.command,
+    hook.argv,
   ]));
 }
 
-function guardrailHookKey(hook: HookRecord): string {
-  return guardrailHookKeyWithMatcher(hook, hook.matcher);
+function guardrailSlotKey(base: string, slot: number): string {
+  return sha256Text(JSON.stringify([base, slot]));
 }
 
-function indexGuardrailHooks(hooks: readonly HookRecord[]): {
-  byCurrentKey: Map<string, HookRecord[]>;
-  byLegacyKey: Map<string, HookRecord[]>;
-} {
-  const byCurrentKey = new Map<string, HookRecord[]>();
-  const byLegacyKey = new Map<string, HookRecord[]>();
-  for (const hook of hooks) {
-    const currentKey = guardrailHookKey(hook);
-    const currentList = byCurrentKey.get(currentKey) ?? [];
-    currentList.push(hook);
-    byCurrentKey.set(currentKey, currentList);
-    const ref = legacyHookRefOf(hook);
-    if (ref) {
-      const legacyKey = guardrailHookKeyWithMatcher(hook, ref.legacyMatcher);
-      const legacyList = byLegacyKey.get(legacyKey) ?? [];
-      legacyList.push(hook);
-      byLegacyKey.set(legacyKey, legacyList);
+function legacyPositionalGuardrailKey(
+  hook: HookRecord,
+  matcher: string,
+  groupIndex = hook.groupIndex,
+  hookIndex = hook.hookIndex,
+  sourceFile = hook.sourceFile,
+): string {
+  return sha256Text(JSON.stringify([
+    hook.rootId, sourceFile, hook.groupName, hook.partId, hook.rawEvent ?? hook.event, matcher,
+    groupIndex, hookIndex, guardrailGrokName(hook, groupIndex, hookIndex), hook.kind, hook.command, hook.argv,
+  ]));
+}
+
+function inlineIdInfo(id: string): { hash: string | null; occ: number } {
+  const match = INLINE_ID_PARTS.exec(id);
+  return { hash: match?.[1] ?? null, occ: match?.[2] ? Number(match[2]) : 0 };
+}
+
+function eventScopeKey(rootId: string, sourceFile: string, rawEvent: string): string {
+  return JSON.stringify([rootId, guardrailSourceFile(sourceFile), rawEvent]);
+}
+
+function historicalPositionsForHook(
+  hook: HookRecord,
+  stashedByEvent: ReadonlyMap<string, StashedHookEntry[]>,
+): Array<{ groupIndex: number | undefined; hookIndex: number | undefined }> {
+  const positions: Array<{ groupIndex: number | undefined; hookIndex: number | undefined }> = [
+    { groupIndex: hook.groupIndex, hookIndex: hook.hookIndex },
+  ];
+  if (hook.groupIndex === undefined || hook.hookIndex === undefined) return positions;
+  const entries = stashedByEvent.get(eventScopeKey(hook.rootId, hook.sourceFile, hook.rawEvent ?? hook.event));
+  if (!entries || entries.length === 0) return positions;
+  const start = hook.stashed
+    ? entries.findIndex((entry) => entry.id === hook.id) - 1
+    : entries.length - 1;
+  if (start < 0) return positions;
+  let gi = hook.groupIndex;
+  let hi = hook.hookIndex;
+  const seen = new Set<string>([`${gi}:${hi}`]);
+  for (let i = start; i >= 0; i -= 1) {
+    const entry = entries[i];
+    const sGi = entry.groupIndex ?? 0;
+    const sHi = entry.hookIndex ?? 0;
+    const groupRemoved = Boolean(entry.removedGroup || entry.flatEntry || (entry.format === "toml" && entry.tomlSplice === "block"));
+    if (groupRemoved) {
+      if (gi >= sGi) gi += 1;
+    } else if (gi === sGi && hi >= sHi) {
+      hi += 1;
+    }
+    const tag = `${gi}:${hi}`;
+    if (!seen.has(tag)) {
+      seen.add(tag);
+      positions.push({ groupIndex: gi, hookIndex: hi });
     }
   }
-  return { byCurrentKey, byLegacyKey };
+  return positions;
+}
+
+interface GuardrailHookIndex {
+  hooks: readonly HookRecord[];
+  keyOf: Map<HookRecord, string>;
+  byCurrentKey: Map<string, HookRecord[]>;
+  byLegacyKey: Map<string, HookRecord[]>;
+  byId: Map<string, HookRecord[]>;
+  byIdBase: Map<string, HookRecord[]>;
+  uniqueDeclarationHooks: Set<HookRecord>;
+  eventBounds: Map<string, number>;
+}
+
+function addHookBucket(map: Map<string, HookRecord[]>, key: string, hook: HookRecord): void {
+  const list = map.get(key);
+  if (!list) {
+    map.set(key, [hook]);
+  } else if (!list.includes(hook)) {
+    list.push(hook);
+  }
+}
+
+function indexGuardrailHooks(hooks: readonly HookRecord[], home: string): GuardrailHookIndex {
+  const keyOf = new Map<HookRecord, string>();
+  const byCurrentKey = new Map<string, HookRecord[]>();
+  const byLegacyKey = new Map<string, HookRecord[]>();
+  const byId = new Map<string, HookRecord[]>();
+  const byIdBase = new Map<string, HookRecord[]>();
+  const idBaseCounts = new Map<string, number>();
+  const byDeclarationBase = new Map<string, HookRecord[]>();
+  const eventStats = new Map<string, { count: number; maxGi: number; maxHi: number; stashed: number }>();
+
+  const stashedByEvent = new Map<string, StashedHookEntry[]>();
+  for (const entry of loadStashedHooks(home)) {
+    const scope = eventScopeKey(entry.rootId, entry.sourceFile, entry.event);
+    const list = stashedByEvent.get(scope);
+    if (list) list.push(entry);
+    else stashedByEvent.set(scope, [entry]);
+  }
+
+  for (const hook of hooks) {
+    const idBase = inlineIdBase(hook.id);
+    if (idBase) idBaseCounts.set(idBase, (idBaseCounts.get(idBase) ?? 0) + 1);
+    const base = guardrailDeclarationBase(hook, hook.matcher);
+    const group = byDeclarationBase.get(base);
+    if (group) group.push(hook);
+    else byDeclarationBase.set(base, [hook]);
+  }
+
+  const uniqueDeclarationHooks = new Set<HookRecord>();
+  for (const [base, group] of byDeclarationBase) {
+    if (group.length === 1) {
+      const [hook] = group;
+      uniqueDeclarationHooks.add(hook);
+      const slotKey = guardrailSlotKey(base, 0);
+      keyOf.set(hook, slotKey);
+      addHookBucket(byCurrentKey, slotKey, hook);
+      continue;
+    }
+    const infos = group.map((hook) => ({ hook, idBase: inlineIdBase(hook.id), ...inlineIdInfo(hook.id) }));
+    const groupIdBaseCounts = new Map<string, number>();
+    for (const info of infos) {
+      if (info.idBase) groupIdBaseCounts.set(info.idBase, (groupIdBaseCounts.get(info.idBase) ?? 0) + 1);
+    }
+    const hashes = new Set(infos.map((i) => i.hash));
+    // Copies remain unambiguous by occurrence order unless two share an occurrence number, or a script edit splits
+    // hashes while another declaration outside this group shares a stashed copy's ID hash prefix.
+    const stashedSharedHash = hashes.size > 1 && infos.some(({ hook, idBase }) =>
+      hook.stashed && idBase !== null && (idBaseCounts.get(idBase) ?? 0) > (groupIdBaseCounts.get(idBase) ?? 0),
+    );
+    const colliding = new Set(infos.map((i) => i.occ)).size !== group.length || stashedSharedHash;
+    infos.sort((a, b) => a.occ - b.occ);
+    infos.forEach(({ hook }, idx) => {
+      const slotKey = guardrailSlotKey(base, colliding ? 0 : idx);
+      keyOf.set(hook, slotKey);
+      addHookBucket(byCurrentKey, slotKey, hook);
+    });
+  }
+
+  for (const hook of hooks) {
+    const ref = legacyHookRefOf(hook);
+
+    addHookBucket(byId, hook.id, hook);
+    const idBase = inlineIdBase(hook.id);
+    if (idBase) addHookBucket(byIdBase, idBase, hook);
+    if (ref) {
+      addHookBucket(byId, ref.legacyId, hook);
+      const legacyIdBase = inlineIdBase(ref.legacyId);
+      if (legacyIdBase) addHookBucket(byIdBase, legacyIdBase, hook);
+    }
+
+    const scope = eventScopeKey(hook.rootId, hook.sourceFile, hook.rawEvent ?? hook.event);
+    const stat = eventStats.get(scope) ?? { count: 0, maxGi: 0, maxHi: 0, stashed: 0 };
+    stat.count += 1;
+    if (hook.groupIndex !== undefined && hook.groupIndex > stat.maxGi) stat.maxGi = hook.groupIndex;
+    if (hook.hookIndex !== undefined && hook.hookIndex > stat.maxHi) stat.maxHi = hook.hookIndex;
+    if (hook.stashed) stat.stashed += 1;
+    eventStats.set(scope, stat);
+
+    const positions = historicalPositionsForHook(hook, stashedByEvent);
+    const matchers = ref ? [hook.matcher, ref.legacyMatcher] : [hook.matcher];
+    const canonicalSource = guardrailSourceFile(hook.sourceFile);
+    const sources = canonicalSource !== hook.sourceFile ? [hook.sourceFile, canonicalSource] : [hook.sourceFile];
+    for (const { groupIndex, hookIndex } of positions) {
+      for (const matcher of matchers) {
+        for (const source of sources) {
+          addHookBucket(byLegacyKey, legacyPositionalGuardrailKey(hook, matcher, groupIndex, hookIndex, source), hook);
+        }
+      }
+    }
+  }
+
+  const eventBounds = new Map<string, number>();
+  for (const [scope, stat] of eventStats) {
+    eventBounds.set(scope, Math.min(Math.max(stat.count - 1, stat.maxGi + stat.maxHi) + stat.stashed, 64));
+  }
+
+  return { hooks, keyOf, byCurrentKey, byLegacyKey, byId, byIdBase, uniqueDeclarationHooks, eventBounds };
 }
 
 const AMBIGUOUS_GUARDRAIL_MESSAGE = "A saved guardrail matches more than one hook declaration; Packdeck left saved cases unchanged.";
@@ -2452,17 +2636,70 @@ type GuardrailResolution =
   | { status: "unique"; hook: HookRecord }
   | { status: "ambiguous"; candidates: HookRecord[] };
 
+function matchesLegacyPositionalAt(hook: HookRecord, hookKey: string, gi: number, hi: number): boolean {
+  const ref = legacyHookRefOf(hook);
+  const matchers = ref ? [hook.matcher, ref.legacyMatcher] : [hook.matcher];
+  const canonicalSource = guardrailSourceFile(hook.sourceFile);
+  const sources = canonicalSource !== hook.sourceFile ? [hook.sourceFile, canonicalSource] : [hook.sourceFile];
+  for (const matcher of matchers) {
+    for (const source of sources) {
+      if (legacyPositionalGuardrailKey(hook, matcher, gi, hi, source) === hookKey) return true;
+    }
+  }
+  return false;
+}
+
+function matchesLegacyPositionalWithinBound(index: GuardrailHookIndex, hook: HookRecord, hookKey: string): boolean {
+  if (hook.groupIndex === undefined || hook.hookIndex === undefined) return false;
+  const bound = index.eventBounds.get(eventScopeKey(hook.rootId, hook.sourceFile, hook.rawEvent ?? hook.event)) ?? 0;
+  for (let gi = 0; gi <= bound; gi += 1) {
+    for (let hi = 0; hi <= bound - gi; hi += 1) {
+      if (matchesLegacyPositionalAt(hook, hookKey, gi, hi)) return true;
+    }
+  }
+  return false;
+}
+
 function resolveGuardrailFixture(
-  index: ReturnType<typeof indexGuardrailHooks>,
+  index: GuardrailHookIndex,
   fixture: Pick<HookGuardrail, "hookKey" | "hookId">,
 ): GuardrailResolution {
   const candidates: HookRecord[] = [];
   const seen = new Set<HookRecord>();
-  for (const hook of index.byCurrentKey.get(fixture.hookKey) ?? []) {
+  const add = (hook: HookRecord) => {
     if (!seen.has(hook)) { seen.add(hook); candidates.push(hook); }
-  }
-  for (const hook of index.byLegacyKey.get(fixture.hookKey) ?? []) {
-    if (!seen.has(hook)) { seen.add(hook); candidates.push(hook); }
+  };
+  const currentMatches = index.byCurrentKey.get(fixture.hookKey) ?? [];
+  for (const hook of currentMatches) add(hook);
+  for (const hook of index.byLegacyKey.get(fixture.hookKey) ?? []) add(hook);
+  if (currentMatches.length === 0) {
+    // Also consider the hook whose current or legacy ID is the saved hookId when its declaration fits the legacy
+    // positional key within the bound, so a shifted alike sibling's historical position cannot claim it first.
+    for (const hook of index.byId.get(fixture.hookId) ?? []) {
+      if (!seen.has(hook) && matchesLegacyPositionalWithinBound(index, hook, fixture.hookKey)) add(hook);
+    }
+    // Two distinct commands with identical script bytes share an inline ID hash prefix, so a non-reverse restore can
+    // trade their occurrence suffixes while keeping the slot occupied. Match only when the declaration itself is unique.
+    if (candidates.length === 0 && index.byId.has(fixture.hookId)) {
+      const idBase = inlineIdBase(fixture.hookId);
+      if (idBase) {
+        for (const hook of index.byIdBase.get(idBase) ?? []) {
+          if (index.uniqueDeclarationHooks.has(hook) && matchesLegacyPositionalWithinBound(index, hook, fixture.hookKey)) add(hook);
+        }
+      }
+    }
+    if (candidates.length === 0) {
+      const grokPos = GROK_POSITIONAL_ID.exec(fixture.hookId);
+      if (grokPos) {
+        const rawEvent = grokPos[1];
+        const gi = Number(grokPos[2]);
+        const hi = Number(grokPos[3]);
+        for (const hook of index.hooks) {
+          if ((hook.rootId !== "grok" && hook.rootId !== "grok-system") || (hook.rawEvent ?? hook.event) !== rawEvent) continue;
+          if (matchesLegacyPositionalAt(hook, fixture.hookKey, gi, hi)) add(hook);
+        }
+      }
+    }
   }
   if (candidates.length === 0) return { status: "none" };
   if (candidates.length === 1) return { status: "unique", hook: candidates[0] };
@@ -2474,30 +2711,32 @@ function resolveGuardrailFixture(
 }
 
 function guardrailsForHook(
-  hooks: readonly HookRecord[],
+  index: GuardrailHookIndex,
   target: HookRecord,
   fixtures: readonly HookGuardrail[],
 ): HookGuardrail[] {
-  const index = indexGuardrailHooks(hooks);
   const owned: HookGuardrail[] = [];
   for (const fixture of fixtures) {
     const resolved = resolveGuardrailFixture(index, fixture);
     if (resolved.status === "ambiguous" && resolved.candidates.includes(target)) {
-      throw new PackdeckError(AMBIGUOUS_GUARDRAIL_MESSAGE);
+      throw new PackdeckError(AMBIGUOUS_GUARDRAIL_MESSAGE, "CONFLICT");
     }
     if (resolved.status === "unique" && resolved.hook === target) owned.push(fixture);
   }
   return owned;
 }
 
-// An inline hook's ID ends in a short hash of its declaration and script bytes, plus a count when two are alike (see
-// makeStableInlineId in hooks.ts), so each script edit gives it a new ID. What comes before names its root, file and event.
-const INLINE_ID_HASH = /:[0-9a-f]{8}(?::\d+)?$/;
-
-function guardrailTarget(homes: Homes, home: string, id: string, fixtures: HookGuardrail[], unopened?: DiscoverOptions["unopened"]): { id: string; key: string; hook: HookRecord; hooks: HookRecord[] } {
+function guardrailTarget(
+  homes: Homes,
+  home: string,
+  id: string,
+  fixtures: HookGuardrail[],
+  unopened?: DiscoverOptions["unopened"],
+): { id: string; key: string; hook: HookRecord; hooks: HookRecord[]; index: GuardrailHookIndex } {
   const hooks = scanHooks(homes, home, { unopened });
+  const index = indexGuardrailHooks(hooks, home);
   const exact = hooks.find((hook) => hook.id === id);
-  if (exact) return { id, key: guardrailHookKey(exact), hook: exact, hooks };
+  if (exact) return { id, key: index.keyOf.get(exact)!, hook: exact, hooks, index };
   // The ID the cases were saved under names their declaration. An ID read after a later edit no longer matches it and
   // only shares the file and event with every hook declared there, so it stands for a hook only when that hook is the
   // one declaration on that event; otherwise it could be a sibling's ID and pick up the wrong hook's cases.
@@ -2505,60 +2744,59 @@ function guardrailTarget(homes: Homes, home: string, id: string, fixtures: HookG
   const savedUnder = fixtures.filter((fixture) => fixture.hookId === id);
   const alone = INLINE_ID_HASH.test(id) && hooks.filter((hook) => stem(hook.id) === stem(id)).length === 1;
   const prior = savedUnder.length || !alone ? savedUnder : fixtures.filter((fixture) => stem(fixture.hookId) === stem(id));
-  const index = indexGuardrailHooks(hooks);
   const resolved = new Set<HookRecord>();
   for (const fixture of prior) {
     const match = resolveGuardrailFixture(index, fixture);
-    if (match.status === "ambiguous") throw new PackdeckError(AMBIGUOUS_GUARDRAIL_MESSAGE);
+    if (match.status === "ambiguous") throw new PackdeckError(AMBIGUOUS_GUARDRAIL_MESSAGE, "CONFLICT");
     if (match.status === "unique") resolved.add(match.hook);
   }
   if (resolved.size !== 1) {
     const displaced = hooks.some((hook) => legacyHookRefOf(hook)?.legacyId === id);
     if (displaced) {
-      throw new PackdeckError(`hook ${id} changed ID after its group matcher was restored; refresh the hook list and preview again.`);
+      throw new PackdeckError(`hook ${id} changed ID after its group matcher was restored; refresh the hook list and preview again.`, "CONFLICT");
     }
-    throw new PackdeckError("Could not match this hook to its current declaration. Refresh the hook list and preview again.");
+    throw new PackdeckError("Could not match this hook to its current declaration. Refresh the hook list and preview again.", "NOT_FOUND");
   }
   const [target] = resolved;
-  return { id: target.id, key: guardrailHookKey(target), hook: target, hooks };
+  return { id: target.id, key: index.keyOf.get(target)!, hook: target, hooks, index };
 }
 
 export function hookGuardrails(homes: Homes, home: string, hookId: string, unopened?: DiscoverOptions["unopened"]): HookGuardrail[] {
   const fixtures = readGuardrails(home);
   const target = guardrailTarget(homes, home, hookId, fixtures, unopened);
-  return guardrailsForHook(target.hooks, target.hook, fixtures);
+  return guardrailsForHook(target.index, target.hook, fixtures);
 }
 
 function requireLocalGuardrail(preview: HookTestPreview): void {
-  if (!preview.runnable) throw new PackdeckError(preview.refusedReason ?? "This hook is not runnable.");
+  if (!preview.runnable) throw new PackdeckError(preview.refusedReason ?? "This hook is not runnable.", "REFUSED");
   if (preview.kind !== "command" || preview.useShell || !preview.scriptPath || !preview.scriptSha256) {
-    throw new PackdeckError("Saved guardrails need a local command hook with a file Packdeck can hash. They cannot use remote or inline shell hooks.");
+    throw new PackdeckError("Saved guardrails need a local command hook with a file Packdeck can hash. They cannot use remote or inline shell hooks.", "REFUSED");
   }
 }
 
 export function saveHookGuardrail(homes: Homes, home: string, hookId: string, input: HookGuardrailInput, baseEnv?: NodeJS.ProcessEnv): HookGuardrail {
-  if (!input || !validCaseName(input.name) || !validExpectation(input.expect)) throw new PackdeckError("A guardrail needs a short name and an allow or deny expectation.");
+  if (!input || !validCaseName(input.name) || !validExpectation(input.expect)) throw new PackdeckError("A guardrail needs a short name and an allow or deny expectation.", "INVALID_USAGE");
   if (input.stdinJson !== undefined && (typeof input.stdinJson !== "string" || !validFixtureJson(input.stdinJson))) {
-    throw new PackdeckError("Guardrail input must be one JSON object within the hook input size limit.");
+    throw new PackdeckError("Guardrail input must be one JSON object within the hook input size limit.", "INVALID_USAGE");
   }
-  if (input.event !== undefined && typeof input.event !== "string") throw new PackdeckError("Guardrail event must be text.");
+  if (input.event !== undefined && typeof input.event !== "string") throw new PackdeckError("Guardrail event must be text.", "INVALID_USAGE");
   const options = { dialect: input.dialect, event: input.event, stdinJson: input.stdinJson, baseEnv };
   const fixtures = readGuardrails(home);
   const target = guardrailTarget(homes, home, hookId, fixtures);
-  const preview = previewHookTest(homes, home, target.id, options);
+  const { preview, hooks: previewHooks, rawHook } = resolvePreviewInternal(homes, home, target.id, options);
   requireLocalGuardrail(preview);
-  const siblings = guardrailsForHook(target.hooks, target.hook, fixtures);
-  const hookKey = guardrailHookKey(preview.hook);
-  const index = indexGuardrailHooks(target.hooks);
+  const index = indexGuardrailHooks(previewHooks, home);
+  const siblings = guardrailsForHook(index, rawHook, fixtures);
+  const hookKey = index.keyOf.get(rawHook)!;
   const ownerCheck = resolveGuardrailFixture(index, { hookKey, hookId: preview.hook.id });
-  if ((index.byCurrentKey.get(hookKey)?.length ?? 0) !== 1 || ownerCheck.status !== "unique" || ownerCheck.hook !== target.hook) {
-    throw new PackdeckError("More than one hook shares this declaration key, so Packdeck cannot safely save a guardrail for it; resolve the duplicate hook first.");
+  if ((index.byCurrentKey.get(hookKey)?.length ?? 0) !== 1 || ownerCheck.status !== "unique" || ownerCheck.hook !== rawHook) {
+    throw new PackdeckError("More than one hook shares this declaration key, so Packdeck cannot safely save a guardrail for it; resolve the duplicate hook first.", "CONFLICT");
   }
   if (siblings.length >= MAX_GUARDRAILS_PER_HOOK || fixtures.filter((fixture) => fixture.hookKey === hookKey).length >= MAX_GUARDRAILS_PER_HOOK) {
-    throw new PackdeckError(`A hook can hold up to ${MAX_GUARDRAILS_PER_HOOK} guardrails.`);
+    throw new PackdeckError(`A hook can hold up to ${MAX_GUARDRAILS_PER_HOOK} guardrails.`, "REFUSED");
   }
   const name = input.name.trim();
-  if (siblings.some((fixture) => fixture.name === name)) throw new PackdeckError("A guardrail with that name already exists for this hook.");
+  if (siblings.some((fixture) => fixture.name === name)) throw new PackdeckError("A guardrail with that name already exists for this hook.", "CONFLICT");
   const fixture = { id: randomUUID(), hookId: preview.hook.id, hookKey, name, expect: input.expect, dialect: preview.dialect, event: preview.event, stdinJson: preview.stdinJson };
   writeGuardrails(home, [...fixtures, fixture]);
   return fixture;
@@ -2567,25 +2805,33 @@ export function saveHookGuardrail(homes: Homes, home: string, hookId: string, in
 export function removeHookGuardrail(homes: Homes, home: string, hookId: string, caseId: string): void {
   const fixtures = readGuardrails(home);
   const target = guardrailTarget(homes, home, hookId, fixtures);
-  const owned = new Set(guardrailsForHook(target.hooks, target.hook, fixtures).map((fixture) => fixture.id));
+  const owned = new Set(guardrailsForHook(target.index, target.hook, fixtures).map((fixture) => fixture.id));
   const remaining = fixtures.filter((fixture) => !owned.has(fixture.id) || fixture.id !== caseId);
-  if (remaining.length === fixtures.length) throw new PackdeckError("No saved guardrail with that ID belongs to this hook.");
+  if (remaining.length === fixtures.length) throw new PackdeckError("No saved guardrail with that ID belongs to this hook.", "NOT_FOUND");
   writeGuardrails(home, remaining);
 }
 
-export function previewHookGuardrails(homes: Homes, home: string, hookId: string, baseEnv?: NodeJS.ProcessEnv): HookGuardrailReview {
+function previewHookGuardrailsInternal(homes: Homes, home: string, hookId: string, baseEnv?: NodeJS.ProcessEnv): { review: HookGuardrailReview; targetKey: string } {
   const all = readGuardrails(home);
   const target = guardrailTarget(homes, home, hookId, all);
-  const fixtures = guardrailsForHook(target.hooks, target.hook, all);
-  if (!fixtures.length) throw new PackdeckError("Save a guardrail for this hook before verifying it.");
+  const fixtures = guardrailsForHook(target.index, target.hook, all);
+  if (!fixtures.length) throw new PackdeckError("Save a guardrail for this hook before verifying it.", "REFUSED");
   const cases = fixtures.map((fixture) => {
     const { dialect, event, stdinJson } = fixture;
-    const preview = previewHookTest(homes, home, target.id, { dialect, event, stdinJson, baseEnv });
+    const { preview, hooks: previewHooks, rawHook } = resolvePreviewInternal(homes, home, target.id, { dialect, event, stdinJson, baseEnv });
     requireLocalGuardrail(preview);
-    if (guardrailHookKey(preview.hook) !== target.key) throw new PackdeckError("Hook declaration changed while building the preview. Preview again.");
+    const previewKey = indexGuardrailHooks(previewHooks, home).keyOf.get(rawHook);
+    if (previewKey !== target.key) throw new PackdeckError("Hook declaration changed while building the preview. Preview again.", "CONFLICT");
     return { fixture, preview };
   });
-  return { cases, previewHash: sha256Text(JSON.stringify(["hook-guardrails-v1", cases.map(({ fixture, preview }) => [fixture, preview.previewHash])])) };
+  return {
+    targetKey: target.key,
+    review: { cases, previewHash: sha256Text(JSON.stringify(["hook-guardrails-v1", cases.map(({ fixture, preview }) => [fixture, preview.previewHash])])) },
+  };
+}
+
+export function previewHookGuardrails(homes: Homes, home: string, hookId: string, baseEnv?: NodeJS.ProcessEnv): HookGuardrailReview {
+  return previewHookGuardrailsInternal(homes, home, hookId, baseEnv).review;
 }
 
 export function guardrailPasses(expect: HookExpectation, actual: HookVerdictKind): boolean {
@@ -2593,20 +2839,20 @@ export function guardrailPasses(expect: HookExpectation, actual: HookVerdictKind
 }
 
 export async function verifyHookGuardrails(homes: Homes, home: string, hookId: string, previewHash: string, signal?: AbortSignal, baseEnv?: NodeJS.ProcessEnv): Promise<HookGuardrailResult[]> {
-  if (typeof previewHash !== "string" || !/^[0-9a-f]{64}$/.test(previewHash)) throw new PackdeckError("Preview the saved guardrails first and pass their exact preview hash.");
-  const review = previewHookGuardrails(homes, home, hookId, baseEnv);
+  if (typeof previewHash !== "string" || !/^[0-9a-f]{64}$/.test(previewHash)) throw new PackdeckError("Preview the saved guardrails first and pass their exact preview hash.", "INVALID_USAGE");
+  const { review, targetKey } = previewHookGuardrailsInternal(homes, home, hookId, baseEnv);
   const changed = "Saved guardrails or hook bytes changed since preview; preview again before verifying.";
-  if (previewHash !== review.previewHash) throw new PackdeckError(changed);
+  if (previewHash !== review.previewHash) throw new PackdeckError(changed, "CONFLICT");
   const saved = JSON.stringify(review.cases.map(({ fixture }) => fixture));
   const targetId = review.cases[0].preview.hook.id;
-  const targetKey = guardrailHookKey(review.cases[0].preview.hook);
   const results: HookGuardrailResult[] = [];
   for (const { fixture, preview } of review.cases) {
     if (signal?.aborted) throw new PackdeckError("Guardrail verification cancelled.");
     const currentHooks = scanHooks(homes, home);
     const currentHook = currentHooks.find((item) => item.id === targetId);
-    if (!currentHook || guardrailHookKey(currentHook) !== targetKey) throw new PackdeckError(changed);
-    if (JSON.stringify(guardrailsForHook(currentHooks, currentHook, readGuardrails(home))) !== saved) throw new PackdeckError(changed);
+    const currentIndex = indexGuardrailHooks(currentHooks, home);
+    if (!currentHook || currentIndex.keyOf.get(currentHook) !== targetKey) throw new PackdeckError(changed, "CONFLICT");
+    if (JSON.stringify(guardrailsForHook(currentIndex, currentHook, readGuardrails(home))) !== saved) throw new PackdeckError(changed, "CONFLICT");
     const { id, name, expect, dialect, event, stdinJson } = fixture;
     const result = await runHookTest(homes, home, preview.hook.id, { dialect, event, stdinJson, baseEnv, previewHash: preview.previewHash, signal });
     if (result.cancelled) throw new PackdeckError("Guardrail verification cancelled.");
@@ -3632,7 +3878,7 @@ export function isBlockedMetadataHost(hostname: string): boolean {
 
 function quoteCmdBatchArg(arg: string): string {
   if (/[\r\n\0]/.test(arg)) {
-    throw new PackdeckError("Windows batch hook arguments cannot contain newlines or NUL bytes.");
+    throw new PackdeckError("Windows batch hook arguments cannot contain newlines or NUL bytes.", "INVALID_USAGE");
   }
   if (arg === "") return '""';
   if (!/[\s"&|<>()^%!;,]/.test(arg)) return arg;
@@ -3699,14 +3945,14 @@ export function buildWindowsJobCommandLine(argv: string[], env: NodeJS.ProcessEn
   if (useShell && rest.length >= 2 && /^(?:.*[/\\])?cmd(?:\.exe)?$/i.test(target) && rest[0].toLowerCase() === "/d") {
     const shellCmd = rest[rest.length - 1];
     if (/[\r\n\0]/.test(shellCmd)) {
-      throw new PackdeckError("Windows shell hook commands cannot contain newlines or NUL bytes.");
+      throw new PackdeckError("Windows shell hook commands cannot contain newlines or NUL bytes.", "INVALID_USAGE");
     }
     return `${quoteWindowsArgument(target)} /d /s /c "${shellCmd}"`;
   }
   if (/\.(?:cmd|bat)$/i.test(target)) {
     const cmd = path.win32.join(env.SystemRoot ?? process.env.SystemRoot ?? "C:\\Windows", "System32", "cmd.exe");
     if (/["\r\n\0%!]/.test(target)) {
-      throw new PackdeckError("Windows batch hook path contains characters unsupported by cmd.exe.");
+      throw new PackdeckError("Windows batch hook path contains characters unsupported by cmd.exe.", "INVALID_USAGE");
     }
     const quotedTarget = /[\s&|<>()^;,]/.test(target) ? `"${target}"` : target;
     const inner = [quotedTarget, ...rest.map(quoteCmdBatchArg)].join(" ");
@@ -4309,14 +4555,14 @@ function executeHttpHookLive(params: {
 function createScratchWorkspace(home: string): string {
   const homeResolved = path.resolve(home);
   if (fs.existsSync(homeResolved) && fs.lstatSync(homeResolved).isSymbolicLink()) {
-    throw new PackdeckError(`refusing to create hook scratch workspace under symlinked home: ${homeResolved}`);
+    throw new PackdeckError(`refusing to create hook scratch workspace under symlinked home: ${homeResolved}`, "REFUSED");
   }
   fs.mkdirSync(homeResolved, { recursive: true });
   const tmpParent = path.join(homeResolved, "tmp");
   if (fs.existsSync(tmpParent)) {
     const stat = fs.lstatSync(tmpParent);
     if (stat.isSymbolicLink() || !stat.isDirectory()) {
-      throw new PackdeckError(`refusing to create hook scratch workspace: ${tmpParent} is not a plain folder`);
+      throw new PackdeckError(`refusing to create hook scratch workspace: ${tmpParent} is not a plain folder`, "REFUSED");
     }
   } else {
     fs.mkdirSync(tmpParent, { recursive: true, mode: 0o700 });
@@ -4361,20 +4607,20 @@ export async function runHookTest(
   options: HookRunOptions = {},
 ): Promise<HookTestResult> {
   if (options.confirmed === false || !options.previewHash) {
-    throw new PackdeckError("Hook tests never auto-run; preview first and pass the exact 64-character previewHash returned by previewHookTest.");
+    throw new PackdeckError("Hook tests never auto-run; preview first and pass the exact 64-character previewHash returned by previewHookTest.", "REFUSED");
   }
   if (!/^[0-9a-f]{64}$/.test(options.previewHash)) {
-    throw new PackdeckError("previewHash must be the exact 64-character SHA-256 hash returned by previewHookTest.");
+    throw new PackdeckError("previewHash must be the exact 64-character SHA-256 hash returned by previewHookTest.", "INVALID_USAGE");
   }
 
   const resolved = resolvePreviewInternal(homes, home, id, options);
   const { preview, rawHttpHeaders } = resolved;
 
   if (options.previewHash !== preview.previewHash) {
-    throw new PackdeckError("Hook preview changed since it was shown (hook config, script bytes, or test options changed); preview again before running.");
+    throw new PackdeckError("Hook preview changed since it was shown (hook config, script bytes, or test options changed); preview again before running.", "CONFLICT");
   }
   if (!preview.runnable) {
-    throw new PackdeckError(preview.refusedReason ?? `hook ${id} cannot be executed by the hook script test-runner`);
+    throw new PackdeckError(preview.refusedReason ?? `hook ${id} cannot be executed by the hook script test-runner`, "REFUSED");
   }
 
   const failConfig = hookFailureConfig(preview.hook);

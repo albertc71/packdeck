@@ -1,0 +1,7 @@
+{
+  "discoveryCommands": ["help", "version", "schema"],
+  "diagnosticNoCacheCommands": ["blind-spots", "doctor", "trigger"],
+  "helpFlags": ["--help", "-h"],
+  "versionFlags": ["--version", "-V", "-v"],
+  "freeTextFlags": ["--text", "--prompt", "--stdin"]
+}

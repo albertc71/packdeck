@@ -41,7 +41,7 @@ export function stagedDir(home: string): string {
 }
 
 function recordPath(home: string, id: unknown): string {
-  if (typeof id !== "string" || !ID.test(id)) throw new PackdeckError("invalid staged set id");
+  if (typeof id !== "string" || !ID.test(id)) throw new PackdeckError("invalid staged set id", "INVALID_USAGE");
   return path.join(stagedDir(home), `${id}.json`);
 }
 
@@ -114,28 +114,28 @@ export function listStaged(home: string, now = Date.now()): StagedSet[] {
 export function readStaged(home: string, id: unknown, now = Date.now()): StagedSet {
   const file = recordPath(home, id);
   const found = listStaged(home, now).find((record) => record.id === id);
-  if (!found || !fs.existsSync(file)) throw new PackdeckError("no such staged set; it was discarded, closed or expired");
+  if (!found || !fs.existsSync(file)) throw new PackdeckError("no such staged set; it was discarded, closed or expired", "NOT_FOUND");
   return found;
 }
 
 // Refuses a file over the size limit, or a stage beyond the waiting limit, before the file is read as a set or any
 // logo link in it is fetched; stageSet asks again just before it saves.
 export function assertStageRoom(home: string, file: string, now = Date.now()): void {
-  if (Buffer.byteLength(file, "utf8") > STAGED_LIMITS.fileBytes) throw new PackdeckError(`a staged change set file is at most ${STAGED_LIMITS.fileBytes / 1024} KB`);
+  if (Buffer.byteLength(file, "utf8") > STAGED_LIMITS.fileBytes) throw new PackdeckError(`a staged change set file is at most ${STAGED_LIMITS.fileBytes / 1024} KB`, "INVALID_USAGE");
   const waiting = listStaged(home, now).filter((record) => record.decision === undefined).length;
-  if (waiting >= STAGED_LIMITS.waiting) throw new PackdeckError(`${waiting} staged sets already wait in Packdeck's Plugins view; the person applies or discards one there before another is staged`);
+  if (waiting >= STAGED_LIMITS.waiting) throw new PackdeckError(`${waiting} staged sets already wait in Packdeck's Plugins view; the person applies or discards one there before another is staged`, "CONFLICT");
 }
 
 // Only the app's Apply carries the person mark; anything else is refused before Packdeck takes its write lock.
 export function assertPersonApply(input: { decision: unknown; person?: unknown }): void {
-  if (input.decision === "apply" && input.person !== true) throw new PackdeckError("a staged set is applied only by the person's Apply in Packdeck's Plugins view");
+  if (input.decision === "apply" && input.person !== true) throw new PackdeckError("a staged set is applied only by the person's Apply in Packdeck's Plugins view", "REFUSED");
 }
 
 // Keeps a set whose check passed. A refused set keeps nothing, so the agent reads the refusal and stages a fixed file.
 export function stageSet(home: string, input: { name: string; file: string; set: ChangeSet; checked: Checked }, now = Date.now()): StagedSet {
   const { name, file, set, checked } = input;
   assertStageRoom(home, file, now);
-  if (!checked.ok) throw new PackdeckError(`the set is refused, so nothing was staged: ${checked.refusals.map((item) => `${item.n ? `operation ${item.n}: ` : ""}${item.text}`).join("; ")}`);
+  if (!checked.ok) throw new PackdeckError(`the set is refused, so nothing was staged: ${checked.refusals.map((item) => `${item.n ? `operation ${item.n}: ` : ""}${item.text}`).join("; ")}`, "REFUSED");
   const record: StagedSet = { v: 1, id: randomUUID(), at: new Date(now).toISOString(), agentMade: true, name: path.basename(name), file, set, checked: checkedRecord(checked) };
   save(home, record);
   return record;
@@ -145,9 +145,9 @@ export function stageSet(home: string, input: { name: string; file: string; set:
 // set back on the card as a new choice; an Apply that stopped and left nothing of the set puts the choice back. Discard
 // removes the record and changes nothing else. Only the app passes person: the command line has no way to apply a staged set.
 export function decideStaged(home: string, input: { id: unknown; decision: unknown; person?: unknown }, apply: (set: ChangeSet) => Applied, now = Date.now()): { staged?: StagedSet; applied?: Applied; warning?: string } {
-  if (input.decision !== "apply" && input.decision !== "discard") throw new PackdeckError("choose Apply or Discard");
+  if (input.decision !== "apply" && input.decision !== "discard") throw new PackdeckError("choose Apply or Discard", "INVALID_USAGE");
   const found = readStaged(home, input.id, now);
-  if (found.decision) throw new PackdeckError("you already chose what to do with this staged set");
+  if (found.decision) throw new PackdeckError("you already chose what to do with this staged set", "CONFLICT");
   if (input.decision === "discard") {
     fs.rmSync(recordPath(home, found.id), { force: true });
     return {};
@@ -179,7 +179,7 @@ export function decideStaged(home: string, input: { id: unknown; decision: unkno
 // Undo takes back the History entry this set's Apply made, and only while it is still the newest.
 export function undoStaged<T>(home: string, input: { id: unknown }, undo: (history: string) => T, now = Date.now()): { staged: StagedSet; undone: T; warning?: string } {
   const found = readStaged(home, input.id, now);
-  if (found.decision !== "applied" || !found.history) throw new PackdeckError("only an applied staged set can be undone");
+  if (found.decision !== "applied" || !found.history) throw new PackdeckError("only an applied staged set can be undone", "REFUSED");
   const undone = undo(found.history);
   const staged: StagedSet = { ...found, decision: "undone", decidedAt: new Date(now).toISOString() };
   try {
@@ -193,6 +193,6 @@ export function undoStaged<T>(home: string, input: { id: unknown }, undo: (histo
 // Takes a decided set off the card; an applied one stays in History with its Undo.
 export function closeStaged(home: string, input: { id: unknown }, now = Date.now()): void {
   const found = readStaged(home, input.id, now);
-  if (!found.decision) throw new PackdeckError("apply or discard this staged set first");
+  if (!found.decision) throw new PackdeckError("apply or discard this staged set first", "REFUSED");
   fs.rmSync(recordPath(home, found.id), { force: true });
 }

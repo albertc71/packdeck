@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { PackdeckError } from "./errors.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES, type FrontMatter } from "./front-matter.ts";
 import { parkedNames } from "./plugin-writes.ts";
 import { resolveLinks, spellOut, stepsBack } from "./resolve-links.ts";
@@ -327,12 +328,12 @@ export function readSkillFile(directory: string, relative: string, ledTo = (file
   const target = path.resolve(directory, relative);
   const root = path.resolve(directory);
   if (target !== root && !target.startsWith(root + path.sep)) {
-    throw new Error("that file is outside the skill");
+    throw new PackdeckError("that file is outside the skill", "REFUSED");
   }
   const file = ledTo(target);
-  if (!fs.statSync(file, { throwIfNoEntry: false })?.isFile()) throw new Error(`no file ${relative}`);
+  if (!fs.statSync(file, { throwIfNoEntry: false })?.isFile()) throw new PackdeckError(`no file ${relative}`, "NOT_FOUND");
   const bytes = fs.readFileSync(file);
-  if (bytes.includes(0)) throw new Error(`${relative} is not text`);
+  if (bytes.includes(0)) throw new PackdeckError(`${relative} is not text`, "REFUSED");
   return bytes.toString("utf8");
 }
 

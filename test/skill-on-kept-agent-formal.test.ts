@@ -249,7 +249,7 @@ test("bounded check: packdeck skill on with one name and no single agent names e
 
           const expectRefuse = expectedLines.length > 0 && toggleableCount === 0 && (!harnessAll || alreadyOnCount === 0);
           if (expectRefuse) {
-            assert.equal(res.status, 1, `${label}: expected refusal, got 0 (${res.stderr})`);
+            assert.equal(res.status, 4, `${label}: expected refusal, got 0 (${res.stderr})`);
             assert.equal(res.stdout, "", label);
             assert.equal(res.stderr, expectedLines.map((line) => line.replace(/\.$/, "")).join("; "), label);
             assert.deepEqual(files(), before, `${label}: refusal changed disk`);
@@ -281,7 +281,7 @@ test("bounded check: packdeck skill on with one name and no single agent names e
 
     const plain = await packdeck("skill", "on", "sys");
     commands += 1;
-    assert.equal(plain.status, 1, `agents=[${agents.join(",")}] skill on sys`);
+    assert.equal(plain.status, 4, `agents=[${agents.join(",")}] skill on sys`);
     assert.equal(plain.stderr, `sys was not switched for ${agentName("codex")}: ${CODEX_DUP}`);
     assert.deepEqual(files(), before);
 
@@ -294,7 +294,7 @@ test("bounded check: packdeck skill on with one name and no single agent names e
         [`sys was not switched for ${agentName("codex")}: ${CODEX_DUP}.`],
       );
     } else {
-      assert.equal(all.status, 1);
+      assert.equal(all.status, 4);
       assert.equal(all.stderr, `sys was not switched for ${agentName("codex")}: ${CODEX_DUP}`);
       assert.deepEqual(files(), before);
     }
@@ -314,7 +314,7 @@ test("packdeck skill on names Grok for multi-copy all-blocked --harness all, qua
     const before = files();
     for (const args of [["dup"], ["dup", "--harness", "all"]]) {
       const res = await packdeck("skill", "on", ...args);
-      assert.equal(res.status, 1, args.join(" "));
+      assert.equal(res.status, 4, args.join(" "));
       assert.equal(res.stderr, `dup was not switched for ${agentName("grok")}: ${GROK_OFF}`, args.join(" "));
       assert.deepEqual(files(), before, args.join(" "));
     }
@@ -437,11 +437,11 @@ test("single-agent --harness stays scoped, skill on --anyway stays refused, and 
 
   // Single-agent --harness refusals stay bare (no unrelated agents), and switching another agent prints no Grok notice.
   const grokOnly = await packdeck("skill", "on", "foo", "--harness", "grok");
-  assert.equal(grokOnly.status, 1);
+  assert.equal(grokOnly.status, 4);
   assert.equal(grokOnly.stderr, GROK_OFF);
 
   const codexOnly = await packdeck("skill", "on", "codex-dup", "--harness", "codex");
-  assert.equal(codexOnly.status, 1);
+  assert.equal(codexOnly.status, 4);
   assert.equal(codexOnly.stderr, CODEX_DUP);
 
   assert.equal((await packdeck("skill", "off", "foo", "--harness", "codex")).status, 0);
@@ -450,7 +450,7 @@ test("single-agent --harness stays scoped, skill on --anyway stays refused, and 
   assert.deepEqual(codexOn.stderr.split("\n").filter((line) => line.includes(" was not switched for ")), []);
 
   const anyway = await packdeck("skill", "on", "foo", "--anyway");
-  assert.equal(anyway.status, 1);
+  assert.equal(anyway.status, 64);
   assert.equal(anyway.stderr, "--anyway goes with skill off");
 
   // Direct engine calls used by the desktop app's single-skill switches report the same line.

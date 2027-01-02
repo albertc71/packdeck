@@ -17,7 +17,7 @@ export type Purpose = "build" | "fix" | "review" | "mix";
 export function packagedWorker(folder: string): () => Promise<Invoke> {
   return async () => {
     const client = await import(pathToFileURL(path.join(folder, "client.mjs")).href)
-      .catch(() => { throw new PackdeckError("Code off: the packaged worker is unavailable"); });
+      .catch(() => { throw new PackdeckError("Code off: the packaged worker is unavailable", "REFUSED"); });
     return client.invoke;
   };
 }
@@ -28,7 +28,7 @@ export function purposeOf(promptId: string): Purpose {
   if (promptId === "fix-findings") return "fix";
   if (promptId === "security-review" || promptId === "compatibility-review") return "review";
   if (promptId === "mix") return "mix";
-  throw new PackdeckError("A code route takes only build, fix, review and mix requests");
+  throw new PackdeckError("A code route takes only build, fix, review and mix requests", "REFUSED");
 }
 
 // A provider may answer as a dated release of the chosen model, and Claude Code resolves a family name to a version.
@@ -63,7 +63,7 @@ export function chooseRoute(plugins: CodePlugins, id: string, purpose: Purpose, 
 // the destination. checkLink knows only some names a network answers for itself, and an encoded credential passes a
 // scan of the encoded text.
 function assertDisclosable(url: URL, what: string): void {
-  if (privateName(url.hostname)) throw new PackdeckError("private and loopback addresses are refused");
+  if (privateName(url.hostname)) throw new PackdeckError("private and loopback addresses are refused", "REFUSED");
   let text = url.href;
   for (;;) {
     assertNoCredential(text, what);
@@ -74,9 +74,9 @@ function assertDisclosable(url: URL, what: string): void {
 }
 
 export function publicLink(value: unknown): string {
-  if (typeof value !== "string" || value.length > 2048) throw new PackdeckError("enter a public https link");
+  if (typeof value !== "string" || value.length > 2048) throw new PackdeckError("enter a public https link", "INVALID_USAGE");
   const url = checkLink(value.trim());
-  if (url.search || url.hash) throw new PackdeckError("a link for a source parser has no query and no part after #");
+  if (url.search || url.hash) throw new PackdeckError("a link for a source parser has no query and no part after #", "REFUSED");
   assertDisclosable(url, "the link");
   return url.href;
 }

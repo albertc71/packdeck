@@ -1092,7 +1092,7 @@ test("packdeck parts allow finds a pack's hook beside a closed folder and asks f
   const parts = JSON.parse(packdeck(home, "parts").stdout) as Array<{ id?: string; kind: string }>;
   const id = parts.find((part) => part.kind === "hook")!.id!;
   closed([path.join(home, ".claude")], () => {
-    assert.deepEqual(packdeck(home, "parts", "allow", id), { status: 1, stdout: "", stderr: "parts allow asks you in a terminal; run it yourself, not from a script or an agent" });
+    assert.deepEqual(packdeck(home, "parts", "allow", id), { status: 4, stdout: "", stderr: "parts allow asks you in a terminal; run it yourself, not from a script or an agent" });
   });
 });
 
@@ -1116,7 +1116,7 @@ test("packdeck hooks with --harness refuses a change Grok Build may also read wh
           const before = filesOf(home, [".grok"]);
           const named = (what: string) => packdeck(home, "hooks", what, ...ids, "--harness", harness);
           const refusal = named(action);
-          assert.equal(refusal.status, 1, refusal.stderr);
+          assert.equal(refusal.status, 4, refusal.stderr);
           assert.equal(
             refusal.stderr,
             `${items.map((item) => `hook ${item.id} comes from ${item.sourceFile}, which Grok Build terminal may also read (${why}), so it cannot be switched for ${harness} alone`).join("; ")}; ${items.length > 1 ? "nothing was switched" : "nothing was changed"}`,

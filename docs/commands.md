@@ -1,6 +1,27 @@
 # Commands
 
-`--json` prints the same result as JSON.
+`--json` prints the same result as JSON. When a command fails with an error under `--json`, standard output stays empty and standard error prints one JSON error object (`{"ok": false, "error": {"code", "exitCode", "message"}}`, plus `"notices"` when diagnostic notices such as unreadable folders accompanied the failure). Check commands that exit `1` or `2` to report findings (`doctor --check`, `trigger test --expect`, `dedupe --check`, `plugins check`, and `hooks test --verify`) print their normal JSON report on standard output instead of an error object.
+
+Discovery and schema:
+
+```text
+packdeck --help | -h | help [<command> [<subcommand>]]
+packdeck <command> [<subcommand>] --help | -h
+packdeck --version | -V | -v | version
+packdeck schema [<command> [<subcommand>]]
+```
+
+Exit codes (shared by plain and `--json` runs):
+
+| Code | Name | Meaning |
+| --- | --- | --- |
+| `0` | `OK` | Command succeeded (`--help`, `--version`, and `schema` included) |
+| `1` | `RUNTIME_ERROR` | Runtime, I/O, `dedupe --check`, `plugins check`, or `hooks test --verify` failure |
+| `2` | `CHECK_FAILED` | `doctor --check` findings or `trigger test --expect` mismatch |
+| `3` | `NOT_FOUND` | Missing pack, profile, skill, hook, agent, command, draft, binding, or file |
+| `4` | `REFUSED` | Refused by policy, lock, approval, safety check, or interactive-terminal rule |
+| `5` | `CONFLICT` | Stale preview/digest, concurrent change, or already-exists conflict |
+| `64` | `INVALID_USAGE` | Unknown command or flag, missing/invalid value, or conflicting options (`EX_USAGE`) |
 
 Packs and profiles:
 
@@ -90,6 +111,8 @@ packdeck fingerprint
 Drafts, for importing, mixing and building with AI:
 
 ```text
+packdeck drafts [list] [--status open|staging|waiting|ready|blocked|saved|cancelled|expired|failed] [--kind build|import|mix]
+packdeck drafts read <draft-id> [--file <path>]
 packdeck stage import <public-link-or-owner/repo> [--entry <name>]
 packdeck stage import <public-link> --source code:<name> [--destination <value>]
 packdeck stage folder <folder>
@@ -105,6 +128,22 @@ packdeck validate <draft-id> --draft <json-file>
 packdeck validate <draft-id> --folder <folder>
 packdeck confirm <draft-id>
 packdeck cancel <draft-id>
+```
+
+Tags and Library Organizer:
+
+```text
+packdeck tags [list] [--key <key>] [--tag <tag>]
+packdeck tags set <key> [<tag> ...] [--clear]
+packdeck tags add <key> <tag> [...]
+packdeck tags remove <key> <tag> [...]
+packdeck tags clear <key>
+packdeck tags batch --key <key> [...] (--add <tag> | --remove <tag> | --set <tag>) [...]
+packdeck organize [audit] [--page <n>]
+packdeck organize request [--page <n>]
+packdeck organize check --request <sha256> --snapshot <sha256> --reply <json-file> [--page <n>]
+packdeck organize send --agent codex|grok|claude --request <sha256> --snapshot <sha256> [--model <model>] [--page <n>]
+packdeck organize apply --request <sha256> --snapshot <sha256> (--picks <json-file> | --from-reply) [--page <n>]
 ```
 
 AI accounts:

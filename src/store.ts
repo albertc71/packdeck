@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { couldNotOpen, insideClosed, isLeftOut, leftOutAt, unopenedInSkillsFolder, type ClosedFolder } from "./closed-folders.ts";
+import { closedFolderCliCode, couldNotOpen, insideClosed, isLeftOut, leftOutAt, unopenedInSkillsFolder, type ClosedFolder } from "./closed-folders.ts";
 import { SKILL_MD_BYTES } from "./front-matter.ts";
 import { matchGithubSource, splitLinkPart, versionInPart, versionLink } from "./link-source.ts";
 import { assertCanRecoverPack, assertRecoveredGitRef, assertRestoredSkills, bindLostCopySlot, commitRecoveredPack, copyFilesProblem, inspectCopyFiles, sameFolderIdentity, sameLocalSource, skillRelFolder, type PackSlotBinding } from "./pack-recovery.ts";
@@ -15,19 +15,19 @@ import { resolveLinks, stepsBack } from "./resolve-links.ts";
 export { removeTree } from "./remove-tree.ts";
 import type { EntityQuarantineEntry, GitRefKind, GrokDedupeMode, Homes, PackRecord, Profile, ProfileMember, QuarantineEntry, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
 
-export class PackdeckError extends Error {
-  constructor(message: string, options?: ErrorOptions) {
-    super(message, options);
-    this.name = "PackdeckError";
-  }
-}
+import { cliCodeOf, combineCliErrorCodes, PackdeckError, type CliErrorCode } from "./errors.ts";
+export { cliCodeOf, combineCliErrorCodes, PackdeckError, type CliErrorCode };
 
 export function nothingSwitched(reasons: string[], detail = ""): string {
   return `${reasons.join("; ")}${detail}; nothing was switched`;
 }
 
 // Refused only because the skill's folder links to another skill: the person may ask for the same switch anyway.
-export class LinkedSkillKept extends PackdeckError {}
+export class LinkedSkillKept extends PackdeckError {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, { ...options, code: "REFUSED" });
+  }
+}
 
 export type LibraryReads = { errors: Map<string, string>; closed: ClosedFolder[] };
 let library: LibraryReads | undefined;
@@ -101,7 +101,11 @@ export function fileStep<T>(operation: string, run: () => T): T {
 
 // A program Packdeck started may still be running: it was asked to stop and Packdeck could not confirm it did.
 // A cancel or a time limit never reports itself in place of this error.
-export class StopNotConfirmed extends PackdeckError {}
+export class StopNotConfirmed extends PackdeckError {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, { ...options, code: "RUNTIME_ERROR" });
+  }
+}
 
 // How long a stopped program is given to end before the stop is called unconfirmed. Here, not in the Claude Code
 // route, so the Antigravity route that must load before the project's packages are installed can share it.
@@ -121,7 +125,7 @@ export function visible(text: string): string {
 export class CommandStillRunning extends PackdeckError {
   readonly home: string;
   constructor(command: string, home: string) {
-    super(`Packdeck could not confirm that ${command} and the programs it started stopped, so it stopped before reading or changing more settings`);
+    super(`Packdeck could not confirm that ${command} and the programs it started stopped, so it stopped before reading or changing more settings`, "RUNTIME_ERROR");
     this.home = home;
   }
 }
@@ -162,17 +166,17 @@ function checkedSource(home: string, pack: PackRecord, requested?: (skill: Skill
 }
 
 export function checkLibrary(home: string): void {
-  if (fs.lstatSync(libraryRoot(home), { throwIfNoEntry: false })?.isSymbolicLink()) throw new PackdeckError("the library must not be a link");
+  if (fs.lstatSync(libraryRoot(home), { throwIfNoEntry: false })?.isSymbolicLink()) throw new PackdeckError("the library must not be a link", "REFUSED");
 }
 
 export function checkPackFolder(home: string, id: string): void {
-  if (!routeLeaf(packDir(home, id), libraryRoot(home))?.isDirectory()) throw new PackdeckError(`${id} is not a plain pack folder`);
+  if (!routeLeaf(packDir(home, id), libraryRoot(home))?.isDirectory()) throw new PackdeckError(`${id} is not a plain pack folder`, "REFUSED");
 }
 
 // Pack ids encode ':' as '--'. An imported folder can have that spelling without owning the inventory.
 export function checkPackSlot(home: string, id: string, inventory = id.startsWith("installed:"), source?: string): void {
   const dir = packDir(home, id);
-  if (path.dirname(dir) !== libraryRoot(home)) throw new PackdeckError("invalid pack id");
+  if (path.dirname(dir) !== libraryRoot(home)) throw new PackdeckError("invalid pack id", "INVALID_USAGE");
   checkLibrary(home);
   if (!fs.lstatSync(dir, { throwIfNoEntry: false })) return;
   const file = path.join(dir, "pack.json");
@@ -182,7 +186,7 @@ export function checkPackSlot(home: string, id: string, inventory = id.startsWit
   // A built-in can be configured to scan its own slot or its files subtree. It owns only pack.json.
   if (inventory && source && insideSource(source, dir) && !fs.lstatSync(file, { throwIfNoEntry: false })) return;
   const owner = routeLeaf(file, dir)?.isFile() && readJson<PackRecord>(file);
-  if (!owner || owner.id !== id || packStorage(home, owner) !== (inventory ? "inventory" : "copy")) throw new PackdeckError(`${id} conflicts with an existing library folder`);
+  if (!owner || owner.id !== id || packStorage(home, owner) !== (inventory ? "inventory" : "copy")) throw new PackdeckError(`${id} conflicts with an existing library folder`, "CONFLICT");
 }
 
 // Case rules can differ from the parent's. With no child name to observe, Review must
@@ -194,7 +198,7 @@ export function samePackSlot(home: string, left: string, right: string, check: S
   if (a === b) return true;
   if (a.toLowerCase() !== b.toLowerCase()) return false;
   const library = libraryRoot(home);
-  if (!fs.lstatSync(library).isDirectory()) throw new PackdeckError("the library must be a plain folder");
+  if (!fs.lstatSync(library).isDirectory()) throw new PackdeckError("the library must be a plain folder", "REFUSED");
   const child = fs.readdirSync(library, { withFileTypes: true }).find((item) => item.isDirectory() && /[a-z]/i.test(item.name));
   if (!child && check !== "locked") {
     check.deferred = true;
@@ -214,7 +218,7 @@ export function checkImportSlot(home: string, id: string, roots: () => Iterable<
   if (!encodePackId(id).toLowerCase().startsWith("installed--")) return;
   const reserved = [...roots(), ...(loadSettings(home).customSkillRoots ?? []).map((root) => root.id)];
   if (id.startsWith("installed:") || reserved.some((root) => samePackSlot(home, id, `installed:${root}`, check))) {
-    throw new PackdeckError(`${id} conflicts with an installed inventory`);
+    throw new PackdeckError(`${id} conflicts with an installed inventory`, "CONFLICT");
   }
 }
 
@@ -690,7 +694,7 @@ export function releaseHeldName(home: string, profile: Profile, packId: string, 
   const cache: WholeFolderCache = new Map();
   const blocked = unopenedFolderForHeldName(profile, packs, held, name, roots, cache);
   if (blocked) {
-    throw new PackdeckError(`${couldNotOpen(blocked)}, so ${profile.name} cannot give up the name ${name} until the folder opens`);
+    throw new PackdeckError(`${couldNotOpen(blocked)}, so ${profile.name} cannot give up the name ${name} until the folder opens`, closedFolderCliCode(blocked));
   }
   const key = skillNameKey(name);
   if (!goneHeldNames(profile, packs, held, roots, cache).some((item) => skillNameKey(item.name) === key)) return null;
@@ -959,7 +963,7 @@ export function parseSource(source: string, options?: ParseSourceOptions): {
     const resolved = path.resolve(source);
     return { id: path.basename(resolved), git: null, local: resolved, subpath: null, branch: null, kind: null, refpath: null };
   }
-  throw new PackdeckError(`cannot add ${source}: not a GitHub pack or a folder`);
+  throw new PackdeckError(`cannot add ${source}: not a GitHub pack or a folder`, "INVALID_USAGE");
 }
 
 // The engine runs git and agent commands synchronously, and the desktop app waits for a running request
@@ -972,7 +976,7 @@ export function commandLimit(env: NodeJS.ProcessEnv = process.env, platform: Nod
   if (text === undefined || text === "") return { timeout: 5 * 60 * 1000, killSignal: "SIGKILL" };
   const timeout = Number(text);
   if (!/^[1-9][0-9]*$/.test(text) || !Number.isSafeInteger(timeout)) {
-    throw new PackdeckError("PACKDECK_COMMAND_TIMEOUT_MS must be a whole number of milliseconds above zero");
+    throw new PackdeckError("PACKDECK_COMMAND_TIMEOUT_MS must be a whole number of milliseconds above zero", "INVALID_USAGE");
   }
   return { timeout, killSignal: "SIGKILL" };
 }
@@ -1049,7 +1053,7 @@ function resolveRef(git: string, refpath: string): {
     const rest = parts.slice(1).join("/");
     return { ref: parts[0], subpath: rest || null, commit: true, refKind: "commit", refAmbiguous: false };
   }
-  throw new PackdeckError(`no branch ${refpath}`);
+  throw new PackdeckError(`no branch ${refpath}`, "NOT_FOUND");
 }
 
 // The source to add for a link that ends in a "#" part: GitHub's link to that version when the repository has it, and
@@ -1082,7 +1086,7 @@ function skillFolder(subpath: string | null): string | null {
 function insidePack(directory: string, folder: string): string {
   const base = path.resolve(directory);
   const root = path.resolve(directory, folder);
-  if (root !== base && !root.startsWith(base + path.sep)) throw new PackdeckError(`${folder} is outside the pack`);
+  if (root !== base && !root.startsWith(base + path.sep)) throw new PackdeckError(`${folder} is outside the pack`, "REFUSED");
   return root;
 }
 
@@ -1092,14 +1096,14 @@ function packEntry(directory: string, file: string): fs.BigIntStats | null {
   const leaf = routeLeaf(file, directory, (place, stat) => {
     if (stat?.isSymbolicLink()) link = place;
   });
-  if (link) throw new PackdeckError(`${path.relative(directory, link) || "files"} is a link; use a plain file or folder instead`);
+  if (link) throw new PackdeckError(`${path.relative(directory, link) || "files"} is a link; use a plain file or folder instead`, "REFUSED");
   return leaf;
 }
 
 function readNamedSkillFolders(directory: string, packId: string, author: string, folders: string[], check?: () => void): ReturnType<typeof discoverSkills> {
   return folders.flatMap((folder) => {
     const root = insidePack(directory, folder);
-    if (!packEntry(directory, root)?.isDirectory()) throw new PackdeckError(`no skill folder ${folder}`);
+    if (!packEntry(directory, root)?.isDirectory()) throw new PackdeckError(`no skill folder ${folder}`, "NOT_FOUND");
     return discoverSkills(root, packId, author, false, check);
   });
 }
@@ -1262,7 +1266,7 @@ function keepsHeldSkills(home: string, before: PackRecord, after: PackRecord, fi
       if (member.packId !== after.id || !isSkillMember(member)) continue;
       const { skillName, relativePath } = member;
       if (!skillName || !after.skills.some((skill) => skill.name === skillName)) {
-        throw new PackdeckError(`${profile.name} holds ${skillName ?? "the whole pack"}`);
+        throw new PackdeckError(`${profile.name} holds ${skillName ?? "the whole pack"}`, "REFUSED");
       }
       const held = (skill: SkillRecord) => skill.name === skillName && (!relativePath || skill.relativePath === relativePath);
       if (after.skills.some(held)) {
@@ -1270,7 +1274,7 @@ function keepsHeldSkills(home: string, before: PackRecord, after: PackRecord, fi
         try {
           [next] = copiesOf(after, skillName, undefined, relativePath);
         } catch (error) {
-          throw new PackdeckError(`${profile.name} holds ${skillName}, but ${(error as Error).message}`, { cause: error });
+          throw new PackdeckError(`${profile.name} holds ${skillName}, but ${(error as Error).message}`, { cause: error, code: cliCodeOf(error) ?? "REFUSED" });
         }
         const prior = before.skills.filter(held);
         if (prior.length === 0) continue;
@@ -1285,12 +1289,12 @@ function keepsHeldSkills(home: string, before: PackRecord, after: PackRecord, fi
         const to = packRelative(root, next.directory);
         const froms = [...new Set(resolved.map((skill) => packRelative(root, skill.directory)))].join(" or ");
         const keeps = [...new Set(resolved.map((skill) => folderToName(root, skill, relativePath)))].join(" or ");
-        throw new PackdeckError(`${profile.name} holds ${skillName} from ${froms}, not ${to}; keep ${keeps} with --skills, or remove ${skillName} from ${profile.name} first`);
+        throw new PackdeckError(`${profile.name} holds ${skillName} from ${froms}, not ${to}; keep ${keeps} with --skills, or remove ${skillName} from ${profile.name} first`, "REFUSED");
       }
       const lost = before.skills.find(held);
       if (!lost || !relativePath) continue;
       const folder = packRelative(root, path.join(lost.directory, path.posix.relative(relativePath, ".")));
-      throw new PackdeckError(`${profile.name} holds ${skillName} by its path in ${folder}; name ${folder} with --skills, or remove ${skillName} from ${profile.name}`);
+      throw new PackdeckError(`${profile.name} holds ${skillName} by its path in ${folder}; name ${folder} with --skills, or remove ${skillName} from ${profile.name}`, "REFUSED");
     }
   }
 }
@@ -1319,7 +1323,7 @@ function located(source: string, options?: ParseSourceOptions): LocatedSource {
   let subpath = resolved.subpath;
   if (parsed.kind === "blob" || (subpath && path.posix.basename(subpath).toLowerCase() === "skill.md")) {
     const name = path.posix.basename(subpath ?? "");
-    if (name.toLowerCase() !== "skill.md") throw new PackdeckError(`${source} is a file, not a skill`);
+    if (name.toLowerCase() !== "skill.md") throw new PackdeckError(`${source} is a file, not a skill`, "INVALID_USAGE");
     subpath = skillFolder(subpath);
   }
   const repoId = repoIdOf(parsed.git);
@@ -1361,7 +1365,7 @@ function withoutLookup(parsed: ReturnType<typeof parseSource>): LocatedSource {
   let subpath = parsed.subpath;
   if (parsed.kind === "blob" || (subpath && path.posix.basename(subpath).toLowerCase() === "skill.md")) {
     const name = path.posix.basename(subpath ?? "");
-    if (name.toLowerCase() !== "skill.md") throw new PackdeckError(`${parsed.refpath ?? parsed.id} is a file, not a skill`);
+    if (name.toLowerCase() !== "skill.md") throw new PackdeckError(`${parsed.refpath ?? parsed.id} is a file, not a skill`, "INVALID_USAGE");
     subpath = skillFolder(subpath);
   }
   const repoId = repoIdOf(parsed.git);
@@ -1380,7 +1384,7 @@ function checkGitSubpath(directory: string, source: string, subpath: string | nu
   if (!subpath) return;
   const entry = packEntry(directory, insidePack(directory, subpath));
   if (entry?.isFile() && path.posix.basename(subpath).toLowerCase() !== "skill.md") {
-    throw new PackdeckError(`${source} is a file, not a skill`);
+    throw new PackdeckError(`${source} is a file, not a skill`, "INVALID_USAGE");
   }
 }
 
@@ -1553,7 +1557,7 @@ function restorePackFiles(
     assertRestoredSkills(home, existing, [...candidatePairs, ...sourcePairs], fromFiles);
     if (leftOut.length > 0) {
       const skills = [...new Set(leftOut.map((skill) => `${skill.name} in ${packRelative(root, skill.directory)}`))].join(", ");
-      throw new PackdeckError(`${existing.id} cannot be restored because the folders named with --skills leave out ${skills}, so Packdeck left the library copy alone; name ${toName(existing.skills).join(" and ")} with --skills instead`);
+      throw new PackdeckError(`${existing.id} cannot be restored because the folders named with --skills leave out ${skills}, so Packdeck left the library copy alone; name ${toName(existing.skills).join(" and ")} with --skills instead`, "REFUSED");
     }
     const stagedPack: PackRecord = {
       ...candidate,
@@ -1592,7 +1596,7 @@ function existingPack(
 ): PackRecord {
   const reopenPresent = () => {
     if (!matchedBySource && resolved?.git && !sameVersion(existing, source, parsed, resolved, options)) {
-      throw new PackdeckError(`${existing.id} is already added`);
+      throw new PackdeckError(`${existing.id} is already added`, "CONFLICT");
     }
     const requested = resolved ? resolved.requestedPath ?? resolved.subpath : storedSubpath(parsed, existing.branch);
     if (parsed.git) checkGitSubpath(packFilesRoot(home, existing.id), source, requested);
@@ -2112,8 +2116,8 @@ function selectSkills(profile: Profile, packs: PackRecord[], selection: SkillSel
   for (const member of profile.members) {
     if (member.kind === "hook" || member.kind === "agent" || member.kind === "mcp" || member.kind === "command") continue;
     const pack = packs.find((item) => item.id === member.packId);
-    if (!pack) throw new PackdeckError(`unknown pack ${member.packId}`);
-    if (pack.libraryOnly) throw new PackdeckError(`${pack.id} is library-only and cannot be switched on`);
+    if (!pack) throw new PackdeckError(`unknown pack ${member.packId}`, "NOT_FOUND");
+    if (pack.libraryOnly) throw new PackdeckError(`${pack.id} is library-only and cannot be switched on`, "REFUSED");
     const skills = member.skillName ? copiesOf(pack, member.skillName, selection, member.relativePath) : pack.skills;
     chosen.push(...skills);
   }
@@ -2125,7 +2129,7 @@ function copiesOf(pack: PackRecord, skillName: string, { within, leaveOut }: Ski
   if (named.length === 0) {
     const folder = pack.origin === "installed" ? leftOutAt(pack.source) : undefined;
     if (folder) throw new PackdeckError(couldNotOpen(folder));
-    throw new PackdeckError(`no skill ${skillName} in ${pack.id}`);
+    throw new PackdeckError(`no skill ${skillName} in ${pack.id}`, "NOT_FOUND");
   }
   if (named.length === 1) return named;
   // An unreadable copy cannot be compared, so a readable one is meant. With none, publishing leaves the first out and names its file.
@@ -2138,7 +2142,7 @@ function copiesOf(pack: PackRecord, skillName: string, { within, leaveOut }: Ski
     leaveOut(skillName, pack.id, folders, named);
     return [];
   }
-  throw new PackdeckError(`${skillName} is in ${folders.join(" and ")}; name the folder with --skills`);
+  throw new PackdeckError(`${skillName} is in ${folders.join(" and ")}; name the folder with --skills`, "INVALID_USAGE");
 }
 
 // The scan marks an installed skill it could not read. A library pack's record never says so, so its file is tried here,
@@ -2202,6 +2206,7 @@ export function assertUniqueNames(skills: NamedSkill[], profileName: string): vo
         + (unopened
           ? `. ${couldNotOpen(unopened)}, so ${profileName} keeps that name until the folder opens`
           : kept ? `. ${kept.name} is gone from ${kept.folder}, which ${profileName} holds whole; remove ${kept.name} from ${profileName} to free the name` : ""),
+        unopened ? closedFolderCliCode(unopened) : "CONFLICT",
       );
     }
     seen.set(key, skill);

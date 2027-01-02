@@ -141,10 +141,10 @@ export function createRunner(options: RunnerOptions) {
     },
     // Refuse missing routes early, but verify the sign-in inside the Send's limits so Cancel can reach that check.
     backend(agent: string): Backend {
-      if (!(AGENTS as string[]).includes(agent)) throw new PackdeckError(`--agent needs ${AGENTS.join(", ")}`);
+      if (!(AGENTS as string[]).includes(agent)) throw new PackdeckError(`--agent needs ${AGENTS.join(", ")}`, "INVALID_USAGE");
       if (agent === "antigravity") {
         const program = options.agy?.() ?? null;
-        if (!program) throw new PackdeckError("the antigravity route is off: the installed Antigravity program (agy) was not found");
+        if (!program) throw new PackdeckError("the antigravity route is off: the installed Antigravity program (agy) was not found", "REFUSED");
         return {
           route: "antigravity",
           send: async (spec) => ({
@@ -164,7 +164,7 @@ export function createRunner(options: RunnerOptions) {
             // The route is checked inside the Send's limits, so its cancel and time limit reach the check too.
             const reply = await withLimits(spec, async (signal) => {
               const claude = await claudeState(program, signal, spec.dispatch);
-              if (claude.state !== "ready") throw new PackdeckError(`the Claude Code route is off: ${claude.note}`);
+              if (claude.state !== "ready") throw new PackdeckError(`the Claude Code route is off: ${claude.note}`, "REFUSED");
               await spec.beforeCall?.(signal);
               signal.throwIfAborted();
               return sendWithClaude(program!, { system: spec.system, request: spec.request, model: spec.model ?? CLAUDE_DEFAULT_MODEL, maxOutputBytes: spec.maxOutputBytes ?? SEND_OUTPUT_BYTES, signal, dispatch: spec.dispatch, onText: spec.onText });
@@ -173,9 +173,9 @@ export function createRunner(options: RunnerOptions) {
           },
         };
       }
-      if (!isRoute(agent)) throw new PackdeckError(`Send through ${AGENT_LABELS[agent as AgentId]} is not set up yet; copy the request instead`);
+      if (!isRoute(agent)) throw new PackdeckError(`Send through ${AGENT_LABELS[agent as AgentId]} is not set up yet; copy the request instead`, "REFUSED");
       const store = options.accounts();
-      if (!store || !store.hasAccountFile(agent)) throw new PackdeckError(`the ${agent} route is off: no Packdeck sign-in; run packdeck account connect ${agent}`);
+      if (!store || !store.hasAccountFile(agent)) throw new PackdeckError(`the ${agent} route is off: no Packdeck sign-in; run packdeck account connect ${agent}`, "REFUSED");
       return {
         route: agent,
         send: (spec) => callRoute(store, agent, spec, endpoints, options.now),

@@ -264,7 +264,7 @@ export function computeTriggerTest(homes: Homes, home: string, request: string, 
   const usable = loadout.agents.filter((agent) => (agent.folderFound || agent.folderClosed) && !agent.paused);
   if (options.agent !== undefined && !usable.some((agent) => agent.harness === options.agent)) {
     const known = HARNESSES.some((spec) => spec.id === options.agent);
-    throw new PackdeckError(`${known ? `${options.agent} is not set up here, or is paused` : `no agent is called ${options.agent}`}; agents to test here: ${usable.map((agent) => agent.harness).join(", ") || "none"}`);
+    throw new PackdeckError(`${known ? `${options.agent} is not set up here, or is paused` : `no agent is called ${options.agent}`}; agents to test here: ${usable.map((agent) => agent.harness).join(", ") || "none"}`, "INVALID_USAGE");
   }
   const overrides = readClaudeOverrides(path.join(homes.claude, "settings.json"));
   const rootPaths = new Map(homes.skillRoots.map((root) => [root.id, root.path]));

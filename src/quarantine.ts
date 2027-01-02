@@ -8,7 +8,7 @@ import { checkWriteRoute, ensurePluginDirectory, heldIn, heldLink, pluginWriteAc
 import { removeLink, removeTree } from "./remove-tree.ts";
 import { spellOut } from "./resolve-links.ts";
 import { isGone, linkedInsideDetail, linkedParentDetail, listSkillFiles, unopenedInsideDetail, unreadableDetail } from "./skills.ts";
-import { loadEntityQuarantine, loadQuarantine, PackdeckError, saveEntityQuarantine, saveQuarantine } from "./store.ts";
+import { cliCodeOf, loadEntityQuarantine, loadQuarantine, PackdeckError, saveEntityQuarantine, saveQuarantine, type CliErrorCode } from "./store.ts";
 import type { EntityQuarantineEntry, HarnessId, Homes, QuarantineEntry, SkillRecord, SkillRoot } from "./types.ts";
 import { exclusiveOwner, quarantineOwnerAgent, type RestoreRun } from "./restore-plan.ts";
 
@@ -45,7 +45,7 @@ export function switchRoutes(initial?: string) {
       const before = seen.get(file);
       const link = file === leaf && expected === "link";
       if (!before || before.startsWith("link:") !== link || identity(file) !== before) {
-        throw new PackdeckError(`Cannot switch ${name}: its folder or a parent changed or could not be checked; refresh and try again`);
+        throw new PackdeckError(`Cannot switch ${name}: its folder or a parent changed or could not be checked; refresh and try again`, "CONFLICT");
       }
       if (file === path.dirname(file)) return;
     }
@@ -66,8 +66,14 @@ function undoOrReport(cause: unknown, remaining: string, undo: () => void): neve
 export class SkillStaysOnError extends PackdeckError {
   readonly reasons: string[];
   constructor(...reasons: string[]) {
-    super(reasons.join(". "));
+    super(reasons.join(". "), "REFUSED");
+    this.name = "SkillStaysOnError";
     this.reasons = reasons;
+  }
+  static withCode(code: CliErrorCode, ...reasons: string[]): SkillStaysOnError {
+    const error = new SkillStaysOnError(...reasons);
+    Object.defineProperty(error, "cliCode", { value: code, enumerable: true });
+    return error;
   }
 }
 
@@ -167,12 +173,12 @@ export function quarantineSkill(
   anyway = false,
 ): QuarantineEntry {
   if (skill.system) {
-    throw new PackdeckError(`Built-in system skill ${skill.name} cannot be quarantined`);
+    throw new PackdeckError(`Built-in system skill ${skill.name} cannot be quarantined`, "REFUSED");
   }
-  if (skill.unreadable) throw new PackdeckError(unreadableDetail(skill));
+  if (skill.unreadable) throw new PackdeckError(unreadableDetail(skill), "RUNTIME_ERROR");
   const rel = skill.relativePath ?? path.basename(skill.directory);
   if (rel === ".") {
-    throw new PackdeckError(`Cannot quarantine ${skill.name}: SKILL.md is at the root of the skill folder`);
+    throw new PackdeckError(`Cannot quarantine ${skill.name}: SKILL.md is at the root of the skill folder`, "REFUSED");
   }
   const { rootId } = skillRootMeta(skill);
   const manifest = loadQuarantine(home);
@@ -180,27 +186,27 @@ export function quarantineSkill(
   if (existing) return existing;
 
   if (!insideRoot(skill.directory, allowRoots)) {
-    throw new PackdeckError(`refusing to quarantine outside allowed roots: ${skill.directory}`);
+    throw new PackdeckError(`refusing to quarantine outside allowed roots: ${skill.directory}`, "REFUSED");
   }
   const linkedParent = linkedParentDetail(skill);
-  if (linkedParent) throw new PackdeckError(linkedParent);
+  if (linkedParent) throw new PackdeckError(linkedParent, "REFUSED");
   const isSymlink = Boolean(skill.isSymlink);
   const confirm = () => routes.confirm(skill.directory, skill.name, isSymlink ? "link" : "folder");
   confirm();
   const targets = activeLinkTargets(allSkills);
   if (!skill.isSymlink) {
     const held = unopenedInsideDetail(skill);
-    if (held) throw new PackdeckError(held);
+    if (held) throw new PackdeckError(held, "RUNTIME_ERROR");
     const norm = normalizePath(skill.directory);
     const linkedBy = targets.get(norm);
     if (linkedBy?.length) {
-      throw new PackdeckError(`Cannot quarantine ${skill.name} because ${linkedBy[0]} links to it`);
+      throw new PackdeckError(`Cannot quarantine ${skill.name} because ${linkedBy[0]} links to it`, "REFUSED");
     }
     if (skill.holdsSkill || allSkills.some((other) => liesInside(skill, other))) {
-      throw new PackdeckError(`Cannot quarantine ${skill.name} because it contains nested skills`);
+      throw new PackdeckError(`Cannot quarantine ${skill.name} because it contains nested skills`, "REFUSED");
     }
     const linked = linkedInsideDetail(skill);
-    if (linked && !anyway) throw new PackdeckError(linked);
+    if (linked && !anyway) throw new PackdeckError(linked, "REFUSED");
   }
 
   const quarantinePath = chooseQuarantinePath(home, rootId, rel, manifest);
@@ -208,7 +214,7 @@ export function quarantineSkill(
   checkWriteRoute(quarantinePath);
   const checkFree = () => {
     if (fs.existsSync(quarantinePath) || isLink(quarantinePath)) {
-      throw new SkillStaysOnError(`${quarantinePath} already exists, so Packdeck could not move the skill's folder there`);
+      throw SkillStaysOnError.withCode("CONFLICT", `${quarantinePath} already exists, so Packdeck could not move the skill's folder there`);
     }
   };
   checkFree();
@@ -261,7 +267,7 @@ export function quarantineSkill(
     if (unreadable) {
       pruneEmptyDirs(path.dirname(quarantinePath), path.join(home, "disabled"));
       const more = others.length ? ` and ${others.length} more` : "";
-      throw new SkillStaysOnError(`Packdeck could not read ${unreadable.file} (${unreadable.why})${more}, so it could not copy the skill's folder to ${path.join(home, "disabled")}, which is on another disk`);
+      throw SkillStaysOnError.withCode("RUNTIME_ERROR", `Packdeck could not read ${unreadable.file} (${unreadable.why})${more}, so it could not copy the skill's folder to ${path.join(home, "disabled")}, which is on another disk`);
     }
     checkWriteRoute(quarantinePath);
     checkFree();
@@ -359,7 +365,7 @@ export function undoMergedRestore(
   checkWriteRoute(entry.originalPath);
   checkWriteRoute(entry.quarantinePath);
   if (fs.existsSync(entry.quarantinePath) || isLink(entry.quarantinePath)) {
-    throw new PackdeckError(`Cannot undo restore of ${entry.name}: ${entry.quarantinePath} already exists`);
+    throw new PackdeckError(`Cannot undo restore of ${entry.name}: ${entry.quarantinePath} already exists`, "CONFLICT");
   }
   const aside = path.join(path.dirname(entry.originalPath), `.packdeck-undo-${randomUUID()}`);
   checkWriteRoute(aside);
@@ -412,15 +418,15 @@ export function undoMergedRestore(
 // inside plain ancestor directories and does not collide with anything in the quarantined outer folder.
 function planMergeRestore(entry: QuarantineEntry, manifest: readonly QuarantineEntry[]): string[] {
   if (entry.isSymlink) {
-    throw new PackdeckError(`Cannot restore ${entry.name}: ${entry.originalPath} already exists`);
+    throw new PackdeckError(`Cannot restore ${entry.name}: ${entry.originalPath} already exists`, "CONFLICT");
   }
   const restored = restoredHeldPaths(entry, manifest);
   if (restored.length === 0) {
-    throw new PackdeckError(`Cannot restore ${entry.name}: ${entry.originalPath} already exists`);
+    throw new PackdeckError(`Cannot restore ${entry.name}: ${entry.originalPath} already exists`, "CONFLICT");
   }
   const origStat = fs.lstatSync(entry.originalPath, { throwIfNoEntry: false });
   if (!origStat || origStat.isSymbolicLink() || !origStat.isDirectory()) {
-    throw new PackdeckError(`Cannot restore ${entry.name}: ${entry.originalPath} already exists`);
+    throw new PackdeckError(`Cannot restore ${entry.name}: ${entry.originalPath} already exists`, "CONFLICT");
   }
   const restoredKeys = new Set(restored.map(relKey));
   const restoredAncestors = new Set<string>();
@@ -433,7 +439,7 @@ function planMergeRestore(entry: QuarantineEntry, manifest: readonly QuarantineE
   const checkExisting = (dir: string, relDir: string): void => {
     const entries = fs.readdirSync(dir, { withFileTypes: true });
     if (entries.length === 0) {
-      throw new PackdeckError(`Cannot restore ${entry.name}: ${dir} already exists`);
+      throw new PackdeckError(`Cannot restore ${entry.name}: ${dir} already exists`, "CONFLICT");
     }
     for (const dirent of entries) {
       const childRel = relDir ? `${relDir}/${dirent.name}` : dirent.name;
@@ -447,12 +453,12 @@ function planMergeRestore(entry: QuarantineEntry, manifest: readonly QuarantineE
         checkExisting(childFull, childRel);
         continue;
       }
-      throw new PackdeckError(`Cannot restore ${entry.name}: ${childFull} already exists`);
+      throw new PackdeckError(`Cannot restore ${entry.name}: ${childFull} already exists`, "CONFLICT");
     }
   };
   checkExisting(entry.originalPath, "");
   if (present.length === 0) {
-    throw new PackdeckError(`Cannot restore ${entry.name}: ${entry.originalPath} already exists`);
+    throw new PackdeckError(`Cannot restore ${entry.name}: ${entry.originalPath} already exists`, "CONFLICT");
   }
 
   for (const rel of present) {
@@ -461,11 +467,11 @@ function planMergeRestore(entry: QuarantineEntry, manifest: readonly QuarantineE
       const prefix = parts.slice(0, i);
       const existing = fs.lstatSync(path.join(entry.quarantinePath, ...prefix), { throwIfNoEntry: false });
       if (existing && (existing.isSymbolicLink() || !existing.isDirectory())) {
-        throw new PackdeckError(`Cannot restore ${entry.name}: ${path.join(entry.originalPath, ...prefix)} already exists`);
+        throw new PackdeckError(`Cannot restore ${entry.name}: ${path.join(entry.originalPath, ...prefix)} already exists`, "CONFLICT");
       }
     }
     if (fs.lstatSync(path.join(entry.quarantinePath, ...parts), { throwIfNoEntry: false })) {
-      throw new PackdeckError(`Cannot restore ${entry.name}: ${path.join(entry.originalPath, ...parts)} already exists`);
+      throw new PackdeckError(`Cannot restore ${entry.name}: ${path.join(entry.originalPath, ...parts)} already exists`, "CONFLICT");
     }
   }
   return present;
@@ -487,21 +493,21 @@ export function checkQuarantineRestore(
   manifest: readonly QuarantineEntry[] = [],
 ): { destination: string; stamp: string; copy: string; merge: boolean; present: string[]; existingDigest?: string } {
   if (!insideRoot(entry.originalPath, allowRoots)) {
-    throw new PackdeckError(`refusing to restore outside allowed roots: ${entry.originalPath}`);
+    throw new PackdeckError(`refusing to restore outside allowed roots: ${entry.originalPath}`, "REFUSED");
   }
   refuseLeftOut(entry.originalPath);
   checkWriteRoute(entry.originalPath);
   checkWriteRoute(entry.quarantinePath);
   if (entry.isSymlink && !entry.symlinkTarget) {
-    throw new PackdeckError(`Cannot restore linked skill ${entry.name}: missing symlink target`);
+    throw new PackdeckError(`Cannot restore linked skill ${entry.name}: missing symlink target`, "REFUSED");
   }
   let copy = "-";
   if (!entry.isSymlink) {
-    if (!fs.existsSync(entry.quarantinePath)) throw new PackdeckError(`Cannot restore ${entry.name}: quarantined folder is missing`);
-    if (!fs.lstatSync(entry.quarantinePath).isDirectory()) throw new PackdeckError(`Cannot restore ${entry.name}: quarantined folder is not a plain directory`);
+    if (!fs.existsSync(entry.quarantinePath)) throw new PackdeckError(`Cannot restore ${entry.name}: quarantined folder is missing`, "NOT_FOUND");
+    if (!fs.lstatSync(entry.quarantinePath).isDirectory()) throw new PackdeckError(`Cannot restore ${entry.name}: quarantined folder is not a plain directory`, "REFUSED");
     if (checkedSet) {
       copy = writeDigest(entry.quarantinePath);
-      if (entry.sha256 && hashSkill(entry.quarantinePath) !== entry.sha256) throw new PackdeckError(`Cannot restore ${entry.name}: quarantined folder no longer matches the recorded skill`);
+      if (entry.sha256 && hashSkill(entry.quarantinePath) !== entry.sha256) throw new PackdeckError(`Cannot restore ${entry.name}: quarantined folder no longer matches the recorded skill`, "CONFLICT");
     }
   }
   const exists = fs.existsSync(entry.originalPath) || isLink(entry.originalPath);
@@ -523,10 +529,10 @@ export function restoreQuarantinedSkill(home: string, entry: QuarantineEntry, al
   const journaled = pluginWriteActive();
   const manifest = loadQuarantine(home);
   const { stamp, copy, merge, present, existingDigest } = checkQuarantineRestore(entry, allowRoots, journaled, manifest);
-  if (reviewed !== undefined && reviewed !== stamp) throw new PackdeckError(`the checked quarantine restore for ${entry.name} changed; review the set again`);
+  if (reviewed !== undefined && reviewed !== stamp) throw new PackdeckError(`the checked quarantine restore for ${entry.name} changed; review the set again`, "CONFLICT");
   if (rehearse) {
     if (merge && entry.sha256 && hashSkill(entry.quarantinePath) !== entry.sha256) {
-      throw new PackdeckError(`Cannot restore ${entry.name}: quarantined folder no longer matches the recorded skill`);
+      throw new PackdeckError(`Cannot restore ${entry.name}: quarantined folder no longer matches the recorded skill`, "CONFLICT");
     }
     return undefined;
   }
@@ -546,7 +552,7 @@ export function restoreQuarantinedSkill(home: string, entry: QuarantineEntry, al
         checkWriteRoute(entry.quarantinePath);
         fs.cpSync(entry.quarantinePath, staged, { recursive: true, verbatimSymlinks: true });
         if (writeDigest(staged) !== copy) {
-          throw new PackdeckError(`the quarantined copy for ${entry.name} changed before restore`);
+          throw new PackdeckError(`the quarantined copy for ${entry.name} changed before restore`, "CONFLICT");
         }
         for (const rel of present) {
           const parts = rel.split("/");
@@ -556,12 +562,12 @@ export function restoreQuarantinedSkill(home: string, entry: QuarantineEntry, al
           fs.mkdirSync(path.dirname(dst), { recursive: true });
           fs.cpSync(src, dst, { recursive: true, verbatimSymlinks: true, force: false, errorOnExist: true });
           if (writeDigest(dst) !== expectedInner) {
-            throw new PackdeckError(`the restored skill inside ${entry.name} changed before restore`);
+            throw new PackdeckError(`the restored skill inside ${entry.name} changed before restore`, "CONFLICT");
           }
         }
       }
       if (checkQuarantineRestore(entry, allowRoots, true, manifest).stamp !== stamp) {
-        throw new PackdeckError(`the quarantined copy for ${entry.name} changed before restore`);
+        throw new PackdeckError(`the quarantined copy for ${entry.name} changed before restore`, "CONFLICT");
       }
       replacePluginPath(entry.originalPath, staged, { expected: merge ? existingDigest : "-" });
       if (!entry.isSymlink) replacePluginPath(entry.quarantinePath, undefined, { expected: copy });
@@ -581,7 +587,7 @@ export function restoreQuarantinedSkill(home: string, entry: QuarantineEntry, al
 
   if (merge) {
     if (entry.sha256 && hashSkill(entry.quarantinePath) !== entry.sha256) {
-      throw new PackdeckError(`Cannot restore ${entry.name}: quarantined folder no longer matches the recorded skill`);
+      throw new PackdeckError(`Cannot restore ${entry.name}: quarantined folder no longer matches the recorded skill`, "CONFLICT");
     }
     // Set the temporary outer shell aside, put the original outer folder back whole (preserving its
     // permissions), then move each already-restored inner skill into it before pruning the shell.
@@ -671,7 +677,7 @@ export function restoreAllQuarantined(
     try {
       // A listing moved nothing, so a place an earlier entry would have filled still looks empty.
       if (run?.dry && restored.some((earlier) => fills(earlier, entry.originalPath))) {
-        throw new PackdeckError(`Cannot restore ${entry.name}: ${entry.originalPath} already exists`);
+        throw new PackdeckError(`Cannot restore ${entry.name}: ${entry.originalPath} already exists`, "CONFLICT");
       }
       restoreQuarantinedSkill(home, entry, allowRoots, undefined, run?.dry);
       restored.push(entry);
@@ -737,7 +743,7 @@ function assertPlainAncestors(target: string, boundaryRoots: string[], label: st
     .map((candidate) => path.resolve(candidate))
     .filter((candidate) => leaf === candidate || leaf.startsWith(candidate + path.sep))
     .sort((a, b) => b.length - a.length)[0];
-  if (!root) throw new PackdeckError(`refusing to quarantine or restore ${label} outside allowed roots: ${target}`);
+  if (!root) throw new PackdeckError(`refusing to quarantine or restore ${label} outside allowed roots: ${target}`, "REFUSED");
   const rel = path.relative(root, path.dirname(leaf));
   const steps = rel ? rel.split(path.sep).filter(Boolean) : [];
   let current = root;
@@ -746,7 +752,7 @@ function assertPlainAncestors(target: string, boundaryRoots: string[], label: st
     const stat = fs.lstatSync(current, { throwIfNoEntry: false });
     if (!stat) continue;
     if (stat.isSymbolicLink() || !stat.isDirectory()) {
-      throw new PackdeckError(`Cannot safely switch ${label}: parent path ${current} is a link or not a plain directory`);
+      throw new PackdeckError(`Cannot safely switch ${label}: parent path ${current} is a link or not a plain directory`, "REFUSED");
     }
   }
 }
@@ -822,12 +828,12 @@ export function profileOwnFile(kind: "agent" | "command", home: string, homes: H
 export function checkEntityQuarantine(home: string, input: QuarantineEntityInput, allowRoots: string[]) {
   const target = path.resolve(input.targetPath);
   if (!insideRoot(target, allowRoots)) {
-    throw new PackdeckError(`refusing to quarantine outside allowed roots: ${target}`);
+    throw new PackdeckError(`refusing to quarantine outside allowed roots: ${target}`, "REFUSED");
   }
   assertPlainAncestors(target, allowRoots, input.name);
 
   const lstat = fs.lstatSync(target, { throwIfNoEntry: false });
-  if (!lstat) throw new PackdeckError(`Cannot quarantine ${input.name}: ${target} does not exist`);
+  if (!lstat) throw new PackdeckError(`Cannot quarantine ${input.name}: ${target} does not exist`, "NOT_FOUND");
   const isSymlink = lstat.isSymbolicLink();
   let isDirectory = lstat.isDirectory();
   if (isSymlink) {
@@ -837,22 +843,22 @@ export function checkEntityQuarantine(home: string, input: QuarantineEntityInput
       isDirectory = false;
     }
   } else if (!lstat.isFile() && !lstat.isDirectory()) {
-    throw new PackdeckError(`Cannot quarantine ${input.name}: ${target} is not a plain file, directory, or symlink`);
+    throw new PackdeckError(`Cannot quarantine ${input.name}: ${target} is not a plain file, directory, or symlink`, "REFUSED");
   }
 
   const beforeId = entityIdentity(target);
   const confirmTarget = () => {
     if (!beforeId || entityIdentity(target) !== beforeId) {
-      throw new PackdeckError(`Cannot switch ${input.name}: ${target} changed while being quarantined; refresh and try again`);
+      throw new PackdeckError(`Cannot switch ${input.name}: ${target} changed while being quarantined; refresh and try again`, "CONFLICT");
     }
   };
 
   const quarantinePath = movedPlace(home, input.entityKind, input.rootId, input.relativePath);
-  if (!quarantinePath) throw new PackdeckError(`Cannot quarantine ${input.name}: invalid relative path`);
+  if (!quarantinePath) throw new PackdeckError(`Cannot quarantine ${input.name}: invalid relative path`, "REFUSED");
   checkWriteRoute(target);
   checkWriteRoute(quarantinePath);
   if (fs.existsSync(quarantinePath) || isLink(quarantinePath)) {
-    throw new PackdeckError(`Quarantine destination already exists for ${input.name}: ${quarantinePath}`);
+    throw new PackdeckError(`Quarantine destination already exists for ${input.name}: ${quarantinePath}`, "CONFLICT");
   }
 
   const rawLink = isSymlink ? fs.readlinkSync(target) : undefined;
@@ -964,7 +970,7 @@ export function quarantineEntity(
 
 export function assertEntityRestoreRoute(entry: EntityQuarantineEntry, allowRoots: string[]): void {
   if (!insideRoot(entry.originalPath, allowRoots)) {
-    throw new PackdeckError(`refusing to restore outside allowed roots: ${entry.originalPath}`);
+    throw new PackdeckError(`refusing to restore outside allowed roots: ${entry.originalPath}`, "REFUSED");
   }
   assertPlainAncestors(entry.originalPath, allowRoots, entry.name);
   checkWriteRoute(entry.originalPath);
@@ -975,25 +981,25 @@ export function checkEntityRestore(entry: EntityQuarantineEntry, allowRoots: str
   refuseLeftOut(entry.originalPath);
   assertEntityRestoreRoute(entry, allowRoots);
   if (fs.existsSync(entry.originalPath) || isLink(entry.originalPath)) {
-    throw new PackdeckError(`Cannot restore ${entry.name}: ${entry.originalPath} already exists`);
+    throw new PackdeckError(`Cannot restore ${entry.name}: ${entry.originalPath} already exists`, "CONFLICT");
   }
   if (entry.isSymlink) {
-    if (!entry.symlinkTarget) throw new PackdeckError(`Cannot restore linked ${entry.entityKind} ${entry.name}: missing symlink target`);
+    if (!entry.symlinkTarget) throw new PackdeckError(`Cannot restore linked ${entry.entityKind} ${entry.name}: missing symlink target`, "REFUSED");
   } else {
     const qStat = fs.lstatSync(entry.quarantinePath, { throwIfNoEntry: false });
-    if (!qStat) throw new PackdeckError(`Cannot restore ${entry.name}: quarantined copy is missing`);
+    if (!qStat) throw new PackdeckError(`Cannot restore ${entry.name}: quarantined copy is missing`, "NOT_FOUND");
     if (entry.isDirectory && !qStat.isDirectory()) {
-      throw new PackdeckError(`Cannot restore ${entry.name}: quarantined copy is not a plain directory`);
+      throw new PackdeckError(`Cannot restore ${entry.name}: quarantined copy is not a plain directory`, "REFUSED");
     }
     if (!entry.isDirectory && !qStat.isFile()) {
-      throw new PackdeckError(`Cannot restore ${entry.name}: quarantined copy is not a plain file`);
+      throw new PackdeckError(`Cannot restore ${entry.name}: quarantined copy is not a plain file`, "REFUSED");
     }
     // Every move records a digest, so a record without one was changed since.
-    if (!entry.sha256 && entry.entityKind === "command") throw new PackdeckError(`Cannot restore ${entry.name}: Packdeck's record has no SHA-256 digest to check the quarantined copy against`);
+    if (!entry.sha256 && entry.entityKind === "command") throw new PackdeckError(`Cannot restore ${entry.name}: Packdeck's record has no SHA-256 digest to check the quarantined copy against`, "CONFLICT");
     if (entry.sha256) {
       const actual = entry.isDirectory ? hashSkill(entry.quarantinePath) : hashFile(entry.quarantinePath);
       if (actual !== entry.sha256) {
-        throw new PackdeckError(`Cannot restore ${entry.name}: quarantined copy no longer matches the recorded SHA-256 digest`);
+        throw new PackdeckError(`Cannot restore ${entry.name}: quarantined copy no longer matches the recorded SHA-256 digest`, "CONFLICT");
       }
     }
   }
@@ -1045,7 +1051,7 @@ export function checkedMove(home: string, input: QuarantineEntityInput, { enable
   const held = loadEntityQuarantine(home).find((entry) => entry.entityKind === input.entityKind && entry.id === input.id);
   if (!enabled) {
     if (quarantined) return null;
-    if (held) throw new PackdeckError("another copy is already switched off");
+    if (held) throw new PackdeckError("another copy is already switched off", "CONFLICT");
     const { confirmTarget, rawLink } = checkEntityQuarantine(home, input, allowRoots);
     return () => {
       confirmTarget();
@@ -1055,7 +1061,7 @@ export function checkedMove(home: string, input: QuarantineEntityInput, { enable
       return () => restoreQuarantinedEntity(home, original, allowRoots);
     };
   }
-  if (!held && quarantined) throw new PackdeckError(`quarantined ${input.entityKind} record missing`);
+  if (!held && quarantined) throw new PackdeckError(`quarantined ${input.entityKind} record missing`, "NOT_FOUND");
   if (!held) return null;
   checkEntityRestore(held, allowRoots);
   return () => {
@@ -1066,7 +1072,7 @@ export function checkedMove(home: string, input: QuarantineEntityInput, { enable
       // Windows gives a folder link back with a separator added to its target, so compare where the links lead.
       const leads = (target = "") => path.resolve(path.dirname(file), target);
       if (held.isSymlink ? leads(fs.readlinkSync(file)) !== leads(held.symlinkTarget) : writeDigest(file) !== digest) {
-        throw new PackdeckError(`${file} changed after restore`);
+        throw new PackdeckError(`${file} changed after restore`, "CONFLICT");
       }
       quarantineEntity(home, { ...held, targetPath: file }, allowRoots);
     };
@@ -1094,7 +1100,7 @@ export function runAllOrNone(steps: SwitchStep[]): void {
     }
     // A step can report that a copy or a switch record remains. Do not promise that nothing moved in that case.
     const reason = `${current} cannot be switched: ${error instanceof Error ? error.message : String(error)}`;
-    throw new PackdeckError([reason, ...left].join("; "), { cause: error });
+    throw new PackdeckError([reason, ...left].join("; "), { cause: error, code: left.length > 0 ? "RUNTIME_ERROR" : cliCodeOf(error) });
   }
 }
 
@@ -1113,7 +1119,7 @@ export function restoreAllQuarantinedEntities(
     const name = `${entry.entityKind} ${entry.name}`;
     try {
       if (run?.dry && restored.some((earlier) => path.resolve(earlier.originalPath) === path.resolve(entry.originalPath))) {
-        throw new PackdeckError(`Cannot restore ${entry.name}: ${entry.originalPath} already exists`);
+        throw new PackdeckError(`Cannot restore ${entry.name}: ${entry.originalPath} already exists`, "CONFLICT");
       }
       if (run?.dry) checkEntityRestore(entry, allowRoots);
       else restoreQuarantinedEntity(home, entry, allowRoots);

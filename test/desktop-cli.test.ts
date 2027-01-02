@@ -115,7 +115,7 @@ test("bounded check: parseCliInvocation enters headless CLI mode only for a lead
     }
   }
   assert.deepEqual(
-    parseCliInvocation(["/app/Packdeck", "--no-sandbox", "--ozone-platform=headless", "--disable-gpu", "--cli", "list"], true),
+    parseCliInvocation(["/app/Packdeck", "--no-sandbox", "--ozone-platform=headless", "--disable-gpu", "--log-level=3", "--cli", "list"], true),
     { mode: "cli", args: ["list"] },
   );
   assert.deepEqual(
@@ -201,7 +201,7 @@ test("buildShimContent quotes safely across Linux, macOS, and Windows, disables 
   assert.ok(!posix.includes("--ozone-platform=headless"));
 
   const linux = buildShimContent({ executable: "/opt/Packdeck/packdeck", args: [] }, "linux");
-  assert.ok(linux.includes("exec '/opt/Packdeck/packdeck' '--ozone-platform=headless' '--disable-gpu' --cli \"$@\"\n"));
+  assert.ok(linux.includes("exec '/opt/Packdeck/packdeck' '--ozone-platform=headless' '--disable-gpu' '--log-level=3' --cli \"$@\"\n"));
 
   const win = buildShimContent(
     { executable: "C:\\Users\\Jane %DOE%!\\AppData\\Local\\Programs\\Packdeck\\Packdeck.exe", args: [] },

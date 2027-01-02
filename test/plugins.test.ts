@@ -2266,7 +2266,7 @@ test("Agent review digest cannot be silently dropped on the command line", (t) =
   const run = spawnSync(process.execPath, [path.join(root, "src/cli.ts"), "plugins", "apply", proposal, "--digest"], {
     env: { HOME: dir, USERPROFILE: dir, PACKDECK_HOME: home, PACKDECK_REGISTER_CLI: "0" }, encoding: "utf8",
   });
-  assert.equal(run.status, 1);
+  assert.equal(run.status, 64);
   assert.match(run.stderr, /--digest/);
   assert.deepEqual(tree(home), before);
 });

@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { Finding } from "./checks.ts";
 import { assertCommandsStopped } from "./command-records.ts";
-import { couldNotOpen, isLeftOut, leftOutAt, type ClosedFolder } from "./closed-folders.ts";
+import { closedFolderCliCode, couldNotOpen, isLeftOut, leftOutAt, type ClosedFolder } from "./closed-folders.ts";
 import { credentialIn } from "./draft-requests.ts";
 import { agentRegistry, manifestPlugin, storedAgent } from "./agent-plugins.ts";
 import { checkedLogo, logoHash, logoPath, readLogo, saveLogo } from "./agent-logo.ts";
@@ -175,7 +175,7 @@ export function loadPlugins(home: string): Loaded {
     if (item && typeof item === "object" && typeof item.id === "string" && known.has(item.id)) saved.set(item.id, item);
     else if (item?.kind === "agent" && item.origin === "manifest") {
       const agent = storedAgent(item);
-      if (base.some((plugin) => plugin.id === agent.id)) throw new PackdeckError(`duplicate Agent ${agent.id}`);
+      if (base.some((plugin) => plugin.id === agent.id)) throw new PackdeckError(`duplicate Agent ${agent.id}`, "CONFLICT");
       base.push(agent);
     } else extra.push(record);
   }
@@ -258,7 +258,7 @@ const ID = /^(agent|link-source|warning|route|prompt|view|pack|profile|core):(.+
 
 export function parseChangeSet(value: unknown): ChangeSet {
   const bad = (reason: string): never => {
-    throw new PackdeckError(`not a change set: ${reason}`);
+    throw new PackdeckError(`not a change set: ${reason}`, "INVALID_USAGE");
   };
   if (typeof value !== "object" || value === null || Array.isArray(value)) return bad("it must be an object with an operations list");
   const record = value as Record<string, unknown>;
@@ -627,14 +627,14 @@ function inspectChangeSet(
       try {
         const before = registry();
         if (op.op === "add") {
-          if (agentIds.has(id) || !op.manifest || id !== `agent:${op.manifest.id}`) throw new PackdeckError(`${id} needs a new, matching Agent manifest`);
+          if (agentIds.has(id) || !op.manifest || id !== `agent:${op.manifest.id}`) throw new PackdeckError(`${id} needs a new, matching Agent manifest`, "INVALID_USAGE");
           const registration = resolveManifest(op.manifest, library.homes, before.all);
           const { spec, roots, stamps } = registration;
           for (const root of roots) {
             const pack = `installed:${root.id}`;
             checkInventorySlot(library.homes, root.id);
             if (steps.some(({ op }) => op.op === "add" && op.draft && samePackSlot(library.homes.packdeck, op.id.slice(5), pack, slots))) {
-              throw new PackdeckError(`${pack} conflicts with a library pack`);
+              throw new PackdeckError(`${pack} conflicts with a library pack`, "CONFLICT");
             }
           }
           const record = manifestPlugin(op.manifest);
@@ -655,10 +655,10 @@ function inspectChangeSet(
           added.push({ n, step, agent, roots });
           return;
         }
-        if (!known || known.removed) throw new PackdeckError(`no plugin ${id}`);
+        if (!known || known.removed) throw new PackdeckError(`no plugin ${id}`, "NOT_FOUND");
         const key = id.slice(6);
         if (op.op === "set") {
-          if (op.key !== "logo") throw new PackdeckError(`${id} has no setting ${op.key}`);
+          if (op.key !== "logo") throw new PackdeckError(`${id} has no setting ${op.key}`, "INVALID_USAGE");
           const logo = checkedLogo(op.value);
           known.settings = { ...known.settings, logo: logo ? logoHash(logo) : "letter" };
           steps.push({ op, text: `Change ${known.name} logo${logo ? "" : " to a letter tile"}`, agent: { record: structuredClone(known), logo, writeLogo: true } });
@@ -677,8 +677,8 @@ function inspectChangeSet(
         });
         if (!spec && (!remove || held.length)) {
           const closed = known.manifest ? manifestParents(known.manifest, library.homes).map(leftOutAt).find(Boolean) : undefined;
-          if (closed) throw new PackdeckError(`${known.name}: ${couldNotOpen(closed)}`);
-          throw new PackdeckError(`${known.name}: repair its folders before continuing`);
+          if (closed) throw new PackdeckError(`${known.name}: ${couldNotOpen(closed)}`, closedFolderCliCode(closed));
+          throw new PackdeckError(`${known.name}: repair its folders before continuing`, "REFUSED");
         }
         const restores: NonNullable<AgentStep["restores"]> = [];
         const destinations: string[] = [];
@@ -687,7 +687,7 @@ function inspectChangeSet(
             const only = held.filter((entry) => entry.packId === pack).map((entry) => entry.id);
             const entries = library.checkQuarantine(pack, only);
             for (const { destination, nestedIn } of entries) {
-              if (overlapsRestored(restoredPaths, destination, nestedIn)) throw new PackdeckError(`overlapping restores at ${destination}`);
+              if (overlapsRestored(restoredPaths, destination, nestedIn)) throw new PackdeckError(`overlapping restores at ${destination}`, "REFUSED");
               restoredPaths.add(normalizePath(destination));
               destinations.push(destination);
             }
@@ -709,7 +709,7 @@ function inspectChangeSet(
           if (holders.length) {
             const heldBy = holders.map((profile) => `profile:${profile.name}`);
             dependents.push({ id, heldBy });
-            throw new PackdeckError(`${pack} is held by ${heldBy.join(", ")}; remove it from those profiles first`);
+            throw new PackdeckError(`${pack} is held by ${heldBy.join(", ")}; remove it from those profiles first`, "REFUSED");
           }
           world.packs.delete(pack);
         }
@@ -785,7 +785,7 @@ function inspectChangeSet(
           const occupied = new Set(restoredPaths);
           for (const { destination, nestedIn } of entries) {
             if (overlapsRestored(occupied, destination, nestedIn)) {
-              throw new PackdeckError(`quarantined skills would restore to overlapping locations at ${destination}`);
+              throw new PackdeckError(`quarantined skills would restore to overlapping locations at ${destination}`, "REFUSED");
             }
             occupied.add(normalizePath(destination));
           }
@@ -1028,10 +1028,10 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
   const checkedTargets = { files: new Map<string, "codex" | "antigravity" | undefined>(), grokCopies: new Set<string>() };
   const sameSkills = new Map<AgentStep, (now: SkillRecord[]) => boolean>();
   const checked = inspectChangeSet(set, loaded.plugins, library, restores, "locked", readers, settingsHomes, checkedTargets, sameSkills, expected ? shown?.checkedOf(expected) : undefined);
-  if (!checked.ok) throw new PackdeckError(`the set is refused and nothing changed: ${checked.refusals.map((item) => `operation ${item.n}: ${item.text}`).join("; ")}`);
+  if (!checked.ok) throw new PackdeckError(`the set is refused and nothing changed: ${checked.refusals.map((item) => `operation ${item.n}: ${item.text}`).join("; ")}`, "REFUSED");
   if (expected !== undefined && expected !== checked.digest) {
     const changes = shown?.changesSince(expected, checked.bound);
-    throw new PackdeckError(`what this set would do differs from what was shown, so nothing changed${changes ? `: ${changes}. Review it again` : "; review it again"}`);
+    throw new PackdeckError(`what this set would do differs from what was shown, so nothing changed${changes ? `: ${changes}. Review it again` : "; review it again"}`, "CONFLICT");
   }
   const id = newId();
   const folder = saves(home, id);
@@ -1164,7 +1164,7 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
         const actual = resolved.get(manifest);
         const now = (actual?.roots ?? []).flatMap((root) => scanned.get(root.id) ?? rootSkills(root, loadQuarantine(home), { knownName: recordedName(home, root) }));
         if (!actual || JSON.stringify(actual.stamps) !== JSON.stringify(agent.identities) || !sameSkills.get(agent)!(now)) {
-          throw new PackdeckError(`${agent.record.name} folders or skills changed during Apply; review this set again`);
+          throw new PackdeckError(`${agent.record.name} folders or skills changed during Apply; review this set again`, "CONFLICT");
         }
       }
     }
@@ -1193,7 +1193,7 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
       touchesSettings: checked.touchesSettings,
     };
     atomicWrite(path.join(home, HISTORY_FILE), JSON.stringify({ ...history, sets: [...history.sets, entry].slice(-history.keep) }, null, 2) + "\n", () => {
-      if (readText(path.join(home, HISTORY_FILE)) !== historyText) throw new PackdeckError("History changed while this set ran");
+      if (readText(path.join(home, HISTORY_FILE)) !== historyText) throw new PackdeckError("History changed while this set ran", "CONFLICT");
     });
   }
   // Keep all recovery material while a pending record still names any of it.
@@ -1223,7 +1223,7 @@ onPluginReturned((home, set, file, to) => {
     }
   }
   if (moved) atomicWrite(historyPath, JSON.stringify(history, null, 2) + "\n", () => {
-    if (readText(historyPath) !== text) throw new PackdeckError("History changed while recovery rebound it");
+    if (readText(historyPath) !== text) throw new PackdeckError("History changed while recovery rebound it", "CONFLICT");
   });
 });
 
@@ -1242,7 +1242,7 @@ onPluginRebound((home, file, from, to) => {
     }
   }
   if (moved) atomicWrite(historyPath, JSON.stringify(history, null, 2) + "\n", () => {
-    if (readText(historyPath) !== text) throw new PackdeckError("History changed while recovery rebound it");
+    if (readText(historyPath) !== text) throw new PackdeckError("History changed while recovery rebound it", "CONFLICT");
   });
 });
 
@@ -1272,7 +1272,7 @@ export function applyFileSet(home: string, summary: string, files: Array<string 
       const entry: HistoryEntry = { id, at: now.toISOString(), summary: [summary], touchesSettings: false,
         targets: saved.map((item) => ({ ...item, after: pluginExpectedDigest(item.path) })) };
       atomicWrite(historyPath, JSON.stringify({ ...history, sets: [...history.sets, entry].slice(-history.keep) }, null, 2) + "\n", () => {
-        if (readText(historyPath) !== historyText) throw new PackdeckError("History changed while this set ran");
+        if (readText(historyPath) !== historyText) throw new PackdeckError("History changed while this set ran", "CONFLICT");
       });
     }, saved.map((item) => [item.path, item.before] as const));
   } catch (error) {
@@ -1426,7 +1426,7 @@ export function rebindCodexJournalUpdate(home: string, before: JournalView, expe
     }
     if (moved) {
       atomicWrite(historyPath, JSON.stringify(history, null, 2) + "\n", () => {
-        if (readText(historyPath) !== historyText) throw new PackdeckError("History changed while updating Codex journal");
+        if (readText(historyPath) !== historyText) throw new PackdeckError("History changed while updating Codex journal", "CONFLICT");
       });
     }
   } catch {
@@ -1624,12 +1624,12 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
   assertCommandsStopped(home);
   const history = readHistory(home);
   const newest = history.sets.at(-1);
-  if (!newest) throw new PackdeckError("there is no set to undo");
+  if (!newest) throw new PackdeckError("there is no set to undo", "NOT_FOUND");
   const entry = structuredClone(newest);
-  if (expected !== undefined && expected !== entry.id) throw new PackdeckError("a newer set was applied since this History was read, so nothing changed; look at it again");
+  if (expected !== undefined && expected !== entry.id) throw new PackdeckError("a newer set was applied since this History was read, so nothing changed; look at it again", "CONFLICT");
   const closedGrok = new Map<string, { key: string; closed: ClosedFolder }>();
   const trouble = undoTrouble(home, host, entry, closedGrok);
-  if (trouble) throw new PackdeckError(`Undo is refused and nothing changed: ${trouble}`);
+  if (trouble) throw new PackdeckError(`Undo is refused and nothing changed: ${trouble}`, "REFUSED");
   const isSkipped = (item: Saved) => isLeftOut(item.path) || closedGrok.has(item.path);
   const reverted = (item: Saved) => changed(item) && !isSkipped(item);
   const heldGrokKeys = new Set([...closedGrok.values()].map(({ key }) => key));
@@ -1751,7 +1751,7 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
       if (found !== liveJournal) {
         const view = journal.afterJournal === undefined ? null : journalView(journal.path);
         if (!view || view.digest !== found || !journalStill(journal, view)) {
-          throw new PackdeckError(`${path.basename(journal.path)} changed after this set (${journal.path}); Undo would overwrite that change`);
+          throw new PackdeckError(`${path.basename(journal.path)} changed after this set (${journal.path}); Undo would overwrite that change`, "CONFLICT");
         }
         liveJournal = found;
       }
@@ -1771,23 +1771,23 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
         const source = path.join(read, path.basename(generated));
         fs.cpSync(generated, source, { recursive: true, verbatimSymlinks: true });
         // The bytes read here are what is checked: a plugin that changed after Undo verified it, before or during the copy, differs.
-        if (digest(source) !== verifiedFor(item)) throw new PackdeckError(`the plugin for ${item.path} changed after Undo checked it, or while it was copied`);
+        if (digest(source) !== verifiedFor(item)) throw new PackdeckError(`the plugin for ${item.path} changed after Undo checked it, or while it was copied`, "CONFLICT");
         hash = (writeGrokCopy ??= host.grokCopies())(source, staged);
       } finally {
         removeTree(read, true);
       }
       const made = { digest: digest(staged), custody: host.grokCustody(staged).custody };
-      if (made.custody?.hash !== hash) throw new PackdeckError(`the plugin Undo staged for ${item.path} changed while it was made`);
+      if (made.custody?.hash !== hash) throw new PackdeckError(`the plugin Undo staged for ${item.path} changed while it was made`, "CONFLICT");
       installed.set(item.path, made);
       return staged;
     }, (item, replacement) => {
       const refused = grokNotOwned(host, item);
-      if (refused) throw new PackdeckError(refused);
+      if (refused) throw new PackdeckError(refused, "REFUSED");
       const made = installed.get(item.path);
       if (made && replacement !== undefined) {
         const now = host.grokCustody(replacement).custody;
         if (digest(replacement) !== made.digest || !now || !made.custody || now.identity !== made.custody.identity || now.hash !== made.custody.hash) {
-          throw new PackdeckError(`the plugin Undo staged for ${item.path} changed before it was installed`);
+          throw new PackdeckError(`the plugin Undo staged for ${item.path} changed before it was installed`, "CONFLICT");
         }
       }
     }, isRefresh);
@@ -1799,13 +1799,13 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
       const made = installed.get(item.path);
       if (made) {
         if (digest(item.path) !== made.digest || !live || !made.custody || live.identity !== made.custody.identity || live.hash !== made.custody.hash) {
-          throw new PackdeckError(`${item.path} is not the plugin Undo installed`);
+          throw new PackdeckError(`${item.path} is not the plugin Undo installed`, "CONFLICT");
         }
         grokBound.set(item.path, { key, custody: made.custody });
       } else if (!changed(item)) {
         if (!grokRecordMoved(host, entry, copies, item)) continue;
         const refused = grokNotOwned(host, item);
-        if (refused) throw new PackdeckError(refused);
+        if (refused) throw new PackdeckError(refused, "REFUSED");
         grokBound.set(item.path, { key, custody: live });
       } else grokBound.set(item.path, { key, custody: live });
     }
@@ -1855,7 +1855,7 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
       }
     }
     const guardHistory = () => {
-      if (readText(historyPath) !== historyText) throw new PackdeckError("History changed while Undo was running");
+      if (readText(historyPath) !== historyText) throw new PackdeckError("History changed while Undo was running", "CONFLICT");
     };
     if (earlier === null) {
       guardHistory();

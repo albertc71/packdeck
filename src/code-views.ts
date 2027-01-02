@@ -13,7 +13,7 @@ import { bounded, copyPackage, hash, installed, slug, type Kind } from "./view-p
 const exists = (file: string) => fs.lstatSync(file, { throwIfNoEntry: false }) !== undefined;
 const revoked = "Code off. Review this installation again in Plugins.";
 const uncertain = "Code withdrawal could not be confirmed. Do not run code until you repair storage and run Restore.";
-const stale = () => new PackdeckError("This plugin review or view is no longer current");
+const stale = () => new PackdeckError("This plugin review or view is no longer current", "CONFLICT");
 const uuid = () => randomBytes(16).toString("hex");
 const root = (home: string) => path.join(home, ".code-views");
 const permits = (home: string) => path.join(root(home), "permissions");
@@ -30,7 +30,7 @@ const active = (home: string) => path.join(root(home), "running");
 const warning = (home: string) => exists(active(home)) ? "A worker may still be stopping. Its result cannot be used; stop not confirmed." : "";
 
 function plain(dir: string) {
-  if (!fs.lstatSync(dir).isDirectory() || fs.realpathSync.native(dir) !== dir) throw new PackdeckError("Code storage needs a plain local folder");
+  if (!fs.lstatSync(dir).isDirectory() || fs.realpathSync.native(dir) !== dir) throw new PackdeckError("Code storage needs a plain local folder", "REFUSED");
 }
 function sync(dir: string) {
   const fd = fs.openSync(dir, "r");
@@ -148,12 +148,12 @@ export function codeViews(folder: string, environment: () => Homes = () => homes
     }, released);
   }
   function ready(id: string) {
-    if (process.platform !== "linux" || process.arch !== "x64") throw new PackdeckError("Code off: only the Linux x64 worker is verified");
-    if (exists(blocked(home))) throw new PackdeckError("Code off. Repair storage and run Restore before using code.");
-    if (pluginRecoveryPending(home)) throw new PackdeckError("Finish interrupted library recovery before using code");
+    if (process.platform !== "linux" || process.arch !== "x64") throw new PackdeckError("Code off: only the Linux x64 worker is verified", "REFUSED");
+    if (exists(blocked(home))) throw new PackdeckError("Code off. Repair storage and run Restore before using code.", "REFUSED");
+    if (pluginRecoveryPending(home)) throw new PackdeckError("Finish interrupted library recovery before using code", "REFUSED");
     if (loadPlugins(home).extra.some(entry => (entry as { id?: unknown })?.id === id)) {
       forget(home, id);
-      throw new PackdeckError("Conflicting plugin record. Permission withdrawn.");
+      throw new PackdeckError("Conflicting plugin record. Permission withdrawn.", "REFUSED");
     }
   }
   function write(scope: Scope, mode: Mode) {
@@ -181,8 +181,9 @@ export function codeViews(folder: string, environment: () => Homes = () => homes
     let pkg;
     try { pkg = installed(home, file(id), id); }
     catch (cause) {
+      const missing = (cause as NodeJS.ErrnoException)?.code === "ENOENT" && !exists(file(id));
       forget(home, id);
-      throw new PackdeckError("Package missing or damaged. Code off; remove it and add again.", { cause });
+      throw new PackdeckError("Package missing or damaged. Code off; remove it and add again.", { cause, ...(missing ? { code: "NOT_FOUND" as const } : {}) });
     }
     try { pkg = bound(pkg); }
     catch (cause) {
@@ -199,19 +200,19 @@ export function codeViews(folder: string, environment: () => Homes = () => homes
             bounded(seal(home, id), 64).bytes.toString() === hash(stamp + data.toString())) return { ...pkg, mode: mode as Mode, generation: generation as string };
       } catch { /* An unreadable permit must also be retired before a retry. */ }
       forget(home, id);
-      throw new PackdeckError("Code or permission changed. Permission withdrawn.");
+      throw new PackdeckError("Code or permission changed. Permission withdrawn.", "REFUSED");
     }
     if (exists(seal(home, id))) forget(home, id);
     return { ...pkg, mode: null, generation: null };
   }
   function info(id: string) {
     const { scope, mode } = current(id);
-    if (exists(blocked(home))) throw new PackdeckError("Code off. Repair storage and run Restore before using code.");
+    if (exists(blocked(home))) throw new PackdeckError("Code off. Repair storage and run Restore before using code.", "REFUSED");
     return { ...scope, enabled: mode === "on", approved: mode === "on" || mode === "off" };
   }
   function authorize(id: string, generation?: string) {
     const pkg = current(id);
-    if (pkg.mode !== "on" || !pkg.generation) throw new PackdeckError(revoked);
+    if (pkg.mode !== "on" || !pkg.generation) throw new PackdeckError(revoked, "REFUSED");
     if (generation && pkg.generation !== generation) throw stale();
     ready(id);
     fs.accessSync(root(home), fs.constants.W_OK);
@@ -240,13 +241,13 @@ export function codeViews(folder: string, environment: () => Homes = () => homes
       // Everything that was read for the preview must still be what is there.
       const unchanged = () => {
         const now = readSettings(binding.file);
-        if (now.stamp !== settings.stamp || now.text !== settings.text) throw new PackdeckError(`${binding.file} changed; choose the skill again`);
+        if (now.stamp !== settings.stamp || now.text !== settings.text) throw new PackdeckError(`${binding.file} changed; choose the skill again`, "CONFLICT");
       };
       const still = () => {
         authorize(id, approved);
         assertHarnessOn(homes(), binding);
         unchanged();
-        if (!harnessSkills(homes(), binding).some(skill => !skill.problem && skill.name === row.name && skill.directory === row.directory)) throw new PackdeckError(`${row.name} moved or changed; choose it again`);
+        if (!harnessSkills(homes(), binding).some(skill => !skill.problem && skill.name === row.name && skill.directory === row.directory)) throw new PackdeckError(`${row.name} moved or changed; choose it again`, "CONFLICT");
       };
       return { input, unchanged: () => { still(); return true; }, state: { binding, settings, entry, form, unchanged, still } };
     }, invoke, signal, (value, { state: { binding, settings, entry, form, unchanged, still } }) => {
@@ -268,7 +269,7 @@ export function codeViews(folder: string, environment: () => Homes = () => homes
           return withWriteLock(home, () => {
             still();
             const records = readRecords(home);
-            if (records.length >= 256) throw new PackdeckError("Run Restore before switching more skills; the record of switches is full");
+            if (records.length >= 256) throw new PackdeckError("Run Restore before switching more skills; the record of switches is full", "REFUSED");
             const record = path.join(home, RECORD_FILE);
             const set = applyFileSet(home, `Switch ${row.name} ${enabled ? "on" : "off"} for ${binding.name} in ${binding.file}`, [record, { path: binding.file, settingsFile: true }], () => {
               atomicWrite(record, recordText([...records, switchRecord(binding, row.name, enabled, settings.text, next)]));
@@ -278,7 +279,7 @@ export function codeViews(folder: string, environment: () => Homes = () => homes
           }, released, undefined, () => {
             // Only a process with an engine open can finish recovery: without its rebuild, a hook or server whose yes was
             // taken back would return.
-            if (pluginRecoveryPending(home)) throw new PackdeckError("Finish interrupted library recovery before using code");
+            if (pluginRecoveryPending(home)) throw new PackdeckError("Finish interrupted library recovery before using code", "REFUSED");
           });
         },
       };
@@ -305,8 +306,8 @@ export function codeViews(folder: string, environment: () => Homes = () => homes
       return lock(() => {
         ready(pkg.id);
         if (!exists(root(home))) fs.mkdirSync(root(home), { mode: 0o700 });
-        if (exists(file(pkg.id))) throw new PackdeckError("Duplicate ID. Remove the old installation before replacing it.");
-        if (fs.readdirSync(root(home)).filter(n => n.endsWith(".pkg")).length >= 16) throw new PackdeckError("At most 16 local plugins");
+        if (exists(file(pkg.id))) throw new PackdeckError("Duplicate ID. Remove the old installation before replacing it.", "CONFLICT");
+        if (fs.readdirSync(root(home)).filter(n => n.endsWith(".pkg")).length >= 16) throw new PackdeckError("At most 16 local plugins", "REFUSED");
         // A switch for a harness the host cannot bind is refused before anything is kept.
         if (pkg.template !== undefined) bindHarness(homes(), pkg.destination, pkg.template as Template);
         forget(home, pkg.id);
@@ -326,7 +327,7 @@ export function codeViews(folder: string, environment: () => Homes = () => homes
     }),
     switch: (id: string, enabled: boolean) => lock(() => {
       const { scope, mode } = current(id);
-      if (typeof enabled !== "boolean" || (mode !== "on" && mode !== "off")) throw new PackdeckError(revoked);
+      if (typeof enabled !== "boolean" || (mode !== "on" && mode !== "off")) throw new PackdeckError(revoked, "REFUSED");
       if (enabled) ready(id);
       write(scope, enabled ? "on" : "off");
       return { id, enabled, notice: warning(home) };
@@ -336,7 +337,7 @@ export function codeViews(folder: string, environment: () => Homes = () => homes
     review: (id: string) => lock(() => {
       ready(id);
       const { scope, mode } = current(id);
-      if (mode === "off" || mode === "on") throw new PackdeckError("Revoke the existing permission first");
+      if (mode === "off" || mode === "on") throw new PackdeckError("Revoke the existing permission first", "REFUSED");
       // Settings the host cannot switch are refused before anyone is asked to approve.
       if (scope.binding) choices(scope.binding);
       const challenge = write(scope, "review");
@@ -378,7 +379,7 @@ export function codeViews(folder: string, environment: () => Homes = () => homes
     switches: (id: string) => lock(() => {
       const { scope, generation } = authorize(id);
       const binding = scope.binding;
-      if (!binding) throw new PackdeckError("This plugin shows a view and switches nothing");
+      if (!binding) throw new PackdeckError("This plugin shows a view and switches nothing", "INVALID_USAGE");
       assertHarnessOn(homes(), binding);
       const rows = choices(binding).map(row => ({ ref: uuid(), ...row }));
       return {
@@ -411,7 +412,7 @@ export function codeViews(folder: string, environment: () => Homes = () => homes
       const { module, scope, generation } = authorize(id);
       if (scope.point !== point) {
         throw new PackdeckError(point === "view" && scope.point === "harness" ? "This plugin switches a setting; choose a skill instead"
-          : point === "harness" && scope.point === "view" ? "This plugin shows a view and switches nothing" : `${id} is not a ${point} plugin`);
+          : point === "harness" && scope.point === "view" ? "This plugin shows a view and switches nothing" : `${id} is not a ${point} plugin`, "INVALID_USAGE");
       }
       const { input, unchanged, state } = prepare(scope);
       function verify() {
@@ -422,7 +423,7 @@ export function codeViews(folder: string, environment: () => Homes = () => homes
       if (exists(active(home))) {
         const owner = JSON.parse(bounded(active(home), 256).bytes.toString());
         if (!Number.isSafeInteger(owner.pid) || owner.pid <= 0) throw stale();
-        try { process.kill(owner.pid, 0); throw new PackdeckError("A local plugin is already running"); }
+        try { process.kill(owner.pid, 0); throw new PackdeckError("A local plugin is already running", "CONFLICT"); }
         catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
       }
       publish(active(home), JSON.stringify({ pid: process.pid, op }));

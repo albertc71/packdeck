@@ -746,7 +746,7 @@ test("a missing or invalid window does not run the audit", (t) => {
   const { homes, tmp } = makeFixture(t);
   for (const value of [[], ["0"], ["1.5"], ["9007199254740992"]]) {
     const result = spawnSync(process.execPath, [bin, "blind-spots", "--context-window", ...value], { env: fixtureEnv(homes, tmp), encoding: "utf8" });
-    assert.equal(result.status, 1);
+    assert.equal(result.status, 64);
     assert.match(result.stderr, /needs a positive whole number of tokens/);
     assert.equal(result.stdout, "");
   }
@@ -765,7 +765,7 @@ test("the audit refuses an option it does not know or a value given the wrong wa
   ];
   for (const [args, message] of cases) {
     const result = spawnSync(process.execPath, [bin, "blind-spots", ...args], { env: fixtureEnv(homes, tmp), encoding: "utf8" });
-    assert.equal(result.status, 1, args.join(" "));
+    assert.equal(result.status, 64, args.join(" "));
     assert.match(result.stderr, message);
     assert.equal(result.stdout, "", args.join(" "));
   }
