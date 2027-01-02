@@ -630,13 +630,15 @@ export function restoreQuarantinedSkill(home: string, entry: QuarantineEntry, al
     if (entry.sha256 && hashSkill(entry.quarantinePath) !== entry.sha256) {
       throw new PackdeckError(`Cannot restore ${entry.name}: quarantined folder no longer matches the recorded skill`, "CONFLICT");
     }
+    // The folders on the way to the inner skills, each after the one around it. The first is the skill's own.
+    const folders = [...new Set(present.flatMap((rel) => rel.split("/").map((_, depth, parts) => parts.slice(0, depth).join("/"))))];
+    // Those that the outer skill lacks, which putIn makes. One that is there but cannot be looked at is not among them.
+    const lacking = folders.filter((rel) => !fs.lstatSync(path.join(entry.quarantinePath, rel), { throwIfNoEntry: false }));
     // Set the temporary outer shell aside, put the original outer folder back whole (preserving its
     // permissions), then move each already-restored inner skill into it before pruning the shell.
     const aside = path.join(path.dirname(entry.originalPath), `.packdeck-merge-${randomUUID()}`);
     checkWriteRoute(aside);
     fs.renameSync(entry.originalPath, aside);
-    // The folders on the way to the inner skills, each after the one around it. The first is the skill's own.
-    const folders = [...new Set(present.flatMap((rel) => rel.split("/").map((_, depth, parts) => parts.slice(0, depth).join("/"))))];
     const beside = (rel: string) => path.join(aside, rel), within = (rel: string) => path.join(entry.originalPath, rel);
     // Each folder by itself: the ones above can be reached through a link by now and still hold these same ones.
     const kept = new Map<string, string | null>();
@@ -645,21 +647,19 @@ export function restoreQuarantinedSkill(home: string, entry: QuarantineEntry, al
     for (const rel of present) kept.set(beside(rel), identity(beside(rel))).set(within(rel), identity(beside(rel)));
     const same = (places: string[]) => {
       for (const place of places) {
-        const now = identity(place);
-        if (!now || now !== kept.get(place)) throw new PackdeckError(`${place} is no longer the same folder, so Packdeck left it alone`);
+        const now = identity(place), before = kept.get(place);
+        if (!now || now !== before) throw new PackdeckError(`${place} ${before ? "is no longer the same folder" : "could not be checked"}, so Packdeck left it alone`);
       }
     };
     const check = () => same(folders.map(beside));
-    // Without those that the outer skill lacks, until they are made.
-    const checkRoute = (...inner: string[]) => same([...folders.map(beside), ...folders.map(within).filter((folder) => kept.get(folder)), ...inner]);
-    const inside: string[] = [], createdDirs: string[] = [];
+    const inside: string[] = [], created: string[] = [];
+    const checkRoute = (...inner: string[]) => same([...folders.map(beside), ...folders.filter((rel) => !lacking.includes(rel) || created.includes(rel)).map(within), ...inner]);
     const putIn = () => {
-      for (const folder of folders.map(within)) {
-        if (kept.get(folder)) continue;
+      for (const rel of lacking.filter((rel) => !created.includes(rel))) {
         checkRoute();
-        fs.mkdirSync(folder);
-        createdDirs.push(folder);
-        kept.set(folder, identity(folder));
+        fs.mkdirSync(within(rel));
+        created.push(rel);
+        kept.set(within(rel), identity(within(rel)));
       }
       for (const rel of present.filter((rel) => !inside.includes(rel))) {
         checkRoute(beside(rel));
@@ -677,11 +677,10 @@ export function restoreQuarantinedSkill(home: string, entry: QuarantineEntry, al
         moveInto(within(rel), beside(rel));
         inside.pop();
       }
-      for (const folder of [...createdDirs].reverse()) {
+      for (const rel of [...created].reverse()) {
         checkRoute();
-        fs.rmdirSync(folder);
-        kept.delete(folder);
-        createdDirs.pop();
+        fs.rmdirSync(within(rel));
+        created.pop();
       }
     };
     const leftovers: Leftover[] = [];

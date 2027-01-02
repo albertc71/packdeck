@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test, { mock } from "node:test";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { restoreQuarantinedSkill, switchRoutes, undoMergedRestore } from "../src/quarantine.ts";
@@ -397,6 +397,18 @@ const around = ({ own }: Places) => {
   if (fs.existsSync(path.join(`${own}-before`, "ops"))) fs.renameSync(path.join(`${own}-before`, "ops"), path.join(own, "ops"));
   return own;
 };
+// The first look at a folder that Packdeck has just made fails.
+const unread = (folder: string) => {
+  const look = fs.lstatSync;
+  const failing = mock.method(fs, "lstatSync", (file: string, options?: fs.StatSyncOptions) => {
+    const found = look(file, options);
+    if (file !== folder || !found) return found;
+    failing.mock.restore();
+    throw Object.assign(new Error("input/output error"), { code: "EIO" });
+  });
+  return folder;
+};
+const unseen = "the folder made for them cannot be looked at";
 const swaps: Record<string, { put: (places: Places) => string; when: string[]; bare?: boolean }> = {
   "the kept folder is another one": { put: ({ kept }) => other(kept), when: [early, ...undoes, off, over] },
   "the kept folder is a link": { put: ({ kept, elsewhere }) => linked(kept, elsewhere), when: [...undoes, off, over] },
@@ -415,6 +427,7 @@ const swaps: Record<string, { put: (places: Places) => string; when: string[]; b
   // Git keeps no empty folder, so the one that the skills inside go in can be missing until Packdeck makes it.
   "the skill around it, off without a folder for them, is another one": { put: around, when: [early, ...emptied, returns], bare: true },
   "the folder made for them is another one": { put: ({ own }) => other(path.join(own, "ops")), when: [stuck, ...emptied], bare: true },
+  [unseen]: { put: ({ own }) => unread(path.join(own, "ops")), when: [early, returns], bare: true },
 };
 for (const [what, { put, when, bare }] of Object.entries(swaps)) for (const moment of when) {
   test(`a switch back on around two skills that are on leaves alone and names what somebody put there: ${what} when ${moment}`, (t) => {
@@ -462,7 +475,7 @@ for (const [what, { put, when, bare }] of Object.entries(swaps)) for (const mome
     });
     assert.throws(() => turn("triage", true), (error: Error) => {
       // Once the record is saved, an undo first looks at the folder around it.
-      const said = what === fresh ? `removal of ${swapped} did not finish` : what.includes("new one") ? `${swapped} already exists` :
+      const said = what === fresh ? `removal of ${swapped} did not finish` : what.includes("new one") ? `${swapped} already exists` : what === unseen ? `${swapped} could not be checked, so Packdeck left it alone` :
         swapped === own && moment === undoes[1] ? "Cannot switch triage: its folder or a parent changed" : `${swapped} is no longer the same folder, so Packdeck left it alone`;
       assert.ok(error.message.includes(said), error.message);
       // The skills inside are in the kept folder by then, so that is named too.
@@ -476,7 +489,9 @@ for (const [what, { put, when, bare }] of Object.entries(swaps)) for (const mome
     // With no skill in it and nothing wrong there, the kept folder can go.
     // With another in its place, the skill around it still goes back.
     const stays = (file: string) => moment === early && swapped === kept ? file.startsWith(kept) : !file.includes(".packdeck-merge-") || swapped.includes(".packdeck-merge-") || !undoes.includes(moment);
-    assert.deepEqual(all().filter(stays), left.filter(stays));
+    const now = all(), mine = what === unseen ? now.filter((file) => file.startsWith(`${swapped} `)) : [];
+    assert.equal(mine.length, what === unseen ? 1 : 0);
+    assert.deepEqual(now.filter((file) => stays(file) && !mine.includes(file)), left.filter(stays));
     assert.equal(read(moment === off || moment === early && swapped === kept ? held : own), text("triage", "support"));
     assert.equal(loadQuarantine(homes.packdeck).some(({ name }) => name === "triage"), [early, stuck, undoes[0], emptied[0], off].includes(moment));
   });
