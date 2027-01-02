@@ -9,7 +9,7 @@ import test, { type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
-import { loadEntityQuarantine } from "../src/store.ts";
+import { cliCodeOf, loadEntityQuarantine, type CliErrorCode } from "../src/store.ts";
 import { diskKind, giveName, makeFolders, removeEntries, WindowsEntryError } from "../src/windows-entries.ts";
 import { denyRead } from "./deny-read.ts";
 import { scratchFolder } from "./scratch-folder.ts";
@@ -1075,23 +1075,50 @@ if (process.platform === "linux") for (const on of [false, true]) for (const { w
   assert.deepEqual([stand(to), under(from), recorded()], [original, [], on ? [] : ["planner"]]);
 });
 
+// Runs something as the copy gets its first file.
+const asItCopies = (t: TestContext, run: () => void) => {
+  const { openSync } = fs;
+  let ran = false;
+  t.mock.method(fs, "openSync", (file: string, flags?: fs.OpenMode, mode?: fs.Mode) => {
+    if (!ran && makesFile(flags) && isInCopy(file)) { ran = true; run(); }
+    return openSync(file, flags ?? "r", mode);
+  });
+};
+
 // Intent: "with nothing lost", for a folder somebody adds to the subagent once its folders are copied: it would be missing from the
 // copy.
 for (const on of [false, true]) for (const system of systems) moveTest(`a subagent switched ${on ? "back on" : "off"}${system} stays where it was when somebody adds a folder to it meanwhile, and a later try works`, (t) => {
   const { live, parked, recorded, turn } = setupOn(t, system);
   if (on) turn(false);
-  const [from, to] = on ? [parked, live] : [live, parked], before = recorded(), { openSync } = fs, folder = path.join(from, "templates");
-  let added = false;
-  t.mock.method(fs, "openSync", (file: string, flags?: fs.OpenMode, mode?: fs.Mode) => {
-    if (!added && makesFile(flags) && isInCopy(file)) { added = true; addByHand(path.join(folder, "drafts")); }
-    return openSync(file, flags ?? "r", mode);
-  });
+  const [from, to] = on ? [parked, live] : [live, parked], before = recorded(), folder = path.join(from, "templates");
+  asItCopies(t, () => addByHand(path.join(folder, "drafts")));
   assert.throws(() => turn(on), (error: Error) => { assert.equal(reason(error.message), `Cannot switch planner: ${folder} changed while Packdeck moved it`); return true; });
   assert.deepEqual([fs.readdirSync(path.join(folder, "drafts")), beside(to), recorded()], [["notes.md"], [], before]);
   if (on) fs.rmSync(path.join(folder, "drafts"), { recursive: true });
   const left = under(from);
   turn(on);
   assert.deepEqual([under(to), under(from)], [left, []]);
+});
+
+// Intent: docs/commands.md, "Exit codes": a conflict is a "concurrent change, or already-exists conflict", a refusal comes from a "safety check",
+// and anything else that stops a switch is a "Runtime, I/O, or verification mismatch failure", also where a copy between disks stops.
+const ends: { what: string; code: CliErrorCode; says: RegExp; stop: (t: TestContext, from: string, to: string) => unknown }[] = [
+  { what: "a file it cannot read", code: "RUNTIME_ERROR", says: /could not read/, stop: (_, from) => denyRead(path.join(from, "templates", "minor.md")) },
+  { what: "an unfinished copy it cannot clean up", code: "RUNTIME_ERROR", says: /could not clean up/, stop: (t) => afterCopy(t, (hidden) => { moveAway(hidden); addByHand(hidden); }) },
+  { what: "a change that leaves its copy at the place", code: "RUNTIME_ERROR", says: /changed while Packdeck moved it\. Packdeck left its copy of planner at/, stop: (t, from) => afterCopy(t, () => addByHand(path.join(from, "templates", "drafts"))) },
+  { what: "something at the place by then", code: "CONFLICT", says: /already exists/, stop: (t, _, to) => afterCopy(t, () => fs.mkdirSync(to)) },
+  { what: "a change to the folder as it is copied", code: "CONFLICT", says: /changed while Packdeck moved it(?!.*left its copy)/, stop: (t, from) => asItCopies(t, () => addByHand(path.join(from, "templates", "drafts"))) },
+  { what: "a disk of an unknown kind", code: "REFUSED", says: /could not make sure/, stop: (t, _, to) => unknownDisk(t, path.dirname(to)) },
+  ...(windows ? [] : [{ what: "a closed folder that somebody opened", code: "CONFLICT" as const, says: /is not as Packdeck left it/, stop: (_: TestContext, __: string, to: string) => { dropHidden(to); makeHidden(to); fs.chmodSync(path.join(path.dirname(to), HIDDEN), 0o755); } }]),
+];
+for (const on of [false, true]) for (const { what, code, says, stop } of ends) moveTest(`switching a subagent ${on ? "back on" : "off"} across disks ends with ${code} for ${what}`, (t) => {
+  const { live, parked, turn } = setup(t);
+  if (on) turn(false);
+  const [from, to] = on ? [parked, live] : [live, parked];
+  fs.mkdirSync(path.dirname(to), { recursive: true });
+  const clear = stop(t, from, to);
+  assert.throws(() => turn(on), (error: Error) => { assert.match(error.message, says); assert.equal(cliCodeOf(error) ?? "RUNTIME_ERROR", code); return true; });
+  if (typeof clear === "function") clear();
 });
 
 // Intent: docs/hooks.md, "with nothing lost", for the reports others wait for: the app watches these folders by itself, in

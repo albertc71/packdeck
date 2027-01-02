@@ -64,10 +64,10 @@ function undoOrReport(cause: unknown, remaining: string | (() => string), undo: 
     const why = typeof remaining === "string" && failure instanceof PackdeckError && !failure.message.includes(said) ? ` ${failure.message}` : "";
     const more = stays(), message = `${said}. ${typeof remaining === "string" ? remaining : remaining()}${why}${more && ` ${more}.`}`;
     // What stays of the copy of one skill is no reason to stop the switch of the others, whose report ends each reason itself.
-    throw cause instanceof SkillStaysOnError ? new SkillStaysOnError(message.replace(/\.$/, "")) : new AggregateError([cause, failure], message, { cause });
+    throw cause instanceof SkillStaysOnError ? SkillStaysOnError.withCode("RUNTIME_ERROR", message.replace(/\.$/, "")) : new AggregateError([cause, failure], message, { cause });
   }
   const more = stays();
-  if (more && cause instanceof SkillStaysOnError) throw new SkillStaysOnError(...cause.reasons, more);
+  if (more && cause instanceof SkillStaysOnError) throw SkillStaysOnError.withCode(cause.cliCode!, ...cause.reasons, more);
   if (more && cause instanceof Error) cause.message += `. ${more}`;
   throw cause;
 }
@@ -151,11 +151,18 @@ function timeOf(ms: number): number | Date {
 
 // Thrown while the original is in place and unrecorded, about what keeps only that one from moving: something in its way, or a
 // copy that could be somebody's own.
-class MoveRefusedError extends Error {}
+class MoveRefusedError extends Error {
+  readonly cliCode: CliErrorCode;
+  constructor(message: string, code: CliErrorCode) {
+    super(message);
+    this.cliCode = code;
+  }
+}
 
-const lost = (file: string) => new MoveRefusedError(`${file} was moved, changed or replaced, or could not be checked`);
-const taken = (place: string) => new MoveRefusedError(`${place} already exists`);
-const spoiled = (place: string) => new MoveRefusedError(`${place} is not as Packdeck left it. Check it and move it away before you try again`);
+const lost = (file: string) => new MoveRefusedError(`${file} was moved, changed or replaced, or could not be checked`, "CONFLICT");
+const taken = (place: string) => new MoveRefusedError(`${place} already exists`, "CONFLICT");
+const spoiled = (place: string) => new MoveRefusedError(`${place} is not as Packdeck left it. Check it and move it away before you try again`, "CONFLICT");
+const changed = (place: string) => Object.assign(new Error(`${place} changed while Packdeck moved it`), { cliCode: "CONFLICT" as const });
 
 const hiddenIn = (folder: string) => path.join(folder, `.packdeck-move-${randomUUID()}`);
 
@@ -204,7 +211,7 @@ const LINUX_DISKS = new Set(Object.values({
 }));
 
 type Refuse = (why: string) => Error;
-const refuseCopy = (beside: string): Refuse => (why) => new MoveRefusedError(`Packdeck could not make sure that nobody else changes its copy in ${beside} (${why}), so it moved nothing`);
+const refuseCopy = (beside: string): Refuse => (why) => new MoveRefusedError(`Packdeck could not make sure that nobody else changes its copy in ${beside} (${why}), so it moved nothing`, "REFUSED");
 const OPEN_TO_OTHERS = "others could look into a closed folder there", BUSY = "more changes there than it can follow";
 
 // macOS joins its reports about one name, so there Packdeck can tell on no disk. checkWriteRoute, which comes first, lets no
@@ -496,7 +503,7 @@ function removeMade(copy: string, own: Own, inside: Inside, at: (file: string) =
   each(files.reverse(), (file, info) => info.isDirectory() ? fs.rmdirSync(inFolder(file)) : fs.unlinkSync(inFolder(file)));
 }
 
-const wouldLose = (file: string, what: string) => new MoveRefusedError(`Packdeck cannot copy ${file} to another disk with all that Windows keeps with it (${what}), so it moved nothing`);
+const wouldLose = (file: string, what: string) => new MoveRefusedError(`Packdeck cannot copy ${file} to another disk with all that Windows keeps with it (${what}), so it moved nothing`, "REFUSED");
 
 // Windows keeps in a second stream of a file that it came from the web, and warns before it runs such a file. A file without
 // that stream, and a disk without streams, are both "not found".
@@ -542,7 +549,7 @@ function keptWith(file: string): { what: string; file: string }[] {
   const { error, stdout } = runPowerShell(WINDOWS_EXTRAS, { env: { PACKDECK_MOVE_FROM: file } });
   const told = (stdout ?? "").trimEnd().split(/\r?\n/).map((line) => line.split("|").map((text) => String.fromCharCode(...text.split(" ").filter(Boolean).map(Number))));
   const [done, why] = told.pop()!;
-  if (error || done || why !== "") throw new MoveRefusedError(`Packdeck could not find out what else Windows keeps with ${file} (${error?.message || why || "PowerShell did not tell"}), so it moved nothing`);
+  if (error || done || why !== "") throw new MoveRefusedError(`Packdeck could not find out what else Windows keeps with ${file} (${error?.message || why || "PowerShell did not tell"}), so it moved nothing`, "RUNTIME_ERROR");
   return told.map(([what, of]) => ({ what, file: of }));
 }
 
@@ -592,14 +599,14 @@ function writeNew(from: string, to: string, original: fs.Stats, own: Own, inside
   }
 }
 
-const sameName = (file: string) => new MoveRefusedError(`${file} and something beside it have the same name on the other disk, which may ignore case`);
+const sameName = (file: string) => new MoveRefusedError(`${file} and something beside it have the same name on the other disk, which may ignore case`, "REFUSED");
 
 // All folders of a folder, each ahead of those in it. Windows lets few accounts make a link, and none make one so that Packdeck
 // could tell it from somebody's own.
 function foldersOf(folder: string): string[] {
   return [folder, ...fs.readdirSync(folder, { withFileTypes: true }).flatMap((entry) => {
     const file = path.join(folder, entry.name);
-    if (process.platform === "win32" && entry.isSymbolicLink()) throw new MoveRefusedError(`${file} is a link, and on Windows Packdeck copies no folder with a link in it to another disk`);
+    if (process.platform === "win32" && entry.isSymbolicLink()) throw new MoveRefusedError(`${file} is a link, and on Windows Packdeck copies no folder with a link in it to another disk`, "REFUSED");
     return entry.isDirectory() ? foldersOf(file) : [];
   })];
 }
@@ -638,7 +645,7 @@ function copyTree(from: string, to: string, confirm: () => void, own: Own, insid
       confirmMade(copy, own);
     };
     if (entry.isDirectory()) {
-      if (!own.has(copy)) throw new Error(`${from} changed while Packdeck moved it`);
+      if (!own.has(copy)) throw changed(from);
       confirmCopy();
       copyTree(source, copy, confirmCopy, own, inside);
       continue;
@@ -702,7 +709,7 @@ interface DiskCopy {
 function copyToOtherDisk(home: string, from: string, to: string, { name, returns, confirm, verify, record, explain = (error) => error }: DiskCopy): void {
   const beside = path.dirname(to), windows = process.platform === "win32";
   const refuse = refuseCopy(beside);
-  const back = path.dirname(from), refuseBack: Refuse = (why) => new MoveRefusedError(`Packdeck could not put it back in ${back} later (${why}), so it moved nothing`);
+  const back = path.dirname(from), refuseBack: Refuse = (why) => new MoveRefusedError(`Packdeck could not put it back in ${back} later (${why}), so it moved nothing`, "REFUSED");
   // Nothing goes to another folder that somebody puts at one of these two places from here on.
   const own: Own = new Map(), known = entityIdentity(beside), knownBack = entityIdentity(back);
   const closed = windows ? undefined : closedFolder(beside, known, refuse), rooms = closed ? [closed] : [];
@@ -811,8 +818,8 @@ function copyToOtherDisk(home: string, from: string, to: string, { name, returns
     // that changed after its turn to be read. The copy is looked at last: what it loses while Packdeck looks at the original
     // is then nowhere else.
     const installed = stampOf(to);
-    for (const place of [to, from]) if (writeDigest(place) !== whole) throw new Error(`${place} changed while Packdeck moved it`);
-    for (const [place, stamp] of [[from, original], [to, installed]] as const) if (stampOf(place) !== stamp) throw new Error(`${place} changed while Packdeck moved it`);
+    for (const place of [to, from]) if (writeDigest(place) !== whole) throw changed(place);
+    for (const [place, stamp] of [[from, original], [to, installed]] as const) if (stampOf(place) !== stamp) throw changed(place);
     confirm();
     confirmOwn(to, placed);
   } catch (error) {
@@ -1050,7 +1057,7 @@ export function quarantineSkill(
       verify: (copy) => {
         if (!sha256 || hashSkill(copy) !== sha256) throw new SkillStaysOnError(`Quarantine copy verification failed for ${skill.name}; original folder left intact`);
       },
-      explain: (error) => error instanceof MoveRefusedError ? new SkillStaysOnError(error.message) : error,
+      explain: (error) => error instanceof MoveRefusedError ? SkillStaysOnError.withCode(error.cliCode, error.message) : error,
       record: { save: () => saveQuarantine(home, [...manifest, entry]), undo: () => saveQuarantine(home, manifest) },
     });
     let firstFailure: unknown;
@@ -1611,7 +1618,7 @@ function assertPlainAncestors(target: string, boundaryRoots: string[], label: st
 // Names the subagent, hook or command, which the system's own error does not.
 function entitySwitchError(name: string, error: unknown): PackdeckError {
   if (error instanceof PackdeckError) return error;
-  return new PackdeckError(`Cannot switch ${name}: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+  return new PackdeckError(`Cannot switch ${name}: ${error instanceof Error ? error.message : String(error)}`, { cause: error, code: cliCodeOf(error) });
 }
 
 // Names what cannot be read of one that goes to another disk, since nothing of it goes there then.
@@ -1868,7 +1875,8 @@ export function checkEntityRestore(entry: EntityQuarantineEntry, allowRoots: str
     if (entry.sha256) {
       const actual = entry.isDirectory ? hashSkill(entry.quarantinePath) : hashFile(entry.quarantinePath);
       if (actual !== entry.sha256) {
-        throw new PackdeckError(`Cannot restore ${entry.name}: ${unreadableDetailIn(entry.quarantinePath) ?? "quarantined copy no longer matches the recorded SHA-256 digest"}`, "CONFLICT");
+        const unreadable = unreadableDetailIn(entry.quarantinePath);
+        throw new PackdeckError(`Cannot restore ${entry.name}: ${unreadable ?? "quarantined copy no longer matches the recorded SHA-256 digest"}`, unreadable === undefined ? "CONFLICT" : "RUNTIME_ERROR");
       }
     }
   }
