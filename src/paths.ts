@@ -878,8 +878,26 @@ export function sameResolvedDirectory(candidate: string, base: string): boolean 
   }
 }
 
+function plainStepsBelow(base: string, target: string): boolean {
+  const fullBase = path.resolve(base);
+  const fullTarget = path.resolve(target);
+  const rel = path.relative(fullBase, fullTarget);
+  if (rel === "" || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    return fullTarget === fullBase;
+  }
+  let current = fullBase;
+  for (const part of rel.split(path.sep)) {
+    current = path.join(current, part);
+    const info = fs.lstatSync(current, { throwIfNoEntry: false });
+    if (!info || info.isSymbolicLink() || !info.isDirectory()) return false;
+  }
+  return true;
+}
+
 // Maps a path spelled beneath root onto base (root's resolved directory), without following any link below root.
-export function underResolved(root: string, base: string, place: string): string | null {
+// When plainBelow is given, case-only alias matching also requires every segment of the matched prefix below
+// plainBelow to be a plain directory so a case-distinct symlink below the pinned home is never normalized away.
+export function underResolved(root: string, base: string, place: string, plainBelow?: string): string | null {
   const fullRoot = path.resolve(root);
   const fullPlace = path.resolve(place);
   if (fullPlace === fullRoot) return base;
@@ -888,10 +906,12 @@ export function underResolved(root: string, base: string, place: string): string
   // On case-insensitive volumes, accept a letter-case-only difference in the root prefix only after proving that
   // prefix resolves to the exact same directory as base, without resolving any descendant below it.
   if (fullPlace.length === fullRoot.length && fullPlace.toLowerCase() === fullRoot.toLowerCase()) {
+    if (plainBelow !== undefined && !plainStepsBelow(plainBelow, fullPlace)) return null;
     return sameResolvedDirectory(fullPlace, base) ? base : null;
   }
   if (fullPlace.length >= sep.length && fullPlace.slice(0, sep.length).toLowerCase() === sep.toLowerCase()) {
     const candidateRoot = fullPlace.slice(0, fullRoot.length);
+    if (plainBelow !== undefined && !plainStepsBelow(plainBelow, candidateRoot)) return null;
     return sameResolvedDirectory(candidateRoot, base) ? path.join(base, fullPlace.slice(sep.length)) : null;
   }
   return null;

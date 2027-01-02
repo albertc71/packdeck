@@ -661,7 +661,7 @@ test("copying a linked Packdeck library and repointing ~/.packdeck keeps Undo in
     fx.engine.scan();
     const installedPack = loadPacks(fx.target).find((p) => p.id === "installed:pi");
     assert.ok(installedPack);
-    quarantineSkill(fx.target, installedPack.skills[0], installedPack.skills, entityAllowRoots(fx.homes), "pi");
+    const savedEntry = quarantineSkill(fx.target, installedPack.skills[0], installedPack.skills, entityAllowRoots(fx.homes), "pi");
     assert.equal(fs.existsSync(piSkillDir), false);
 
     const manifestPath = path.join(fx.target, "disabled", "manifest.json");
@@ -688,6 +688,54 @@ test("copying a linked Packdeck library and repointing ~/.packdeck keeps Undo in
       }
       assert.equal(writeDigest(path.join(fx.target, "disabled")), beforeDisabled, `quarantine tree unchanged for ${badPath}`);
       assert.equal(fs.existsSync(piSkillDir), false);
+    }
+
+    // A quarantine path routed through a case-distinct "Disabled" symlink to plain "disabled" must be refused
+    // before Check, capture, or restore on both pack removal and agent removal, leaving quarantine and destination untouched.
+    {
+      const realTarget = fs.realpathSync.native(fx.target);
+      const realDisabled = path.join(realTarget, "disabled");
+      const aliasDisabled = path.join(realTarget, "Disabled");
+      assert.ok(fs.existsSync(savedEntry.quarantinePath));
+      const relFromDisabled = path.relative(realDisabled, fs.realpathSync.native(savedEntry.quarantinePath));
+      rawManifest[0].quarantinePath = path.join(fx.homes.packdeck, "Disabled", relFromDisabled);
+      fs.writeFileSync(manifestPath, JSON.stringify(rawManifest, null, 2));
+      const beforeDisabled = writeDigest(realDisabled);
+
+      const caseInsensitive = fs.existsSync(aliasDisabled);
+      let lstatMock: ReturnType<typeof t.mock.method> | undefined;
+      if (!caseInsensitive) {
+        fs.symlinkSync(realDisabled, aliasDisabled, "junction");
+      } else {
+        const realLstat = fs.lstatSync;
+        const aliasResolved = path.resolve(aliasDisabled);
+        lstatMock = t.mock.method(fs, "lstatSync", ((p: fs.PathLike, opts?: fs.StatSyncOptions) => {
+          const st = realLstat(p, opts as never);
+          if (st && path.resolve(String(p)) === aliasResolved) {
+            return Object.assign(Object.create(Object.getPrototypeOf(st)), st, {
+              isSymbolicLink: () => true,
+              isDirectory: () => false,
+            });
+          }
+          return st;
+        }) as typeof fs.lstatSync);
+      }
+      try {
+        for (const op of [
+          { op: "remove" as const, id: "pack:installed:pi" },
+          { op: "remove" as const, id: "agent:pi" },
+        ]) {
+          const set = { operations: [op] };
+          const checked = fx.engine.plugins.check(set);
+          assert.equal(checked.ok, false, `expected check refusal for linked case-alias Disabled on ${op.id}`);
+          assert.match(checked.refusals.map((r) => r.text).join("; "), /does not belong to this Packdeck library/);
+          assert.throws(() => fx.engine.plugins.apply(set), /does not belong to this Packdeck library/);
+        }
+      } finally {
+        lstatMock?.mock.restore();
+      }
+      assert.equal(writeDigest(realDisabled), beforeDisabled, "quarantine tree unchanged after linked case-alias refusal");
+      assert.equal(fs.existsSync(piSkillDir), false, "external restore destination unchanged after linked case-alias refusal");
     }
   }
 

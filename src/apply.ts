@@ -356,11 +356,13 @@ export function publicationPacks(home: string, configured: string, packs = loadP
   if (home === configured) return packs;
   return packs.map((pack) => {
     if (pack.manifestHome || packStorage(home, pack) !== "copy") return pack;
-    const from = packFilesRoot(configured, pack.id);
     const to = packFilesRoot(home, pack.id);
-    return { ...pack, skills: pack.skills.map((skill) => ({
-      ...skill, directory: underResolved(from, to, skill.directory) ?? skill.directory,
-    })) };
+    return { ...pack, skills: pack.skills.map((skill) => {
+      const mapped = underResolved(configured, home, skill.directory) ?? underResolved(home, home, skill.directory);
+      return {
+        ...skill, directory: (mapped === null ? null : underResolved(to, to, mapped, home)) ?? skill.directory,
+      };
+    }) };
   });
 }
 
@@ -4995,7 +4997,8 @@ function savedAsWritten(home: string, saved: string, slug: string, folder: strin
   if (homeBase === null) return false;
   const savedPath = underResolved(home, homeBase, saved) ?? underResolved(homeBase, homeBase, saved);
   if (savedPath === null) return false;
-  const folderPath = underResolved(saved, savedPath, folder);
+  const folderInHome = underResolved(home, homeBase, folder) ?? underResolved(homeBase, homeBase, folder);
+  const folderPath = folderInHome === null ? null : underResolved(savedPath, savedPath, folderInHome, homeBase);
   if (folderPath === null) return false;
   return publishedAsWritten(homeBase, slug, folderPath, plainUnder(homeBase), savedPath) && resolvedPlace(home) === homeBase;
 }
@@ -5944,7 +5947,7 @@ export function profileOmissions(home: string, profile: Profile, present: Set<Ha
     const agents = eligible.filter((id) => !present.size || present.has(id));
     const without = agents.filter((id) => missing.includes(id));
     // The panel matches an omission to the directory in the saved pack, not the resolved path used to publish it.
-    const saved = underResolved(packFilesRoot(base, packId), packFilesRoot(home, packId), directory) ?? directory;
+    const saved = underResolved(packFilesRoot(base, packId), packFilesRoot(home, packId), directory, base) ?? directory;
     return without.length ? [{ packId, name, directory: saved, reason, missing: without, all: without.length === agents.length }] : [];
   });
 }

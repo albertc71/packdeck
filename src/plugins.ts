@@ -1085,7 +1085,7 @@ export function applyChangeSet(configuredHome: string, host: Host, set: ChangeSe
         }
         const mapped = underResolved(configuredHome, home, entry.quarantinePath)
           ?? underResolved(home, home, entry.quarantinePath);
-        const inDisabled = mapped === null ? null : underResolved(disabledRoot, disabledRoot, mapped);
+        const inDisabled = mapped === null ? null : underResolved(disabledRoot, disabledRoot, mapped, home);
         if (inDisabled === null || inDisabled === disabledRoot) {
           throw new PackdeckError(`quarantined skill copy ${entry.quarantinePath} does not belong to this Packdeck library`);
         }
