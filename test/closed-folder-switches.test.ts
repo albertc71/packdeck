@@ -6,7 +6,7 @@
 // A third: with an agent's folder empty, as a drive that drops out leaves it, a switch or Restore dropped the record of
 // what was in it, so once the files were back Restore left Packdeck's entries there and reported success. A fourth:
 // because Grok Build also reads ~/.cursor/hooks.json as a compatibility hook file, Restore leaves a stashed Cursor hook
-// off and names ~/.grok/disabled-hooks (EACCES) while ~/.grok cannot be opened, then puts it back once ~/.grok opens.
+// off and names ~/.grok/disabled-hooks while ~/.grok cannot be opened or is emptied, then puts it back once ~/.grok returns.
 // A closed folder also blocked Undo, edits to an active profile, hook and tool server switches and mixed change sets.
 // Subagent and slash command switches went through but left the saved profiles unwritten.
 import assert from "node:assert/strict";
@@ -190,8 +190,8 @@ function dropOut(folder: string): () => void {
   };
 }
 
-const disabledHooksRefusal = (home: string, file: string) =>
-  `${home}/.grok/disabled-hooks could not be read (EACCES), so Packdeck cannot check whether editing ${file} would shift a disabled hook`;
+const disabledHooksRefusal = (home: string, file: string, reason = "EACCES") =>
+  `${home}/.grok/disabled-hooks could not be read (${reason}), so Packdeck cannot check whether editing ${file} would shift a disabled hook`;
 
 function goesOnBeside(t: TestContext, cases: Closed[]): void {
   // The same steps with every folder open, for each choice of switches and selected skills a case leaves out.
@@ -219,13 +219,14 @@ function goesOnBeside(t: TestContext, cases: Closed[]): void {
     const lines = (what: string, ofSubagents = what) => shut.map((folder) => emptied
       ? `Packdeck found ~/${folder} empty, ${what.replace("Once you can open that folder", "Once its files are back")} If you emptied it yourself, put any file in it first.`
       : `Packdeck could not open ~/${folder} (EACCES), ${folders.includes(folder) ? what : ofSubagents}`);
-    const grokBlocksCursorHook = !emptied && inside(".grok", shut) && !inside(".cursor", shut);
+    const grokBlocksCursorHook = inside(".grok", shut) && !inside(".cursor", shut);
+    const grokDisabledReason = (atHome: string) => (emptied ? `Packdeck found ${atHome}/.grok empty` : "EACCES");
     const before = kept();
     closed(at, () => {
       for (const [index, { name, needsDisabledHooks, moves, left = LEFT.switch, run: step }] of run.entries()) {
         if (needsDisabledHooks && grokBlocksCursorHook) {
           const untouched = filesOf(home, hidden);
-          assert.throws(() => step(engine, writing), { message: disabledHooksRefusal(home, `${home}/.cursor/hooks.json`) }, label);
+          assert.throws(() => step(engine, writing), { message: disabledHooksRefusal(home, `${home}/.cursor/hooks.json`, grokDisabledReason(home)) }, label);
           assert.deepEqual(filesOf(home, hidden), untouched, `${name} refused, ${label}`);
           continue;
         }
@@ -246,7 +247,7 @@ function goesOnBeside(t: TestContext, cases: Closed[]): void {
     engine.on("Release");
     assert.deepEqual(filesOf(home), later.files, `a later switch, opened again: ${label}`);
 
-    const cursorHookRefusal = `Packdeck could not restore stashed hook afterFileEdit:*:npm run format in ~/.cursor/hooks.json: ${disabledHooksRefusal("~", "~/.cursor/hooks.json")}`;
+    const cursorHookRefusal = `Packdeck could not restore stashed hook afterFileEdit:*:npm run format in ~/.cursor/hooks.json: ${disabledHooksRefusal("~", "~/.cursor/hooks.json", grokDisabledReason("~"))}`;
     const on = kept();
     closed(at, () => {
       const more = engine.restore().map((line) => line.replaceAll(home, "~")).filter((line) => !restored.said.includes(line));
@@ -1109,6 +1110,7 @@ test("packdeck hooks with --harness refuses a change Grok Build may also read wh
     const hookFor = (command: string) => hooks.find((hook) => hook.command === command)!;
     const groups = { claude: [hookFor("npm run lint")], cursor: [hookFor("npm run format"), hookFor(path.join(home, ".cursor/hooks/audit.sh"))] };
     const why = deny === denyRead ? `Packdeck could not open ${at} (EACCES)` : `Packdeck found ${at} empty`;
+    const disabledReason = deny === denyRead ? "EACCES" : why;
     for (const [harness, items] of Object.entries(groups)) {
       const ids = items.map((item) => item.id);
       for (const action of ["off", "on"]) {
@@ -1126,27 +1128,19 @@ test("packdeck hooks with --harness refuses a change Grok Build may also read wh
           assert.equal(noop.status, 0, noop.stderr);
           assert.deepEqual(filesOf(home, [".grok"]), before);
           const all = packdeck(home, "hooks", action, ...ids);
-          if (deny === denyRead) {
-            assert.equal(all.status, 1, all.stderr);
-            assert.ok(all.stderr.includes(disabledHooksRefusal(home, items[0].sourceFile)), all.stderr);
-            assert.deepEqual(filesOf(home, [".grok"]), before);
-          } else {
-            assert.equal(all.status, 0, all.stderr);
-            assert.notDeepEqual(filesOf(home, [".grok"]), before);
-          }
+          assert.equal(all.status, 1, all.stderr);
+          assert.ok(all.stderr.includes(disabledHooksRefusal(home, items[0].sourceFile, disabledReason)), all.stderr);
+          assert.deepEqual(filesOf(home, [".grok"]), before);
         }, deny);
         // Set up the opposite direction only once Grok's disabled positions can be checked.
-        if (deny === denyRead) {
-          const retried = packdeck(home, "hooks", action, ...ids);
-          assert.equal(retried.status, 0, retried.stderr);
-        }
+        const retried = packdeck(home, "hooks", action, ...ids);
+        assert.equal(retried.status, 0, retried.stderr);
       }
     }
     closed([at], () => {
       const toggle = createPanelRequests(engine)["packdeck.hooks.toggle"];
       const switchLint = (enabled: boolean) => toggle({ id: hookId(engine, "npm run lint"), harness: "claude", enabled });
-      if (deny === denyRead) assert.throws(() => switchLint(false), { message: disabledHooksRefusal(home, groups.claude[0].sourceFile) });
-      else for (const enabled of [false, true]) assert.ok(switchLint(enabled).changed);
+      assert.throws(() => switchLint(false), { message: disabledHooksRefusal(home, groups.claude[0].sourceFile, disabledReason) });
     }, deny);
   }
 });
@@ -1161,7 +1155,9 @@ test("in the app, a hook switch for one agent still asks about Grok Build while 
     const app = createPanelRequests(engine);
     const lint = hookId(engine, "npm run lint");
     const settings = path.join(home, ".claude/settings.json");
-    closed([path.join(home, ".grok")], () => {
+    const grok = path.join(home, ".grok");
+    const disabledReason = deny === denyRead ? "EACCES" : `Packdeck found ${grok} empty`;
+    closed([grok], () => {
       const before = filesOf(home, [".grok"]);
       const ask = { id: lint, harness: "claude" as const, enabled: false, singleAgent: true };
       const asked = app["packdeck.hooks.toggle"](ask);
@@ -1169,15 +1165,8 @@ test("in the app, a hook switch for one agent still asks about Grok Build while 
       assert.equal(asked.needsConfirmation!.sourceFile, settings);
       assert.deepEqual(filesOf(home, [".grok"]), before);
       const confirm = () => app["packdeck.hooks.toggle"]({ ...ask, confirmedReaders: ["claude", "grok"] });
-      if (deny === denyRead) {
-        assert.throws(confirm, { message: disabledHooksRefusal(home, settings) });
-        assert.deepEqual(filesOf(home, [".grok"]), before);
-      } else {
-        const said = confirm();
-        assert.ok(said.changed);
-        assert.ok(said.effects.some((line) => line.startsWith(`Packdeck found ${path.join(home, ".grok")} empty, so it changed nothing there`)), said.effects.join("\n"));
-        assert.doesNotMatch(fs.readFileSync(settings, "utf8"), /npm run lint/);
-      }
+      assert.throws(confirm, { message: disabledHooksRefusal(home, settings, disabledReason) });
+      assert.deepEqual(filesOf(home, [".grok"]), before);
     }, deny);
   }
 
