@@ -1228,16 +1228,9 @@ export function openEngine(options: EngineOptions) {
     });
     return { remaining, selected: paused.length ? changes.flatMap((change) => active.map((harness) => ({ ...change, harness }))) : changes };
   };
-  const switchLibrary = (packs: PackRecord[], replace: (item: SkillSwitch) => boolean, changes: SkillSwitch[]) => {
-    const { remaining, selected } = libraryChange(packs, replace, changes);
-    const crew = crewReading();
-    const off = changes.filter((change) => !change.enabled).map((change) => change.name);
-    const copiesBefore = off.length ? desktopCopies(readProfiles(options.home).profiles) : [];
-    const result = applySwitches(packs, remaining, selected);
-    if (crew.state === "on") result.effects.push(...crewSwitchEffects(crew.skills, readCrewSkills(crewHome), changes.map((change) => skillLinkName(change.name))));
-    result.effects.push(...desktopCopyEffects(off, copiesBefore));
-    return result;
-  };
+  // Skills that only the library holds: no agent's own skill has to be found, and no folder moves.
+  const switchLibrary = (packs: PackRecord[], replace: (item: SkillSwitch) => boolean, changes: SkillSwitch[]) =>
+    engine.skillSwitchMany([], { routes: switchRoutes(), skills: [], inventory: () => [] }, libraryChange(packs, replace, changes));
   const assertSendRoute = (agent: string) => {
     const route = ({ codex: "codex", grok: "grok", claude: "claude-code", antigravity: "antigravity" } as Record<string, string>)[agent];
     if (route !== undefined) assertOn(`route:${route}`, `Send through ${agent}`);

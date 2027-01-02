@@ -1,7 +1,8 @@
 // Intent: "A switch that fails part way is undone, or its error names each copy that still holds the change" (VISION.md),
 // for the switches that take the agents' own skills and the library's together: Turn off all skills, and a skill by a name
 // both hold. Before, a refused library half left the agents' half switched, with an error that named no skill and lost
-// the step that reloads the agent.
+// the step that reloads the agent. A skill or pack that only the library holds is switched the same way: before, an agent
+// command that failed after its settings were saved gave an error that named no skill and no step.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -26,7 +27,9 @@ type Outcome = { claude: string[]; codex: string[]; grok: string[]; cursor: stri
 const NOTHING = { claude: [], codex: [], grok: [], cursor: [] };
 // inner: another skill's folder lies two folders down in the shared skill's own. Each outcome is what the switch is
 // asked to do, for a library with every skill; one without settings has fewer, and no Grok Build terminal.
-const switches: Record<string, { run: (engine: Engine) => { effects: string[] }; first?: (engine: Engine) => unknown; bySettings: boolean; inner?: boolean; outcome: Outcome }> = {
+// libraryOnly: no folder moves, so it does not matter which disk one is on, and Grok Build desktop, which reads none of the
+// library's skills, has nothing to reload.
+const switches: Record<string, { run: (engine: Engine) => { effects: string[] }; first?: (engine: Engine) => unknown; bySettings: boolean; inner?: boolean; libraryOnly?: boolean; outcome: Outcome }> = {
   "every skill off": {
     run: (engine) => engine.allPacksOff(), bySettings: true,
     outcome: { ...NOTHING, libraryOff: [SHARED, "sql-review"], away: ["style-guide", SHARED, "code-review", "release-notes"] },
@@ -50,6 +53,28 @@ const switches: Record<string, { run: (engine: Engine) => { effects: string[] };
     run: (engine) => engine.skillSwitch(SHARED, true), bySettings: false, inner: true,
     outcome: { claude: [SHARED, "sql-review"], codex: [SHARED, "sql-review"], grok: [], cursor: ["style-guide", SHARED, INNER], libraryOff: [], away: [] },
     first: (engine) => { engine.skillSwitch(INNER, false); engine.skillSwitch(SHARED, false); engine.skillSwitch(INNER, true); },
+  },
+  "a library skill off": {
+    run: (engine) => engine.skillSwitch("sql-review", false), bySettings: true, libraryOnly: true,
+    outcome: {
+      claude: [SHARED, "code-review"], codex: [SHARED], grok: ["style-guide", SHARED, "code-review"],
+      cursor: ["style-guide", SHARED, "code-review"], libraryOff: ["sql-review"], away: ["release-notes"],
+    },
+  },
+  "a library skill on": {
+    run: (engine) => engine.skillSwitch("sql-review", true), first: (engine) => engine.skillSwitch("sql-review", false), bySettings: true, libraryOnly: true,
+    outcome: {
+      claude: [SHARED, "code-review", "sql-review"], codex: [SHARED, "sql-review"], grok: ["style-guide", SHARED, "code-review", "sql-review"],
+      cursor: ["style-guide", SHARED, "code-review"], libraryOff: [], away: ["release-notes"],
+    },
+  },
+  "a library pack off": {
+    run: (engine) => engine.packSwitch(engine.list().packs.find(({ origin }) => origin !== "installed")!.id, false), bySettings: true, libraryOnly: true,
+    // Grok Build terminal's list goes by name, so Packdeck leaves the shared name off it and the person's own copy stays on.
+    outcome: {
+      claude: ["code-review"], codex: [], grok: ["style-guide", SHARED, "code-review"],
+      cursor: ["style-guide", SHARED, "code-review"], libraryOff: [SHARED, "sql-review"], away: ["release-notes"],
+    },
   },
 };
 
@@ -231,7 +256,7 @@ const ways = {
   "it alone fails, with the agents on another disk": { apart: true, short: true },
   "it and all after it fail, with the agents on another disk": { apart: true, onward: true },
 };
-for (const [what, { run, first, bySettings, inner, outcome }] of Object.entries(switches)) {
+for (const [what, { run, first, bySettings, inner, libraryOnly, outcome }] of Object.entries(switches)) {
   test(`bounded check: ${what}, whichever write or agent command fails, is undone or names each skill that stays switched`, (t) => {
     const lab = library(t, bySettings, inner);
     first?.(lab.open());
@@ -242,6 +267,7 @@ for (const [what, { run, first, bySettings, inner, outcome }] of Object.entries(
     assert.deepEqual(lab.outcome(), outcome);
     const seen = { undone: 0, kept: 0, finished: 0, wentThrough: 0 };
     for (const [way, how] of Object.entries(ways)) {
+      if (libraryOnly && "apart" in how) continue;
       for (let at = 1; ; at++) {
         lab.back();
         const { place, error, effects } = failing(t, lab, run, { at, ...how });
@@ -290,7 +316,7 @@ const damage: Record<string, (lab: ReturnType<typeof library>) => () => void> = 
     return () => fs.rmSync(records);
   },
 };
-for (const [what, { run, first, inner, outcome }] of Object.entries(switches)) {
+for (const [what, { run, first, inner, libraryOnly, outcome }] of Object.entries(switches)) {
   test(`a refused switch changes no file, and goes through once the reason is gone: ${what}`, (t) => {
     const lab = library(t, false, inner);
     first?.(lab.open());
@@ -310,7 +336,7 @@ for (const [what, { run, first, inner, outcome }] of Object.entries(switches)) {
       repair();
       const { effects } = run(engine);
       assert.deepEqual(lab.outcome(), expected, reason);
-      for (const step of [reload("claude"), reload("codex"), reload("cursor")]) assert.ok(effects.includes(step), `${reason}: ${effects.join(" | ")}`);
+      for (const step of [reload("claude"), reload("codex"), ...(libraryOnly ? [] : [reload("cursor")])]) assert.ok(effects.includes(step), `${reason}: ${effects.join(" | ")}`);
     }
   });
 
@@ -320,7 +346,7 @@ for (const [what, { run, first, inner, outcome }] of Object.entries(switches)) {
     first?.(lab.open());
     lab.keep();
     const records = path.join(lab.homes.packdeck, "commands");
-    for (const found of ["before the switch", "once a folder has moved"]) {
+    for (const found of ["before the switch", ...(libraryOnly ? [] : ["once a folder has moved"])]) {
       lab.back();
       const engine = lab.open(), move = fs.renameSync;
       if (found === "before the switch") fs.writeFileSync(records, "claude");
