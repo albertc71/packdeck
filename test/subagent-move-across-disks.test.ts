@@ -1101,7 +1101,7 @@ for (const on of [false, true]) for (const system of systems) moveTest(`a subage
 });
 
 // Intent: docs/commands.md, "Exit codes": a conflict is a "concurrent change, or already-exists conflict", a refusal comes from a "safety check",
-// and anything else that stops a switch is a "Runtime, I/O, or verification mismatch failure", also where a copy between disks stops.
+// and anything else that stops a switch is a "Runtime, I/O, ... failure", also where a copy between disks stops.
 const ends: { what: string; code: CliErrorCode; says: RegExp; stop: (t: TestContext, from: string, to: string) => unknown }[] = [
   { what: "a file it cannot read", code: "RUNTIME_ERROR", says: /could not read/, stop: (_, from) => denyRead(path.join(from, "templates", "minor.md")) },
   { what: "an unfinished copy it cannot clean up", code: "RUNTIME_ERROR", says: /could not clean up/, stop: (t) => afterCopy(t, (hidden) => { moveAway(hidden); addByHand(hidden); }) },
@@ -1987,7 +1987,7 @@ for (const on of [false, true]) moveTest(`a subagent switched ${on ? "back on" :
   }
 });
 
-// Intent: VISION.md, "nothing lost" on a switch: the original is the only whole one until all of it is at the place. Bounded
+// Intent: docs/hooks.md, "with nothing lost": the original is the only whole one until all of it is at the place. Bounded
 // check of it on the real engine: when any one entry is missing or another by the time the original would be removed, in the
 // copy or in the original itself, the original stays as it is, the switch is refused and the copy is named. It happens once
 // the switch is recorded, and again while Packdeck reads the last file it compares, when it has read all others. What goes

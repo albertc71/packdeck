@@ -284,7 +284,7 @@ moveTest("a copy that fails part way stops the switch, puts back what moved and 
   assert.deepEqual(under(path.join(disabled, "cursor")), names.flatMap((name) => whole.map((file) => `${name}/${file}`)));
 });
 
-// Intent: VISION.md, "nothing lost" on a switch, for a skill as for a subagent: the original is the only whole one until all
+// Intent: docs/hooks.md, "with nothing lost", for a skill as for a subagent: the original is the only whole one until all
 // of it is at the place. Every entry in turn goes from the copy once Packdeck has looked at the last file there for the last
 // time, just before it would remove the original.
 moveTest("a skill switched off keeps its folder when something goes from the copy just before that folder would be removed", (t) => {
