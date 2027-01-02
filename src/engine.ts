@@ -904,6 +904,15 @@ export function openEngine(options: EngineOptions) {
     const mapped = underResolved(options.home, base, entry.quarantinePath);
     return mapped === null ? entry : { ...entry, quarantinePath: mapped };
   };
+  const ownedQuarantineEntry = (base: string, entry: QuarantineEntry): QuarantineEntry => {
+    const mapped = underResolved(options.home, base, entry.quarantinePath)
+      ?? underResolved(base, base, entry.quarantinePath);
+    const disabledRoot = path.join(base, "disabled");
+    if (mapped === null || mapped === disabledRoot || underResolved(disabledRoot, disabledRoot, mapped) === null) {
+      throw new PackdeckError(`quarantined skill copy ${entry.quarantinePath} does not belong to this Packdeck library`);
+    }
+    return { ...entry, quarantinePath: mapped };
+  };
   // What a change set may name besides the built-in parts, read fresh for every check.
   const pluginLibrary = (
     saved?: ReturnType<typeof readSwitches>,
@@ -936,7 +945,12 @@ export function openEngine(options: EngineOptions) {
       profileOutcome: (homes, profiles, worldPacks) => profileOutcome(options.home, options, homes, profiles, worldPacks, approvals, switches),
       profileClashes: (profiles, packs) => clashes(options.home, profiles, switches, packs),
       checkQuarantine: (id, only) => {
-        const held = orderQuarantineRestores(quarantine.filter((entry) => entry.packId === id && (!only || only.includes(entry.id))));
+        if (base === null) throw new PackdeckError(`${options.home} is reached through a link or could not be checked`);
+        const held = orderQuarantineRestores(
+          quarantine
+            .filter((entry) => entry.packId === id && (!only || only.includes(entry.id)))
+            .map((entry) => ownedQuarantineEntry(base, entry)),
+        );
         return held.map((entry) => {
           const checked = checkQuarantineRestore(entry, options.allowRoots, true, quarantine);
           const nestedIn = held
@@ -983,7 +997,9 @@ export function openEngine(options: EngineOptions) {
         else {
           add(path.join(base, "approvals.json"), { undo: false });
           if (loadSwitches(base).some((item) => item.packId === packId)) add(path.join(base, "switches.json"));
-          const packHeld = quarantine.filter((item) => item.packId === packId);
+          const packHeld = quarantine
+            .filter((item) => item.packId === packId)
+            .map((entry) => ownedQuarantineEntry(base, entry));
           for (const entry of packHeld) {
             add(path.join(base, "disabled", "manifest.json"));
             // Tracking an outer folder already tracks every nested skill restored inside it, avoiding overlapping Undo targets.
@@ -1190,7 +1206,11 @@ export function openEngine(options: EngineOptions) {
       switchProfile: (name, on, checkedHomes) => setProfile(options, name, on, checkedHomes, destination),
       restoreQuarantined: (packId, reviewed, only) => {
         const all = loadQuarantine(base).map((entry) => quarantineEntryAt(base, entry));
-        const held = orderQuarantineRestores(all.filter((entry) => entry.packId === packId && (!only || only.includes(entry.id))));
+        const held = orderQuarantineRestores(
+          all
+            .filter((entry) => entry.packId === packId && (!only || only.includes(entry.id)))
+            .map((entry) => ownedQuarantineEntry(base, entry)),
+        );
         if (held.length !== reviewed.length || held.some((entry, i) => checkQuarantineRestore(entry, options.allowRoots, true, all).stamp !== reviewed[i])) {
           throw new PackdeckError("the checked quarantine restores changed; review the set again", "CONFLICT");
         }

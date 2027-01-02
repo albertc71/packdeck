@@ -864,12 +864,37 @@ export function resolvedPlace(target: string): string | null {
   }
 }
 
+export function sameResolvedDirectory(candidate: string, base: string): boolean {
+  const resolvedCandidate = resolvedPlace(candidate);
+  const resolvedBase = resolvedPlace(base);
+  if (resolvedCandidate === null || resolvedBase === null) return false;
+  if (resolvedCandidate === resolvedBase) return true;
+  try {
+    const a = fs.statSync(resolvedCandidate, { bigint: true });
+    const b = fs.statSync(resolvedBase, { bigint: true });
+    if (!a.isDirectory() || !b.isDirectory()) return false;
+    if (a.ino !== 0n && b.ino !== 0n) return a.dev === b.dev && a.ino === b.ino;
+  } catch {
+    return false;
+  }
+  return process.platform === "win32" && resolvedCandidate.toLowerCase() === resolvedBase.toLowerCase();
+}
+
 // Maps a path spelled beneath root onto base (root's resolved directory), without following any link below root.
 export function underResolved(root: string, base: string, place: string): string | null {
   const fullRoot = path.resolve(root);
   const fullPlace = path.resolve(place);
   if (fullPlace === fullRoot) return base;
   const sep = fullRoot.endsWith(path.sep) ? fullRoot : fullRoot + path.sep;
-  if (!fullPlace.startsWith(sep)) return null;
-  return path.join(base, fullPlace.slice(sep.length));
+  if (fullPlace.startsWith(sep)) return path.join(base, fullPlace.slice(sep.length));
+  // On case-insensitive volumes, accept a letter-case-only difference in the root prefix only after proving that
+  // prefix resolves to the exact same directory as base, without resolving any descendant below it.
+  if (fullPlace.length === fullRoot.length && fullPlace.toLowerCase() === fullRoot.toLowerCase()) {
+    return sameResolvedDirectory(fullPlace, base) ? base : null;
+  }
+  if (fullPlace.length >= sep.length && fullPlace.slice(0, sep.length).toLowerCase() === sep.toLowerCase()) {
+    const candidateRoot = fullPlace.slice(0, fullRoot.length);
+    return sameResolvedDirectory(candidateRoot, base) ? path.join(base, fullPlace.slice(sep.length)) : null;
+  }
+  return null;
 }

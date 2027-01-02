@@ -1,23 +1,26 @@
 // Change-set writes (packdeck.plugins.apply, such as the desktop ProfileImpact preview dialog), their Undo,
 // and interrupted-write recovery succeed when Packdeck's own home folder (~/.packdeck) is a symlink or beneath
 // a linked parent, while still refusing symlinks below the resolved Packdeck home, dangling home links, linked
-// agent settings files on Apply, post-Apply linked agent homes on Undo, and home-link redirects across locking,
-// writes, commit, copy-and-repoint, and recovery.
+// agent settings files on Apply, post-Apply linked agent homes on Undo, foreign copied-library targets/quarantine
+// copies, and home-link redirects across locking, capture, writes, History publication, durable commit, and recovery.
 //
-// Rule (bounded check + event-order spec replay):
-// - Layout parity & relocation: across plain, linked-home, and linked-parent layouts, previewed profile switches,
-//   multi-op library/agent change sets, and Undo produce matching state, publishing records, History (storing
-//   library-owned targets in configured-home spelling), logos, and exact-byte settings reversal; Undo works on
-//   History written before ~/.packdeck became a link, and copying a linked library and repointing ~/.packdeck keeps
-//   Undo strictly inside the copied library without touching the original.
-// - Below-home & boundary refusal: in a linked home, every tested symlink below the resolved Packdeck home (9 directory
-//   positions + 4 file positions on Apply, 2 directory + 3 file positions on Undo, including readLogo with a valid
-//   logo hash), a dangling home link, a linked or dangling agent settings file on Apply, and a post-Apply linked
-//   agent home (~/.codex) on Undo are refused without modifying the linked target or agent settings.
-// - Lock binding, redirect isolation & crash recovery: redirecting ~/.packdeck after acquiring .write-lock before the
-//   write callback (Apply, Undo, stagedSets.decide, stagedSets.undo) or mid-Apply/mid-Undo refuses without touching
-//   the unowned library and releases the acquired lock cleanly; withdrawing an approval through the linked home after
-//   an actual interrupted change set rebuilds generated and Grok Build plugins without restoring the withdrawn part.
+// Checks in this file:
+// 1. Bounded layout, copied-home, case-only, and descendant-link checks:
+//    - Across plain, linked-home, and linked-parent layouts, previewed profile switches, multi-op library/agent
+//      change sets, and Undo match; Undo works on History recorded before ~/.packdeck became a link and on a
+//      case-only PACKDECK_HOME reopening on case-insensitive volumes without following descendant links.
+//    - Copying a linked library keeps Undo inside the copy when configured spelling matches, refuses Undo when
+//      unmarked History targets come from a different configured spelling, and refuses pack/agent removal when a
+//      quarantinePath points outside the locked library.
+//    - Every tested symlink below the resolved Packdeck home (including staged-sets on Apply/Undo and readLogo with
+//      a valid canonical SVG hash), dangling home link, linked/dangling agent settings file on Apply, and post-Apply
+//      linked agent home on Undo are refused without modifying external targets.
+// 2. Real-engine replays of the bounded event-order spec (evidence/changeset-order-spec.mjs):
+//    - Redirect after acquiring .write-lock before callback (Apply, Undo, stagedSets.decide, stagedSets.undo);
+//    - Redirect after capture before withPluginWrites starts (Apply);
+//    - Redirect mid-Apply (settings and library-only), mid-Undo, and between History publication and durable journal
+//      commit (Apply and Undo);
+//    - Abrupt child-process mid-write crash -> linked-home approval withdrawal -> locked recovery rebuilding plugins.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -607,6 +610,95 @@ test("copying a linked Packdeck library and repointing ~/.packdeck keeps Undo in
     assert.equal(writeDigest(orig.target), beforeOrig, "original library untouched when copied History has another configured spelling");
     assert.equal(writeDigest(copiedLib), beforeCopied, "copied library History not consumed when Undo refuses foreign targets");
   }
+
+  // Copying a library whose disabled/manifest.json retains an absolute quarantinePath into the original library must
+  // refuse pack removal (and custom agent removal) before capture, leaving the original quarantined copy untouched.
+  {
+    const orig = makeFixture(t, "plain");
+    const piSkills = path.join(orig.root, ".pi", "agent", "skills");
+    const piSkillDir = path.join(piSkills, "copied-skill");
+    fs.mkdirSync(piSkillDir, { recursive: true });
+    fs.writeFileSync(path.join(piSkillDir, "SKILL.md"), "---\nname: copied-skill\ndescription: Copied\n---\nBody.\n");
+    orig.engine.scan();
+    const installedPack = loadPacks(orig.target).find((p) => p.id === "installed:pi");
+    assert.ok(installedPack);
+    const entry = quarantineSkill(orig.target, installedPack.skills[0], installedPack.skills, entityAllowRoots(orig.homes), "pi");
+    assert.equal(fs.existsSync(piSkillDir), false);
+    assert.ok(fs.existsSync(entry.quarantinePath));
+    const beforeOrig = writeDigest(orig.target);
+
+    const copyRoot = scratchFolder(t, "packdeck-foreign-quarantine-");
+    const copyHomes = defaultHomes(copyRoot);
+    const copiedLib = path.join(copyRoot, "copied-packdeck");
+    fs.cpSync(orig.target, copiedLib, { recursive: true, verbatimSymlinks: true });
+    fs.symlinkSync(copiedLib, copyHomes.packdeck, "junction");
+    const beforeCopied = writeDigest(copiedLib);
+
+    const copyEngine = openEngine({ home: copyHomes.packdeck, homes: copyHomes, allowRoots: entityAllowRoots(copyHomes), registerWithCli: false });
+    for (const op of [
+      { op: "remove" as const, id: "pack:installed:pi" },
+      { op: "remove" as const, id: "agent:pi" },
+    ]) {
+      const set = { operations: [op] };
+      const checked = copyEngine.plugins.check(set);
+      assert.equal(checked.ok, false);
+      assert.match(checked.refusals.map((r) => r.text).join("; "), /does not belong to this Packdeck library/);
+      assert.throws(() => copyEngine.plugins.apply(set), /does not belong to this Packdeck library/);
+    }
+    assert.equal(writeDigest(orig.target), beforeOrig, "original library quarantined copy untouched");
+    assert.equal(writeDigest(copiedLib), beforeCopied, "copied library untouched after foreign quarantine refusal");
+    assert.equal(fs.existsSync(piSkillDir), false, "external restore destination untouched");
+  }
+
+  // Case-only PACKDECK_HOME reopening: succeeds on case-insensitive volumes (without following descendant links),
+  // and refuses distinct directories whose names differ only by case on case-sensitive volumes.
+  {
+    const root = scratchFolder(t, "packdeck-case-home-");
+    const target = path.join(root, "packdeck-data");
+    fs.mkdirSync(target, { recursive: true });
+    const upperLink = path.join(root, "PackdeckLink");
+    const lowerLink = path.join(root, "packdecklink");
+    fs.symlinkSync(target, upperLink, "junction");
+    const caseInsensitive = fs.existsSync(lowerLink);
+    const allowFileLinks = canLinkFiles(t, root);
+
+    const homesUpper = { ...defaultHomes(root), packdeck: upperLink };
+    const engineUpper = openEngine({ home: upperLink, homes: homesUpper, allowRoots: entityAllowRoots(homesUpper), registerWithCli: false });
+    const profileOnly = { operations: [{ op: "add" as const, id: "profile:CaseCheck" }] };
+    const applied = engineUpper.plugins.apply(profileOnly, engineUpper.plugins.check(profileOnly).digest);
+
+    if (caseInsensitive) {
+      const homesLower = { ...defaultHomes(root), packdeck: lowerLink };
+      const engineLower = openEngine({ home: lowerLink, homes: homesLower, allowRoots: entityAllowRoots(homesLower), registerWithCli: false });
+      const undone = engineLower.plugins.undo(applied.id);
+      assert.equal(undone.id, applied.id);
+      assert.equal(loadProfiles(target).some((p) => p.name === "CaseCheck"), false);
+
+      // Even under a case-only reopened home, a symlink below resolved home is still refused.
+      if (allowFileLinks) {
+        const applied2 = engineUpper.plugins.apply(profileOnly, engineUpper.plugins.check(profileOnly).digest);
+        const profilesFile = path.join(target, "profiles.json");
+        const movedProfiles = path.join(root, "moved-case-profiles.json");
+        fs.renameSync(profilesFile, movedProfiles);
+        fs.symlinkSync(movedProfiles, profilesFile, "file");
+        const beforeMoved = writeDigest(movedProfiles);
+        assert.throws(() => engineLower.plugins.undo(applied2.id), /changed after this set|link|plain/i);
+        assert.equal(writeDigest(movedProfiles), beforeMoved);
+      }
+    } else {
+      // Case-sensitive volume: a distinct lowerLink pointing to a separate copy must be refused.
+      const libB = path.join(root, "packdeck-data-b");
+      fs.cpSync(target, libB, { recursive: true, verbatimSymlinks: true });
+      fs.symlinkSync(libB, lowerLink, "junction");
+      const beforeA = writeDigest(target);
+      const beforeB = writeDigest(libB);
+      const homesLower = { ...defaultHomes(root), packdeck: lowerLink };
+      const engineLower = openEngine({ home: lowerLink, homes: homesLower, allowRoots: entityAllowRoots(homesLower), registerWithCli: false });
+      assert.throws(() => engineLower.plugins.undo(applied.id), /does not belong to this Packdeck library/);
+      assert.equal(writeDigest(target), beforeA);
+      assert.equal(writeDigest(libB), beforeB);
+    }
+  }
 });
 
 test("redirecting ~/.packdeck after acquiring .write-lock or mid-Apply/mid-Undo refuses without touching the unowned library", async (t) => {
@@ -735,6 +827,47 @@ test("redirecting ~/.packdeck after acquiring .write-lock or mid-Apply/mid-Undo 
     assert.equal(writeDigest(libA.target), beforeA2, "libA untouched after lock-time staged Undo redirect");
     assert.equal(writeDigest(libB2), beforeB2, "libB2 untouched after lock-time staged Undo redirect");
     assert.equal(fs.existsSync(path.join(libA.target, ".write-lock")), false);
+  }
+
+  // 0d. Redirect AFTER capture(...) completes and BEFORE withPluginWrites(...) starts (matching spec trace).
+  {
+    const libA = makeFixture(t, "linked home");
+    const initSet = { operations: [{ op: "add" as const, id: "profile:Seed" }] };
+    libA.engine.plugins.apply(initSet, libA.engine.plugins.check(initSet).digest);
+    const libB = path.join(libA.root, "libB-post-capture");
+    fs.cpSync(libA.target, libB, { recursive: true, verbatimSymlinks: true });
+    const beforeA = writeDigest(libA.target);
+    const beforeB = writeDigest(libB);
+
+    const set = { operations: [{ op: "switch" as const, id: "profile:Notes", enabled: true }] };
+    const checked = libA.engine.plugins.check(set);
+
+    const realWriteFile = fs.writeFileSync;
+    const realRename = fs.renameSync;
+    let redirected = false;
+    let startedJournal = false;
+    const mockWrite = t.mock.method(fs, "writeFileSync", ((file: fs.PathOrFileDescriptor, data: string | NodeJS.ArrayBufferView, options?: fs.WriteFileOptions) => {
+      realWriteFile(file, data, options);
+      if (!redirected && typeof file === "string" && file.endsWith(`${path.sep}history.json`) && file.includes(`${path.sep}plugin-history${path.sep}`)) {
+        redirected = true;
+        fs.unlinkSync(libA.homes.packdeck);
+        fs.symlinkSync(libB, libA.homes.packdeck, "junction");
+      }
+    }) as typeof fs.writeFileSync);
+    const mockRename = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+      if (String(to) === path.join(libA.target, ".plugin-write.json")) startedJournal = true;
+      realRename(from, to);
+    });
+
+    assert.throws(() => libA.engine.plugins.apply(set, checked.digest), /moved while Packdeck was writing it/);
+    mockWrite.mock.restore();
+    mockRename.mock.restore();
+    assert.equal(redirected, true);
+    assert.equal(startedJournal, false, "withPluginWrites must not start after post-capture redirect");
+    assert.equal(writeDigest(libA.target), beforeA, "libA untouched after post-capture pre-write redirect");
+    assert.equal(writeDigest(libB), beforeB, "libB untouched after post-capture pre-write redirect");
+    assert.equal(fs.readFileSync(libA.claudeSettings, "utf8"), libA.claudeOriginal);
+    assert.equal(fs.readFileSync(libA.codexSettings, "utf8"), libA.codexOriginal);
   }
 
   // 1. Mid-Apply redirect during a profile switch (settings + generated plugins).

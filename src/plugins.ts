@@ -10,7 +10,7 @@ import { checkedLogo, logoHash, logoPath, readLogo, saveLogo } from "./agent-log
 import { manifestParents, parseManifest, resolveManifest, type Manifest } from "./agent-manifest.ts";
 import { HARNESSES, agentName, reloadLine } from "./harness-registry.ts";
 import { withPresentAgents } from "./harnesses.ts";
-import { insideSource, linkedTargets, packDir, pluginSlug, resolvedPlace, underResolved } from "./paths.ts";
+import { insideSource, linkedTargets, packDir, pluginSlug, resolvedPlace, sameResolvedDirectory, underResolved } from "./paths.ts";
 import { skillTextFile } from "./skills.ts";
 import { forgetInstalls } from "./agent-installs.ts";
 import { checkWriteRoute, heldFile, heldFolder, heldIn, onPluginRebound, onPluginReturned, pluginExpectedDigest, preparePluginCopy, treeDigests, pluginRecoveryPending, foldersAwaitingCleanup, replacePluginPath, waitingRecord, watchPluginCopy, withPluginWrites } from "./plugin-writes.ts";
@@ -1078,11 +1078,16 @@ export function applyChangeSet(configuredHome: string, host: Host, set: ChangeSe
     for (const { only } of agent.restores ?? []) {
       track(path.join(home, "disabled", "manifest.json"));
       const batch = library.held.filter((item) => only.includes(item.id));
+      const disabledRoot = path.join(home, "disabled");
       for (const entry of batch) {
         if (!batch.some((other) => other.id !== entry.id && !other.isSymlink && isStrictDescendant(entry.originalPath, other.originalPath))) {
           track(entry.originalPath, { allowsLink: entry.isSymlink });
         }
-        track(entry.quarantinePath);
+        const mapped = mapHome(entry.quarantinePath);
+        if (mapped === disabledRoot || underResolved(disabledRoot, disabledRoot, mapped) === null) {
+          throw new PackdeckError(`quarantined skill copy ${entry.quarantinePath} does not belong to this Packdeck library`);
+        }
+        track(mapped);
       }
     }
   }
@@ -1239,11 +1244,10 @@ function sameHomeTarget(home: string, targetPath: string, file: string): boolean
   const rel = path.relative(home, resolvedFile);
   if (rel === "" || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return false;
   const suffix = `${path.sep}${rel}`;
-  const matches = process.platform === "win32"
-    ? resolvedTarget.toLowerCase().endsWith(suffix.toLowerCase())
-    : resolvedTarget.endsWith(suffix);
-  if (!matches) return false;
-  return resolvedPlace(resolvedTarget.slice(0, -suffix.length)) === home;
+  if (resolvedTarget.length <= suffix.length) return false;
+  const tail = resolvedTarget.slice(-suffix.length);
+  if (tail !== suffix && !(process.platform === "win32" && tail.toLowerCase() === suffix.toLowerCase())) return false;
+  return sameResolvedDirectory(resolvedTarget.slice(0, -suffix.length), home);
 }
 
 onPluginReturned((home, set, file, to) => {
