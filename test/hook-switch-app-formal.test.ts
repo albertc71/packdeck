@@ -10,7 +10,7 @@ import { openEngine } from "../src/engine.ts";
 import { loadStashedHooks, restoreAllStashedHooks, saveStashedHooks, unstashInlineHook } from "../src/hooks.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { homesFromEnv } from "../src/paths.ts";
-import { loadSwitchReceipts } from "../src/store.ts";
+import { loadEntityQuarantine, loadSwitchReceipts, saveEntityQuarantine } from "../src/store.ts";
 import type { HarnessId, HookRecord } from "../src/types.ts";
 import { canLinkFiles } from "./link-swap.ts";
 import { scratchFolder } from "./scratch-folder.ts";
@@ -199,7 +199,7 @@ const sorted = (ids: readonly string[]) => [...new Set(ids)].sort();
 
 function setup(
   t: TestContext,
-  { files = {}, links = {}, grokReadsOnlyItsOwn, later, ignoresCase, beforeWrite }: Omit<Layout, "cases"> & { beforeWrite?: (file: string, at: (rel: string) => string) => void },
+  { files = {}, links = {}, grokReadsOnlyItsOwn, later, ignoresCase, beforeWrite, packdeckPath = ".packdeck" }: Omit<Layout, "cases"> & { beforeWrite?: (file: string, at: (rel: string) => string) => void; packdeckPath?: string },
 ) {
   if (ignoresCase && process.platform === "linux") {
     const real = Object.getOwnPropertyDescriptor(process, "platform")!;
@@ -207,7 +207,7 @@ function setup(
     Object.defineProperty(process, "platform", { ...real, value: "darwin" });
   }
   const home = scratchFolder(t, "packdeck-app-hook-shared-");
-  const packdeckHome = path.join(home, ".packdeck");
+  const packdeckHome = path.join(home, packdeckPath);
   const at = (file: string) => path.join(home, file);
   const write = (file: string, text: string) => {
     fs.mkdirSync(path.dirname(at(file)), { recursive: true });
@@ -644,6 +644,100 @@ test("batch execution re-checks readers per item, preserves relative link on che
   assert.equal(enableDone.needsConfirmation, undefined);
   assert.equal(fs.existsSync(at(".config/opencode/plugins/a.ts")), true);
   assert.equal(fs.existsSync(at(".config/opencode/plugins/b.ts")), true);
+});
+
+for (const layout of ["plain home", "linked home", "linked parent"]) {
+  test(`standalone hook quarantine uses the real library but refuses links below it: ${layout}`, (t) => {
+    const { at, app, listHooks, packdeckHome } = setup(t, {
+      readers: {},
+      ...(layout === "linked parent" ? { packdeckPath: "parent/.packdeck" } : {}),
+    });
+    if (layout !== "plain home") {
+      const linked = layout === "linked home" ? packdeckHome : path.dirname(packdeckHome);
+      const physical = at("library-location");
+      fs.renameSync(linked, physical);
+      fs.symlinkSync(physical, linked, "junction");
+    }
+
+    const library = fs.realpathSync.native(packdeckHome);
+    const file = at(".grok/hooks/tidy.sh");
+    const bytes = fs.readFileSync(file);
+    const { id } = listHooks().find((hook) => hook.sourceFile === file)!;
+    const toggle = (enabled: boolean) => app["packdeck.hooks.toggle"]({ id, enabled });
+    const disabled = path.join(library, "disabled");
+    const bucket = path.join(disabled, "hooks");
+    const decoy = at("decoy");
+    fs.mkdirSync(disabled, { recursive: true });
+    fs.mkdirSync(decoy);
+    fs.writeFileSync(path.join(decoy, "sentinel"), "untouched");
+    fs.symlinkSync(decoy, bucket, "junction");
+    assert.throws(() => toggle(false), /not reached through a plain directory/);
+    assert.deepEqual(fs.readFileSync(file), bytes);
+    assert.deepEqual(loadEntityQuarantine(library), []);
+    assert.deepEqual(fs.readdirSync(decoy), ["sentinel"]);
+    fs.unlinkSync(bucket);
+
+    assert.equal(toggle(false).changed, true);
+    assert.equal(fs.existsSync(file), false);
+    assert.equal(listHooks().find((hook) => hook.id === id)?.quarantined, true);
+    const [held] = loadEntityQuarantine(library);
+    assert.equal(held.originalPath, file);
+    const copy = held.quarantinePath;
+    assert.ok(copy.startsWith(bucket + path.sep));
+    assert.deepEqual(fs.readFileSync(copy), bytes);
+
+    fs.renameSync(bucket, `${bucket}-held`);
+    fs.symlinkSync(`${bucket}-held`, bucket, "junction");
+    assert.throws(() => toggle(true), /not reached through a plain directory/);
+    assert.equal(fs.existsSync(file), false);
+    fs.unlinkSync(bucket);
+    fs.renameSync(`${bucket}-held`, bucket);
+
+    if (layout === "linked home") {
+      const outside = path.join(decoy, "tidy.sh");
+      fs.writeFileSync(outside, bytes);
+      saveEntityQuarantine(library, [{ ...held, quarantinePath: outside }]);
+      assert.throws(() => toggle(true), /does not belong to this Packdeck library/);
+      assert.deepEqual(fs.readFileSync(outside), bytes);
+      assert.equal(fs.existsSync(file), false);
+      saveEntityQuarantine(library, [held]);
+    } else if (layout === "linked parent") {
+      saveEntityQuarantine(library, [{ ...held, quarantinePath: path.join(packdeckHome, path.relative(library, copy)) }]);
+    }
+    assert.equal(toggle(true).changed, true);
+    assert.deepEqual(fs.readFileSync(file), bytes);
+    assert.equal(fs.existsSync(copy), false);
+    assert.deepEqual(loadEntityQuarantine(library), []);
+  });
+}
+
+test("standalone hook quarantine records the move in the locked library after its link moves", (t) => {
+  const { at, app, listHooks, packdeckHome } = setup(t, { readers: {} });
+  const library = at("library");
+  const decoy = at("decoy");
+  fs.renameSync(packdeckHome, library);
+  fs.symlinkSync(library, packdeckHome, "junction");
+  fs.mkdirSync(decoy);
+  fs.writeFileSync(path.join(decoy, "sentinel"), "untouched");
+  const file = at(".grok/hooks/tidy.sh");
+  const bytes = fs.readFileSync(file);
+  const { id } = listHooks().find((hook) => hook.sourceFile === file)!;
+  const rename = fs.renameSync;
+  const mocked = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    rename(from, to);
+    if (from !== file) return;
+    fs.unlinkSync(packdeckHome);
+    fs.symlinkSync(decoy, packdeckHome, "junction");
+  });
+
+  assert.equal(app["packdeck.hooks.toggle"]({ id, enabled: false }).changed, true);
+  mocked.mock.restore();
+  assert.equal(fs.realpathSync.native(packdeckHome), decoy);
+  assert.deepEqual(fs.readdirSync(decoy), ["sentinel"]);
+  const [held] = loadEntityQuarantine(library);
+  assert.equal(held.id, id);
+  assert.deepEqual(fs.readFileSync(held.quarantinePath), bytes);
+  assert.equal(fs.existsSync(file), false);
 });
 
 test("a batch undo stops at the original library when the Packdeck home link moves", (t) => {

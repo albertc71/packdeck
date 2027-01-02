@@ -3,12 +3,13 @@ import fs from "node:fs";
 import path from "node:path";
 import { refuseLeftOut } from "./closed-folders.ts";
 import { activeLinkTargets, liesInside, normalizePath } from "./harness-state.ts";
-import { insideRoot, installedAgentPlace, installedCommandPlace, missingPlainly, NESTED_QUARANTINE_DIR, routeLeaf, skillRootMeta } from "./paths.ts";
+import { insideRoot, installedAgentPlace, installedCommandPlace, missingPlainly, NESTED_QUARANTINE_DIR, routeLeaf, skillRootMeta, underResolved } from "./paths.ts";
 import { checkWriteRoute, ensurePluginDirectory, heldIn, heldLink, pluginWriteActive, preparePluginCopy, replacePluginPath, writeDigest } from "./plugin-writes.ts";
 import { removeLink, removeTree } from "./remove-tree.ts";
 import { spellOut } from "./resolve-links.ts";
 import { isGone, linkedInsideDetail, linkedParentDetail, listSkillFiles, unopenedInsideDetail, unreadableDetail } from "./skills.ts";
-import { cliCodeOf, loadEntityQuarantine, loadQuarantine, PackdeckError, saveEntityQuarantine, saveQuarantine, type CliErrorCode } from "./store.ts";
+import { cliCodeOf, loadEntityQuarantine, loadQuarantine, PackdeckError, publicationHome, saveEntityQuarantine, saveQuarantine, type CliErrorCode } from "./store.ts";
+import { lockedWriteHome } from "./transaction.ts";
 import type { EntityQuarantineEntry, HarnessId, Homes, QuarantineEntry, SkillRecord, SkillRoot } from "./types.ts";
 import { exclusiveOwner, quarantineOwnerAgent, type RestoreRun } from "./restore-plan.ts";
 
@@ -949,7 +950,29 @@ export function profileOwnFile(kind: "agent" | "command", home: string, homes: H
   return { file, root, movedSha256: entry.sha256 ?? "" };
 }
 
-export function checkEntityQuarantine(home: string, input: QuarantineEntityInput, allowRoots: string[]) {
+function entityQuarantineBase(home: string): string {
+  const destination = publicationHome(home, lockedWriteHome());
+  destination.check();
+  return destination.base;
+}
+
+function assertEntityRecordRoute(base: string): void {
+  const file = path.join(base, "disabled", "entities.json");
+  checkWriteRoute(file);
+  if (isLink(file)) throw new PackdeckError(`${file} is linked`, "REFUSED");
+}
+
+function readEntityRecords(base: string): EntityQuarantineEntry[] {
+  assertEntityRecordRoute(base);
+  return loadEntityQuarantine(base);
+}
+
+function saveEntityRecords(base: string, entries: EntityQuarantineEntry[]): void {
+  assertEntityRecordRoute(base);
+  saveEntityQuarantine(base, entries);
+}
+
+function checkEntityQuarantine(base: string, input: QuarantineEntityInput, allowRoots: string[]) {
   const target = path.resolve(input.targetPath);
   if (!insideRoot(target, allowRoots)) {
     throw new PackdeckError(`refusing to quarantine outside allowed roots: ${target}`, "REFUSED");
@@ -977,8 +1000,10 @@ export function checkEntityQuarantine(home: string, input: QuarantineEntityInput
     }
   };
 
-  const quarantinePath = movedPlace(home, input.entityKind, input.rootId, input.relativePath);
-  if (!quarantinePath) throw new PackdeckError(`Cannot quarantine ${input.name}: invalid relative path`, "REFUSED");
+  const quarantinePath = movedPlace(base, input.entityKind, input.rootId, input.relativePath);
+  if (!quarantinePath?.startsWith(path.join(base, "disabled") + path.sep)) {
+    throw new PackdeckError(`Cannot quarantine ${input.name}: invalid relative path`, "REFUSED");
+  }
   checkWriteRoute(target);
   checkWriteRoute(quarantinePath);
   if (fs.existsSync(quarantinePath) || isLink(quarantinePath)) {
@@ -1018,21 +1043,22 @@ export function quarantineEntity(
   input: QuarantineEntityInput,
   allowRoots: string[],
 ): EntityQuarantineEntry {
-  const manifest = loadEntityQuarantine(home);
+  const base = entityQuarantineBase(home);
+  const manifest = readEntityRecords(base);
   const existing = manifest.find((entry) => entry.entityKind === input.entityKind && entry.id === input.id);
   if (existing) return existing;
 
-  const { entry, confirmTarget } = checkEntityQuarantine(home, input, allowRoots);
+  const { entry, confirmTarget } = checkEntityQuarantine(base, input, allowRoots);
   const { originalPath: target, quarantinePath, isSymlink, isDirectory, sha256 } = entry;
   if (isSymlink) {
-    saveEntityQuarantine(home, [...manifest, entry]);
+    saveEntityRecords(base, [...manifest, entry]);
     try {
       removeLink(target, confirmTarget);
     } catch (error) {
       undoOrReport(
         error,
-        `The switch record for ${target} could not be undone. Check ${path.join(home, "disabled", "entities.json")}.`,
-        () => saveEntityQuarantine(home, manifest),
+        `The switch record for ${target} could not be undone. Check ${path.join(base, "disabled", "entities.json")}.`,
+        () => saveEntityRecords(base, manifest),
       );
     }
     return entry;
@@ -1059,12 +1085,13 @@ export function quarantineEntity(
       if (verifyHash !== sha256) {
         throw new PackdeckError(`Quarantine copy verification failed for ${input.name}; original left intact`);
       }
-      saveEntityQuarantine(home, [...manifest, entry]);
+      saveEntityRecords(base, [...manifest, entry]);
       recorded = true;
       confirmTarget();
     } catch (innerError) {
       undoOrReport(innerError, `Packdeck could not clean up the copy of ${input.name}. Check ${quarantinePath}.`, () => {
-        if (recorded) saveEntityQuarantine(home, manifest);
+        if (recorded) saveEntityRecords(base, manifest);
+        checkWriteRoute(quarantinePath);
         if (isDirectory) removeTree(quarantinePath, true);
         else fs.rmSync(quarantinePath, { force: true });
       });
@@ -1082,35 +1109,44 @@ export function quarantineEntity(
   }
 
   try {
-    saveEntityQuarantine(home, [...manifest, entry]);
+    saveEntityRecords(base, [...manifest, entry]);
   } catch (error) {
     undoOrReport(error, `${input.name} stays switched off at ${quarantinePath} without a saved switch record.`, () => {
       assertPlainAncestors(target, allowRoots, input.name);
+      checkWriteRoute(target);
+      checkWriteRoute(quarantinePath);
       moveInto(quarantinePath, target);
     });
   }
   return entry;
 }
 
-export function assertEntityRestoreRoute(entry: EntityQuarantineEntry, allowRoots: string[]): void {
+export function assertEntityRestoreRoute(home: string, entry: EntityQuarantineEntry, allowRoots: string[], base = entityQuarantineBase(home)): string {
   if (!insideRoot(entry.originalPath, allowRoots)) {
     throw new PackdeckError(`refusing to restore outside allowed roots: ${entry.originalPath}`, "REFUSED");
   }
   assertPlainAncestors(entry.originalPath, allowRoots, entry.name);
   checkWriteRoute(entry.originalPath);
-  checkWriteRoute(entry.quarantinePath);
+  const mapped = underResolved(home, base, entry.quarantinePath) ?? underResolved(base, base, entry.quarantinePath);
+  const disabled = path.join(base, "disabled");
+  const copy = mapped === null ? null : underResolved(disabled, disabled, mapped, base);
+  if (copy === null || copy === disabled) {
+    throw new PackdeckError(`quarantined ${entry.entityKind} copy ${entry.quarantinePath} does not belong to this Packdeck library`);
+  }
+  checkWriteRoute(copy);
+  return copy;
 }
 
-export function checkEntityRestore(entry: EntityQuarantineEntry, allowRoots: string[]): void {
+function checkEntityRestore(home: string, entry: EntityQuarantineEntry, allowRoots: string[], base: string): string {
   refuseLeftOut(entry.originalPath);
-  assertEntityRestoreRoute(entry, allowRoots);
+  const copy = assertEntityRestoreRoute(home, entry, allowRoots, base);
   if (fs.existsSync(entry.originalPath) || isLink(entry.originalPath)) {
     throw new PackdeckError(`Cannot restore ${entry.name}: ${entry.originalPath} already exists`, "CONFLICT");
   }
   if (entry.isSymlink) {
     if (!entry.symlinkTarget) throw new PackdeckError(`Cannot restore linked ${entry.entityKind} ${entry.name}: missing symlink target`, "REFUSED");
   } else {
-    const qStat = fs.lstatSync(entry.quarantinePath, { throwIfNoEntry: false });
+    const qStat = fs.lstatSync(copy, { throwIfNoEntry: false });
     if (!qStat) throw new PackdeckError(`Cannot restore ${entry.name}: quarantined copy is missing`, "NOT_FOUND");
     if (entry.isDirectory && !qStat.isDirectory()) {
       throw new PackdeckError(`Cannot restore ${entry.name}: quarantined copy is not a plain directory`, "REFUSED");
@@ -1121,16 +1157,19 @@ export function checkEntityRestore(entry: EntityQuarantineEntry, allowRoots: str
     // Every move records a digest, so a record without one was changed since.
     if (!entry.sha256 && entry.entityKind === "command") throw new PackdeckError(`Cannot restore ${entry.name}: Packdeck's record has no SHA-256 digest to check the quarantined copy against`, "CONFLICT");
     if (entry.sha256) {
-      const actual = entry.isDirectory ? hashSkill(entry.quarantinePath) : hashFile(entry.quarantinePath);
+      const actual = entry.isDirectory ? hashSkill(copy) : hashFile(copy);
       if (actual !== entry.sha256) {
         throw new PackdeckError(`Cannot restore ${entry.name}: quarantined copy no longer matches the recorded SHA-256 digest`, "CONFLICT");
       }
     }
   }
+  return copy;
 }
 
 export function restoreQuarantinedEntity(home: string, entry: EntityQuarantineEntry, allowRoots: string[]): void {
-  checkEntityRestore(entry, allowRoots);
+  const base = entityQuarantineBase(home);
+  assertEntityRecordRoute(base);
+  const copy = checkEntityRestore(home, entry, allowRoots, base);
   if (entry.isSymlink) {
     fs.mkdirSync(path.dirname(entry.originalPath), { recursive: true });
     fs.symlinkSync(
@@ -1141,14 +1180,14 @@ export function restoreQuarantinedEntity(home: string, entry: EntityQuarantineEn
   } else {
     fs.mkdirSync(path.dirname(entry.originalPath), { recursive: true });
     try {
-      fs.renameSync(entry.quarantinePath, entry.originalPath);
+      fs.renameSync(copy, entry.originalPath);
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code !== "EXDEV") throw error;
       if (entry.isDirectory) {
-        fs.cpSync(entry.quarantinePath, entry.originalPath, { recursive: true, verbatimSymlinks: true });
+        fs.cpSync(copy, entry.originalPath, { recursive: true, verbatimSymlinks: true });
       } else {
-        fs.copyFileSync(entry.quarantinePath, entry.originalPath, fs.constants.COPYFILE_EXCL);
+        fs.copyFileSync(copy, entry.originalPath, fs.constants.COPYFILE_EXCL);
       }
       const restoredHash = entry.isDirectory ? hashSkill(entry.originalPath) : hashFile(entry.originalPath);
       if (entry.sha256 && restoredHash !== entry.sha256) {
@@ -1156,13 +1195,14 @@ export function restoreQuarantinedEntity(home: string, entry: EntityQuarantineEn
         else fs.rmSync(entry.originalPath, { force: true });
         throw new PackdeckError(`Restore copy verification failed for ${entry.name}; quarantined copy left intact`);
       }
-      if (entry.isDirectory) removeTree(entry.quarantinePath, true);
-      else fs.rmSync(entry.quarantinePath, { force: true });
+      if (entry.isDirectory) removeTree(copy, true);
+      else fs.rmSync(copy, { force: true });
     }
   }
-  const remaining = loadEntityQuarantine(home).filter((item) => !(item.entityKind === entry.entityKind && item.id === entry.id));
-  saveEntityQuarantine(home, remaining);
-  pruneEmptyDirs(path.dirname(entry.quarantinePath), path.join(home, "disabled"));
+  const remaining = readEntityRecords(base).filter((item) => !(item.entityKind === entry.entityKind && item.id === entry.id));
+  saveEntityRecords(base, remaining);
+  checkWriteRoute(copy);
+  pruneEmptyDirs(path.dirname(copy), path.join(base, "disabled"));
 }
 
 // One part of a switch. run does it and gives what undoes it, when it can be undone after a later part fails.
@@ -1171,12 +1211,13 @@ export interface SwitchStep { id: string; run: () => (() => void) | void }
 // Checks the move of one file into or out of the folder for switched-off files. Gives the move, or null when the file is
 // already as asked.
 export function checkedMove(home: string, input: QuarantineEntityInput, { enabled, quarantined }: { enabled: boolean; quarantined?: boolean }, allowRoots: string[]): SwitchStep["run"] | null {
+  const base = entityQuarantineBase(home);
   // Keep the exact record for the inverse move. A fresh scan could pick up a different file at the same path.
-  const held = loadEntityQuarantine(home).find((entry) => entry.entityKind === input.entityKind && entry.id === input.id);
+  const held = readEntityRecords(base).find((entry) => entry.entityKind === input.entityKind && entry.id === input.id);
   if (!enabled) {
     if (quarantined) return null;
     if (held) throw new PackdeckError("another copy is already switched off", "CONFLICT");
-    const { confirmTarget, rawLink } = checkEntityQuarantine(home, input, allowRoots);
+    const { confirmTarget, rawLink } = checkEntityQuarantine(base, input, allowRoots);
     return () => {
       confirmTarget();
       const entry = quarantineEntity(home, input, allowRoots);
@@ -1187,9 +1228,10 @@ export function checkedMove(home: string, input: QuarantineEntityInput, { enable
   }
   if (!held && quarantined) throw new PackdeckError(`quarantined ${input.entityKind} record missing`, "NOT_FOUND");
   if (!held) return null;
-  checkEntityRestore(held, allowRoots);
+  const copy = checkEntityRestore(home, held, allowRoots, base);
   return () => {
-    const digest = held.isSymlink ? undefined : writeDigest(held.quarantinePath);
+    checkWriteRoute(copy);
+    const digest = held.isSymlink ? undefined : writeDigest(copy);
     restoreQuarantinedEntity(home, held, allowRoots);
     return () => {
       const file = held.originalPath;
@@ -1234,8 +1276,9 @@ export function restoreAllQuarantinedEntities(
   run: RestoreRun | undefined,
   readers: (entry: EntityQuarantineEntry) => Set<HarnessId>,
 ): { restored: EntityQuarantineEntry[]; failed: Array<{ entry: EntityQuarantineEntry; error: string }> } {
+  const base = entityQuarantineBase(home);
   const scopedAgent = run?.scope.kind === "agent" ? run.scope.agent : null;
-  const entries = [...loadEntityQuarantine(home)].reverse()
+  const entries = [...readEntityRecords(base)].reverse()
     .filter((entry) => scopedAgent === null || exclusiveOwner(entry, readers(entry)) === scopedAgent);
   const restored: EntityQuarantineEntry[] = [];
   const failed: Array<{ entry: EntityQuarantineEntry; error: string }> = [];
@@ -1245,7 +1288,7 @@ export function restoreAllQuarantinedEntities(
       if (run?.dry && restored.some((earlier) => path.resolve(earlier.originalPath) === path.resolve(entry.originalPath))) {
         throw new PackdeckError(`Cannot restore ${entry.name}: ${entry.originalPath} already exists`, "CONFLICT");
       }
-      if (run?.dry) checkEntityRestore(entry, allowRoots);
+      if (run?.dry) checkEntityRestore(home, entry, allowRoots, base);
       else restoreQuarantinedEntity(home, entry, allowRoots);
       restored.push(entry);
       run?.note("folder", name, entry.originalPath);

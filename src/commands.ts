@@ -489,7 +489,7 @@ type CommandDestinationState = { status: "absent" | "occupied" | "unverified"; r
 
 // No-follow occupancy check: separates absent, occupied (including dangling symlinks), and unsafe/unreadable routes.
 // When a quarantine entry is provided, also runs the exact restore guard covering ancestors above the harness home.
-function installedCommandDestinationState(homes: Homes, id: string, entry?: EntityQuarantineEntry): CommandDestinationState {
+function installedCommandDestinationState(homes: Homes, home: string, id: string, entry?: EntityQuarantineEntry): CommandDestinationState {
   const baseId = id.endsWith("#quarantined") ? id.slice(0, -"#quarantined".length) : id;
   const spec = installedCommandRoots(homes).find((s) => baseId.startsWith(`${s.rootId}:command:`));
   if (!spec) return { status: "unverified", reason: "command source root is unknown" };
@@ -534,7 +534,7 @@ function installedCommandDestinationState(homes: Homes, id: string, entry?: Enti
       }
     }
     if (entry) {
-      assertEntityRestoreRoute(entry, entityAllowRoots(homes));
+      assertEntityRestoreRoute(home, entry, entityAllowRoots(homes));
       if (fs.lstatSync(entry.originalPath, { throwIfNoEntry: false }) !== undefined) {
         return { status: "occupied" };
       }
@@ -549,7 +549,7 @@ function commandQuarantineState(homes: Homes, home: string, id: string): Command
   const baseId = id.endsWith("#quarantined") ? id.slice(0, -"#quarantined".length) : id;
   const entry = managedCommandQuarantine(home, installedCommandRoots(homes)).find((item) => item.id === baseId);
   if (!entry) return null;
-  return installedCommandDestinationState(homes, baseId, entry);
+  return installedCommandDestinationState(homes, home, baseId, entry);
 }
 
 // The command files in each agent's folder of commands. unopened hears of each such folder, or folder inside one, that
@@ -639,7 +639,7 @@ export function scanCommands(homes: Homes, home: string, { unopened }: Pick<Disc
     const subRel = entry.relativePath.replace(/^(?:commands|prompts)\//, "");
     const { name, slashName } = commandDisplayName(subRel);
     const harnesses = [spec.harness];
-    const destState = installedCommandDestinationState(homes, entry.id, entry);
+    const destState = installedCommandDestinationState(homes, home, entry.id, entry);
     const hasLiveConflict = conflicts.has(entry.id) || destState.status === "occupied";
     const isRouteUnverified = !hasLiveConflict && destState.status === "unverified";
     const recordId = hasLiveConflict ? `${entry.id}#quarantined` : entry.id;
