@@ -419,6 +419,30 @@ test("a refused switch names the skill that the profile's plugin did not hold be
   assert.deepEqual(steps(refusal), [reload("claude"), reload("codex")].sort(), refusal);
 });
 
+// A switch writes what the library says of its other skills too, here of one that Claude Code's settings no longer had off.
+test("a refused switch names the other skill whose setting it wrote and could not put back", (t) => {
+  const lab = library(t, false), state = path.join(lab.homes.packdeck, "state.json"), move = fs.renameSync;
+  lab.open().skillSwitch("sql-review", false);
+  const { skillOverrides, ...rest } = JSON.parse(fs.readFileSync(lab.settings, "utf8"));
+  assert.equal(skillOverrides["sql-review"], "off");
+  fs.writeFileSync(lab.settings, `${JSON.stringify(rest)}\n`);
+  const before = lab.loads();
+  const mock = t.mock.method(fs, "renameSync", ((from: fs.PathLike, to: fs.PathLike) => {
+    if (to !== state || lab.loads()[SHARED].claude !== "off") return move(from, to);
+    // Someone saves the settings just as the record of them cannot be saved, so they stay as the switch wrote them.
+    mock.mock.restore();
+    fs.appendFileSync(lab.settings, "\n");
+    throw fault();
+  }) as never);
+  let refusal = "";
+  try { lab.open().skillSwitch(SHARED, false); } catch (error) { refusal = (error as Error).message; }
+  assert.match(refusal, /settings\.json changed before rollback/);
+  const now = lab.loads();
+  assert.deepEqual(NAMES.filter((name) => !isDeepStrictEqual(now[name], before[name])), [SHARED, "sql-review"], refusal);
+  assert.deepEqual([...new Set(told(refusal))].sort(), [SHARED, "sql-review"], refusal);
+  assert.deepEqual(steps(refusal), [reload("claude")], refusal);
+});
+
 // Intent: the maintainer's ruling that a skill whose folder links to another is locked, and may be switched off after a
 // warning. A switch by name leaves such a folder on, names it and still switches the library's copy off.
 test("a shared name whose folder links to another skill goes off in the library with the folder named, and both are off once switched off anyway", (t) => {
