@@ -186,13 +186,13 @@ test("removing an Agent is refused when the text of a link it puts back changed 
 });
 
 // Windows makes a symbolic link only for some accounts, and reports EPERM to the rest. A junction needs no such right, and
-// holds a full path whatever text it is made from.
+// holds a full path whatever text it is made from. That path can read back with or without a separator at its end.
 for (const allowed of [true, false]) test(`on Windows a relative link to a folder comes back ${allowed ? "with the text it held" : "as a junction to the same folder where the account cannot make symbolic links"}`, (t) => {
   const scratch = scratchFolder(t, "packdeck-link-text-");
   if (!canLinkFiles(t, scratch)) return;
-  const symlink = fs.symlinkSync, platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  const symlink = fs.symlinkSync, platform = Object.getOwnPropertyDescriptor(process, "platform")!, ends = allowed ? [""] : ["", path.sep];
   let cases = 0;
-  for (const link of links.filter(({ folder }) => folder)) for (const way of ["its switch", "removing its Agent", "removing its Agent once more, after the disk failed with its link half made"]) {
+  for (const end of ends) for (const link of links.filter(({ folder }) => folder)) for (const way of ["its switch", "removing its Agent", "removing its Agent once more, after the disk failed with its link half made"]) {
     const run = link.ways[way];
     if (!run) continue;
     const base = path.join(scratch, String(cases++));
@@ -208,8 +208,7 @@ for (const allowed of [true, false]) test(`on Windows a relative link to a folde
       run(engine, base, () => {
         Object.defineProperty(process, "platform", { ...platform, value: "win32" });
         t.mock.method(fs, "symlinkSync", (text: string, at: string, type: fs.symlink.Type) => {
-          // Windows ends the text of a junction with a separator.
-          if (type === "junction") return symlink(path.resolve(path.dirname(at), text) + path.sep, at, type);
+          if (type === "junction") return symlink(path.resolve(path.dirname(at), text) + end, at, type);
           if (!allowed) throw Object.assign(new Error("operation not permitted"), { code: "EPERM" });
           symlink(text, at, type);
         });
@@ -218,9 +217,9 @@ for (const allowed of [true, false]) test(`on Windows a relative link to a folde
       Object.defineProperty(process, "platform", platform);
       t.mock.restoreAll();
     }
-    const back = fs.readlinkSync(place), label = `${link.what}, ${way}`;
+    const back = fs.readlinkSync(place), label = `${link.what}, ${way}${end && ", with a separator at the end"}`;
     assert.equal(allowed ? back : path.resolve(back), allowed ? held : target, label);
     assert.equal(fs.readFileSync(path.join(place, path.basename(link.file)), "utf8"), link.text, label);
   }
-  assert.equal(cases, 7);
+  assert.equal(cases, 7 * ends.length);
 });

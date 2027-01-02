@@ -846,9 +846,10 @@ function putLinkBack({ symlinkTarget, relativeTarget }: LinkText, place: string,
   fs.symlinkSync(symlinkTarget!, place, "junction");
 }
 
-// What putLinkBack can leave as the text of a skill's link. Windows ends the text of a junction with a separator.
+// What putLinkBack can leave as the text of a skill's link. A junction's path can read back with or without a separator at its end.
 function linkTexts({ symlinkTarget, relativeTarget }: LinkText): string[] {
-  return [relativeTarget ?? symlinkTarget!, ...(process.platform === "win32" ? [path.join(path.resolve(symlinkTarget!), path.sep)] : [])];
+  const junction = path.resolve(symlinkTarget!);
+  return [relativeTarget ?? symlinkTarget!, ...(process.platform === "win32" ? [junction, path.join(junction, path.sep)] : [])];
 }
 
 function hashSkill(directory: string): string {
