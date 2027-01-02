@@ -990,7 +990,11 @@ function cleanAfterWithdrawal(home: string, homePlace: string, optionsFor: (sett
   const options = optionsFor(read("its settings", () => loadSettings(home)));
   // The profiles read here are the ones the rewrite and the audit work from, so neither reads them a second time.
   const { profiles, version } = read("its profiles", () => loadProfilesFile(home));
-  const state = read("its record of the agent settings it changed", () => loadState(home));
+  const state = read("its record of the agent settings it changed", () => {
+    const loaded = loadState(home);
+    assertJournalOriginals(home, loaded);
+    return loaded;
+  });
   read("its skill switches", () => loadSwitches(home));
   const inventory: Inventory = new Map();
   const kept = new Map<string, Map<string, Buffer | string>>();
@@ -1662,6 +1666,29 @@ function retainedCopies(home: string, options: ApplyOptions, inventory: Inventor
 }
 
 const LAST_ENDINGS = /(?:\r?\n)*$/;
+const ONLY_LINE_ENDINGS = /^(?:\r?\n)*$/;
+
+function isEmptyOriginal(file: string, value: string): boolean {
+  let body = value;
+  if (isAntigravityConfig(file)) {
+    try { body = unwrapAntigravityConfig(value).body; } catch { return false; }
+  }
+  return !body.trim() || jsonFileEmpty(body);
+}
+
+// Guards Restore from appending stray text or settings from a damaged state.json journal while keeping legitimate
+// line endings, blank-file bytes, and older records that omit original or emptyOriginal.
+function assertJournalOriginals(home: string, state: StateFile): void {
+  const record = path.join(home, "state.json");
+  for (const book of Object.values(state.files)) {
+    if (book.original !== undefined && !ONLY_LINE_ENDINGS.test(book.original.ending)) {
+      throw new PackdeckError(`${record} has damaged saved line endings for ${book.path}; fix that record before running Restore again`);
+    }
+    if (book.emptyOriginal !== undefined && !isEmptyOriginal(book.path, book.emptyOriginal)) {
+      throw new PackdeckError(`${record} has damaged saved empty-file bytes for ${book.path}; fix that record before running Restore again`);
+    }
+  }
+}
 
 // The last table of a TOML file, or all of a file without one, whatever line endings follow it. The whole table counts,
 // since two entries can have the same header, as Codex's skills do, or the same last line, such as args = []. Lines that
@@ -1699,6 +1726,7 @@ function withoutPackdeck(book: FileJournal, next: string, options: ApplyOptions)
 export function finishRestore(home: string, options: ApplyOptions, run?: RestoreRun): void {
   const scopedAgent = run?.scope.kind === "agent" ? run.scope.agent : null;
   const state = loadState(home);
+  assertJournalOriginals(home, state);
   // A listing leaves every record on disk, so it takes away those it would have dropped.
   const places = run?.dry ? run.recordsLeft(placesBesideJournals(home)) : placesBesideJournals(home);
   const finished = Object.entries(state.files).filter(([, book]) => (scopedAgent === null || journalOwnerAgent(book, options.homes, state) === scopedAgent)
@@ -8082,8 +8110,7 @@ function backupFirst(home: string, state: StateFile, given: string, original: st
       else fs.writeFileSync(backup, original);
     }
     journal.backup = backup;
-    const body = isAntigravityConfig(file) ? unwrapAntigravityConfig(original).body : original;
-    if (!body.trim() || jsonFileEmpty(body)) journal.emptyOriginal = original;
+    if (isEmptyOriginal(file, original)) journal.emptyOriginal = original;
     if (file.endsWith(".toml")) journal.original = { lastTable: lastTableDigest(original), ending: LAST_ENDINGS.exec(original)![0] };
   }
   state.files[file] = journal;
