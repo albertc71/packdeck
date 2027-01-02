@@ -16,6 +16,7 @@ import { CommandStillRunning } from "../src/store.ts";
 import type { CommandRunner, HarnessId } from "../src/types.ts";
 import { agents } from "./agent-commands.ts";
 import { scratchFolder } from "./scratch-folder.ts";
+import { openAll } from "./two-disks.ts";
 
 type Engine = ReturnType<typeof openEngine>;
 const SHARED = "pr-summary";
@@ -119,7 +120,10 @@ function library(t: TestContext, bySettings: boolean, inner = false) {
   const written = texts([cursor]);
   // The skills of ~/.cursor whose text is neither there nor in Packdeck's folder.
   const lost = () => {
-    const found = texts([cursor, path.join(homes.packdeck, "disabled")]);
+    const disabled = path.join(homes.packdeck, "disabled");
+    // On Linux the folder that a move between disks was made in stays closed there.
+    if (fs.existsSync(disabled)) openAll(disabled);
+    const found = texts([cursor, disabled]);
     return written.filter((one) => !found.includes(one));
   };
   // Every file below the scratch home with what it holds, or where it leads. Packdeck's notes on the profile's plugin name
