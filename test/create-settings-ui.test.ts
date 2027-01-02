@@ -943,14 +943,24 @@ test("Create: pressing Enter on Create's example link and polite link/folder req
   await until("draft.import called with polite https:// link", () => importedSources.length === 2 && doc.querySelector('#app[aria-busy="false"]'));
   assert.equal(importedSources[1], "https://github.com/example-labs/review-kit");
 
-  // 3. Polite folder request shows folder line (not link), strips polite prefix + ?, and stages the real folder without AI.
+  // 3. Polite folder request shows folder line (not link), strips polite prefix + ?, stages the real folder without AI,
+  // and lists any pack mods in Create's import review.
   const folder = path.join(dir, "polite-folder-pack");
   fs.cpSync(path.join(dir, "matt"), folder, { recursive: true });
+  fs.mkdirSync(path.join(folder, ".claude-plugin"), { recursive: true });
+  fs.writeFileSync(path.join(folder, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "polite-mod", version: "1.0.0" }));
+  fs.mkdirSync(path.join(folder, "hooks"), { recursive: true });
+  fs.writeFileSync(path.join(folder, "hooks", "hooks.json"), JSON.stringify({ modules: ["./hooks/register.js"] }));
+  fs.writeFileSync(path.join(folder, "hooks", "register.js"), "export function register() {}\n");
   type(box(), `Can you check ${folder}?`);
   await until("folder line shows", () => doc.querySelector('[data-testid="create-line"]')?.textContent?.includes("Enter checks this folder without AI"));
   pressEnter(box());
-  await until("draft.folder called with normalized folder and opens staged review", () =>
-    stagedFolders.length === 1 && doc.querySelector('[data-testid="create-reply"]'),
+  await until("draft.folder called with normalized folder and opens staged review with Mods", () =>
+    stagedFolders.length === 1
+    && doc.querySelector('[data-testid="create-reply"]')
+    && doc.querySelector('[data-testid="create-reply"] section[aria-label="Mods"]'),
   );
   assert.equal(stagedFolders[0], folder);
+  assert.match(doc.querySelector('[data-testid="create-reply"] section[aria-label="Mods"]')!.textContent!, /polite-mod/);
+  assert.match(doc.querySelector('[data-testid="create-reply"] section[aria-label="Mods"]')!.textContent!, /hooks\/register\.js/);
 });
