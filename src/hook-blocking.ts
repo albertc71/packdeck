@@ -564,8 +564,8 @@ function codexValueRefusal(field: string, root: unknown, parentDepth: number): s
   return null;
 }
 
-export function exceedsCodexJsonDepth(root: unknown): boolean {
-  const stack: Array<[unknown, number]> = [[root, 0]];
+export function exceedsCodexJsonDepth(root: unknown, startDepth = 0): boolean {
+  const stack: Array<[unknown, number]> = [[root, startDepth]];
   while (stack.length > 0) {
     const [value, depth] = stack.pop()!;
     if (Array.isArray(value)) {

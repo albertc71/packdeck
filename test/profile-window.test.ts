@@ -340,3 +340,36 @@ test("a window opens beside a Gemini CLI settings file that cannot be read", asy
     assert.equal(status, 0, `${agent}: ${stderr}`);
   }
 });
+
+// Codex 0.180.0 loads no hook from a ~/.codex/hooks.json it cannot parse as a whole, so the profile window
+// leaves those hooks out of "Also loaded from outside the profile" while keeping valid files and ~/.codex/hooks/*.json.
+test("a Codex window omits hooks from a refused ~/.codex/hooks.json while keeping valid files and hooks/ controls", async (t) => {
+  const { write, open, engine } = setup(t);
+  engine.on("writing");
+  engine.off("writing");
+  const g = (command: string) => ({ matcher: "Bash", hooks: [{ type: "command", command }] });
+
+  const outsideHooks = async () => {
+    const { status, stdout, stderr } = await open("codex");
+    assert.equal(status, 0, stderr);
+    return outsideNames(JSON.parse(stdout), "Hooks");
+  };
+
+  for (const [label, content] of [
+    ["top-level $schema", JSON.stringify({ $schema: "https://example.com/hooks.json", hooks: { PreToolUse: [g("echo codex-guard")] } })],
+    ["sibling hooks null", JSON.stringify({ hooks: { PreToolUse: [g("echo codex-guard"), { hooks: null }] } })],
+    ["JSONC comment", `// comment\n${JSON.stringify({ hooks: { PreToolUse: [g("echo codex-guard")] } })}`],
+  ] as const) {
+    write(".codex/hooks.json", content);
+    assert.deepEqual(await outsideHooks(), [], `refused file must list no Hooks (${label})`);
+  }
+
+  // Control: valid ~/.codex/hooks.json keeps its hooks in "Also loaded from outside the profile".
+  write(".codex/hooks.json", JSON.stringify({ description: "Valid", hooks: { PreToolUse: [g("echo codex-valid")] } }));
+  assert.deepEqual(await outsideHooks(), ["PreToolUse:Bash:echo codex-valid"]);
+
+  // Control: ~/.codex/hooks/extra.json stays listed beside a refused ~/.codex/hooks.json.
+  write(".codex/hooks.json", JSON.stringify({ $schema: "https://example.com/hooks.json", hooks: { PreToolUse: [g("echo codex-guard")] } }));
+  write(".codex/hooks/extra.json", JSON.stringify({ hooks: { PreToolUse: [g("echo codex-extra")] } }));
+  assert.deepEqual(await outsideHooks(), ["PreToolUse:Bash:echo codex-extra"]);
+});

@@ -439,14 +439,18 @@ export function sameSavedFile(saved: string | null | undefined, now: string | nu
 }
 
 // A settings file or install record can be replaced with a pipe between the scan and the write.
-export function readRegularText(file: string): string {
+export function readRegularBytes(file: string): Buffer {
   const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
   try {
     if (!fs.fstatSync(fd).isFile()) throw new Error(`${file} is not a plain file`);
-    return fs.readFileSync(fd, "utf8");
+    return fs.readFileSync(fd);
   } finally {
     fs.closeSync(fd);
   }
+}
+
+export function readRegularText(file: string): string {
+  return readRegularBytes(file).toString("utf8");
 }
 
 // Check the opened file, not the pathname, so replacing it with a pipe cannot block the read.

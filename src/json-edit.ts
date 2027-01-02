@@ -5,15 +5,18 @@
 
 export type JsonEdit = unknown;
 
-interface Span {
+export interface Span {
   open: number;
   close: number;
 }
 
-interface KeySpan {
-  keyStart: number;
+export interface JsonValueSpan {
   valueStart: number;
   valueEnd: number;
+}
+
+interface KeySpan extends JsonValueSpan {
+  keyStart: number;
 }
 
 export function setJsonKey(text: string, path: string[], key: string, value: JsonEdit | undefined): string {
@@ -102,8 +105,26 @@ export function* jsonObjectEntries(text: string, object = rootObject(text)): Ite
   }
 }
 
+export function jsonObjectSpan(text: string, open: number): Span {
+  return { open, close: matchingBracket(text, open, "{", "}") };
+}
+
+export function* jsonArraySpans(text: string, open: number): IterableIterator<JsonValueSpan> {
+  const close = matchingBracket(text, open, "[", "]");
+  let index = open + 1;
+  while (index < close) {
+    index = skipSpace(text, index);
+    if (index >= close || text[index] === "]") return;
+    const valueStart = index;
+    const valueEnd = skipValue(text, valueStart);
+    yield { valueStart, valueEnd };
+    index = skipSpace(text, valueEnd);
+    if (text[index] === ",") index += 1;
+  }
+}
+
 // JSON.parse accepts unpaired surrogate escapes, unlike decoders that require Unicode scalar values.
-export function wellFormedJsonStrings(text: string, { valueStart, valueEnd }: KeySpan): boolean {
+export function wellFormedJsonStrings(text: string, { valueStart, valueEnd }: JsonValueSpan): boolean {
   for (let i = valueStart; i < valueEnd; i++) {
     if (text[i] !== '"') continue;
     const { value, end } = readString(text, i);
@@ -167,12 +188,15 @@ function matchingBracket(text: string, open: number, left: string, right: string
   throw new Error("unclosed JSON value");
 }
 
+const JSON_PRIMITIVE_RE = /true|false|null|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
+
 function skipValue(text: string, start: number): number {
   const char = text[start];
   if (char === '"') return readString(text, start).end;
   if (char === "{") return matchingBracket(text, start, "{", "}") + 1;
   if (char === "[") return matchingBracket(text, start, "[", "]") + 1;
-  const match = text.slice(start).match(/^(true|false|null|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/);
+  JSON_PRIMITIVE_RE.lastIndex = start;
+  const match = JSON_PRIMITIVE_RE.exec(text);
   if (!match) throw new Error(`unreadable JSON value at ${start}`);
   return start + match[0].length;
 }
