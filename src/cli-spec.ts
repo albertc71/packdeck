@@ -129,7 +129,7 @@ const RAW_SPECS: readonly RawFormSpec[] = [
 
   // Packs & Library
   { names: "add", takes: "<link-or-folder> --skills=", category: "Packs & Library", summary: "Add a pack from a GitHub link, local folder, or builtin:packdeck-tools." },
-  { names: "update", takes: "<pack>", category: "Packs & Library", summary: "Update a library pack from its recorded source (requires pack-updates on)." },
+  { names: "update", takes: "<pack> --apply=", category: "Packs & Library", summary: "Preview what updating a library pack from its recorded source would change, or save it with --apply (requires pack-updates on)." },
   { names: "remove", takes: "<pack>", category: "Packs & Library", summary: "Remove a pack from the Packdeck library." },
   { names: "list", takes: "", category: "Packs & Library", summary: "List skills in the Packdeck library.", readOnly: true },
   { names: "scan", takes: "", category: "Packs & Library", summary: "Scan agent skill folders and refresh installed records." },

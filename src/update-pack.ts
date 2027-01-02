@@ -1,17 +1,19 @@
 import fs from "node:fs";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { loadApprovals } from "./approvals.ts";
 import { BUILTIN_SOURCE } from "./builtin-packs.ts";
 import { confirmImport, stageFolder, stageImport, validateImport } from "./import-draft.ts";
 import { matchesRecordedSource } from "./link-source.ts";
+import { treeMods } from "./mods.ts";
 import type { NetworkOptions } from "./net-guard.ts";
 import { insideSource, packDir, pathsOverlap, packFilesRoot } from "./paths.ts";
-import { packParts } from "./plugin-parts.ts";
+import { packParts, pluginRootOf } from "./plugin-parts.ts";
 import { replacePluginPath, withPluginWrites, writeDigest, treeDigests } from "./plugin-writes.ts";
 import { resolveLinks } from "./resolve-links.ts";
-import { addPack, assertProfilesCompatibleWithPack, checkImportSlot, checkPackSlot, ensureHome, gitSkillTrees, loadPack, loadProfiles, loadSettings, packStorage, PackdeckError, parseSource, removeTree, savePack, type WholeFolderRoots } from "./store.ts";
+import { addPack, assertProfilesCompatibleWithPack, checkImportSlot, checkPackSlot, ensureHome, gitSkillTrees, loadPack, loadProfiles, loadSettings, packageRunnersAllowed, packStorage, PackdeckError, parseSource, removeTree, savePack, type WholeFolderRoots } from "./store.ts";
 import type { PackRecord } from "./types.ts";
+import { contentDigest, examine, reviewUpdate, spelledOnDisk, treeFiles, type UpdateReview } from "./update-review.ts";
 
 type CheckSource = (source: string, kind: "github" | "folder" | "link") => void;
 
@@ -91,15 +93,41 @@ async function checkLegacyGit(old: ReturnType<typeof current>, scratch: string, 
   if (JSON.stringify(contents(path.join(target, "files"))) === JSON.stringify(contents(packFilesRoot(pinned, pack.id)))) return baseline;
 }
 
+// The folders whose mods are the pack's own: from each chosen skill up to its plugin, or to the source folder when no
+// manifest marks one. A pack with no skills has its source folder.
+// The library home may be relative, so folders are compared as absolute paths.
+function ownsMod(files: string, pack: PackRecord): (modRoot: string) => boolean {
+  const root = path.resolve(files);
+  const within = (folder: string, parent: string) => folder === parent || folder.startsWith(parent + path.sep);
+  const top = path.join(root, pack.sourceSubpath ?? "");
+  if (pack.skills.length === 0) return (modRoot) => within(path.join(root, modRoot), top);
+  const folders = new Set<string>();
+  for (const { directory } of pack.skills) {
+    const plugin = pluginRootOf(root, directory) ?? top;
+    for (let folder = path.resolve(directory); within(folder, root); folder = path.dirname(folder)) {
+      folders.add(folder);
+      if (folder === plugin) break;
+    }
+  }
+  return (modRoot) => folders.has(path.join(root, modRoot));
+}
+
 // A direct checkout can use plugin files from outside its selected skill folders. Compare the files
-// the engine reads for those parts, not the rest of the checkout.
-function pluginFiles(root: string, pack: PackRecord) {
+// the engine reads for those parts and for the pack's own mods, not the rest of the checkout.
+function pluginFiles(root: string, saved: PackRecord) {
+  const pack = spelledOnDisk(root, saved);
   const files = new Set<string>();
   for (const group of packParts(root, pack, undefined, { allowPackageRunners: true })) {
     for (const file of group.declarations) files.add(path.join(group.root, file));
     for (const part of [...group.hooks, ...group.servers]) {
       for (const file of part.support.keys()) files.add(path.join(group.root, file));
     }
+  }
+  const owns = ownsMod(root, pack);
+  for (const mod of treeMods(root, pack.id)) {
+    if (mod.unknown || !owns(mod.root)) continue;
+    files.add(path.join(root, mod.root, mod.declaredIn));
+    if (!mod.problem) files.add(path.join(root, mod.root, mod.file!));
   }
   return JSON.stringify([...files].sort().map((file) => [path.relative(root, file), writeDigest(file)]));
 }
@@ -117,7 +145,21 @@ function gitContentsChanged(old: ReturnType<typeof current>, beforeRoot: string,
   return treeChanged || pluginFiles(path.join(old.target, "files"), old.pack) !== pluginFiles(afterRoot, next);
 }
 
-export async function updatePack(home: string, id: string, locked: <T>(run: () => T) => T, roots: () => Iterable<string>, check: CheckSource, network?: NetworkOptions, folderRoots?: () => WholeFolderRoots) {
+export interface UpdateResult {
+  id: string;
+  before: string;
+  after: string;
+  changed: boolean;
+  effects: string[];
+  // Present when nothing was replaced because the files differ and the person has not yet taken this review.
+  review?: UpdateReview;
+  // The stamp given was for another review: the saved copy or the source changed since it was read.
+  stale?: true;
+}
+
+// Files that differ are replaced only when approved names the review of exactly this saved copy and these fetched
+// files; otherwise the review is returned and the library is left as it was.
+export async function updatePack(home: string, id: string, locked: <T>(run: () => T) => T, roots: () => Iterable<string>, check: CheckSource, network?: NetworkOptions, folderRoots?: () => WholeFolderRoots, approved?: string): Promise<UpdateResult> {
   const old = locked(() => {
     const state = current(home, id, roots, check);
     const { whole: expected, below: [digest] } = treeDigests(state.target, [["files"]]);
@@ -146,13 +188,29 @@ export async function updatePack(home: string, id: string, locked: <T>(run: () =
       ? gitContentsChanged(old, beforeRoot, legacy ?? pack, packFilesRoot(scratch, id), next, fresh !== digest)
       : before !== after;
     const saved = changed || !pack.refresh ? after : before;
-    const result = { id, before, after: saved, changed, effects: [changed ? `Updated ${id} from ${before.slice(0, 12)} to ${after.slice(0, 12)}. Review changed hooks and tool servers before enabling them.` : `${id} is up to date at ${saved.slice(0, 12)}.`] };
+    const result: UpdateResult = { id, before, after: saved, changed, effects: [changed ? `Updated ${id} from ${before.slice(0, 12)} to ${after.slice(0, 12)}. Review changed hooks and tool servers before enabling them.` : `${id} is up to date at ${saved.slice(0, 12)}.`] };
     const replacement = { ...next, skills: next.skills.map((skill) => ({ ...skill, directory: path.join(target, path.relative(from, skill.directory)) })) };
     savePack(scratch, replacement);
     const prepared = writeDigest(from);
+    let review: UpdateReview | undefined;
+    if (changed || !pack.refresh) {
+      const files = treeFiles(path.join(from, "files"));
+      const content = contentDigest(files);
+      if (content !== contentDigest(treeFiles(path.join(target, "files")))) {
+        const stamp = createHash("sha256").update(JSON.stringify([id, expected, content])).digest("hex");
+        if (approved !== stamp) {
+          const runners = packageRunnersAllowed(home);
+          review = reviewUpdate(examine(path.join(target, "files"), pack, runners), examine(path.join(from, "files"), next, runners), stamp, { from: pack.commit, to: next.commit });
+        }
+      }
+    }
     return locked(() => {
       current(home, id, roots, check);
       if (writeDigest(target) !== expected) throw new PackdeckError(`${id} changed during the update; try again`, "CONFLICT");
+      if (review) {
+        assertProfilesCompatibleWithPack(home, next, folderRoots?.());
+        return { ...result, effects: ["Nothing was replaced. Read the changes, then update."], review, ...(approved ? { stale: true as const } : {}) };
+      }
       if (changed || !pack.refresh) {
         assertProfilesCompatibleWithPack(home, next, folderRoots?.());
         // Old Git metadata was never fingerprinted. Keep it with the original checkout rather than discarding it.

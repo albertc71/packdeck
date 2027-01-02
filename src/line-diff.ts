@@ -9,6 +9,9 @@ export type DiffRow = { kind: "same" | "removed" | "added"; left?: DiffLine; rig
 // side is not lined up; whoever shows it shows both texts whole instead.
 export const DIFF_MAX_LINES = 3000;
 
+// Characters a screen or terminal would hide or act on rather than show; tab and line feed are not among them.
+export const INVISIBLE = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]|\uDB40[\uDC00-\uDC7F]/g;
+
 // Each line with its ending. A lone carriage return ends a line too, so no line holds more than one ending to mark. A
 // final line break ends the last line; it does not start another.
 export const splitLines = (text: string): string[] => text.match(/[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+$/g) ?? [];
