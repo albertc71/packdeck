@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { openAccounts } from "../src/accounts.ts";
-import { formatMixSentence, packShortName } from "../src/draft-title.ts";
+import { packShortName } from "../src/draft-title.ts";
 import type { EngineOptions } from "../src/engine.ts";
 import { getPrompt } from "../src/prompts.ts";
 import { setup, waitForDom } from "./panel-setup.ts";
@@ -1125,8 +1125,194 @@ test("Create and Add pack: checked GitHub links, local folders, warnings and two
     doc.querySelector('[data-testid="create-reply"]')?.textContent?.includes("2 packs and 4 skills from Daily and Review."),
   );
 
-  // Pure helper edge cases: legacy mix without profiles falls back to "your profiles", GitHub URLs reduce to repo name.
-  assert.equal(formatMixSentence([{ member: { packId: "a", skillName: "s1" } }], undefined), "1 skill from your profiles.");
+  // Legacy single-skill mix saved without `profiles` falls back to "1 skill from your profiles." on screen.
+  const legacyMix = requests["packdeck.draft.mix"]({ name: "Legacy single", profiles: ["Daily"] });
+  requests["packdeck.draft.validate"]({ id: legacyMix.id, reply: { selection: ["S1"] } });
+  const legacyFile = path.join(dir, "packdeck", "drafts", `${legacyMix.id}.json`);
+  const legacyJson = JSON.parse(fs.readFileSync(legacyFile, "utf8"));
+  delete legacyJson.profiles;
+  legacyJson.choices = [{ code: "S1", member: { packId: "alpha-mix", skillName: "s1" } }];
+  legacyJson.selection = ["S1"];
+  fs.writeFileSync(legacyFile, JSON.stringify(legacyJson));
+  await refresh();
+
+  doc.querySelector<HTMLButtonElement>('[data-testid="drafts-button"]')!.click();
+  await until("Drafts menu lists Legacy single", () => [...doc.querySelectorAll('[role="menuitem"]')].some((m) => m.textContent?.includes("Mix: Legacy single")));
+  [...doc.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((m) => m.textContent?.includes("Mix: Legacy single"))!.click();
+  await until("Legacy single-skill Mix reply falls back to your profiles", () =>
+    doc.querySelector('[data-testid="create-reply"]')?.textContent?.includes("1 skill from your profiles."),
+  );
+
   assert.equal(packShortName("example-labs/review-kit"), "review-kit");
   assert.equal(packShortName(undefined, "https://github.com/example-labs/review-kit.git"), "review-kit");
+});
+
+test("Create and Add pack: failed link check keeps the full address and shows why it failed, and cancelled or expired drafts show plain notes", async (t) => {
+  const failingLink = "https://github.com/example-labs/missing-repo/tree/main";
+  const failureReason = "github.com could not be found";
+  const { dir, doc, requests, nav, type, until, refresh } = await setup(
+    t,
+    undefined,
+    (d) => ({
+      accountsHome: path.join(d, "accounts"),
+      agy: () => null,
+      network: {
+        lookup: async (host: string) => {
+          throw new Error(`could not resolve ${host}`);
+        },
+      },
+    }),
+  );
+
+  // 1. Check a failing link from Create -> full address stays in the bubble (not "Check main"), StateBox shows failure title + reason!
+  nav("studio");
+  await until("Create input renders", () => doc.querySelector('[data-testid="create-input"]'));
+  type(doc.querySelector<HTMLTextAreaElement>('[data-testid="create-input"]')!, failingLink);
+  await until("link line shows", () => doc.querySelector('[data-testid="create-line"]')?.textContent?.includes("Enter checks this link without AI"));
+  pressEnter(doc.querySelector<HTMLTextAreaElement>('[data-testid="create-input"]')!);
+  await until("Create shows failed link StateBox with reason", () => {
+    const box = doc.querySelector('[data-testid="draft-failed"]');
+    return Boolean(box && box.textContent?.includes("Could not check this link") && box.textContent?.includes(failureReason));
+  });
+  const bubble = doc.querySelector('[data-testid="create-thread"] .bg-brand-soft')?.textContent?.trim();
+  assert.equal(bubble, failingLink, "failed link bubble keeps the full address typed instead of shortening to main");
+  assert.match(doc.querySelector('[data-testid="draft-failed"]')!.textContent!, /Could not check this link/);
+  assert.match(doc.querySelector('[data-testid="draft-failed"]')!.textContent!, /github\.com could not be found/);
+  assert.ok([...doc.querySelectorAll("button")].some((b) => b.textContent?.trim() === "Delete draft"));
+
+  // 2. Check the same failing link from Add pack -> heading keeps full address, StateBox shows failure title + reason!
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="open-palette"]')!.click();
+  await until("palette opens", () => doc.querySelector('.command-palette [aria-label="Command palette search"]'));
+  type(doc.querySelector<HTMLInputElement>('[aria-label="Command palette search"]')!, "Add link or folder");
+  await until("Add link or folder option shows", () =>
+    doc.querySelector('.command-palette [role="listbox"][aria-busy="false"]')
+    && [...doc.querySelectorAll('.command-palette [role="option"] button')].some((b) => b.textContent?.includes("Add link or folder")),
+  );
+  [...doc.querySelectorAll<HTMLButtonElement>('.command-palette [role="option"] button')].find((b) => b.textContent?.includes("Add link or folder"))!.click();
+  await until("Add pack input shows", () => doc.querySelector('[role="dialog"] #input-source'));
+  type(doc.querySelector<HTMLInputElement>('[role="dialog"] #input-source')!, failingLink);
+  doc.querySelector<HTMLButtonElement>('[role="dialog"] [data-focus-key="start-thread"]')!.click();
+  await until("Add pack shows failed StateBox with reason", () => {
+    const box = doc.querySelector('[role="dialog"] [data-testid="draft-failed"]');
+    return Boolean(box && box.textContent?.includes("Could not check this link") && box.textContent?.includes(failureReason));
+  });
+  assert.deepEqual(
+    [...doc.querySelectorAll('[role="dialog"] h2')].map((h) => h.textContent?.trim()),
+    ["Add pack", failingLink],
+    "Add pack keeps the full failing link as the review heading",
+  );
+  doc.querySelector<HTMLButtonElement>('[role="dialog"] [data-slot="dialog-close"]')!.click();
+  await until("Add pack closes", () => !doc.querySelector('[role="dialog"]'));
+
+  // 3. Cancelled and expired drafts opened from Drafts each show one plain line in Create.
+  const folder = path.join(dir, "cancel-expire-pack");
+  const skillDir = path.join(folder, "skills", "hello");
+  fs.mkdirSync(skillDir, { recursive: true });
+  fs.writeFileSync(path.join(skillDir, "SKILL.md"), "---\nname: hello\ndescription: Hello skill.\n---\n\nSay hello.\n");
+  const cancelledDraft = requests["packdeck.draft.folder"]({ path: folder });
+  requests["packdeck.draft.cancel"]({ id: cancelledDraft.id });
+
+  const expiredFolder = path.join(dir, "expired-demo-pack");
+  const expiredSkillDir = path.join(expiredFolder, "skills", "old");
+  fs.mkdirSync(expiredSkillDir, { recursive: true });
+  fs.writeFileSync(path.join(expiredSkillDir, "SKILL.md"), "---\nname: old\ndescription: Old skill.\n---\n\nOld.\n");
+  const expiredDraft = requests["packdeck.draft.folder"]({ path: expiredFolder });
+  const expiredFile = path.join(dir, "packdeck", "drafts", expiredDraft.id, "draft.json");
+  const expiredJson = JSON.parse(fs.readFileSync(expiredFile, "utf8"));
+  expiredJson.expires = Date.now() - 60_000;
+  fs.writeFileSync(expiredFile, JSON.stringify(expiredJson));
+  await refresh();
+
+  doc.querySelector<HTMLButtonElement>('[data-testid="drafts-button"]')!.click();
+  await until("Drafts lists cancelled draft", () => [...doc.querySelectorAll('[role="menuitem"]')].some((m) => m.textContent?.includes("cancel-expire-pack")));
+  [...doc.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((m) => m.textContent?.includes("cancel-expire-pack"))!.click();
+  await until("Cancelled draft shows plain line", () =>
+    doc.querySelector('[data-testid="draft-closed-note"]')?.textContent?.includes("This draft was cancelled. Nothing was saved."),
+  );
+
+  doc.querySelector<HTMLButtonElement>('[data-testid="drafts-button"]')!.click();
+  await until("Drafts lists expired draft", () => [...doc.querySelectorAll('[role="menuitem"]')].some((m) => m.textContent?.includes("expired-demo-pack")));
+  [...doc.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((m) => m.textContent?.includes("expired-demo-pack"))!.click();
+  await until("Expired draft shows plain line", () =>
+    doc.querySelector('[data-testid="draft-closed-note"]')?.textContent?.includes("This draft expired before it was saved."),
+  );
+});
+
+test("Create, Add pack and Drafts keep folder names like review-kit (1) and c#-tools intact before and after Save", async (t) => {
+  const { dir, doc, requests, nav, type, until, refresh } = await setup(
+    t,
+    undefined,
+    (d) => ({ accountsHome: path.join(d, "accounts"), agy: () => null }),
+  );
+
+  const makePack = (folderName: string, skillName: string) => {
+    const folder = path.join(dir, folderName);
+    const sd = path.join(folder, "skills", skillName);
+    fs.mkdirSync(sd, { recursive: true });
+    fs.writeFileSync(path.join(sd, "SKILL.md"), `---\nname: ${skillName}\ndescription: Skill in ${folderName}.\n---\n\nRun ${skillName}.\n`);
+    return folder;
+  };
+  const copyFolder = makePack("review-kit (1)", "copy-skill");
+  const csharpFolder = makePack("c#-tools", "csharp-skill");
+
+  // Stage both folders so their threads exist with short titles.
+  requests["packdeck.draft.folder"]({ path: copyFolder });
+  const csharpDraft = requests["packdeck.draft.folder"]({ path: csharpFolder });
+  await refresh();
+
+  nav("studio");
+  await until("Drafts button renders", () => doc.querySelector('[data-testid="drafts-button"]'));
+  doc.querySelector<HTMLButtonElement>('[data-testid="drafts-button"]')!.click();
+  await until("Drafts lists both folders", () => doc.querySelectorAll('[role="menuitem"]').length >= 2);
+  const beforeSaveLabels = [...doc.querySelectorAll('[role="menuitem"]')].map((m) => m.querySelector("span")?.textContent?.trim() ?? m.textContent?.trim());
+  assert.ok(beforeSaveLabels.includes("review-kit (1)"), `Drafts row keeps "review-kit (1)", got: ${JSON.stringify(beforeSaveLabels)}`);
+  assert.ok(beforeSaveLabels.includes("c#-tools"), `Drafts row keeps "c#-tools", got: ${JSON.stringify(beforeSaveLabels)}`);
+
+  // Open "review-kit (1)" in Create and save it so the draft is gone and only the saved thread remains.
+  [...doc.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((m) => m.textContent?.includes("review-kit (1)"))!.click();
+  await until("review-kit (1) review opens", () => doc.querySelector('[data-testid="open-skill-page"]')?.textContent?.trim() === "review-kit (1)");
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="save-draft"]')!.click();
+  await until("review-kit (1) saves", () => doc.querySelector('[aria-label="Saved"]'));
+  assert.equal(
+    doc.querySelector('[data-testid="create-thread"] .bg-brand-soft')?.textContent?.trim(),
+    "Check review-kit (1)",
+    'Create bubble keeps "Check review-kit (1)" after saving when draft is gone',
+  );
+
+  // Save "c#-tools" too, then check Drafts rows and reopened saved Create bubble.
+  requests["packdeck.draft.validate"]({ id: csharpDraft.id, reply: { selection: ["S1"] } });
+  requests["packdeck.draft.confirm"]({ id: csharpDraft.id });
+  await refresh();
+  doc.querySelector<HTMLButtonElement>('[data-testid="drafts-button"]')!.click();
+  await until("Drafts lists saved folders", () => [...doc.querySelectorAll('[role="menuitem"]')].some((m) => m.textContent?.includes("c#-tools")));
+  const afterSaveLabels = [...doc.querySelectorAll('[role="menuitem"]')].map((m) => m.querySelector("span")?.textContent?.trim() ?? m.textContent?.trim());
+  assert.ok(afterSaveLabels.includes("review-kit (1)"), `Saved Drafts row keeps "review-kit (1)", got: ${JSON.stringify(afterSaveLabels)}`);
+  assert.ok(afterSaveLabels.includes("c#-tools"), `Saved Drafts row keeps "c#-tools", got: ${JSON.stringify(afterSaveLabels)}`);
+  [...doc.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((m) => m.textContent?.includes("c#-tools"))!.click();
+  await until("Saved c#-tools thread opens", () =>
+    doc.querySelector('[data-testid="create-thread"] .bg-brand-soft')?.textContent?.trim() === "Check c#-tools",
+  );
+
+  // Open a fresh Add pack review for "review-kit (1)" and save it -> Add pack heading stays "review-kit (1)" after Save!
+  const copyFolder2 = makePack("review-kit (2)", "copy-skill-two");
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="open-palette"]')!.click();
+  await until("palette opens", () => doc.querySelector('.command-palette [aria-label="Command palette search"]'));
+  type(doc.querySelector<HTMLInputElement>('[aria-label="Command palette search"]')!, "Add link or folder");
+  await until("Add link or folder shows", () =>
+    doc.querySelector('.command-palette [role="listbox"][aria-busy="false"]')
+    && [...doc.querySelectorAll('.command-palette [role="option"] button')].some((b) => b.textContent?.includes("Add link or folder")),
+  );
+  [...doc.querySelectorAll<HTMLButtonElement>('.command-palette [role="option"] button')].find((b) => b.textContent?.includes("Add link or folder"))!.click();
+  await until("Add pack input shows", () => doc.querySelector('[role="dialog"] #input-source'));
+  type(doc.querySelector<HTMLInputElement>('[role="dialog"] #input-source')!, copyFolder2);
+  doc.querySelector<HTMLButtonElement>('[role="dialog"] [data-focus-key="start-thread"]')!.click();
+  await until("Add pack review opens", () => doc.querySelector('[role="dialog"] [data-focus-key="save-draft"]:not([disabled])'));
+  assert.deepEqual([...doc.querySelectorAll('[role="dialog"] h2')].map((h) => h.textContent?.trim()), ["Add pack", "review-kit (2)"]);
+  doc.querySelector<HTMLButtonElement>('[role="dialog"] [data-focus-key="save-draft"]')!.click();
+  await until("Add pack review saves", () => doc.querySelector('[role="dialog"] [aria-label="Saved"]'));
+  assert.deepEqual(
+    [...doc.querySelectorAll('[role="dialog"] h2')].map((h) => h.textContent?.trim()),
+    ["Add pack", "review-kit (2)"],
+    'Add pack heading keeps "review-kit (2)" after saving when draft is gone',
+  );
 });

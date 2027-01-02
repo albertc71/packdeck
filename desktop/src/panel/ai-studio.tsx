@@ -15,7 +15,7 @@ import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Spinner } from "@/components/ui/spinner"
 import { Textarea } from "@/components/ui/textarea"
 
-import { formatMixSentence, packShortName } from "../../../src/draft-title"
+import { packShortName } from "../../../src/draft-title"
 import { HARNESSES } from "../../../src/harness-registry"
 import { ignoredLinkPartNotice } from "../../../src/ignored-link-part"
 import type { DraftMod } from "../../../src/import-draft"
@@ -40,7 +40,7 @@ import {
 import { CreateSkillPage, type DraftChecks, type DraftFinding } from "./create-skill-page"
 import { MEDIUM, MENU, MENU_ITEM, ScreenHeading, SMALL } from "./home-parts"
 import { DiffCard } from "./improve-diff"
-import { count, isWholePackMember, OPEN_DRAFT, request, timeLeft, type DraftSummary, type InstalledSkill, type Pack } from "./model"
+import { count, isWholePackMember, OPEN_DRAFT, request, timeLeft, wordList, type DraftSummary, type InstalledSkill, type Member, type Pack } from "./model"
 import { modLabel, modLine } from "./mods-model"
 import { LiveText } from "./live-reply"
 import { joinNotices } from "./notice-rule"
@@ -81,6 +81,20 @@ export const statusLine = (d: DraftSummary) =>
   [KIND_LABEL[d.kind], STATUS_LABEL[d.status], routeLabel(d.route), OPEN_DRAFT.has(d.status) ? timeLeft(d.expires) : ""].filter(Boolean).join(", ")
 
 const LOCAL_PATH = /^(?:[A-Za-z]:[\\/]|\\\\|\/|~[\\/])/
+const importHasKnownName = (status: DraftSummary["status"], packId?: string | null) =>
+  Boolean(packId) || (status !== "staging" && status !== "cancelling" && status !== "failed" && status !== "cancelled")
+const failedCheckTitle = (kind: DraftSummary["kind"], title: string) =>
+  kind === "import" ? (LOCAL_PATH.test(title) ? "Could not check this folder" : "Could not check this link") : "This draft failed"
+function mixReplySentence(choices: ReadonlyArray<{ member?: Member }>, profiles?: readonly string[] | null): string {
+  const packs = choices.filter((c) => c.member && isWholePackMember(c.member)).length
+  const skills = choices.length - packs
+  const subject = wordList([
+    ...(packs > 0 ? [count(packs, "pack")] : []),
+    ...(skills > 0 || packs === 0 ? [count(skills, "skill")] : []),
+  ])
+  const named = Array.isArray(profiles) ? profiles.map((p) => p.trim()).filter(Boolean) : []
+  return `${subject} from ${named.length > 0 ? wordList(named) : "your profiles"}.`
+}
 const QUIET_LINK = "inline-flex items-center rounded-[7px] px-2 py-1 text-[13px] font-[550] text-brand-foreground outline-none hover:bg-brand-soft focus-visible:outline-2 focus-visible:outline-brand"
 const CREATE_BOX = "block w-full [field-sizing:fixed] resize-none overflow-y-auto rounded-[14px] border border-input bg-background px-4 py-3.5 text-base leading-[1.5] text-foreground shadow-[0_1px_2px_rgba(0,0,0,0.05)] dark:shadow-none outline-none placeholder:text-muted-foreground focus-visible:border-brand focus-visible:ring-3 focus-visible:ring-brand-soft disabled:cursor-not-allowed disabled:opacity-60"
 const PREVIEW_DEBOUNCE_MS = 180
@@ -476,7 +490,7 @@ function DraftsCorner({ inThread = false }: { inThread?: boolean }) {
             </>
           ) : null}
           {state.drafts.map((d) => {
-            const label = d.kind === "import"
+            const label = d.kind === "import" && importHasKnownName(d.status)
               ? (packShortName(undefined, d.title) || KIND_LABEL[d.kind])
               : (d.title || KIND_LABEL[d.kind])
             const status = state.sending[d.id] ? "Writing" : STATUS_LABEL[d.status]
@@ -1981,20 +1995,23 @@ function CreateThreadView({ id }: { id: string }) {
   const warningFindings = allFindings.filter((f) => f.severity === "warning" && !codeFindings.includes(f))
   const skippedAgents = (checks?.compatibility?.agents ?? []).filter((a) => a.works === "no")
   const stopped = !sending && (Boolean(lastReply?.partial) || (sent?.checked === false && /cancelled/i.test(sent.text)))
-  const importShortName = summary.kind === "import" ? packShortName(draft?.packId, summary.title) : ""
+  const importNamed = summary.kind === "import" && importHasKnownName(summary.status, draft?.packId)
+  const importShortName = importNamed ? packShortName(draft?.packId, summary.title) : ""
   const replyTitle = summary.kind === "mix"
     ? (draft?.name || summary.title.replace(/^Mix:\s*/i, "") || "New profile")
     : summary.kind === "import"
-      ? (importShortName || KIND_LABEL.import)
+      ? (importShortName || summary.title || KIND_LABEL.import)
       : (preview?.name || summary.title || KIND_LABEL[summary.kind])
   const promptText = draft?.request
-    || (summary.kind === "import" ? (importShortName ? `Check ${importShortName}` : KIND_LABEL.import) : summary.title)
+    || (summary.kind === "import"
+      ? (importNamed && importShortName ? `Check ${importShortName}` : summary.title || KIND_LABEL.import)
+      : summary.title)
     || KIND_LABEL[summary.kind]
   const replySentence = summary.kind === "build"
     ? (preview?.description || "")
     : summary.kind === "import"
       ? `${count(listRows.length, "skill")} from ${draft?.source ?? "source"}.`
-      : formatMixSentence(draft?.choices ?? [], draft?.profiles)
+      : mixReplySentence(draft?.choices ?? [], draft?.profiles)
 
   const followActiveRoute = followUpRequest
     ? pickEligibleRoute(followUpRequest.sendable ?? [], state.routes, state.createAi, recentRoutes)
@@ -2264,7 +2281,32 @@ function CreateThreadView({ id }: { id: string }) {
         </div>
       ) : null}
 
-      {/* Saved confirmation */}
+      {/* Failed, cancelled, expired, or saved closed-draft states */}
+      {summary.status === "failed" ? (
+        <div className="mt-6">
+          <StateBox
+            tone="bad"
+            testId="draft-failed"
+            title={failedCheckTitle(summary.kind, summary.title)}
+            detail={thread?.closed?.text || "The check could not be completed."}
+          />
+        </div>
+      ) : null}
+
+      {summary.status === "cancelled" ? (
+        <p className="mt-6 text-sm text-muted-foreground" data-testid="draft-closed-note">
+          {thread?.closed?.text && !/^cancelled$/i.test(thread.closed.text.trim())
+            ? thread.closed.text
+            : "This draft was cancelled. Nothing was saved."}
+        </p>
+      ) : null}
+
+      {summary.status === "expired" ? (
+        <p className="mt-6 text-sm text-muted-foreground" data-testid="draft-closed-note">
+          This draft expired before it was saved. Start a new request to check it again.
+        </p>
+      ) : null}
+
       {summary.status === "saved" ? (
         <SavedReply saved={saved} text={thread?.closed?.text ?? "Saved to Library."} profiles={profiles} profilesError={profilesError} />
       ) : null}
@@ -3143,7 +3185,9 @@ function AddPackThread({ id }: { id: string }) {
     }
   }, "Preparing request")
 
-  const heading = packShortName(draft?.packId, summary.title) || "Review"
+  const heading = (importHasKnownName(summary.status, draft?.packId)
+    ? packShortName(draft?.packId, summary.title)
+    : summary.title) || "Review"
   return (
     <div className="flex flex-col gap-3.5">
       <div className="flex flex-wrap items-start gap-2">
@@ -3325,6 +3369,27 @@ function AddPackThread({ id }: { id: string }) {
             </span>
           </div>
         </div>
+      ) : null}
+
+      {summary.status === "failed" ? (
+        <StateBox
+          tone="bad"
+          testId="draft-failed"
+          title={failedCheckTitle(summary.kind, summary.title)}
+          detail={thread?.closed?.text || "The check could not be completed."}
+        />
+      ) : null}
+
+      {summary.status === "cancelled" ? (
+        <Note>
+          {thread?.closed?.text && !/^cancelled$/i.test(thread.closed.text.trim())
+            ? thread.closed.text
+            : "This draft was cancelled. Nothing was saved."}
+        </Note>
+      ) : null}
+
+      {summary.status === "expired" ? (
+        <Note>This draft expired before it was saved. Start a new review to check it again.</Note>
       ) : null}
 
       {summary.status === "saved" ? (

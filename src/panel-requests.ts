@@ -225,14 +225,10 @@ function importSessions(engine: Engine, counted: Counted) {
           id = started;
           if (settled) running.set(started, settled);
           resolve({ id: started });
-          engine.threads.create(started, "import", packShortName(entry, source));
+          engine.threads.create(started, "import", entry ? `${source} (${entry})` : source);
           engine.threads.add(started, { role: "event", text: parser ? `Staging started with ${parser.parser}` : "Staging started" });
         }, entry, code));
-        settled = done.catch(() => undefined);
-        if (parser) choosing.set(controller, settled);
-        void settled.finally(() => choosing.delete(controller));
-        if (id !== null) running.set(id, settled);
-        done.then((draft) => {
+        const recorded = done.then((draft) => {
           // A marketplace link lists its entries instead of staging; nothing was started.
           if (id === null) return resolve(draft);
           const packId = draft && typeof draft === "object" && "packId" in draft && typeof (draft as { packId?: unknown }).packId === "string"
@@ -244,6 +240,10 @@ function importSessions(engine: Engine, counted: Counted) {
           if (id === null) return reject(error);
           engine.threads.close(id, /cancelled/.test(failure(error)) ? "cancelled" : "failed", failure(error));
         }).finally(() => { if (id !== null) running.delete(id); });
+        settled = recorded.catch(() => undefined);
+        if (parser) choosing.set(controller, settled);
+        void settled.finally(() => choosing.delete(controller));
+        if (id !== null) running.set(id, settled);
       });
     },
     async wait(id: string): Promise<unknown> {
