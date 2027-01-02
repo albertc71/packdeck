@@ -91,7 +91,7 @@ export function nestedSkillParents(skills: SkillRecord[]): Set<string> {
 
 // absent names agents whose folder Packdeck did not find: a skill lists, and can be switched for, only the agents found.
 // A switch supplies pending settings so inventory reflects the switch; the audits bound reads of the current Codex config.
-export function buildInstalledInventory(homes: Homes, home: string, skills: SkillRecord[], absent: ReadonlySet<HarnessId> = new Set(), read: SettingsReader = readIf, folders: FolderView = DISK): InstalledSkillView[] {
+export function buildInstalledInventory(homes: Homes, home: string, skills: SkillRecord[], absent: ReadonlySet<HarnessId> = new Set(), read: SettingsReader = readIf, folders: FolderView = DISK, quarantine = loadQuarantine(home)): InstalledSkillView[] {
   const blocked = blockedSettingsAgents(homes);
   const paused = new Set([...(homes.inactiveAgents ?? []), ...blocked]);
   const unavailable = new Set([...absent, ...blocked]);
@@ -106,7 +106,6 @@ export function buildInstalledInventory(homes: Homes, home: string, skills: Skil
     return settings && dir && unreadInLibrary(path.join(dir, settings.file)) ? [id] : [];
   }));
   const { switches } = readSwitches(home);
-  const quarantine = loadQuarantine(home);
   const quarantineByKey = new Map(quarantine.map((entry) => [skillKey(entry.packId, entry.relativePath), entry]));
   const linkTargets = activeLinkTargets(skills);
   const nestedParents = nestedSkillParents(skills);

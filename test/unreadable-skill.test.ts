@@ -357,9 +357,10 @@ function switchBesideUnreadable({ homes, engine, rootPath, skill }: ReturnType<t
       const count = (start: string) => said.filter((line) => line.startsWith(start)).length;
       // Restore looks for no duplicates, and a switch looks for none among slash commands.
       const isOff = (item: Held, at: State) => item.team !== undefined && at.off.includes(item.team);
-      // All off writes the person's own skills before it takes a team's skill out, and Restore cleans what is published
-      // before it drops the switches, so either names a team skill's file by the switch from before.
-      const named = (item: Held) => !isOff(item, was);
+      // Restore cleans what is published before it drops the switches, so it names a team skill's file by the switch from
+      // before. Every other action names only what a profile then lacks: All off, which writes once with the person's own
+      // skills and the team's off together, names no file of a team's skill.
+      const named = (item: Held) => !isOff(item, what === "restore" ? was : now);
       const warned = what === "restore" ? [] : unreadable.filter((file) => !held.some((item) => item.file === file && (!named(item) || item.what.startsWith("the command "))));
       for (const file of deny) {
         assert.equal(count(`Dedupe warning: ${place(file, now)} could not be read (`) + count(`Dedupe warning: ${place(file, now)} could not be listed (`), warned.includes(file) ? 1 : 0, `${file}, ${label}:\n${said.join("\n")}`);
