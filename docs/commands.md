@@ -29,7 +29,7 @@ Packs and profiles:
 packdeck add <github-link-or-folder> [--skills <folder>]
 packdeck add builtin:packdeck-tools
 packdeck setting pack-updates on|off
-packdeck update <pack-id>
+packdeck update <pack-id> [--apply <review-sha256>]
 packdeck remove <pack>
 packdeck list
 packdeck profile create <name>

@@ -48,7 +48,7 @@ A [mod](https://code.claude.com/docs/en/plugins/mods/overview) is JavaScript or 
 
 These commands name each mod with its plugin and file:
 
-- `packdeck add`, `packdeck update`, and the drafts `packdeck stage` and `packdeck inspect` show, for one pack. `packdeck confirm` also says when Save does not keep a mod. The other lists then name its entry as one whose file Packdeck's copy does not hold.
+- `packdeck add`, `packdeck update`, and the drafts `packdeck stage` and `packdeck inspect` show, for one pack. Before an update replaces anything, its review, in the app too, also warns of the mods it adds, whose file it changes, or that may now load because the entry before them is gone, and says when it leaves some warnings out. `packdeck confirm` also says when Save does not keep a mod. The other lists then name its entry as one whose file Packdeck's copy does not hold.
 - `packdeck hooks list`, for library packs and the plugins Claude Code has installed. With `--json` the list on standard output holds hooks only and the mods go to the error output.
 - `packdeck parts [<profile>]`, for library packs, as rows of kind `mod`.
 - `packdeck native-plugins`, for installed plugins, including one in `~/.claude/skills` that also has its own `SKILL.md`.

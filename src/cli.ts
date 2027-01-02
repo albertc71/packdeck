@@ -671,7 +671,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     if (!asJson && result.review) printUpdateReview(id, result.review);
     else if (!result.stale) emit(result);
     // The saved pack's mods, also beside a review; its words on what a mod can do are not said twice.
-    printModWarnings(engine.mods({ packId: id }).mods.map(listedModWords), asJson || !result.review?.modWarning);
+    if (!(asJson && result.stale)) printModWarnings(engine.mods({ packId: id }).mods.map(listedModWords), asJson || !result.review?.modWarning);
     if (result.stale) {
       const next = asJson ? `Run packdeck update ${id} for the new review` : "Read the changes above, then apply the new review";
       throw new PackdeckError(`the pack or its source changed since that review; nothing was replaced. ${next}`, "CONFLICT");
