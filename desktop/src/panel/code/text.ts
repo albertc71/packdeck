@@ -341,6 +341,12 @@ export function withProgram(lines: Piece[][], chars: number): Piece[][] {
   }))
 }
 
+// A line drawn without the line feed that codeLines leaves at its end.
+export function unended(pieces: Piece[]): Piece[] {
+  const last = pieces.at(-1)
+  return last?.text.endsWith("\n") && last.hidden === undefined ? [...pieces.slice(0, -1), { ...last, text: last.text.slice(0, -1) }] : pieces
+}
+
 export const PAGE_LINES = 1000
 export const PAGE_CHARS = 100_000
 

@@ -35,7 +35,8 @@ export function selectedSource(root: Element, range: Range, row?: string): strin
     if (!range.intersectsNode(node)) continue
     const from = node === range.startContainer ? range.startOffset : 0
     const to = node === range.endContainer ? range.endOffset : node.data.length
-    if (from >= to) continue
+    // What a view draws beside the file's text, such as a sign that a line was added.
+    if (from >= to || node.parentElement!.closest("[data-skip]")) continue
     const at = row ? node.parentElement!.closest(row) : null
     if (last && at && at !== last && !ended) out += "\n"
     last = at ?? last

@@ -9,6 +9,8 @@ import { Button } from "@/components/ui/button"
 import { INVISIBLE, type DiffRow } from "../../../src/line-diff.ts"
 import type { ReviewAccess, ReviewFile, ReviewPart } from "../../../src/update-review.ts"
 import { accessLine, CUT_WARNINGS, filesLine, partGroups, versionLine, warningPlace, warningsLine } from "../../../src/update-words.ts"
+import { codeLines, languageOf, unended, type Piece } from "./code/text"
+import { CodeView, copySource, FlagNotes, Pieces, selectAllWithin, useFlags } from "./code/view"
 import { EndingMark } from "./diff-view"
 import { COLUMN, MEDIUM, QUIET } from "./home-parts"
 import { holdsText } from "./item-panel"
@@ -27,34 +29,77 @@ function Shown({ text }: { text: string }) {
 const jumps = (row: DiffRow, last: { left: number; right: number }) =>
   (row.left !== undefined && row.left.n > last.left + 1) || (row.right !== undefined && row.right.n > last.right + 1)
 
+// The shown rows as the shared code viewer reads them. Each stretch between two gaps is colored on its own, so a string
+// left open before a gap cannot color what follows it; a removed line is read among the old file's lines, every other
+// among the new one's. The checks read the new lines, whose numbers in the file are kept beside them.
+function readRows(rows: DiffRow[], path: string) {
+  const gaps = new Set<DiffRow>()
+  const stretches: DiffRow[][] = []
+  const last = { left: 0, right: 0 }
+  for (const row of rows) {
+    if (stretches.length && jumps(row, last)) gaps.add(row)
+    if (!stretches.length || gaps.has(row)) stretches.push([])
+    stretches.at(-1)!.push(row)
+    if (row.left) last.left = row.left.n
+    if (row.right) last.right = row.right.n
+  }
+  const added = rows.flatMap((row) => row.right ? [row.right] : [])
+  const text = added.map((line) => line.text).join("\n")
+  const language = languageOf(path, text || rows.map((row) => row.left?.text).join("\n"))
+  const colors = new Map<DiffRow, Piece[]>()
+  for (const stretch of stretches) for (const side of ["left", "right"] as const) {
+    const had = stretch.filter((row) => row[side])
+    const lines = codeLines(had.map((row) => row[side]!.text).join("\n"), language)
+    had.forEach((row, at) => { if (side === "right" || !row.right) colors.set(row, unended(lines[at] ?? [])) })
+  }
+  return { gaps, colors, text, numbers: added.map((line) => line.n) }
+}
+
+// The tint alone: the text keeps its syntax colors.
+const TINT = { removed: "bg-warning-soft", added: "bg-success-soft", same: "text-muted-foreground" } as const
+const SIGN = { removed: ["-", "text-warning-foreground", "Removed line"], added: ["+", "text-success-foreground", "Added line"], same: ["", "", ""] } as const
+
+function Rows({ path, rows }: { path: string; rows: DiffRow[] }) {
+  const { gaps, colors, text, numbers } = React.useMemo(() => readRows(rows, path), [rows, path])
+  const asked = useFlags(path, text)
+  const flags = React.useMemo(() => asked.flags.map((flag) => ({ ...flag, line: numbers[flag.line - 1] })), [asked.flags, numbers])
+  const flagged = new Set(flags.map((flag) => flag.line))
+  const digits = String(Math.max(0, ...rows.map((row) => (row.right ?? row.left)!.n))).length
+  return (
+    <>
+      <div role="group" aria-label={`Changed lines of ${path}`} tabIndex={0} className="code-text max-h-72 overflow-auto py-1 outline-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
+        style={{ "--code-gutter": `${digits}ch` } as React.CSSProperties} onCopy={(event) => copySource(event)} onKeyDown={selectAllWithin}>
+        {rows.map((row, index) => {
+          const line = (row.right ?? row.left)!
+          const marked = !!row.right && flagged.has(row.right.n)
+          const endings = row.kind === "same" && row.left?.end !== row.right?.end ? `${row.left?.end ?? "LF"} now ${row.right?.end ?? "LF"}` : row.kind !== "same" ? line.end : undefined
+          const [sign, tone, said] = SIGN[row.kind]
+          return (
+            <React.Fragment key={index}>
+              {gaps.has(row) ? <div data-skip className="px-3 text-muted-foreground select-none">…</div> : null}
+              {/* A flagged line keeps the warning tint, which the side's own tint would cover. */}
+              <div data-line={row.kind} data-flagged={marked ? "" : undefined} className={`code-cell flex gap-2 px-3 ${marked ? "" : TINT[row.kind]}`}>
+                <span className="code-number-cell min-w-[var(--code-gutter)] shrink-0 text-right text-muted-foreground tabular-nums select-none" data-n={line.n} />
+                <span aria-hidden="true" data-skip className={`w-2 shrink-0 select-none ${tone}`}>{sign}</span>
+                {said ? <span data-skip className="sr-only select-none">{said}</span> : null}
+                <span className="min-w-0 flex-1"><Pieces pieces={colors.get(row) ?? []} />{endings ? <EndingMark end={endings} /> : null}{"\n"}</span>
+              </div>
+            </React.Fragment>
+          )
+        })}
+      </div>
+      {asked.failed || flags.length ? <div className="px-3 py-1.5"><FlagNotes flags={flags} failed={asked.failed} /></div> : null}
+    </>
+  )
+}
+
 // bare leaves out the box and the path, for a list row that already names the file.
 function Lines({ file, bare = false }: { file: ReviewFile; bare?: boolean }) {
-  const last = { left: 0, right: 0 }
   return (
     <div className={bare ? undefined : "overflow-hidden rounded-xl border"} data-review-file={file.path}>
       {bare ? null : <div className="border-b bg-muted/60 px-3 py-1.5 font-mono text-xs text-muted-foreground [overflow-wrap:anywhere]"><Shown text={file.path} /></div>}
       {file.note ? <p className="px-3 py-2 text-[13px] text-muted-foreground">{file.note}</p> : null}
-      {file.rows?.length ? (
-        <div role="group" aria-label={`Changed lines of ${file.path}`} className="max-h-72 overflow-auto py-1 font-mono text-xs leading-5">
-          {file.rows.map((row, index) => {
-            const gap = index > 0 && jumps(row, last)
-            if (row.left) last.left = row.left.n
-            if (row.right) last.right = row.right.n
-            const line = (row.right ?? row.left)!
-            const endings = row.kind === "same" && row.left?.end !== row.right?.end ? `${row.left?.end ?? "LF"} now ${row.right?.end ?? "LF"}` : row.kind !== "same" ? line.end : undefined
-            return (
-              <React.Fragment key={index}>
-                {gap ? <div className="px-3 text-muted-foreground select-none">…</div> : null}
-                <div data-line={row.kind} className={`flex gap-2 px-3 ${row.kind === "removed" ? "bg-warning-soft text-warning-foreground" : row.kind === "added" ? "bg-success-soft text-success-foreground" : "text-muted-foreground"}`}>
-                  <span aria-hidden="true" className="w-2 shrink-0 select-none">{row.kind === "removed" ? "-" : row.kind === "added" ? "+" : ""}</span>
-                  {row.kind !== "same" ? <span className="sr-only">{row.kind === "removed" ? "Removed line" : "Added line"}</span> : null}
-                  <span className="min-w-0 flex-1 whitespace-pre-wrap [overflow-wrap:anywhere]"><Shown text={line.text} />{endings ? <EndingMark end={endings} /> : null}</span>
-                </div>
-              </React.Fragment>
-            )
-          })}
-        </div>
-      ) : null}
+      {file.rows?.length ? <Rows path={file.path} rows={file.rows} /> : null}
       {file.hidden ? <p className={`${bare ? "" : "border-t "}px-3 py-2 text-[13px] text-muted-foreground`}>{`${file.hidden} more changed lines are not shown.`}</p> : null}
     </div>
   )
@@ -78,7 +123,11 @@ function Row({ icon: Icon, tone = WARM, title, note, action, children }: { icon:
   )
 }
 
-const CODE = "rounded-md bg-muted px-2 py-1 font-mono text-xs whitespace-pre-wrap [overflow-wrap:anywhere]"
+// What a hook or tool server runs; an address is not colored or read as a command.
+function Command({ text }: { text: string }) {
+  const address = /^[a-z][a-z0-9+.-]*:\/\//i.test(text)
+  return <CodeView text={text} lang={address ? null : "bash"} checkAs={address ? null : "command.sh"} showReturns tall />
+}
 
 function Parts({ group }: { group: ReturnType<typeof partGroups>[number] }) {
   const [open, setOpen] = React.useState(false)
@@ -97,9 +146,9 @@ function Part({ part }: { part: ReviewPart }) {
   return (
     <li className="flex flex-col gap-1 text-[13px]">
       <span className="font-medium [overflow-wrap:anywhere]"><Shown text={part.label} /></span>
-      {part.was !== undefined ? <><span className="text-muted-foreground">Ran before</span><code className={CODE}><Shown text={part.was} /></code></> : null}
+      {part.was !== undefined ? <><span className="text-muted-foreground">Ran before</span><Command text={part.was} /></> : null}
       <span className="text-muted-foreground">{part.change === "removed" ? "Ran" : "Runs"}</span>
-      <code className={CODE}><Shown text={part.command} /></code>
+      <Command text={part.command} />
       {part.refused ? <span className="text-muted-foreground [overflow-wrap:anywhere]"><Shown text={`Packdeck will not switch it on: ${part.refused}.`} /></span> : null}
     </li>
   )

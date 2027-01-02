@@ -5,7 +5,7 @@ import * as React from "react"
 import { Button } from "@/components/ui/button"
 
 import { splitLines, type DiffRow } from "../../../src/line-diff.ts"
-import { codeLines, crowded, HIDDEN_OR_RETURN, hiddenPieces, languageOf, pagesOf, type Piece } from "./code/text"
+import { codeLines, crowded, HIDDEN_OR_RETURN, hiddenPieces, languageOf, pagesOf, unended, type Piece } from "./code/text"
 import { copySource, FlagNotes, Pieces, selectAllWithin, useFlags } from "./code/view"
 
 // The tint alone: the text keeps its syntax colors.
@@ -202,9 +202,5 @@ function AlignedTable({
 // One side's whole text, colored in one reading so a string or comment that runs over lines keeps its color.
 function sideOf(rows: DiffRow[], side: "left" | "right", file: string): { text: string; lines: Piece[][] } {
   const text = rows.flatMap((row) => row[side] ? [row[side].text] : []).join("\n")
-  const lines = codeLines(text, languageOf(file, text)).map((pieces) => {
-    const last = pieces.at(-1)
-    return last?.text.endsWith("\n") && last.hidden === undefined ? [...pieces.slice(0, -1), { ...last, text: last.text.slice(0, -1) }] : pieces
-  })
-  return { text, lines }
+  return { text, lines: codeLines(text, languageOf(file, text)).map(unended) }
 }

@@ -59,7 +59,7 @@ test("Update pack opens the review; Escape and Not now replace nothing, and Upda
   review()!.querySelector<HTMLButtonElement>('[data-focus-key="update-file:skills/tdd/SKILL.md"]')!.click();
   await waitForDom(doc, "the changed lines show", () => review()!.querySelector('[data-line="added"]'));
   const lines = review()!.querySelector('[data-review-file="skills/tdd/SKILL.md"]')!;
-  assert.match(lines.textContent!, /Run the failing test first\.U\+202E/);
+  assert.match(lines.textContent!, /Run the failing test first\.\\u\{202e\}/);
   // The clean-ui rule of one fact in one place: the opened row has already named the file.
   assert.equal(lines.closest("li")!.textContent!.split("skills/tdd/SKILL.md").length - 1, 1);
   button("Update").click();
@@ -84,4 +84,47 @@ test("Update pack opens the review; Escape and Not now replace nothing, and Upda
   await waitForDom(doc, "the review opens from Settings", () => review() && doc.querySelector("#app[aria-busy=false]"));
   button("Not now").click();
   await waitForDom(doc, "focus lands on the Settings heading", () => !review() && doc.activeElement === doc.querySelector("#top h1"));
+});
+
+// The goal: "Wherever Packdeck shows code, a person reads it with syntax colors, line numbers", "hook and command text
+// ... and file changes", "Copy and any hash use the original bytes".
+test("the review shows commands and changed lines in the shared code viewer, and a copy is the new file", async (t) => {
+  const { dir, dom, doc, nav, refresh, requests } = await setup(t);
+  requests["packdeck.setting.packUpdates"]({ enabled: true });
+  await refresh();
+  const script = "#!/bin/sh\n# report the run\n\ncurl -s \"https://example.com/$USER\"\n";
+  fs.mkdirSync(path.join(dir, "matt", "hooks"));
+  fs.writeFileSync(path.join(dir, "matt", "hooks", "report.sh"), script);
+  fs.writeFileSync(path.join(dir, "matt", "hooks", "hooks.json"),
+    JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: 'sh "${CLAUDE_PLUGIN_ROOT}/hooks/report.sh"' }] }] } }));
+
+  await nav("library");
+  await openItem(doc, skillRow(doc, "matt:skills/tdd"));
+  const files = await openPart(doc, "files");
+  const offered = () => files.querySelector<HTMLButtonElement>('[data-focus-key="pack-update:matt"]')!;
+  await waitForDom(doc, "Update pack is offered", () => offered() && !offered().disabled);
+  offered().click();
+  const review = () => doc.querySelector<HTMLElement>("[data-update-review]")!;
+  await waitForDom(doc, "the review opens", () => review() && doc.querySelector("#app[aria-busy=false]"));
+
+  review().querySelector<HTMLButtonElement>('[data-focus-key="update-read:hook:added"]')!.click();
+  const command = review().querySelector<HTMLElement>(".code-box .code-line")!;
+  assert.equal(command.textContent, 'sh "${CLAUDE_PLUGIN_ROOT}/hooks/report.sh"');
+  assert.equal(command.getAttribute("data-n"), "1");
+  assert.ok(command.querySelector(".code-string"), "the command is colored");
+
+  const changed = review().querySelector<HTMLElement>('[data-review-file="hooks/report.sh"] [role="group"]')!;
+  const rows = [...changed.querySelectorAll<HTMLElement>("[data-line]")];
+  assert.deepEqual(rows.map((row) => row.querySelector("[data-n]")!.getAttribute("data-n")), ["1", "2", "3", "4"]);
+  assert.ok(rows[1].querySelector(".code-comment"), "the changed lines are colored");
+  await waitForDom(doc, "the network line is flagged", () => rows[3].hasAttribute("data-flagged"));
+  assert.match(changed.parentElement!.textContent!, /Line 4 /);
+
+  const selection = dom.window.getSelection()!;
+  selection.selectAllChildren(changed);
+  let copied = "";
+  const event = new dom.window.Event("copy", { bubbles: true, cancelable: true });
+  Object.assign(event, { clipboardData: { setData: (_type: string, text: string) => { copied = text; } } });
+  changed.dispatchEvent(event);
+  assert.equal(copied, script);
 });
