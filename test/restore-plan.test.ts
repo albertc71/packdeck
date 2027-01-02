@@ -5,6 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
+import { loadRefusals, saveRefusals } from "../src/approvals.ts";
 import { codeViews } from "../src/code-views.ts";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes, entityAllowRoots, homesFromEnv } from "../src/paths.ts";
@@ -273,8 +274,10 @@ test("an approvals record Packdeck cannot name from is listed as left with why, 
   const made = library(t, new Set<Feature>(["profile"]));
   const record = path.join(made.homes.packdeck, "approvals.json"), damaged = JSON.stringify({ version: 1, approvals: [null] }) + "\n";
   fs.writeFileSync(record, damaged);
+  saveRefusals(made.homes.packdeck, [{ id: "team:hook:0", packId: "team", hash: "a".repeat(64), at: "2026-12-30T09:00:00.000Z" }]);
   const plan = made.open().restorePlan();
   made.open().restore(false, { expect: plan.sha256 });
+  assert.deepEqual([plan.changes.filter((change) => change.name.startsWith("your refusal")).length, loadRefusals(made.homes.packdeck)], [1, []], "a refusal is listed and forgotten all the same");
   assert.deepEqual(named(plan, "part"), ["every hook and tool server you allowed"]);
   assert.deepEqual(plan.changes.filter((change) => change.file === record), [{
     group: "kept", name: "your yeses for hooks and tool servers", file: record, reason: "approvals.json is not a list of approvals; fix it or put back a working copy in the Packdeck folder",

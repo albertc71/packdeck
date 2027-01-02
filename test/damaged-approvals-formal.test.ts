@@ -204,11 +204,16 @@ for (const { name, field, damaged, readable } of both) {
     // Off is what a new library starts with, so switching them off would change nothing.
     engine.setPackageRunners(true);
     const setup = requests["packdeck.profile.export"]({});
+    const waiting = engine.packReview(pack.id).parts, picked = waiting.map((item) => item.id);
+    assert.deepEqual(picked, [asked.id]);
     const server = engine.mcpServers().find((item) => item.sourceKind === "installed")!, agent = engine.agents().find((item) => item.name === "reviewer")!, command = engine.commands().find((item) => item.name === "ship")!;
     // Every change that writes a plugin or an agent's settings from the yeses, or that gives, takes back or copies one.
     const needYeses: Record<string, () => unknown> = {
       "a yes for a hook": () => engine.allowPart(asked.id, asked.hash),
       "a yes taken back": () => engine.denyPart(allowed.id),
+      "a pack's list waiting for a yes": () => engine.packReview(pack.id),
+      "one yes for that list": () => engine.allowPack(pack.id, waiting, picked),
+      "that list refused": () => engine.refusePack(pack.id, waiting, picked),
       "a hook switched on with a yes": () => engine.toggleHook(asked.id, true, undefined, asked.hash),
       "an approved hook switched off": () => engine.toggleHook(allowed.id, false),
       "a profile off": () => engine.off("Daily"),
