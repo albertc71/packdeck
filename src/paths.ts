@@ -872,12 +872,10 @@ export function sameResolvedDirectory(candidate: string, base: string): boolean 
   try {
     const a = fs.statSync(resolvedCandidate, { bigint: true });
     const b = fs.statSync(resolvedBase, { bigint: true });
-    if (!a.isDirectory() || !b.isDirectory()) return false;
-    if (a.ino !== 0n && b.ino !== 0n) return a.dev === b.dev && a.ino === b.ino;
+    return a.isDirectory() && b.isDirectory() && a.ino !== 0n && b.ino !== 0n && a.dev === b.dev && a.ino === b.ino;
   } catch {
     return false;
   }
-  return process.platform === "win32" && resolvedCandidate.toLowerCase() === resolvedBase.toLowerCase();
 }
 
 // Maps a path spelled beneath root onto base (root's resolved directory), without following any link below root.

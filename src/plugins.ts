@@ -1083,11 +1083,13 @@ export function applyChangeSet(configuredHome: string, host: Host, set: ChangeSe
         if (!batch.some((other) => other.id !== entry.id && !other.isSymlink && isStrictDescendant(entry.originalPath, other.originalPath))) {
           track(entry.originalPath, { allowsLink: entry.isSymlink });
         }
-        const mapped = mapHome(entry.quarantinePath);
-        if (mapped === disabledRoot || underResolved(disabledRoot, disabledRoot, mapped) === null) {
+        const mapped = underResolved(configuredHome, home, entry.quarantinePath)
+          ?? underResolved(home, home, entry.quarantinePath);
+        const inDisabled = mapped === null ? null : underResolved(disabledRoot, disabledRoot, mapped);
+        if (inDisabled === null || inDisabled === disabledRoot) {
           throw new PackdeckError(`quarantined skill copy ${entry.quarantinePath} does not belong to this Packdeck library`);
         }
-        track(mapped);
+        track(inDisabled);
       }
     }
   }

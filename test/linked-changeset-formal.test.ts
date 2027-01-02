@@ -650,8 +650,50 @@ test("copying a linked Packdeck library and repointing ~/.packdeck keeps Undo in
     assert.equal(fs.existsSync(piSkillDir), false, "external restore destination untouched");
   }
 
+  // A malformed disabled/manifest.json row naming the disabled root itself (including case-aliased "Disabled")
+  // must be refused for both pack removal and agent removal with the quarantine tree unchanged.
+  {
+    const fx = makeFixture(t, "linked home");
+    const piSkills = path.join(fx.root, ".pi", "agent", "skills");
+    const piSkillDir = path.join(piSkills, "root-alias-skill");
+    fs.mkdirSync(piSkillDir, { recursive: true });
+    fs.writeFileSync(path.join(piSkillDir, "SKILL.md"), "---\nname: root-alias-skill\ndescription: Root alias\n---\nBody.\n");
+    fx.engine.scan();
+    const installedPack = loadPacks(fx.target).find((p) => p.id === "installed:pi");
+    assert.ok(installedPack);
+    quarantineSkill(fx.target, installedPack.skills[0], installedPack.skills, entityAllowRoots(fx.homes), "pi");
+    assert.equal(fs.existsSync(piSkillDir), false);
+
+    const manifestPath = path.join(fx.target, "disabled", "manifest.json");
+    const rawManifest = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as Array<{ quarantinePath: string }>;
+    assert.equal(rawManifest.length, 1);
+
+    for (const badPath of [
+      path.join(fx.homes.packdeck, "Disabled"),
+      path.join(fx.target, "Disabled"),
+      path.join(fx.homes.packdeck, "disabled"),
+    ]) {
+      rawManifest[0].quarantinePath = badPath;
+      fs.writeFileSync(manifestPath, JSON.stringify(rawManifest, null, 2));
+      const beforeDisabled = writeDigest(path.join(fx.target, "disabled"));
+      for (const op of [
+        { op: "remove" as const, id: "pack:installed:pi" },
+        { op: "remove" as const, id: "agent:pi" },
+      ]) {
+        const set = { operations: [op] };
+        const checked = fx.engine.plugins.check(set);
+        assert.equal(checked.ok, false, `expected check refusal for quarantinePath=${badPath} on ${op.id}`);
+        assert.match(checked.refusals.map((r) => r.text).join("; "), /does not belong to this Packdeck library/);
+        assert.throws(() => fx.engine.plugins.apply(set), /does not belong to this Packdeck library/);
+      }
+      assert.equal(writeDigest(path.join(fx.target, "disabled")), beforeDisabled, `quarantine tree unchanged for ${badPath}`);
+      assert.equal(fs.existsSync(piSkillDir), false);
+    }
+  }
+
   // Case-only PACKDECK_HOME reopening: succeeds on case-insensitive volumes (without following descendant links),
-  // and refuses distinct directories whose names differ only by case on case-sensitive volumes.
+  // refuses distinct directories differing only by case on case-sensitive volumes, and refuses unequal canonical
+  // case-only paths when directory identity is unavailable (zero inode).
   {
     const root = scratchFolder(t, "packdeck-case-home-");
     const target = path.join(root, "packdeck-data");
@@ -697,6 +739,63 @@ test("copying a linked Packdeck library and repointing ~/.packdeck keeps Undo in
       assert.throws(() => engineLower.plugins.undo(applied.id), /does not belong to this Packdeck library/);
       assert.equal(writeDigest(target), beforeA);
       assert.equal(writeDigest(libB), beforeB);
+    }
+
+    // Unequal case-only canonical paths with unavailable directory identity (ino === 0n) must be refused,
+    // while unequal case-only canonical paths with proven matching non-zero dev/ino still succeed.
+    {
+      const idRoot = scratchFolder(t, "packdeck-zero-ino-");
+      const idTarget = path.join(idRoot, "packdeck-data");
+      fs.mkdirSync(idTarget, { recursive: true });
+      const realTarget = fs.realpathSync.native(idTarget);
+      const upperCanonical = path.join(path.dirname(realTarget), path.basename(realTarget).toUpperCase());
+      const idUpper = path.join(idRoot, "PackdeckZeroIno");
+      const idLower = path.join(idRoot, "packdeckzeroino");
+      fs.symlinkSync(idTarget, idUpper, "junction");
+      if (!fs.existsSync(idLower)) fs.symlinkSync(idTarget, idLower, "junction");
+
+      const hUp = { ...defaultHomes(idRoot), packdeck: idUpper };
+      const eUp = openEngine({ home: idUpper, homes: hUp, allowRoots: entityAllowRoots(hUp), registerWithCli: false });
+      const appliedId = eUp.plugins.apply(profileOnly, eUp.plugins.check(profileOnly).digest);
+      const beforeIdTarget = writeDigest(idTarget);
+
+      const hLow = { ...defaultHomes(idRoot), packdeck: idLower };
+      const eLow = openEngine({ home: idLower, homes: hLow, allowRoots: entityAllowRoots(hLow), registerWithCli: false });
+
+      const realNative = fs.realpathSync.native;
+      const realStat = fs.statSync;
+      let zeroIno = true;
+      const mockRealpath = t.mock.method(fs.realpathSync, "native", ((p: fs.PathLike, opts?: fs.EncodingOption) => {
+        if (path.resolve(String(p)) === path.resolve(idUpper)) return upperCanonical;
+        return realNative(p, opts as never);
+      }) as typeof fs.realpathSync.native);
+      const mockStat = t.mock.method(fs, "statSync", ((p: fs.PathLike, opts?: fs.StatSyncOptions) => {
+        const key = String(p);
+        const mappedPath = key === upperCanonical ? realTarget : p;
+        const st = realStat(mappedPath, opts as never);
+        if (st && opts && typeof opts === "object" && "bigint" in opts && opts.bigint && zeroIno && (key === upperCanonical || key === realTarget)) {
+          return Object.assign(Object.create(Object.getPrototypeOf(st)), st, { ino: 0n });
+        }
+        return st;
+      }) as typeof fs.statSync);
+
+      try {
+        assert.throws(
+          () => eLow.plugins.undo(appliedId.id),
+          /does not belong to this Packdeck library/,
+          "unequal case-only canonical paths with zero inode must be refused",
+        );
+        assert.equal(writeDigest(idTarget), beforeIdTarget, "target untouched when directory identity is unavailable");
+
+        // With positive dev/ino identity restored, unequal case-only canonical paths of the same directory still Undo.
+        zeroIno = false;
+        const undoneId = eLow.plugins.undo(appliedId.id);
+        assert.equal(undoneId.id, appliedId.id);
+        assert.equal(loadProfiles(idTarget).some((p) => p.name === "CaseCheck"), false);
+      } finally {
+        mockStat.mock.restore();
+        mockRealpath.mock.restore();
+      }
     }
   }
 });

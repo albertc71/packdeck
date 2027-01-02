@@ -908,10 +908,11 @@ export function openEngine(options: EngineOptions) {
     const mapped = underResolved(options.home, base, entry.quarantinePath)
       ?? underResolved(base, base, entry.quarantinePath);
     const disabledRoot = path.join(base, "disabled");
-    if (mapped === null || mapped === disabledRoot || underResolved(disabledRoot, disabledRoot, mapped) === null) {
+    const inDisabled = mapped === null ? null : underResolved(disabledRoot, disabledRoot, mapped);
+    if (inDisabled === null || inDisabled === disabledRoot) {
       throw new PackdeckError(`quarantined skill copy ${entry.quarantinePath} does not belong to this Packdeck library`);
     }
-    return { ...entry, quarantinePath: mapped };
+    return { ...entry, quarantinePath: inDisabled };
   };
   // What a change set may name besides the built-in parts, read fresh for every check.
   const pluginLibrary = (
