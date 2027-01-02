@@ -2,7 +2,7 @@
 // src/update-words.ts.
 import * as React from "react"
 
-import { ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, FileIcon, GlobeIcon, LockIcon, ServerIcon, TerminalIcon, TriangleAlertIcon, WebhookIcon } from "@/components/icons"
+import { ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, FileIcon, GlobeIcon, LockIcon, ServerIcon, SparklesIcon, TerminalIcon, TriangleAlertIcon, WebhookIcon } from "@/components/icons"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
 
@@ -62,6 +62,7 @@ function Lines({ file, bare = false }: { file: ReviewFile; bare?: boolean }) {
 }
 
 const WARM = "bg-warning-soft text-warning-foreground"
+const NEUTRAL = "bg-muted text-muted-foreground"
 
 function Row({ icon: Icon, tone = WARM, title, note, action, children }: { icon: typeof FileIcon; tone?: string; title: string; note?: string; action?: React.ReactNode; children?: React.ReactNode }) {
   return (
@@ -140,7 +141,7 @@ function Files({ files, title }: { files: ReviewFile[]; title: string }) {
   return (
     <li className="px-3.5 py-3">
       <Disclosure open={open} onToggle={() => setOpen(!open)} controls={id} focusKey="update-files">
-        <span aria-hidden="true" className="grid size-8 shrink-0 place-items-center rounded-lg bg-muted text-muted-foreground"><FileIcon className="size-4" /></span>
+        <span aria-hidden="true" className={`grid size-8 shrink-0 place-items-center rounded-lg ${NEUTRAL}`}><FileIcon className="size-4" /></span>
         <span className="min-w-0 flex-1 text-sm font-[600]">{title}</span>
       </Disclosure>
       <ul id={id} hidden={!open} className="mt-2 flex flex-col gap-1 pl-11">{files.map((file) => <FileRow key={file.path} file={file} />)}</ul>
@@ -151,6 +152,8 @@ function Files({ files, title }: { files: ReviewFile[]; title: string }) {
 export function UpdateReviewPage({ pending }: { pending: PendingUpdate }) {
   const { state, actions } = usePanel()
   const { review, title, stale } = pending
+  const safety = review.automaticSafety
+  const safetyNeedsAttention = safety?.status !== "reviewed" || safety.findings.length > 0
   const heading = React.useRef<HTMLHeadingElement>(null)
   // A review redrawn because something changed is read from its top again.
   React.useEffect(() => { heading.current?.focus() }, [review.stamp])
@@ -196,9 +199,9 @@ export function UpdateReviewPage({ pending }: { pending: PendingUpdate }) {
                   </ul>
                 </Row>
               ) : null}
-              {review.automaticSafety ? (
-                <Row icon={TriangleAlertIcon} title="Automatic AI safety check" note={review.automaticSafety.message}>
-                  {review.automaticSafety.findings.length ? <div className="mt-2 pl-11 text-[13px]"><SafetyFindings findings={review.automaticSafety.findings} /></div> : null}
+              {safety ? (
+                <Row icon={safetyNeedsAttention ? TriangleAlertIcon : SparklesIcon} tone={safetyNeedsAttention ? WARM : NEUTRAL} title="Automatic AI safety check" note={safety.message}>
+                  {safety.findings.length ? <div className="mt-2 pl-11 text-[13px]"><SafetyFindings findings={safety.findings} /></div> : null}
                 </Row>
               ) : null}
               <Files key={review.stamp} files={review.files} title={filesLine(review)} />

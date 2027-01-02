@@ -42,7 +42,6 @@ export interface ReviewAccess {
 }
 
 export interface ReviewWarning {
-  mod?: true;
   severity: Finding["severity"];
   message: string;
   file: string | null;
@@ -318,7 +317,7 @@ export function diffMods(before: Examined, after: Examined): { warnings: ReviewW
     const count = (counts.get(place) ?? 0) + 1;
     counts.set(place, count);
     if (count > LIMITS.perRuleAndFile || warnings.length >= LIMITS.findings) cut = true;
-    else warnings.push({ mod: true, severity: "warning", message: `${change}: ${modWords(mod)}.`, file, line: null, skill: null });
+    else warnings.push({ severity: "warning", message: `${change}: ${modWords(mod)}.`, file, line: null, skill: null });
   }
   return { warnings, cut };
 }

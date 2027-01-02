@@ -256,7 +256,7 @@ function importSessions(engine: Engine, counted: Counted) {
       engine.threads.create(draft.id, "import", source);
       const controller = new AbortController();
       reviewing.set(draft.id, controller);
-      const done = counted(() => engine.reviewImported(draft, controller.signal)).catch(() => undefined).finally(() => {
+      const done = engine.reviewImported(draft, controller.signal).catch(() => undefined).finally(() => {
         reviewing.delete(draft.id);
         running.delete(draft.id);
       });

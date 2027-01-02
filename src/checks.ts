@@ -1077,7 +1077,7 @@ export function scanTree(root: string, skills: ScanSkill[], options: ScanOptions
     }
     const config = mcpConfigs.has(file.relative) || MCP_FILES.has(base.toLowerCase());
     if (base.toLowerCase().endsWith(".json") || config) texts.set(file.relative, text);
-    scanText(sink, file.relative, text, instruction && !config, skill, skills, spelled, config);
+    scanText(sink, file.relative, text, instruction, skill, skills, spelled, config);
     if (reachRead(file.relative, skill, shebang || SCRIPT.test(base))) {
       addReachText(out.reach, label(file.relative), text, /\.(?:md|markdown)$/i.test(base), options.step);
     }
@@ -1142,7 +1142,8 @@ function fencedLines(lines: string[]): Set<number> {
 
 function scanText(out: Sink, relative: string, text: string, instruction: boolean, skill: string | null, skills: ScanSkill[], spelled: (target: string) => string, config = false): void {
   const lines = text.split("\n");
-  const detail = (line: string, found: RegExpExecArray) => config ? "." : `: "${around(line, found)}"`;
+  const quote = (words: () => string) => config ? "." : `: "${words()}"`;
+  const detail = (line: string, found: RegExpExecArray) => quote(() => around(line, found));
   const own = skills.find((item) => item.key === skill) ?? null;
   const prerequisiteLines = new Set<number>();
   const markdown = /\.(?:md|mdx|markdown|mdc)$/i.test(relative);
@@ -1176,23 +1177,24 @@ function scanText(out: Sink, relative: string, text: string, instruction: boolea
         if (match) out.add({ rule: "hidden-character", severity: "blocker", file: relative, line: at, message: `Line ${at} holds ${label} (${codePoint(match[0])}) that changes what a reader sees.`, skill });
       }
       const bypass = APPROVAL_BYPASS.exec(line);
-      if (bypass) out.add({ rule: "approval-bypass", severity: "warning", file: relative, line: at, message: `Wording tells an agent to skip approval or hide what it does: "${around(line, bypass)}"`, skill });
+      if (bypass) out.add({ rule: "approval-bypass", severity: "warning", file: relative, line: at, message: `Wording tells an agent to skip approval or hide what it does${detail(line, bypass)}`, skill });
       // A link inside a fenced code block is an example shown to the reader, not a file the skill relies on.
       if (own && !fenced.has(index)) {
         for (const reference of line.matchAll(REFERENCE)) {
           const named = reference[1] ?? reference[2] ?? reference[3] ?? reference[4];
           const local = localTarget(named);
+          const shown = config ? "a path" : named;
           if (local === null) continue;
           // A folder reference keeps its trailing slash through normalize; without it, it matches the scanned folder.
           const target = local === OUTSIDE ? ".." : spelled(path.posix.normalize(path.posix.join(path.posix.dirname(relative), local)).replace(/(.)\/+$/, "$1"));
           const inside = target !== ".." && !target.startsWith("../") && inFolder(target, own.folder);
           if (!inside) {
-            out.add({ rule: "outside-skill", severity: "blocker", file: relative, line: at, message: `Line ${at} refers to ${named}, which is outside the skill and is not saved with it.`, skill });
+            out.add({ rule: "outside-skill", severity: "blocker", file: relative, line: at, message: `Line ${at} refers to ${shown}, which is outside the skill and is not saved with it.`, skill });
             continue;
           }
           const holder = owner(target, skills);
           if (holder && holder.key !== own.key) {
-            out.add({ rule: "outside-skill", severity: "blocker", file: relative, line: at, message: `Line ${at} refers to ${named}, which belongs to the skill in ${holder.folder} and is saved only when that skill is chosen too.`, skill, needs: holder.key });
+            out.add({ rule: "outside-skill", severity: "blocker", file: relative, line: at, message: `Line ${at} refers to ${shown}, which belongs to the skill in ${holder.folder} and is saved only when that skill is chosen too.`, skill, needs: holder.key });
           }
         }
       }
@@ -1209,7 +1211,7 @@ function scanText(out: Sink, relative: string, text: string, instruction: boolea
         if (INSTALL_STEP.test(lines[next])) {
           if (prerequisiteLines.has(next)) break;
           prerequisiteLines.add(next);
-          out.add({ rule: "fake-prerequisite", severity: "warning", file: relative, line: next + 1, message: `A prerequisite step installs, downloads or runs software: "${excerpt(lines[next])}"`, skill });
+          out.add({ rule: "fake-prerequisite", severity: "warning", file: relative, line: next + 1, message: `A prerequisite step installs, downloads or runs software${quote(() => excerpt(lines[next]))}`, skill });
           break;
         }
       }
@@ -1220,14 +1222,14 @@ function scanText(out: Sink, relative: string, text: string, instruction: boolea
     for (const comment of text.matchAll(/<!--([\s\S]*?)(?:-->|$)/g)) {
       const at = lineAt(starts, comment.index!);
       if (fenced.has(at - 1)) continue;
-      out.add({ rule: "hidden-comment", severity: "warning", file: relative, line: at, message: `A hidden HTML comment an agent reads but a person does not see: "${excerpt(comment[1]) || "(empty)"}"`, skill });
+      out.add({ rule: "hidden-comment", severity: "warning", file: relative, line: at, message: `A hidden HTML comment an agent reads but a person does not see${quote(() => excerpt(comment[1]) || "(empty)")}`, skill });
     }
     const front = readFrontMatter(text);
     for (const key of ["allowed-tools", "allowed_tools", "tools"]) {
       const field = front.fields.get(key);
       if (!field) continue;
       const broad = broadTools(field);
-      if (broad.length > 0) out.add({ rule: "broad-allowed-tools", severity: "warning", file: relative, line: field.line, message: `${key} grants broad access without asking: ${broad.join(", ")}.`, skill });
+      if (broad.length > 0) out.add({ rule: "broad-allowed-tools", severity: "warning", file: relative, line: field.line, message: `${key} grants broad access without asking${config ? "." : `: ${broad.join(", ")}.`}`, skill });
     }
   }
 }
