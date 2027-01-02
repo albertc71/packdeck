@@ -117,7 +117,7 @@ function Rows({ path, rows, flags = NO_FLAGS, later = false }: { path: string; r
   return (
     <>
       {read?.note ? <p className="px-3 py-1 text-xs text-muted-foreground">{read.note}</p> : null}
-      <div key={at} ref={box} onFocus={ready} role="group" aria-label={`Changed lines of ${path}`} tabIndex={0} className="code-text max-h-72 overflow-auto py-1 outline-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
+      <div key={at} ref={box} onFocus={ready} role="group" aria-label={`Changed lines of ${path}`} tabIndex={0} className="code-text max-h-72 overflow-auto py-1 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
         style={{ "--code-gutter": `${digits}ch`, minHeight: read ? undefined : `min(${rows.length * 1.5}em, 18rem)` } as React.CSSProperties} onCopy={(event) => copySource(event)} onKeyDown={selectAllWithin}>
         {read && read.pages[at].map(({ row, from, to }, index) => {
           const line = (row.right ?? row.left)!
