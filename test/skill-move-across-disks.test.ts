@@ -387,6 +387,9 @@ for (const { system, back } of [...systems.map((system) => ({ system, back: "" }
     if (failed && rewrite && isCopy(folder)) {
       [failed, theirs] = [false, path.join(folder, rewrite)];
       const { atime, mtime, size } = fs.lstatSync(theirs);
+      // Only the change time tells of this edit on Linux, where nobody else gets into the closed folder without a report, and
+      // where the time that a change gets can be the same as that of one right before it.
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
       fs.writeFileSync(theirs, "x".repeat(size));
       fs.utimesSync(theirs, atime, mtime);
     }

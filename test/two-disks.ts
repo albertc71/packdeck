@@ -444,8 +444,8 @@ export function makeHidden(place: string): void {
 export function isAtRest(folder: string): boolean {
   const info = fs.lstatSync(folder, { bigint: true, throwIfNoEntry: false });
   if (!isHidden(folder) || !info?.isDirectory() || Number(info.mode & 0o7777n) !== CLOSED) return false;
-  // Nothing has ever been put in it.
-  if (info.birthtimeNs === info.ctimeNs && info.mtimeNs === info.ctimeNs) return true;
+  // Nothing has ever been put in it. What is put in right after it was made can leave these times the same.
+  if (info.birthtimeNs === info.ctimeNs && info.mtimeNs === info.ctimeNs && !fs.existsSync(path.join(folder, STAMP))) return true;
   if (!isKept(folder)) return false;
   chmodSync(folder, 0o700);
   try {
