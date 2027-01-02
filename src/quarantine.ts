@@ -922,7 +922,7 @@ export function quarantineEntity(
   if (existing) {
     if (!fs.existsSync(input.targetPath) && !isLink(input.targetPath)) return existing;
     // At most one of the two could go back to that path.
-    throw new PackdeckError(`Cannot switch ${input.name}: another copy is already switched off`);
+    throw new PackdeckError(`Cannot switch ${input.name}: another copy is already switched off`, "CONFLICT");
   }
 
   const { entry, confirmTarget } = checkEntityQuarantine(home, input, allowRoots);
