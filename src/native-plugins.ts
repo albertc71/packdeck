@@ -1835,17 +1835,17 @@ function scanClaudePlugins(
       passedOver(entry.name);
       continue;
     }
-    // A folder with its own SKILL.md is listed as a skill; it is also listed here when it holds a mod.
-    const directSkillProbe = probeLstat(path.join(folder, "SKILL.md"));
-    const isSkill = directSkillProbe.ok || !directSkillProbe.gone;
+    // A skills-directory plugin (including `claude plugin init` with a root SKILL.md) is identified by
+    // .claude-plugin/plugin.json; probe .claude-plugin first so an unreadable skill folder is not guessed as a plugin.
     const manifestDir = path.join(folder, ".claude-plugin");
+    const manifestDirProbe = probeLstat(manifestDir);
+    if (!manifestDirProbe.ok) {
+      if (!manifestDirProbe.gone) closedSkill(entry.name);
+      continue;
+    }
     const manifestFile = path.join(manifestDir, "plugin.json");
     const manifestProbe = probeLstat(manifestFile);
     if (!manifestProbe.ok && manifestProbe.gone) continue;
-    if (isSkill && !manifestProbe.ok) {
-      closedSkill(entry.name);
-      continue;
-    }
     const folderReal = safeRealPath(folder);
     if (!folderReal) continue;
     const warnings: string[] = [];
@@ -1863,6 +1863,8 @@ function scanClaudePlugins(
           reading.manifest = parseJsonRecord(text, warnings, label);
           reading.status = reading.manifest ? "checked" : "rejected";
         }
+      } else {
+        continue;
       }
     } else {
       const dirResolved = resolveWithinPlugin(manifestDir, folder, folderReal);
@@ -1893,7 +1895,6 @@ function scanClaudePlugins(
       stateDetail = "Unrecognized enabledPlugins value";
     }
     const inspected = inspectPluginDirectory("claude", folder, warnings, { preloadedManifest: reading, initialUnopened, modsFor: entry.name });
-    if (isSkill && !inspected.mods) continue;
     remainingIds.delete(pluginId);
     results.push({
       id: `claude:${pluginId}`,
