@@ -15,7 +15,7 @@ import { seen } from "./panel-parts"
 import { usePanel, viewOn } from "./panel-state"
 
 export const partTitle = (part: ReviewPart) =>
-  part.kind === "server" ? `Tool server, ${part.name}` : `Hook, ${hookLine({ event: part.name, matcher: part.matcher ?? "" }).replace(/^Runs /, "")}`
+  part.kind === "server" ? `MCP server, ${part.name}` : `Hook, ${hookLine({ event: part.name, matcher: part.matcher ?? "" }).replace(/^Runs /, "")}`
 
 // What the text of the declaration and its files names. Nothing is run to find it, so absence proves nothing.
 function reachOf(part: ReviewPart): { plain: string[]; warnings: string[] } {

@@ -25,13 +25,13 @@ New here? Start with the [main README](../README.md). These pages hold the detai
 | [Homes](homes.md) | The variables that point Packdeck at other folders, and the time limit on commands |
 | [Agent commands and Codex plugins](agent-commands.md) | When Packdeck runs agent commands, how it holds and stops them, and which Codex plugins are Packdeck's |
 
-## Hooks, tool servers and plugins
+## Hooks, MCP servers and plugins
 
 | Page | What it holds |
 | --- | --- |
 | [Hooks and subagents](hooks.md) | Where they are read from, switching them, Claude Code mods, and testing a hook |
 | [Translate one MCP server for several agents](mcp-servers.md) | Writing one server into the settings of several agents |
-| [Plugin parts](plugin-parts.md) | What each agent gets of a plugin's commands, subagents, hooks and tool servers, each part's yes, and how Restore removes them |
+| [Plugin parts](plugin-parts.md) | What each agent gets of a plugin's commands, subagents, hooks and MCP servers, each part's yes, and how Restore removes them |
 | [Plugins](plugins.md) | The list of what Packdeck is made of, adding an agent, change sets and local code plugins |
 | [Isolated code worker](plugin-worker.md) | How approved local code is run |
 
@@ -41,7 +41,7 @@ New here? Start with the [main README](../README.md). These pages hold the detai
 | --- | --- |
 | [Building with AI](building-with-ai.md) | The steps, the reply format, fix replies and saving a build |
 | [Build with your own agent](build-with-your-own-agent.md) | The two skills that let Claude Code or Codex build for Packdeck and propose changes to it |
-| [Built-in checks](built-in-checks.md) | Every blocker and warning, tool servers, and how a scan reads files |
+| [Built-in checks](built-in-checks.md) | Every blocker and warning, MCP servers, and how a scan reads files |
 | [Review requests](review-requests.md) | What a review request shares, leaves out and hides |
 | [AI routes and Send](ai-routes.md) | Sending a request, the routes, accounts and limits |
 | [The prompts Packdeck sends](prompts.md) | Every built-in prompt template, its id, version, purpose, values and exact text |
