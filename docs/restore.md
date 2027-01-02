@@ -17,7 +17,7 @@ In your settings files, it:
 It brings back what Packdeck moved or stashed:
 
 - folders and links quarantined in `~/.packdeck/disabled` (skills, hooks, agents and commands)
-- inline hooks stashed in `~/.packdeck/disabled-hooks.json`
+- inline hooks stashed in `~/.packdeck/disabled-hooks.json`; if that file is damaged, Restore leaves it as it is, names it and does everything else
 - installed MCP server entries stashed or disabled in `~/.packdeck/disabled-mcp.json`
 
 When Restore puts back an MCP server entry, it keeps your unrelated edits elsewhere in the config file. If the entry itself was changed, removed or replaced by hand, or its flag was changed, Restore reports the conflict and leaves both the entry and its stash in place.
@@ -25,7 +25,7 @@ When Restore puts back an MCP server entry, it keeps your unrelated edits elsewh
 Only **All agents** also:
 
 - turns saved profiles off
-- takes back every yes for hooks and tool servers, and removes them from the generated plugins it can verify (see [Plugin parts](plugin-parts.md#in-short))
+- takes back every yes for hooks and tool servers, and removes them from the generated plugins it can verify (see [Plugin parts](plugin-parts.md#in-short)). If `approvals.json` is damaged, Restore takes back no yes, leaves the file as it is and names it, but still removes the hooks and tool servers from those plugins. If a plugin write was interrupted before that, Packdeck takes back every yes once the file reads again and that write is finished
 - removes the generated plugin of each profile you deleted or renamed, if it still matches what Packdeck wrote, and names it if it does not
 
 For **All agents** or the agent you choose, Restore:
