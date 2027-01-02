@@ -3285,7 +3285,8 @@ export function openEngine(options: EngineOptions) {
         }
 
         desktopOff = [...configOps.filter((op) => !op.enabled).map((op) => op.name),
-          ...appliedQuarantine.filter((op) => op.action === "quarantine").map((op) => op.entry.name)];
+          ...appliedQuarantine.filter((op) => op.action === "quarantine").map((op) => op.entry.name),
+          ...(library?.selected ?? []).filter((item) => !item.enabled).map((item) => item.name)];
         if (desktopOff.length) copiesBefore = desktopCopies(readProfiles(options.home).profiles);
 
         if (configOps.length > 0 || library) {
