@@ -155,6 +155,52 @@
   }
 }
 
+/* Windows can report a 1 px overlay in fullscreen even though it has no caption buttons. */
+:root:has(#app[data-window-chrome="windows"]) {
+  --window-caption-height: env(titlebar-area-height, 0px);
+  --window-caption-present: sign(max(0px, calc(var(--window-caption-height) - 2px)));
+  --window-caption-inset: calc((env(titlebar-area-y, 0px) + var(--window-caption-height)) * var(--window-caption-present));
+  --window-drag-height: calc(var(--window-caption-height) * var(--window-caption-present));
+}
+
+#app {
+  --window-titlebar-inset: 0px;
+  --window-sheet-inset: var(--window-titlebar-inset);
+}
+
+#app[data-window-chrome] {
+  --window-titlebar-inset: calc(env(titlebar-area-y, 0px) + env(titlebar-area-height, 0px));
+}
+
+#app[data-window-chrome="windows"] {
+  --window-titlebar-inset: var(--window-caption-inset);
+}
+
+#app[data-window-chrome="mac"] {
+  /* A zero overlay x can mean controls on the right. Only reclaim the sheet's top edge
+     when the native controls fit to its left, including while the rail is resizing. */
+  --window-overlay-x: env(titlebar-area-x, 0px);
+  --window-sidebar-target: var(--sidebar-width);
+  --window-sidebar-clearance: min(var(--window-sidebar-target), var(--window-sidebar-width, 0px));
+  --window-controls-overhang: max(0, sign(1px - var(--window-overlay-x)), sign(var(--window-overlay-x) - var(--window-sidebar-clearance)));
+  --window-sheet-inset: calc(var(--window-titlebar-inset) * var(--window-controls-overhang));
+}
+
+/* Use the collapse target before the width observer sees the rail start to shrink. */
+#app[data-window-chrome="mac"]:has([data-slot="sidebar"][data-state="collapsed"]) {
+  --window-sidebar-target: var(--sidebar-width-icon);
+}
+
+.window-drag-surface {
+  position: absolute;
+  z-index: 20;
+  top: env(titlebar-area-y, 0px);
+  left: env(titlebar-area-x, 0px);
+  width: env(titlebar-area-width, 0px);
+  height: min(var(--window-drag-height, env(titlebar-area-height, 0px)), calc(var(--window-sheet-inset) + var(--spacing) * 4));
+  -webkit-app-region: drag;
+}
+
 @theme inline {
   --font-sans: "Geist Variable", "Segoe UI Variable Text", "Segoe UI", -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
   --font-mono: ui-monospace, "Cascadia Mono", Consolas, "DejaVu Sans Mono", monospace;

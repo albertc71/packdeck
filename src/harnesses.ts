@@ -99,7 +99,7 @@ export function unreadableGeminiCliFiles(homes: Homes): ClosedFolder[] {
     try {
       if (isRegularFile(file)) return unreadable;
     } catch (error) {
-      unreadable.push({ path: file, error: error as NodeJS.ErrnoException });
+      unreadable.push({ path: file, error: error as NodeJS.ErrnoException, exact: true });
     }
   }
   return unreadable;
@@ -146,14 +146,14 @@ export function harnessReports(homes: Homes, specs = HARNESSES): HarnessReport[]
   return specs.filter((spec) => spec.id !== "custom").map((spec) => {
     const roots = spec.reads.flatMap((id) => {
       const root = rootsById.get(id);
-      return root ? [{ id, path: root.path, exists: isFolder(root.path), shared: shared.has(id), switch: spec.configRoots.includes(id) ? ("settings" as const) : ("folders" as const) }] : [];
+      return root ? [{ id, path: root.path, exists: isOpenFolder(root.path), shared: shared.has(id), switch: spec.configRoots.includes(id) ? ("settings" as const) : ("folders" as const) }] : [];
     });
     const home = spec.settings && homes[spec.settings.home];
     const deciding = spec.id === "gemini-cli" ? [geminiCliFolder(homes)] : ownHomeDirs(spec, homes);
     // A manifest names its skill folders, and Packdeck checked each is a folder, so a shared one counts for it too.
     const owned = roots.filter((root) => spec.own.includes(root.id) || Boolean(spec.manifest));
     const folderFound = !blocked.has(spec.id) && !(home && (isLeftOut(home) || closedWhileShowing(home))) && (spec.id === "gemini-cli" ? geminiCliFound(homes) : ownHomeDirs(spec, homes).some(isOpenFolder) || owned.some((root) => root.exists));
-    const closed = !folderFound && deciding.some(closedBy);
+    const closed = !folderFound && [...deciding, ...owned.map((root) => root.path)].some(closedBy);
     const emptied = folderFound || closed ? [] : [...new Set([...deciding, ...owned.map((root) => path.dirname(root.path))].flatMap((folder) => emptiedWhileShowing(folder) ?? []))];
     return {
       id: spec.id,

@@ -872,9 +872,10 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       reports: engine.harnesses(),
       crew: engine.crewHarness(),
     }));
+    const notices = mergeClosedFolders(engine, [...leftOut, ...engine.closedSkillFolders()]);
     if (asJson) {
       emit([...reports, crew]);
-      printClosedFolders(leftOut);
+      printClosedFolders(notices);
       return;
     }
     for (const item of reports) {
@@ -892,7 +893,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       : crew.state === "unknown" ? "Infinitary's switch unknown"
       : crew.state === "off" ? "Infinitary's switch is off" : "badges off in Packdeck";
     console.log(`${crew.label} (shows only)  ${crew.roots.join(", ")}  ·  ${crewStatus}`);
-    printClosedFolders(leftOut);
+    printClosedFolders(notices);
     return;
   }
   if (command === "hooks") {
@@ -2710,7 +2711,7 @@ function findSkillTargets(
   query: string,
   pack?: string,
   relativePath?: string,
-): Array<Extract<TerminalTestTarget, { kind: "skill" }>> {
+): { matches: Array<Extract<TerminalTestTarget, { kind: "skill" }>>; leftOut: ClosedFolder[] } {
   const seen = new Set<string>();
   const matches: Array<Extract<TerminalTestTarget, { kind: "skill" }>> = [];
   const add = (target: Extract<TerminalTestTarget, { kind: "skill" }>) => {
@@ -2720,7 +2721,8 @@ function findSkillTargets(
     matches.push(target);
   };
 
-  for (const item of engine.installed()) {
+  const { result: installed, leftOut } = showingClosed(engine, (unopened) => engine.installed(undefined, unopened));
+  for (const item of installed) {
     if (pack && item.packId !== pack) continue;
     if (relativePath && item.relativePath !== relativePath) continue;
     if (item.key === query || item.name === query || item.name.toLowerCase() === query.toLowerCase()) {
@@ -2744,30 +2746,35 @@ function findSkillTargets(
       }
     }
   }
-  return matches;
+  return { matches, leftOut };
 }
 
 function findAgentTargets(
   engine: ReturnType<typeof engineFromEnv>,
   query: string,
   pack?: string,
-): Array<Extract<TerminalTestTarget, { kind: "agent" }>> {
-  const all = engine.agents().filter((a) => !pack || a.packId === pack);
+): { matches: Array<Extract<TerminalTestTarget, { kind: "agent" }>>; leftOut: ClosedFolder[] } {
+  const { result: scanned, leftOut } = showingClosed(engine, (unopened) => engine.agents(undefined, unopened));
+  const all = scanned.filter((a) => !pack || a.packId === pack);
   const exact = all.filter((a) => a.id === query);
-  if (exact.length > 0) return exact.map((a) => ({ kind: "agent", id: a.id }));
-  return all
-    .filter((a) => a.name === query || a.name.toLowerCase() === query.toLowerCase())
-    .map((a) => ({ kind: "agent", id: a.id }));
+  if (exact.length > 0) return { matches: exact.map((a) => ({ kind: "agent", id: a.id })), leftOut };
+  return {
+    matches: all
+      .filter((a) => a.name === query || a.name.toLowerCase() === query.toLowerCase())
+      .map((a) => ({ kind: "agent", id: a.id })),
+    leftOut,
+  };
 }
 
 function resolveCliLaunchTarget(
   engine: ReturnType<typeof engineFromEnv>,
   parsed: ParsedLaunchCmdArgs,
 ): TerminalTestTarget {
+  const unseenSuffix = (leftOut: readonly ClosedFolder[]) => leftOut.map((folder) => `; ${couldNotOpen(folder)}`).join("");
   if (parsed.profile !== undefined) return { kind: "profile", name: parsed.profile };
   if (parsed.skill) {
-    const matches = findSkillTargets(engine, parsed.skill, parsed.pack, parsed.relativePath);
-    if (matches.length === 0) throw new PackdeckError(`no skill found: ${parsed.skill}`, "NOT_FOUND");
+    const { matches, leftOut } = findSkillTargets(engine, parsed.skill, parsed.pack, parsed.relativePath);
+    if (matches.length === 0) throw new PackdeckError(`no skill found: ${parsed.skill}${unseenSuffix(leftOut)}`, "NOT_FOUND");
     if (matches.length > 1) {
       const list = matches.map((m) => `${m.packId}${m.relativePath ? ` (${m.relativePath})` : ""}`).join(", ");
       throw new PackdeckError(`multiple skills match "${parsed.skill}": ${list}; pass --pack <id> (and --path <relpath> if needed)`, "INVALID_USAGE");
@@ -2775,20 +2782,23 @@ function resolveCliLaunchTarget(
     return matches[0];
   }
   if (parsed.agent) {
-    const matches = findAgentTargets(engine, parsed.agent, parsed.pack);
-    if (matches.length === 0) throw new PackdeckError(`no agent found: ${parsed.agent}`, "NOT_FOUND");
+    const { matches, leftOut } = findAgentTargets(engine, parsed.agent, parsed.pack);
+    if (matches.length === 0) throw new PackdeckError(`no agent found: ${parsed.agent}${unseenSuffix(leftOut)}`, "NOT_FOUND");
     if (matches.length > 1) {
       throw new PackdeckError(`multiple agents match "${parsed.agent}": ${matches.map((m) => m.id).join(", ")}; pass an exact agent id`, "INVALID_USAGE");
     }
     return matches[0];
   }
   const query = required(parsed.positional, "launch-cmd needs --skill <name>, --agent <id-or-name>, --profile <name>, a target name, or --list-harnesses");
-  const skills = findSkillTargets(engine, query, parsed.pack, parsed.relativePath);
-  const agents = parsed.relativePath ? [] : findAgentTargets(engine, query, parsed.pack);
+  const skillSearch = findSkillTargets(engine, query, parsed.pack, parsed.relativePath);
+  const agentSearch = parsed.relativePath ? { matches: [], leftOut: [] } : findAgentTargets(engine, query, parsed.pack);
+  const skills = skillSearch.matches;
+  const agents = agentSearch.matches;
   if (skills.length === 1 && agents.length === 0) return skills[0];
   if (agents.length === 1 && skills.length === 0) return agents[0];
   if (skills.length === 0 && agents.length === 0) {
-    throw new PackdeckError(`no skill or agent found: ${query}`, "NOT_FOUND");
+    const unseen = mergeClosedFolders(engine, [...skillSearch.leftOut, ...agentSearch.leftOut]);
+    throw new PackdeckError(`no skill or agent found: ${query}${unseenSuffix(unseen)}`, "NOT_FOUND");
   }
   throw new PackdeckError(`"${query}" matched multiple items (${skills.length} skill(s), ${agents.length} agent(s)); pass --skill or --agent (and --pack if needed)`, "INVALID_USAGE");
 }

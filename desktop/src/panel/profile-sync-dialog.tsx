@@ -542,7 +542,7 @@ function ImportPane({ onClose }: { onClose: () => void }) {
 export function ProfileSyncDialog({ mode, onClose, first }: { mode: ProfileSyncMode; onClose: () => void; first?: string }) {
   return (
     <Dialog open onOpenChange={(open) => { if (!open) onClose() }}>
-      <DialogContent className="flex max-h-[calc(100vh-2rem)] flex-col gap-0 overflow-hidden p-0 sm:max-w-2xl">
+      <DialogContent className="flex max-h-[min(calc(100vh-2rem),calc(100vh-2*var(--window-caption-inset,0px)))] flex-col gap-0 overflow-hidden p-0 sm:max-w-2xl">
         {mode === "export" ? <ExportPane onClose={onClose} first={first} /> : <ImportPane onClose={onClose} />}
       </DialogContent>
     </Dialog>

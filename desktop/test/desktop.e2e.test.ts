@@ -1768,6 +1768,89 @@ journey("a profile holding a whole installed skills folder says Packdeck could n
   await shot(page, "profile-reopened-whole-folder");
 });
 
+// Intent: "When a built-in skills folder such as ~/.claude/skills links into a closed folder while the agent folder
+// itself is open, profile edits and switches do not crash with raw EACCES in isFolder and instead handle or name the
+// unopened folder cleanly."
+journey("profile edits and switches work cleanly beside a built-in skills folder linked into a closed folder while its agent home stays open", {
+  skip: readsEverything || (windows && "Windows lets a path pass through a folder it may not list"), timeout: 90_000 + 3 * SHOT_ROOM_MS,
+}, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  const claudeHome = env.PACKDECK_CLAUDE_HOME!;
+  const claudeSettings = path.join(claudeHome, "settings.json");
+  const claudeSkills = path.join(claudeHome, "skills");
+  env.PACKDECK_CLAUDE_SKILLS = claudeSkills;
+  const dotfiles = path.join(root, "dotfiles");
+  const backed = path.join(dotfiles, "claude-skills");
+  for (const [folder, name, description] of [
+    [backed, "code-review", "Reviews a pull request for regressions"],
+    [path.join(root, "notes", "skills"), "release-notes", "Drafts concise release notes"],
+    [path.join(root, "extra", "skills"), "triage", "Triages incoming defect reports"],
+  ]) {
+    fs.mkdirSync(path.join(folder, name), { recursive: true });
+    fs.writeFileSync(path.join(folder, name, "SKILL.md"), `---\nname: ${name}\ndescription: ${description}\n---\n\nFollow the team checklist.\n`);
+  }
+  fs.symlinkSync(backed, claudeSkills, "dir");
+
+  const engine = engineFromEnv(env);
+  engine.add(path.join(root, "notes"));
+  engine.add(path.join(root, "extra"));
+  engine.scan();
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", "notes");
+  engine.addToProfile("Daily", "extra");
+  engine.on("Daily");
+  assert.equal(plugins(claudeSettings)["pd-daily@packdeck"], true);
+
+  const reopen = denyRead(dotfiles);
+  const { page } = await launch(root, env).catch((error) => { reopen(); throw error; });
+  try {
+    assert.equal(await page.locator("#messages .error").count(), 0, "opening shows no error");
+
+    await openProfile(page, "Daily");
+    await chooseMenu(page, "More for triage", "Remove extra from Daily");
+    await settled(page);
+    const afterRemove = await page.locator("#messages").innerText();
+    assert.equal(await page.locator("#messages .error").count(), 0, `profile edit shows no error: ${afterRemove}`);
+    assert.ok(afterRemove.includes(`Packdeck could not open ${claudeSkills} (EACCES)`), `profile edit names linked closed skills root: ${afterRemove}`);
+    assert.doesNotMatch(afterRemove, /, stat '/, `profile edit hides raw stat error: ${afterRemove}`);
+    const pageAfterRemove = await page.locator('[data-testid="profile-page"]').innerText();
+    assert.match(pageAfterRemove, /release-notes/);
+    assert.doesNotMatch(pageAfterRemove, /triage/);
+    await shot(page, "linked-closed-skills-profile-edit");
+
+    await profileSwitch(page, "Daily").click();
+    await confirmImpactIfOpen(page);
+    await settled(page);
+    const afterOff = await page.locator("#messages").innerText();
+    assert.equal(await page.locator("#messages .error").count(), 0, `turning profile off shows no error: ${afterOff}`);
+    assert.ok(afterOff.includes(`Packdeck could not open ${claudeSkills} (EACCES)`), `turning profile off names linked closed skills root: ${afterOff}`);
+    assert.doesNotMatch(afterOff, /, stat '/);
+    assert.equal(plugins(claudeSettings)["pd-daily@packdeck"], false, "open Claude settings updated on switch off");
+
+    await profileSwitch(page, "Daily").click();
+    await confirmImpactIfOpen(page);
+    await settled(page);
+    const afterOn = await page.locator("#messages").innerText();
+    assert.equal(await page.locator("#messages .error").count(), 0, `turning profile on shows no error: ${afterOn}`);
+    assert.ok(afterOn.includes(`Packdeck could not open ${claudeSkills} (EACCES)`), `turning profile on names linked closed skills root: ${afterOn}`);
+    assert.equal(plugins(claudeSettings)["pd-daily@packdeck"], true, "open Claude settings updated on switch on");
+
+    await tab(page, "Installed");
+    const folderNotice = page.getByRole("region", { name: "Skill folders Packdeck could not open" });
+    await folderNotice.waitFor();
+    assert.deepEqual(await folderNotice.getByRole("listitem").allInnerTexts(), [`${claudeSkills} (permission denied, EACCES)`]);
+    await shot(page, "linked-closed-skills-library");
+  } finally {
+    reopen();
+  }
+
+  await rescan(page);
+  await page.getByRole("region", { name: "Skill folders Packdeck could not open" }).waitFor({ state: "detached" });
+  await page.locator('[data-skill-key="installed:claude:code-review"]').waitFor();
+  await shot(page, "linked-closed-skills-reopened");
+});
+
 const hubTab = (page: Page, id: string) => page.locator(`[data-focus-key="hub-tab:${id}"]`);
 type ClosedKind = "Subagent" | "Hook" | "Command" | "Plugins" | "Profile plugin";
 const closedNotice = (page: Page, kind: ClosedKind) => page.getByRole("region", { name: `${kind} folders Packdeck could not open` });
@@ -4363,6 +4446,187 @@ test("the packaged app carries every configured fuse", { skip: (!packaged || pac
   for (const [name, wanted] of configured) {
     const fuse = fuses.FuseV1Options[(name[0].toUpperCase() + name.slice(1)) as keyof typeof fuses.FuseV1Options];
     assert.equal(wire[fuse as keyof typeof wire], wanted ? fuseConstants.FuseState.ENABLE : fuseConstants.FuseState.DISABLE, name);
+  }
+});
+
+journey("native titlebar geometry leaves the Packdeck mark, sheet and keyboard focus clear", { timeout: 120_000 + QUIT_ROOM_MS }, async (t) => {
+  const root = scratchRoot(t, "packdeck-desktop-titlebar-");
+  const { page } = await launch(root, scratch(root));
+  const mac = process.platform === "darwin";
+  const integrated = mac || windows;
+  const drag = page.locator(".window-drag-surface");
+  assert.equal(await drag.count(), integrated ? 1 : 0, "only macOS and Windows integrate the native titlebar");
+  if (integrated) {
+    await page.waitForFunction(() => (navigator as Navigator & { windowControlsOverlay: { visible: boolean } }).windowControlsOverlay?.visible);
+    assert.equal(await drag.evaluate((element) => getComputedStyle(element).getPropertyValue("-webkit-app-region")), "drag", "the empty titlebar can drag the window");
+  }
+  if (mac) {
+    for (const reducedMotion of ["reduce", "no-preference"] as const) {
+      await page.emulateMedia({ reducedMotion });
+      await page.setViewportSize({ width: 1180, height: 560 });
+      await page.waitForFunction(() => document.querySelector('[data-testid="sheet"]')!.getBoundingClientRect().top === 8);
+      await page.evaluate(() => {
+        const sidebar = document.querySelector('[data-slot="sidebar"]')!;
+        (window as any).titlebarCollapse = new Promise((resolve) => {
+          const observer = new MutationObserver(async () => {
+            if (sidebar.getAttribute("data-state") !== "collapsed") return;
+            observer.disconnect();
+            const frames = [];
+            for (let i = 0; i < 8; i++) {
+              await new Promise((paint) => requestAnimationFrame(paint));
+              const sheet = document.querySelector('[data-testid="sheet"]')!.getBoundingClientRect();
+              const overlay = (navigator as any).windowControlsOverlay.getTitlebarAreaRect();
+              if (sheet.left < overlay.left) frames.push({ sheetTop: sheet.top, nativeBottom: overlay.bottom });
+            }
+            resolve(frames);
+          });
+          observer.observe(sidebar, { attributes: true, attributeFilter: ["data-state"] });
+        });
+      });
+      await page.setViewportSize({ width: 760, height: 560 });
+      const frames: Array<{ sheetTop: number; nativeBottom: number }> = await page.evaluate(() => (window as any).titlebarCollapse);
+      assert.ok(frames.length > 0, `${reducedMotion}: a frame reached the overhang`);
+      assert.ok(frames.every(({ sheetTop, nativeBottom }) => sheetTop > nativeBottom), `${reducedMotion}: drawn rail widths leave the sheet clear during collapse: ${JSON.stringify(frames)}`);
+    }
+  }
+  for (const colorScheme of ["light", "dark"] as const) {
+    await page.emulateMedia({ colorScheme, reducedMotion: "reduce" });
+    for (const width of [760, 1180]) {
+      await page.setViewportSize({ width, height: 560 });
+      for (const step of [0, -3, 5]) {
+        const zoom = await page.evaluate(async (step) => {
+          const bridge = (window as any).packdeckZoom;
+          let factor = await bridge.set("reset");
+          for (let i = 0; i < Math.abs(step); i++) factor = await bridge.set(step < 0 ? "out" : "in");
+          return factor;
+        }, step);
+        const sizes = await (await page.waitForFunction(({ mac, integrated, width, zoom }) => {
+          const rect = (selector: string) => document.querySelector(selector)?.getBoundingClientRect().toJSON();
+          const overlay = (navigator as any).windowControlsOverlay?.getTitlebarAreaRect().toJSON();
+          const drag = rect(".window-drag-surface");
+          const sheet = rect('[data-testid="sheet"]');
+          if (mac) {
+            const narrow = matchMedia("(max-width: 900px)").matches;
+            const measured = rect('[data-slot="sidebar-gap"]').width;
+            const stored = parseFloat(getComputedStyle(document.querySelector("#app")!).getPropertyValue("--window-sidebar-width"));
+            // Compare the layout units that Chromium uses for resize observation.
+            const layoutUnits = (px: number) => Math.trunc(px * 64);
+            if ((zoom === 1 && narrow !== (width === 760)) || layoutUnits(measured) !== layoutUnits(narrow ? 60 : 76) || layoutUnits(stored) !== layoutUnits(measured)) return false;
+          }
+          if (integrated && (!overlay?.width || !(["left", "top", "right"] as const).every((edge) => Math.abs(drag[edge] - overlay[edge]) <= 1))) return false;
+          return { overlay, drag, sheet, brand: rect('[data-slot="packdeck-brand"]') };
+        }, { mac, integrated, width, zoom }, { timeout: 3000 }).catch(async (cause) => {
+          const snapshot = await page.evaluate(() => {
+            const app = document.querySelector("#app")!;
+            const rail = document.querySelector('[data-slot="sidebar-gap"]')!.getBoundingClientRect();
+            const drag = document.querySelector(".window-drag-surface")?.getBoundingClientRect().toJSON();
+            return { viewport: innerWidth, narrow: matchMedia("(max-width: 900px)").matches, rail: rail.width,
+              stored: getComputedStyle(app).getPropertyValue("--window-sidebar-width"), drag,
+              overlay: (navigator as any).windowControlsOverlay?.getTitlebarAreaRect().toJSON() };
+          });
+          throw new Error(`${colorScheme}, ${width}px, zoom ${zoom}: layout did not settle: ${JSON.stringify(snapshot)}`, { cause });
+        })).jsonValue();
+        const label = `${colorScheme}, ${width}px, zoom ${zoom}`;
+        if (integrated) {
+          assert.ok(sizes.overlay.width > 0 && sizes.overlay.height > 0, label);
+          assert.ok(sizes.drag.height > 0 && sizes.drag.bottom <= sizes.overlay.bottom + 1, `${label}: drag stays in the native titlebar area`);
+          assert.ok(sizes.brand.top > sizes.overlay.bottom, `${label}: mark clears native controls`);
+          const beside = mac && sizes.overlay.left > 0 && sizes.overlay.left <= sizes.sheet.left;
+          if (beside) {
+            assert.equal(sizes.sheet.top, 8, `${label}: the sheet reclaims the top beside the traffic lights`);
+            assert.ok(sizes.drag.height <= 16, `${label}: only the empty top edge can drag over the sheet`);
+            const edgeDrags = await page.evaluate(() => {
+              const hit = new Set(document.elementsFromPoint(200, 12));
+              // Electron applies app regions in document order, not visual stacking order.
+              const lastRegion = [...document.querySelectorAll("#app *")].findLast((element) =>
+                hit.has(element) && ["drag", "no-drag"].includes(getComputedStyle(element).getPropertyValue("-webkit-app-region")));
+              return lastRegion?.matches(".window-drag-surface");
+            });
+            assert.equal(edgeDrags, true, `${label}: the empty top edge of the sheet can drag`);
+          } else {
+            assert.ok(sizes.sheet.top > sizes.overlay.bottom, `${label}: sheet clears overhanging native controls`);
+          }
+          if (mac && zoom === 1) assert.equal(beside, width === 1180, `${label}: native control boundary ${sizes.overlay.left}px vs. rail edge ${sizes.sheet.left}px`);
+        } else {
+          assert.ok(!sizes.overlay?.height, `${label}: Linux has no app overlay`);
+          assert.equal(sizes.sheet.top, 8, `${label}: Linux's standard sheet margin is unchanged`);
+        }
+      }
+    }
+    await page.locator("#nav button").first().focus();
+    await page.keyboard.press("Shift+Tab");
+    const search = page.getByRole("button", { name: "Search or ask", exact: true });
+    assert.equal(await search.evaluate((button) => button === document.activeElement), true);
+    await page.keyboard.press("Enter");
+    await page.getByRole("listbox", { name: "Command palette results" }).waitFor();
+    const dialog = page.getByRole("dialog", { name: "Command palette" });
+    assert.equal(await dialog.evaluate((element) => getComputedStyle(element).getPropertyValue("-webkit-app-region")), "no-drag", "open dialogs override the titlebar drag area");
+    await page.keyboard.press("Escape");
+  }
+
+  {
+    await page.evaluate(() => (window as any).packdeckZoom.set("reset"));
+    await page.setViewportSize({ width: 760, height: 560 });
+    // Use the Windows layout even on the Linux CI host, which has no native app drag surface.
+    await page.evaluate(() => {
+      const app = document.getElementById("app")!;
+      app.dataset.windowChrome = "windows";
+      if (!app.querySelector(".window-drag-surface")) {
+        const surface = document.createElement("div");
+        surface.className = "window-drag-surface";
+        app.prepend(surface);
+      }
+    });
+    await page.getByRole("button", { name: "Other ways to start", exact: true }).click();
+    await page.locator('[data-focus-key="profiles-import"]').click();
+    const dialog = page.getByRole("dialog", { name: "Import profiles", exact: true });
+    await dialog.locator("#profile-import-json").fill(JSON.stringify({
+      format: "packdeck-profiles", version: 1, packs: [], tags: {},
+      profiles: Array.from({ length: 36 }, (_, i) => ({ name: `Example profile ${i + 1}`, members: [] })),
+    }));
+    await dialog.getByRole("button", { name: "Preview import" }).click();
+    await dialog.getByTestId("profile-import-preview").waitFor();
+    await dialog.evaluate(async (element) => { await Promise.all(element.getAnimations().map((animation) => animation.finished)); });
+    const close = dialog.getByRole("button", { name: "Close", exact: true });
+    for (const colorScheme of ["light", "dark"] as const) {
+      await page.emulateMedia({ colorScheme, reducedMotion: "reduce" });
+      for (const captionHeight of [31, 23, 42, 1, 2, 0]) {
+        await page.evaluate((height) => document.documentElement.style.setProperty("--window-caption-height", `${height}px`), captionHeight);
+        const readGeometry = () => dialog.evaluate((element) => {
+          const app = document.getElementById("app")!;
+          const surface = app.querySelector(".window-drag-surface")!;
+          const style = getComputedStyle(surface);
+          return {
+            popup: element.getBoundingClientRect().toJSON(),
+            button: element.querySelector('[data-slot="dialog-close"]')!.getBoundingClientRect().toJSON(),
+            dragHeight: surface.getBoundingClientRect().height,
+            sheetTop: app.querySelector('[data-testid="sheet"]')!.getBoundingClientRect().top,
+            chrome: app.dataset.windowChrome,
+            height: style.getPropertyValue("--window-caption-height"),
+            drag: style.getPropertyValue("--window-drag-height"),
+            computedDragHeight: style.height,
+            popupMaxHeight: getComputedStyle(element).maxHeight,
+            inset: style.getPropertyValue("--window-sheet-inset"),
+          };
+        });
+        const expected = captionHeight > 2 ? captionHeight : 0;
+        const label = `${colorScheme}, Windows caption ${captionHeight}px`;
+        let geometry = await readGeometry();
+        // A synthetic caption can update its CSS value before Chromium uses it for layout.
+        await until(`${label} to settle`, Date.now() + 3000, async () => {
+          geometry = await readGeometry();
+          return geometry.dragHeight === expected && geometry.sheetTop === expected + 8;
+        }, t.signal).catch((cause) => {
+          throw new Error(`${label}: only a usable titlebar has a drag region and sheet inset: ${JSON.stringify(geometry)}`, { cause });
+        });
+        const { popup, button } = geometry;
+        assert.ok(button.y >= expected && popup.y >= expected && popup.bottom <= 560, `${label}: tall dialog and Close fit below the caption: ${JSON.stringify(geometry)}`);
+        assert.equal(geometry.dragHeight, expected, `${label}: only a usable titlebar has a drag region`);
+        assert.equal(geometry.sheetTop, expected + 8, `${label}: the sheet follows the usable caption`);
+      }
+    }
+    await close.click();
+    await dialog.waitFor({ state: "hidden" });
   }
 });
 
