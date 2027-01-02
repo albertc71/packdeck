@@ -29,18 +29,32 @@ export function nextCreateExample(previousIndex: number): number {
 
 const LOCAL_FOLDER_RE = /^(?:[A-Za-z]:[\\/]|\\\\|\/|~[\\/])/
 const FULL_LINK_RE = /^(?:https?:\/\/\S+|(?:www\.)?(?:github\.com|gitlab\.com|bitbucket\.org|codeberg\.org)\/[^\s/]+\/[^\s/]+(?:\/\S*)?|file:\/\/\S+)$/i
+const LINK_SCHEME_RE = /^[A-Za-z][A-Za-z0-9+.-]*:\/\//i
 const PREFIX_CHECK_RE = /^(?:check|review|inspect|import|add(?:\s+pack)?|open)\s+(?:the\s+)?(?:pack|link|repo|repository|folder)?\s*(.+)$/i
+const POLITE_LEAD_RE = /^(?:(?:(?:can|could|would)\s+you|please)\b[\s,]*)+/i
+
+function stripPoliteOpening(text: string): string {
+  const polite = POLITE_LEAD_RE.test(text)
+  const stripped = polite ? text.replace(POLITE_LEAD_RE, "").trim() : text
+  return polite && stripped.endsWith("?") ? stripped.slice(0, -1).trim() : stripped
+}
+
+function normalizeCheckLink(candidate: string): string {
+  return LINK_SCHEME_RE.test(candidate) ? candidate : `https://${candidate}`
+}
 
 export function extractCheckSource(raw: string): { source: string; sourceKind: "link" | "folder" } | null {
   const trimmed = raw.trim()
   if (!trimmed || trimmed.includes("\n")) return null
-  if (LOCAL_FOLDER_RE.test(trimmed)) return { source: trimmed, sourceKind: "folder" }
-  if (FULL_LINK_RE.test(trimmed)) return { source: trimmed, sourceKind: "link" }
-  const prefixed = PREFIX_CHECK_RE.exec(trimmed)
+  const body = stripPoliteOpening(trimmed)
+  if (!body) return null
+  if (LOCAL_FOLDER_RE.test(body)) return { source: body, sourceKind: "folder" }
+  if (FULL_LINK_RE.test(body)) return { source: normalizeCheckLink(body), sourceKind: "link" }
+  const prefixed = PREFIX_CHECK_RE.exec(body)
   if (prefixed) {
     const candidate = prefixed[1].trim().replace(/^["'`<]|["'`>]$/g, "")
     if (LOCAL_FOLDER_RE.test(candidate)) return { source: candidate, sourceKind: "folder" }
-    if (FULL_LINK_RE.test(candidate)) return { source: candidate, sourceKind: "link" }
+    if (FULL_LINK_RE.test(candidate)) return { source: normalizeCheckLink(candidate), sourceKind: "link" }
   }
   return null
 }
@@ -49,7 +63,6 @@ const TIDY_LEAD_RE = /^(?:tidy|organi[sz]e|auto[- ]?tag|suggest\s+tags?|tag\s+(?
 const TIDY_RE = /\b(?:tidy(?:\s+(?:up\s+)?)?(?:(?:my|the)\s+)?(?:skills?|library)|organi[sz](?:e|ing)\s+(?:(?:my|the)\s+)?(?:skills?|library)|auto[- ]?tag|suggest\s+tags?|tag\s+(?:my\s+)?skills?|find\s+duplicates?|clean\s+up\s+(?:(?:my|the)\s+)?(?:skills?|library)|sort\s+(?:(?:my|the)\s+)?(?:skills?|library)|check\s+(?:for\s+)?(?:duplicates?|drift))\b|^\s*(?:tidy|organi[sz]e)\s*$/i
 const MIX_LEAD_RE = /^(?:mix|combine|blend|merge)\b/i
 const MIX_RE = /\b(?:mix(?:\s+(?:a|my|new|a\s+new))?\s+profiles?|combine\s+(?:my\s+)?profiles?|blend\s+profiles?|merge\s+profiles?|(?:new|make|build|create)\s+(?:a\s+)?profile\s+from)\b|^\s*mix\s+\S/i
-const POLITE_LEAD_RE = /^(?:(?:(?:can|could|would)\s+you|please)\b[\s,]*)+/i
 const BUILD_TARGET_RE = /\b(?:make|build|create|write|generate|draft)\b(?:(?!\.\s|[?!])[\s\S])*?\b(plugins?|skills?)\b|^\s*(?:a\s+|new\s+)?(plugin|skill)\b|\bnew\s+(plugin|skill)\b/i
 const ASK_LEAD_RE = /^(?:which|what|who|where|when|why|how|do\s+i|does|is|are|can\s+i|could\s+i|have\s+i|explain|compare|describe|list|show|find|look\s+in|search|tell\s+me)\b/i
 const ASK_ABOUT_LIBRARY_RE = /\b(?:my\s+skills?|in\s+my\s+library|which\s+skills?|what\s+skills?|look\s+in\s+(?:mine|my\s+skills?))\b/i
@@ -60,11 +73,8 @@ export function classifyCreateJob(raw: string): CreateJob {
   const text = raw.trim()
   if (!text) return "unclear"
   if (extractCheckSource(text)) return "check-pack"
-  const polite = POLITE_LEAD_RE.test(text)
-  const stripped = polite ? text.replace(POLITE_LEAD_RE, "").trim() : text
-  const body = polite && stripped.endsWith("?") ? stripped.slice(0, -1).trim() : stripped
+  const body = stripPoliteOpening(text)
   if (!body) return "unclear"
-  if (extractCheckSource(body)) return "check-pack"
   if (MIX_LEAD_RE.test(body) && MIX_RE.test(body)) return "mix"
   if (TIDY_LEAD_RE.test(body)) return "tidy"
   if (ASK_LEAD_RE.test(body) || body.endsWith("?")) return "ask"

@@ -3,11 +3,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { sendableAgents } from "../src/ai-runner.ts";
+import { parseLink } from "../src/link-source.ts";
 import {
   aiConnectionAction,
   classifyCreateJob,
   createSubmitDecision,
   describeCreateLine,
+  extractCheckSource,
   fullRequestText,
   paletteAskAction,
   pickEligibleRoute,
@@ -92,12 +94,42 @@ test("bounded check: Create Enter gate enforces every safety block across 8,640 
     ["Which of my skills can create plugins?", "ask"],
     ["Which skills help me organize my notes?", "ask"],
     ["List my skills", "ask"],
+    ["Check github.com/example-labs/review-kit", "check-pack"],
+    ["Check ~/skills/my-pack", "check-pack"],
   ];
   for (const [sentence, expected] of statedSentences) {
     assert.equal(classifyCreateJob(sentence), expected, sentence);
     assert.equal(classifyCreateJob(`Please ${sentence}`), expected, `Please + ${sentence}`);
     const politeQuestion = sentence.endsWith("?") ? `Can you please ${sentence}` : `Can you please ${sentence}?`;
     assert.equal(classifyCreateJob(politeQuestion), expected, `Can you please + ${sentence}`);
+  }
+  // Bare and polite check-pack links normalize to https:// (accepted by parseLink) and folders keep their path.
+  const checkSources: ReadonlyArray<readonly [string, { source: string; sourceKind: "link" | "folder" }]> = [
+    ["github.com/example-labs/review-kit", { source: "https://github.com/example-labs/review-kit", sourceKind: "link" }],
+    ["www.github.com/example-labs/review-kit", { source: "https://www.github.com/example-labs/review-kit", sourceKind: "link" }],
+    ["gitlab.com/example-labs/review-kit", { source: "https://gitlab.com/example-labs/review-kit", sourceKind: "link" }],
+    ["bitbucket.org/example-labs/review-kit", { source: "https://bitbucket.org/example-labs/review-kit", sourceKind: "link" }],
+    ["codeberg.org/example-labs/review-kit", { source: "https://codeberg.org/example-labs/review-kit", sourceKind: "link" }],
+    ["https://github.com/example-labs/review-kit", { source: "https://github.com/example-labs/review-kit", sourceKind: "link" }],
+    ["Please check github.com/example-labs/review-kit", { source: "https://github.com/example-labs/review-kit", sourceKind: "link" }],
+    ["Can you please check github.com/example-labs/review-kit?", { source: "https://github.com/example-labs/review-kit", sourceKind: "link" }],
+    ["~/skills/my-pack", { source: "~/skills/my-pack", sourceKind: "folder" }],
+    ["Please check ~/skills/my-pack", { source: "~/skills/my-pack", sourceKind: "folder" }],
+    ["Can you check ~/skills/my-pack?", { source: "~/skills/my-pack", sourceKind: "folder" }],
+  ];
+  for (const [text, expected] of checkSources) {
+    assert.deepEqual(extractCheckSource(text), expected, `extractCheckSource(${text})`);
+    const submit = createSubmitDecision({ text, routes: [CLAUDE_READY], targetAgentsCount: 1 });
+    assert.deepEqual(submit, { action: "check-pack", ...expected }, `createSubmitDecision(${text})`);
+    const line = describeCreateLine({ text, routes: [CLAUDE_READY], targetAgentsCount: 1 });
+    assert.deepEqual(
+      line,
+      { kind: "local", text: expected.sourceKind === "folder" ? "Enter checks this folder without AI" : "Enter checks this link without AI" },
+      `describeCreateLine(${text})`,
+    );
+    if (expected.sourceKind === "link") {
+      assert.doesNotThrow(() => parseLink(expected.source), `parseLink accepts ${expected.source}`);
+    }
   }
   assert.equal(classifyCreateJob("Can you make a skill that writes release notes?"), "build-skill");
   assert.equal(classifyCreateJob("Could you write a skill for changelogs?"), "build-skill");
@@ -145,6 +177,12 @@ test("bounded check: Create Enter gate enforces every safety block across 8,640 
                   }
                   if (tc.kind === "check-pack") {
                     assert.equal(decision.action, "check-pack", label);
+                    const expected = extractCheckSource(tc.text)!;
+                    assert.equal(decision.source, expected.source, label);
+                    assert.equal(decision.sourceKind, expected.sourceKind, label);
+                    if (decision.sourceKind === "link") {
+                      assert.doesNotThrow(() => parseLink(decision.source), label);
+                    }
                     continue;
                   }
                   if (tc.kind === "mix" && !mixComplete) {

@@ -897,3 +897,60 @@ test("Create: picked build-skill survives plugin words, failed Ask keeps other C
     && doc.querySelector('[data-testid="create-request-text"]')?.textContent?.includes("fresh-doc"),
   );
 });
+
+test("Create: pressing Enter on Create's example link and polite link/folder requests passes normalized sources to draft.import", async (t) => {
+  const importedSources: string[] = [];
+  const stagedFolders: string[] = [];
+  const { dir, doc, dom, nav, type, until } = await setup(
+    t,
+    undefined,
+    (d) => ({ accountsHome: path.join(d, "accounts"), agy: () => null }),
+  );
+  // Intercept draft.import for remote links before any network fetch while letting real local folders stage via draft.folder.
+  const origReq = dom.window.packdeckRequest;
+  const origOutcome = dom.window.packdeckRequestOutcome;
+  const intercept = (orig: typeof origReq, wrapOutcome: boolean) => (name: string, input: any) => {
+    if (name === "packdeck.draft.import" && input && typeof input === "object" && "source" in input) {
+      const source = String(input.source);
+      importedSources.push(source);
+      return wrapOutcome
+        ? Promise.resolve({ ok: false as const, message: "network stopped in test" })
+        : Promise.reject(new Error("network stopped in test"));
+    }
+    if (name === "packdeck.draft.folder" && input && typeof input === "object" && "path" in input) {
+      stagedFolders.push(String(input.path));
+    }
+    return orig(name as never, input as never);
+  };
+  dom.window.packdeckRequest = intercept(origReq, false);
+  dom.window.packdeckRequestOutcome = intercept(origOutcome, true) as typeof origOutcome;
+
+  nav("studio");
+  await until("Create input renders", () => doc.querySelector('[data-testid="create-input"]'));
+  const box = () => doc.querySelector<HTMLTextAreaElement>('[data-testid="create-input"]')!;
+
+  // 1. Bare example link without https:// shows link line and calls draft.import with https:// prefix.
+  type(box(), "github.com/example-labs/review-kit");
+  await until("link line shows", () => doc.querySelector('[data-testid="create-line"]')?.textContent?.includes("Enter checks this link without AI"));
+  pressEnter(box());
+  await until("draft.import called with https:// link", () => importedSources.length === 1 && doc.querySelector('#app[aria-busy="false"]'));
+  assert.equal(importedSources[0], "https://github.com/example-labs/review-kit");
+
+  // 2. Polite bare link request adds https:// and strips polite prefix.
+  type(box(), "Please check github.com/example-labs/review-kit");
+  await until("polite link line shows", () => doc.querySelector('[data-testid="create-line"]')?.textContent?.includes("Enter checks this link without AI"));
+  pressEnter(box());
+  await until("draft.import called with polite https:// link", () => importedSources.length === 2 && doc.querySelector('#app[aria-busy="false"]'));
+  assert.equal(importedSources[1], "https://github.com/example-labs/review-kit");
+
+  // 3. Polite folder request shows folder line (not link), strips polite prefix + ?, and stages the real folder without AI.
+  const folder = path.join(dir, "polite-folder-pack");
+  fs.cpSync(path.join(dir, "matt"), folder, { recursive: true });
+  type(box(), `Can you check ${folder}?`);
+  await until("folder line shows", () => doc.querySelector('[data-testid="create-line"]')?.textContent?.includes("Enter checks this folder without AI"));
+  pressEnter(box());
+  await until("draft.folder called with normalized folder and opens staged review", () =>
+    stagedFolders.length === 1 && doc.querySelector('[data-testid="create-reply"]'),
+  );
+  assert.equal(stagedFolders[0], folder);
+});
