@@ -9,6 +9,7 @@ import test, { type TestContext } from "node:test";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes, resolveHarnessHomes } from "../src/paths.ts";
 import { SOURCE_LIMITS } from "../src/plugin-parts.ts";
+import { loadEntityQuarantine, saveEntityQuarantine } from "../src/store.ts";
 import { installStandIns } from "./agent-env.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
 import { scratchFolder } from "./scratch-folder.ts";
@@ -33,9 +34,14 @@ function write(file: string, text: string): string {
 }
 
 // Two commands, Claude Code's /deploy and a Pi prompt in a subfolder, both in the profile Daily, /deploy in Review too.
-function setup(t: TestContext) {
+function setup(t: TestContext, linked = false) {
   const root = scratchFolder(t, "packdeck-switched-off-command-");
   const homes = defaultHomes(root);
+  if (linked) {
+    const base = path.join(root, "library");
+    fs.mkdirSync(base);
+    fs.symlinkSync(base, homes.packdeck, "junction");
+  }
   for (const home of [homes.claude, homes.codex]) fs.mkdirSync(home, { recursive: true });
   const own = { deploy: write(path.join(homes.claude, "commands", "deploy.md"), body("deploy")), standup: write(path.join(resolveHarnessHomes(homes).pi, "prompts", "team", "standup.md"), body("standup")) };
   write(path.join(homes.skillRoots.find((item) => item.id === "claude")!.path, "changelog", "SKILL.md"), "---\nname: changelog\ndescription: Used for changelog\n---\n");
@@ -115,6 +121,28 @@ test("whichever commands, skill and profile are on, every switch, All off and Re
     }
   }
   assert.equal(cases, 112);
+});
+
+test("a linked library previews and identifies the published copy of a switched-off command", (t) => {
+  const { root, homes, engine, ids, own } = setup(t, true);
+  assert.equal(engine.toggleCommand(ids.deploy, false).changed, true);
+  assert.equal(engine.readCommand(ids.deploy).content, body("deploy"));
+
+  write(own.deploy, body("replacement"));
+  const backupId = `${ids.deploy}#quarantined`;
+  const read = engine.readCommand(backupId);
+  assert.equal(read.content, body("deploy"));
+  assert.deepEqual(read.command.activeInProfiles, ["Daily"]);
+  assert.equal(engine.readCommand(ids.deploy).command.activeInProfiles, undefined);
+
+  const base = fs.realpathSync.native(homes.packdeck);
+  const [entry] = loadEntityQuarantine(base);
+  const outside = write(path.join(root, "outside.md"), body("deploy"));
+  saveEntityQuarantine(base, [{ ...entry, quarantinePath: outside }]);
+  assert.throws(() => engine.readCommand(backupId), /missing, linked, or too large to preview/);
+  const backup = engine.commands().find((row) => row.id === backupId)!;
+  assert.equal(backup.activeInProfiles, undefined);
+  assert.match(backup.states[0].detail ?? "", /Publication status unverified/);
 });
 
 test("a profile keeps a switched-off command from each commands folder Packdeck switches", (t) => {

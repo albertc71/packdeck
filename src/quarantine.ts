@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { refuseLeftOut } from "./closed-folders.ts";
 import { activeLinkTargets, liesInside, normalizePath } from "./harness-state.ts";
-import { insideRoot, installedAgentPlace, installedCommandPlace, missingPlainly, NESTED_QUARANTINE_DIR, routeLeaf, skillRootMeta, underResolved } from "./paths.ts";
+import { insideRoot, installedAgentPlace, installedCommandPlace, missingPlainly, NESTED_QUARANTINE_DIR, routeLeaf, safeReadPlainBytes, skillRootMeta, underResolved } from "./paths.ts";
 import { checkWriteRoute, ensurePluginDirectory, heldIn, heldLink, pluginWriteActive, preparePluginCopy, replacePluginPath, writeDigest } from "./plugin-writes.ts";
 import { removeLink, removeTree } from "./remove-tree.ts";
 import { spellOut } from "./resolve-links.ts";
@@ -1121,20 +1121,33 @@ export function quarantineEntity(
   return entry;
 }
 
+function entityQuarantineCopy(home: string, entry: EntityQuarantineEntry, base = entityQuarantineBase(home)): { file: string; root: string } {
+  const mapped = underResolved(home, base, entry.quarantinePath) ?? underResolved(base, base, entry.quarantinePath);
+  const root = path.join(base, "disabled");
+  const file = mapped === null ? null : underResolved(root, root, mapped, base);
+  if (file === null || file === root) {
+    throw new PackdeckError(`quarantined ${entry.entityKind} copy ${entry.quarantinePath} does not belong to this Packdeck library`, "REFUSED");
+  }
+  checkWriteRoute(file);
+  return { file, root };
+}
+
+export function readEntityQuarantineBytes(home: string, entry: EntityQuarantineEntry, maxBytes: number): Buffer | null {
+  try {
+    const { file, root } = entityQuarantineCopy(home, entry);
+    return safeReadPlainBytes(file, root, maxBytes);
+  } catch {
+    return null;
+  }
+}
+
 export function assertEntityRestoreRoute(home: string, entry: EntityQuarantineEntry, allowRoots: string[], base = entityQuarantineBase(home)): string {
   if (!insideRoot(entry.originalPath, allowRoots)) {
     throw new PackdeckError(`refusing to restore outside allowed roots: ${entry.originalPath}`, "REFUSED");
   }
   assertPlainAncestors(entry.originalPath, allowRoots, entry.name);
   checkWriteRoute(entry.originalPath);
-  const mapped = underResolved(home, base, entry.quarantinePath) ?? underResolved(base, base, entry.quarantinePath);
-  const disabled = path.join(base, "disabled");
-  const copy = mapped === null ? null : underResolved(disabled, disabled, mapped, base);
-  if (copy === null || copy === disabled) {
-    throw new PackdeckError(`quarantined ${entry.entityKind} copy ${entry.quarantinePath} does not belong to this Packdeck library`);
-  }
-  checkWriteRoute(copy);
-  return copy;
+  return entityQuarantineCopy(home, entry, base).file;
 }
 
 function checkEntityRestore(home: string, entry: EntityQuarantineEntry, allowRoots: string[], base: string): string {

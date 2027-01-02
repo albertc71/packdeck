@@ -12,7 +12,7 @@ import { buildInstalledInventory, codexPluginSkillFile, codexPluginSkillName } f
 import type { LoadoutWarning } from "./loadout.ts";
 import { entityAllowRoots, harnessesForRoot, insideRoot, installedCommandRoots, linkPlaces, packFilesRoot, pluginSlug, resolveInstalledCommandFile, safeReadPlainBytes, sameSpelling } from "./paths.ts";
 import { COMMAND_SKILL_FILE_RE, COMMANDS_RECORD, gateFrontMatter, isSafeRelativeCommandPath, packParts, readCommandRecord, type Inventory } from "./plugin-parts.ts";
-import { assertEntityRestoreRoute, quarantineEntity, restoreQuarantinedEntity } from "./quarantine.ts";
+import { assertEntityRestoreRoute, quarantineEntity, readEntityQuarantineBytes, restoreQuarantinedEntity } from "./quarantine.ts";
 import { resolveLinks } from "./resolve-links.ts";
 import type { DiscoverOptions } from "./skills.ts";
 import { isWholePackMember, loadEntityQuarantine, loadPacks, packageRunnersAllowed, PackdeckError, PROFILES_FILE, readProfiles } from "./store.ts";
@@ -431,7 +431,7 @@ function libraryCommandStates(unavailableProfiles: string[]): HarnessEntityState
 // A re-created file shares the command ID with its backup, but the publication contains only the gated bytes.
 type Conflict = { backup?: string; live?: string };
 function conflictHashes(home: string, entry: EntityQuarantineEntry, live: Buffer | null): Conflict {
-  const backup = safeReadPlainBytes(entry.quarantinePath, path.join(home, "disabled"), MAX_COMMAND_BYTES);
+  const backup = readEntityQuarantineBytes(home, entry, MAX_COMMAND_BYTES);
   const hash = (bytes: Buffer | null) => {
     const gated = bytes && gateFrontMatter(bytes);
     return gated ? sha256Buffer(gated.bytes) : undefined;
@@ -862,7 +862,7 @@ export function readCommandSource(homes: Homes, home: string, id: string): Comma
   } else if (spec && command?.quarantined) {
     const original = id.replace(/#quarantined$/, "");
     const entry = managedCommandQuarantine(home, [spec]).find((item) => item.id === original);
-    if (entry) bytes = safeReadPlainBytes(entry.quarantinePath, path.join(home, "disabled"), MAX_COMMAND_BYTES);
+    if (entry) bytes = readEntityQuarantineBytes(home, entry, MAX_COMMAND_BYTES);
   } else if (spec && !id.endsWith("#quarantined")) {
     const relative = `${spec.folderName}/${id.slice(`${spec.rootId}:command:`.length)}`;
     const resolved = resolveInstalledCommandFile(homes, spec.packId, relative, entityAllowRoots(homes));
