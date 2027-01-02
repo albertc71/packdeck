@@ -4380,6 +4380,8 @@ journey("native titlebar geometry leaves the Packdeck mark, sheet and keyboard f
         });
         const { popup, button } = geometry;
         assert.ok(button.y >= expected && popup.y >= expected && popup.bottom <= 560, `${label}: tall dialog and Close fit below the caption: ${JSON.stringify(geometry)}`);
+        assert.equal(geometry.dragHeight, expected, `${label}: only a usable titlebar has a drag region`);
+        assert.equal(geometry.sheetTop, expected + 8, `${label}: the sheet follows the usable caption`);
       }
     }
     await close.click();
