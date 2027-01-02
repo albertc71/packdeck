@@ -1,10 +1,61 @@
-# Built-in checks in full
+# Built-in checks
 
-The README's [Built-in checks](../README.md#built-in-checks) section says when Packdeck scans and lists every blocker and warning. This page holds the longer blocker rules, the tool server rules, how a scan reads files, and the built-in prompts. Findings and AI review replies are described in the README.
+Packdeck scans drafts and stores the findings on the draft. Nothing in the source runs during a scan.
+
+| Draft | Scanned when |
+| --- | --- |
+| Staged import or mix | It is staged, validated and confirmed |
+| Build draft | Each time a reply is validated, and when it is confirmed |
+
+`packdeck check` scans again and prints the findings. Each names its file, line and skill when it has one, and `blocking` says whether it stops you saving the current selection.
+
+## Blockers
+
+A blocker stops `confirm` while it belongs to a skill you chose, or to a file `confirm` always keeps, such as the license or the manifests of a source without skills. The blockers are:
+
+- links
+- Windows, Linux and macOS programs, including 32- and 64-bit universal macOS programs
+- hidden bidirectional, zero-width or tag characters in Markdown and text files
+- references from a skill's instructions to files outside the skill, or into a nested skill that is left out ([full rule](#references-outside-the-skill))
+- a Markdown or text file that is not UTF-8 text
+- a file over 5 MB, a skill over 20 MB, or a `SKILL.md` over 256 KB
+- two chosen skills with the same name
+- a `SKILL.md` without valid front matter, `name` or `description` ([full rule](#skillmd-front-matter))
+- in a mix, a choice the new profile could not switch on
+
+## Warnings
+
+Warnings never block saving:
+
+- scripts
+- network commands
+- long encoded strings
+- text piped into a shell
+- prerequisite steps that install or download software
+- paths where secrets are kept, such as `~/.ssh`, `~/.aws`, `.env`, keychains and browser profiles
+- wording that tells an agent to skip approval or hide what it does
+- broad `allowed-tools`
+- hidden HTML comments
+- a skill name already in the library
+- hooks and tool servers, each with the exact command it starts, including those a kept command's, subagent's or skill's front matter declares
+
+By default, a tool server started through a package runner such as `npx` or `uvx` is listed under `switchOnBlocked`, and Packdeck will not switch it on. If you turn on Allow package runners in Settings (`packdeck setting package-runners on`), you can review direct `npx`, `uvx`, `bunx`, `pnpm dlx` and `pipx run` invocations pinned to an exact version for exact-byte approval. Wrappers, downloaders, unpinned versions and other runners stay blocked. A server started in a way Packdeck cannot follow is listed there too and marked `unverified`. [Tool servers](#tool-servers) lists every case.
+
+## More about checks
+
+- Each draft also stores compatibility rules for Claude Code, Codex, Antigravity and the Grok Build terminal ([details](#compatibility-rules)).
+- `packdeck prompts` lists the built-in prompts with their versions, and `packdeck prompts <prompt-id>` prints one in full ([all built-in prompts](prompts.md), [details](#prompts)).
+- [How a scan reads files](#how-a-scan-reads-files) covers links, folder boundaries and skills already on this computer.
+
+## AI review replies
+
+`check --review security --reply <json-file>` or `--review compatibility` adds the findings from an AI reply beside Packdeck's own, as advice. They never remove, change or downgrade a built-in finding, and never change whether the draft is blocked.
+
+A reply must be a single JSON object of at most 256 KB with only the keys its prompt names. Anything else is refused and changes nothing.
 
 ## Blocker details
 
-The README lists every blocker. Two of them have longer rules.
+Two of the [blockers](#blockers) have longer rules.
 
 ### References outside the skill
 
