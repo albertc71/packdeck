@@ -1170,17 +1170,9 @@ export function openEngine(options: EngineOptions) {
     return lines.length ? [...lines, CREW_RELOAD] : [];
   };
   const desktopCopies = (profiles: Profile[]) => desktopSavedCopies(options.home, options.homes, profiles);
-  const recordSavedCopyReported = (reported: Map<string, Set<string>>) => (profile: string, folders: string[]) => {
-    const seen = reported.get(profile) ?? new Set<string>();
-    for (const folder of folders) seen.add(folder.toLowerCase());
-    reported.set(profile, seen);
-  };
-  const desktopCopyEffects = (off: string[], reported?: Map<string, Set<string>>) => desktopCopies(loadProfiles(options.home))
-    .flatMap((copy) => {
-      const seen = reported?.get(copy.profile);
-      const remaining = copy.behind.filter((folder) => !seen?.has(folder.toLowerCase()));
-      return renewSavedCopyEffects(copy, [...new Set(off)].filter((name) => copyHoldsFolders(remaining, copy.names, name)));
-    });
+  const desktopCopyEffects = (off: string[], copies: readonly SavedCopy[]) => off.length
+    ? copies.flatMap((copy) => renewSavedCopyEffects(copy, [...new Set(off)].filter((name) => copyHoldsFolders(copy.behind, copy.names, name))))
+    : [];
   const libraryReaders = () => {
     const readers = configHarnessesForRoot("library");
     const active = readers.filter((id) => !options.homes.inactiveAgents?.includes(id));
@@ -1215,10 +1207,11 @@ export function openEngine(options: EngineOptions) {
     });
     const targeted = paused.length ? changes.flatMap((change) => active.map((harness) => ({ ...change, harness }))) : changes;
     const crew = crewReading();
-    const reported = new Map<string, Set<string>>();
-    const result = applySwitches(packs, remaining, targeted, undefined, recordSavedCopyReported(reported));
+    const off = changes.filter((change) => !change.enabled).map((change) => change.name);
+    const copiesBefore = off.length ? desktopCopies(readProfiles(options.home).profiles) : [];
+    const result = applySwitches(packs, remaining, targeted);
     if (crew.state === "on") result.effects.push(...crewSwitchEffects(crew.skills, readCrewSkills(crewHome), changes.map((change) => skillLinkName(change.name))));
-    result.effects.push(...desktopCopyEffects(changes.filter((change) => !change.enabled).map((change) => change.name), reported));
+    result.effects.push(...desktopCopyEffects(off, copiesBefore));
     return result;
   };
   const assertSendRoute = (agent: string) => {
@@ -1236,12 +1229,11 @@ export function openEngine(options: EngineOptions) {
     remaining: SkillSwitch[],
     selected: SkillSwitch[],
     plugins?: PluginWrites,
-    onSavedCopyReported?: (profile: string, folders: string[]) => void,
   ) => {
     const switches = [...remaining, ...selected];
     const isCopy = copySwitch(packs);
     return apply(options.home, options, {
-      switches, selectedSwitches: selected, keepSwitches: switches.filter((item) => !item.enabled || isCopy(item)), plugins, onSavedCopyReported,
+      switches, selectedSwitches: selected, keepSwitches: switches.filter((item) => !item.enabled || isCopy(item)), plugins,
     });
   };
   // The request a Send would carry for these options, rendered again.
@@ -3106,8 +3098,8 @@ export function openEngine(options: EngineOptions) {
       // By folder: the agents that asked for it to be moved away and still load it, and why it stayed.
       const staysOn = new Map<string, { name: string; why: string; readers: HarnessId[] }>();
       let leftOn: string[] = [];
-      const reportedSavedCopies = new Map<string, Set<string>>();
-      const onSavedCopyReported = recordSavedCopyReported(reportedSavedCopies);
+      let desktopOff: string[] = [];
+      let copiesBefore: SavedCopy[] = [];
       let report: ApplyReport = { clashes: clashes(options.home), effects: [], commands: [] };
       // Settings cannot be written without this file, so a damaged one stops the switch before any folder is moved.
       if (configOps.length > 0) loadState(options.home);
@@ -3161,6 +3153,10 @@ export function openEngine(options: EngineOptions) {
           scanInstalled(options.homes, options.home);
         }
 
+        desktopOff = [...configOps.filter((op) => !op.enabled).map((op) => op.name),
+          ...appliedQuarantine.filter((op) => op.action === "quarantine").map((op) => op.entry.name)];
+        if (desktopOff.length) copiesBefore = desktopCopies(readProfiles(options.home).profiles);
+
         if (configOps.length > 0) {
           const existingSwitches = loadSwitches(options.home);
           const isCopy = copySwitch(packs);
@@ -3187,9 +3183,9 @@ export function openEngine(options: EngineOptions) {
             }
             remaining.push(...kept(item).filter(({ harness }) => matched.some((op) => op.enabled && (!op.harness || op.harness === harness))));
           }
-          report = applySwitches(packs, remaining, configOps, { base, changed }, onSavedCopyReported);
+          report = applySwitches(packs, remaining, configOps, { base, changed });
         } else if (appliedQuarantine.length > 0) {
-          const after = applyAfterMove(options.home, options, undefined, undefined, onSavedCopyReported);
+          const after = applyAfterMove(options.home, options);
           report = after.report ?? report;
           if (after.unwritten) report.effects.push(after.unwritten);
         }
@@ -3271,8 +3267,7 @@ export function openEngine(options: EngineOptions) {
           ...appliedQuarantine.map((op) => path.basename(op.entry.originalPath))];
         report.effects.push(...crewSwitchEffects(crew.skills, readCrewSkills(crewHome), touched));
       }
-      report.effects.push(...desktopCopyEffects([...configOps.filter((op) => !op.enabled).map((op) => op.name),
-        ...appliedQuarantine.filter((op) => op.action === "quarantine").map((op) => op.entry.name)], reportedSavedCopies));
+      report.effects.push(...desktopCopyEffects(desktopOff, copiesBefore));
       return report;
     },
     crewHarness() {

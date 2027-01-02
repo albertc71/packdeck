@@ -280,9 +280,9 @@ export function switchOffCodexSkill(home: string, options: ApplyOptions, skillMd
 // again may be one a profile had to leave out; report is null when no profile is touched, which touches tells of a move
 // that only some profiles can notice. The move stands on its own, so profiles that cannot be read or written are named in
 // unwritten and do not undo it.
-export function applyAfterMove(home: string, options: ApplyOptions, agentsOff?: SwitchedOffAgent[], touches: (profile: Profile) => boolean = () => true, onSavedCopyReported?: (profile: string, folders: string[]) => void): { report: ApplyReport | null; unwritten: string | null } {
+export function applyAfterMove(home: string, options: ApplyOptions, agentsOff?: SwitchedOffAgent[], touches: (profile: Profile) => boolean = () => true): { report: ApplyReport | null; unwritten: string | null } {
   try {
-    return { report: loadProfiles(home).some(touches) ? apply(home, options, { agentsOff, onSavedCopyReported }) : null, unwritten: null };
+    return { report: loadProfiles(home).some(touches) ? apply(home, options, { agentsOff }) : null, unwritten: null };
   } catch (error) {
     return { report: null, unwritten: `The switch went through, but Packdeck could not write the saved profiles again: ${errorMessage(error)}` };
   }
@@ -379,7 +379,7 @@ export function publicationPacks(home: string, configured: string, packs = loadP
 export function apply(
   configured: string,
   rawOptions: ApplyOptions,
-  pending?: { profiles?: Profile[]; switches?: SkillSwitch[]; selectedSwitches?: SkillSwitch[]; keepSwitches?: SkillSwitch[]; approvals?: Approval[]; checkedHomes?: Homes; agentsOff?: SwitchedOffAgent[]; plugins?: PluginWrites; profileSwitch?: boolean; removedSkillNames?: string[]; onSavedCopyReported?: (profile: string, folders: string[]) => void; savedCopiesBefore?: SavedCopy[] },
+  pending?: { profiles?: Profile[]; switches?: SkillSwitch[]; selectedSwitches?: SkillSwitch[]; keepSwitches?: SkillSwitch[]; approvals?: Approval[]; checkedHomes?: Homes; agentsOff?: SwitchedOffAgent[]; plugins?: PluginWrites; profileSwitch?: boolean; removedSkillNames?: string[]; savedCopiesBefore?: SavedCopy[] },
 ): ApplyReport {
   const destination = publicationHome(configured, pending?.plugins?.base);
   const home = destination.base;
@@ -665,12 +665,8 @@ export function apply(
     if (!deferred) audit();
   } else audit();
   if (copiesBefore !== null) {
-    try {
-      const known = [...storedPacks.flatMap((pack) => pack.skills.map((skill) => skill.name)), ...(pending?.removedSkillNames ?? [])];
-      for (const line of newlyBehindSavedCopyEffects(copiesBefore, desktopSavedCopies(home, options.homes, profiles), known, pending?.onSavedCopyReported)) addEffect(line);
-    } catch {
-      // The profile writes already succeeded; a saved-copy read failure must not undo them.
-    }
+    const known = [...storedPacks.flatMap((pack) => pack.skills.map((skill) => skill.name)), ...(pending?.removedSkillNames ?? [])];
+    for (const line of newlyBehindSavedCopyEffects(copiesBefore, desktopSavedCopies(home, options.homes, profiles), known)) addEffect(line);
   }
   return report;
 }
@@ -4819,15 +4815,11 @@ export function writeProfilePlugins(configured: string, approvals: Approval[], i
       }
     });
   if (copiesBefore !== null) {
-    try {
-      effects.push(...newlyBehindSavedCopyEffects(
-        copiesBefore,
-        desktopSavedCopies(home, homes!, profileList),
-        packs.flatMap((pack) => pack.skills.map((skill) => skill.name)),
-      ));
-    } catch {
-      // The plugin writes already succeeded; a saved-copy read failure must not undo them.
-    }
+    effects.push(...newlyBehindSavedCopyEffects(
+      copiesBefore,
+      desktopSavedCopies(home, homes!, profileList),
+      packs.flatMap((pack) => pack.skills.map((skill) => skill.name)),
+    ));
   }
   return effects;
 }

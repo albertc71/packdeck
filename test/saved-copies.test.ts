@@ -12,8 +12,10 @@ import { clashEffect, desktopLeftovers, desktopServer } from "../desktop/src/pan
 import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes } from "../src/paths.ts";
+import { scopeExecutableSearch, writeExecutableStandIn } from "./executable-stand-in.ts";
 
 const matt = fileURLToPath(new URL("fixtures/matt/", import.meta.url));
+const toolkit = fileURLToPath(new URL("fixtures/toolkit/", import.meta.url));
 const RENEW = ["claude plugin uninstall pd-daily@packdeck --scope user --keep-data", "claude plugin install pd-daily@packdeck --scope user"];
 
 function library(t: test.TestContext) {
@@ -369,4 +371,65 @@ test("rebuilds through skillSwitch and applyAfterMove report newly behind saved 
   const movedLines = afterMove.filter((effect) => effect.startsWith("Grok Build desktop still loads") && effect.includes("saved copy of Daily"));
   assert.equal(movedLines.length, 1, afterMove.join("\n"));
   assert.ok(movedLines[0].startsWith("Grok Build desktop still loads team:moved from Claude Code's saved copy of Daily."), movedLines[0]);
+});
+
+test("withdrawing a package-runner part or hook still removes it from the generated plugin when ~/.agents cannot be opened", { skip: process.platform === "win32" ? "POSIX folder permissions and symlink loops" : false }, (t) => {
+  const cases: Array<{ name: string; lock: (agentsDir: string) => () => void }> = [
+    ...(process.getuid?.() !== 0 ? [{
+      name: "closed ~/.agents (0o000)",
+      lock(agentsDir: string) {
+        fs.mkdirSync(agentsDir, { recursive: true });
+        fs.chmodSync(agentsDir, 0o000);
+        return () => fs.chmodSync(agentsDir, 0o755);
+      },
+    }] : []),
+    {
+      name: "symlink loop at ~/.agents (ELOOP)",
+      lock(agentsDir: string) {
+        fs.symlinkSync(path.basename(agentsDir), agentsDir);
+        return () => {};
+      },
+    },
+  ];
+
+  for (const scenario of cases) {
+    const { root, homes, engine } = library(t);
+    const bin = path.join(root, "bin");
+    for (const name of ["node", "npx"]) writeExecutableStandIn(bin, name);
+    const restorePath = scopeExecutableSearch(bin);
+    let unlock = () => {};
+    try {
+      const source = path.join(root, "toolkit");
+      fs.cpSync(toolkit, source, { recursive: true });
+      const servers = path.join(source, ".mcp.json");
+      fs.writeFileSync(servers, fs.readFileSync(servers, "utf8").replace('server-github"', 'server-github@2025.4.8"'));
+      const pack = engine.add(source);
+      engine.setPackageRunners(true);
+      const findPart = (label: string) => engine.parts().find((item) => "hash" in item && item.label === label) as { id: string; hash: string };
+      const runner = findPart("tool server github");
+      const hook = findPart("hook on PostToolUse matching Edit|Write");
+      engine.allowPart(runner.id, runner.hash);
+      engine.allowPart(hook.id, hook.hash);
+      engine.createProfile("Daily");
+      engine.addToProfile("Daily", pack.id);
+      engine.on("Daily");
+
+      const pluginDir = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-daily");
+      assert.ok(fs.readFileSync(path.join(pluginDir, ".mcp.json"), "utf8").includes("server-github@2025.4.8"), scenario.name);
+      assert.ok(fs.readFileSync(path.join(pluginDir, "hooks", "hooks.json"), "utf8").includes("format.js"), scenario.name);
+
+      unlock = scenario.lock(path.join(root, ".agents"));
+
+      engine.setPackageRunners(false);
+      const mcpAfter = fs.existsSync(path.join(pluginDir, ".mcp.json")) ? fs.readFileSync(path.join(pluginDir, ".mcp.json"), "utf8") : "";
+      assert.ok(!mcpAfter.includes("server-github@2025.4.8"), `${scenario.name}: withdrawn package-runner server must leave generated plugin`);
+
+      engine.denyPart(hook.id);
+      const hooksAfter = fs.existsSync(path.join(pluginDir, "hooks", "hooks.json")) ? fs.readFileSync(path.join(pluginDir, "hooks", "hooks.json"), "utf8") : "";
+      assert.ok(!hooksAfter.includes("format.js"), `${scenario.name}: denied hook must leave generated plugin`);
+    } finally {
+      unlock();
+      restorePath();
+    }
+  }
 });

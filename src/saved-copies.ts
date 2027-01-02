@@ -6,6 +6,7 @@
 import fs from "node:fs";
 import path from "node:path";
 
+import { whileShowing } from "./closed-folders.ts";
 import { frontMatterText, SKILL_MD_BYTES } from "./front-matter.ts";
 import { absentAgents } from "./harnesses.ts";
 import { agentName } from "./harness-registry.ts";
@@ -65,7 +66,7 @@ function pluginSkills(root: string, readNames = false): { skills: string[]; name
 }
 
 export function desktopSavedCopies(home: string, homes: Homes, profiles: Pick<Profile, "name">[]): SavedCopy[] {
-  return absentAgents(homes).has("cursor") || homes.inactiveAgents?.includes("cursor")
+  return whileShowing(() => absentAgents(homes)).has("cursor") || homes.inactiveAgents?.includes("cursor")
     ? [] : savedProfileCopies(resolveHarnessHomes(homes).userHome, home, profiles);
 }
 
@@ -86,19 +87,12 @@ export function renewSavedCopyEffects(copy: SavedCopy, names: string[]): string[
 
 // Reports only skills newly behind or newly enabled in a saved copy after apply(), so already-stale profiles are not
 // repeated on unrelated switches.
-export function newlyBehindSavedCopyEffects(
-  before: readonly SavedCopy[],
-  after: readonly SavedCopy[],
-  known: string[],
-  onReported?: (profile: string, folders: string[]) => void,
-): string[] {
+export function newlyBehindSavedCopyEffects(before: readonly SavedCopy[], after: readonly SavedCopy[], known: string[]): string[] {
   const previous = new Map(before.map((copy) => [copy.profile, new Set(copy.behind.map((folder) => folder.toLowerCase()))]));
   return after.flatMap((copy) => {
     const seen = previous.get(copy.profile);
     const added = copy.behind.filter((folder) => !seen?.has(folder.toLowerCase()));
-    const lines = renewSavedCopyEffects(copy, savedCopySkillNames(copy, added, known));
-    if (lines.length) onReported?.(copy.profile, added);
-    return lines;
+    return renewSavedCopyEffects(copy, savedCopySkillNames(copy, added, known));
   });
 }
 
