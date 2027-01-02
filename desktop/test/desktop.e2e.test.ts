@@ -4350,11 +4350,8 @@ journey("native titlebar geometry leaves the Packdeck mark, sheet and keyboard f
     for (const colorScheme of ["light", "dark"] as const) {
       await page.emulateMedia({ colorScheme, reducedMotion: "reduce" });
       for (const captionHeight of [31, 23, 42, 1, 2, 0]) {
-        await page.evaluate(async (height) => {
-          document.documentElement.style.setProperty("--window-caption-height", `${height}px`);
-          await new Promise((paint) => requestAnimationFrame(() => requestAnimationFrame(paint)));
-        }, captionHeight);
-        const geometry = await dialog.evaluate((element) => {
+        await page.evaluate((height) => document.documentElement.style.setProperty("--window-caption-height", `${height}px`), captionHeight);
+        const readGeometry = () => dialog.evaluate((element) => {
           const app = document.getElementById("app")!;
           const surface = app.querySelector(".window-drag-surface")!;
           const style = getComputedStyle(surface);
@@ -4372,11 +4369,17 @@ journey("native titlebar geometry leaves the Packdeck mark, sheet and keyboard f
           };
         });
         const expected = captionHeight > 2 ? captionHeight : 0;
+        const label = `${colorScheme}, Windows caption ${captionHeight}px`;
+        let geometry = await readGeometry();
+        // A synthetic caption can update its CSS value before Chromium uses it for layout.
+        await until(`${label} to settle`, Date.now() + 3000, async () => {
+          geometry = await readGeometry();
+          return geometry.dragHeight === expected && geometry.sheetTop === expected + 8;
+        }, t.signal).catch((cause) => {
+          throw new Error(`${label}: only a usable titlebar has a drag region and sheet inset: ${JSON.stringify(geometry)}`, { cause });
+        });
         const { popup, button } = geometry;
-        const label = `${colorScheme}, Windows caption ${captionHeight}px: ${JSON.stringify(geometry)}`;
-        assert.ok(button.y >= expected && popup.y >= expected && popup.bottom <= 560, `${label}: tall dialog and Close fit below the caption`);
-        assert.equal(geometry.dragHeight, expected, `${label}: only a usable titlebar has a drag region`);
-        assert.equal(geometry.sheetTop, expected + 8, `${label}: the sheet follows the usable caption`);
+        assert.ok(button.y >= expected && popup.y >= expected && popup.bottom <= 560, `${label}: tall dialog and Close fit below the caption: ${JSON.stringify(geometry)}`);
       }
     }
     await close.click();
