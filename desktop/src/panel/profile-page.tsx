@@ -150,7 +150,7 @@ export function ProfilePage({ profile: p, onExport }: { profile: Profile; onExpo
               onOpen={() => actions.openModInspector(id)} menu={[]}><StateWord tone="warn">Left out</StateWord><Kind>{modLabel(mod)}</Kind></ItemRow>
           ))}
           {all.servers.map((server) => (
-            <CodeRow key={server.id} off={!p.on} name={server.name} detail="Tool server, starts a program your agents can call" part={partFor(server.id)} status={server.approvalStatus} clash={clashIn("mcp", server.name)}
+            <CodeRow key={server.id} off={!p.on} name={server.name} detail="MCP server, starts a program your agents can call" part={partFor(server.id)} status={server.approvalStatus} clash={clashIn("mcp", server.name)}
               onOpen={() => actions.openMcpInspector(server.id)} menu={menuFor(server.packId, "mcp", named(server.id, server.name))} />
           ))}
           {all.subagents.map((agent) => (

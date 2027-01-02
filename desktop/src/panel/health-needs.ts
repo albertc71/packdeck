@@ -39,7 +39,7 @@ function secretRow(report: HealthReport, servers: McpServerRecord[]): HealthRow[
   return [{
     id: "secret", kind: "secret", servers: found,
     title: `${fields.length === 1 ? `A ${one} is` : `${fields.length} ${many} are`} saved in ${files === 1 ? "a file" : `${files} files`}`,
-    detail: `${nameList([...new Set(found.map((server) => server.server))], 3)} tool ${found.length === 1 ? "server" : "servers"}, ${nameList([...new Set(found.flatMap((server) => server.agents))], 3)}`,
+    detail: `${nameList([...new Set(found.map((server) => server.server))], 3)} MCP ${found.length === 1 ? "server" : "servers"}, ${nameList([...new Set(found.flatMap((server) => server.agents))], 3)}`,
   }]
 }
 

@@ -81,7 +81,7 @@ export type Need =
 
 export { list as nameList }
 
-const CLASH_NOUN = { skill: "", hook: "hook ", agent: "subagent ", mcp: "tool server ", command: "command " } as const
+const CLASH_NOUN = { skill: "", hook: "hook ", agent: "subagent ", mcp: "MCP server ", command: "command " } as const
 const NUMBER = ["No", "One", "Two", "Three", "Four", "Five"]
 export const versionsText = (n: number) => `${NUMBER[n] ?? n} versions`
 
@@ -145,7 +145,7 @@ export function homeNeeds(input: { clashes: Clash[]; parts: PartItem[]; dedupe: 
     needs.push({
       id: `approval:${key}`, kind: "approval", parts,
       title: `${title ?? parts[0].packId ?? parts[0].name ?? key} wants to run code`,
-      detail: `${list([hooks && count(hooks, "hook"), servers && count(servers, "tool server"), others && count(others, "other part")].filter(Boolean) as string[])}, off until you say yes`,
+      detail: `${list([hooks && count(hooks, "hook"), servers && count(servers, "MCP server"), others && count(others, "other part")].filter(Boolean) as string[])}, off until you say yes`,
     })
   }
   // A decided set keeps its change card until it is closed, but no longer waits for anyone.

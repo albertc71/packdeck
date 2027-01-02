@@ -39,7 +39,7 @@ export function NeedsYou() {
     if (need.kind === "staged") return <Button variant="ghost" className={SMALL} data-focus-key={need.id} aria-label={need.label} onClick={actions.reviewStaged}>Review</Button>
     if (need.kind === "duplicates") return <Button variant="ghost" className={SMALL} data-focus-key="dedupe-details-toggle" aria-label="Show duplicates" aria-expanded={open === need.id} onClick={() => setOpen(open === need.id ? "" : need.id)}>{open === need.id ? "Hide" : "Show"}</Button>
     if (again(need)) return <Button variant="ghost" className={SMALL} data-focus-key={need.id} disabled={state.busy} onClick={actions.refresh}>Check again</Button>
-    if (server) return <Button variant="ghost" className={SMALL} data-focus-key={need.id} aria-label={`Open the ${server.server} tool server`} onClick={() => actions.openMcpInspector(server.id!, "config")}>Open</Button>
+    if (server) return <Button variant="ghost" className={SMALL} data-focus-key={need.id} aria-label={`Open the ${server.server} MCP server`} onClick={() => actions.openMcpInspector(server.id!, "config")}>Open</Button>
     if (need.kind !== "reload") return <Button variant="ghost" className={SMALL} data-focus-key={need.id} aria-label={`Show details: ${need.title}`} aria-expanded={open === need.id} onClick={() => setOpen(open === need.id ? "" : need.id)}>{open === need.id ? "Hide" : "Show"}</Button>
     return open === need.id
       ? <Button variant="ghost" className={SMALL} data-focus-key="reload-steps" onClick={() => { setOpen(""); set({ reload: [] }) }}>Done</Button>
@@ -132,7 +132,7 @@ export function ClashDialog({ need: { clash, versions: different }, onClose }: {
       <p className="mt-2 text-[13px] text-muted-foreground">
         {same ? `It leaves the other ${others ? "profiles" : "profile"}.` : others ? "The others leave their profiles." : "The other one leaves its profile."} {same ? "Its" : others ? "Their" : "Its"} files stay in your library.
         {split.size ? ` A profile that lets go of it keeps the pack's other skills, but no longer gets new ones: ${nameList([...split].map(([title, names]) => `${title} in ${nameList(names)}`))}.` : ""}
-        {held ? ` ${held} holds ${clash.name} inside a whole pack that also brings hooks, tool servers, subagents or commands, so you change it there.` : ""}
+        {held ? ` ${held} holds ${clash.name} inside a whole pack that also brings hooks, MCP servers, subagents or commands, so you change it there.` : ""}
       </p>
       <SheetEnd><Button variant="outline" className={MEDIUM} disabled={acting(state)} onClick={onClose}>Decide later</Button></SheetEnd>
     </Sheet>

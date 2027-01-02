@@ -55,7 +55,7 @@ export function ContentsSummary({
         <Badge variant="secondary" className="font-normal tabular-nums">{count(counts.skills, "skill")}</Badge>
         {counts.hooks > 0 ? <Badge variant="secondary" className="font-normal tabular-nums">{count(counts.hooks, "hook")}</Badge> : null}
         {counts.agents > 0 ? <Badge variant="secondary" className="font-normal tabular-nums">{count(counts.agents, "subagent")}</Badge> : null}
-        {counts.mcp > 0 ? <Badge variant="secondary" className="font-normal tabular-nums">{count(counts.mcp, "tool server")}</Badge> : null}
+        {counts.mcp > 0 ? <Badge variant="secondary" className="font-normal tabular-nums">{count(counts.mcp, "MCP server")}</Badge> : null}
         {counts.commands > 0 ? <Badge variant="secondary" className="font-normal tabular-nums">{count(counts.commands, "command")}</Badge> : null}
         {counts.needsApproval > 0 ? (
           <Badge variant="warning" className="gap-1 tabular-nums">
@@ -79,7 +79,7 @@ export function ContentsSummary({
           ) : null}
           {mcpServers.length > 0 ? (
             <div className="flex flex-col gap-1">
-              <div className="text-xs font-semibold text-muted-foreground">Tool servers</div>
+              <div className="text-xs font-semibold text-muted-foreground">MCP servers</div>
               <div className="flex flex-wrap gap-1.5">
                 {mcpServers.map((m) => (
                   <Button

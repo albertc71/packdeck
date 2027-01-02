@@ -6,7 +6,7 @@ export const RESTORE_GROUPS = {
   switch: "Skill switches released",
   removed: "Settings and plugins removed",
   returned: "Settings entries put back",
-  part: "Hooks and tool servers removed",
+  part: "Hooks and MCP servers removed",
   permission: "Permissions taken back",
   kept: "Left as they are",
 } as const;

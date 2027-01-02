@@ -67,7 +67,7 @@ function partsSummaryText(plugin: NativePluginRecord): Array<{ label: string; de
   }
   if (plugin.parts.mcpServers.length > 0) {
     out.push({
-      label: `${plugin.parts.mcpServers.length} tool server${plugin.parts.mcpServers.length === 1 ? "" : "s"}`,
+      label: `${plugin.parts.mcpServers.length} MCP server${plugin.parts.mcpServers.length === 1 ? "" : "s"}`,
       detail: plugin.parts.mcpServers.join(", "),
       kind: "mcp",
     })

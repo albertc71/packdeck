@@ -59,7 +59,7 @@ export function entrySwitchLabel(entry: LibraryEntry) {
     const { control } = entry
     return canToggle ? switchLabel(`Toggle ${entry.name}`, copies, entry.packId, reach) : `Toggle ${entry.name}${control.type === "switch" && control.asks ? `. ${control.why}` : ""}`
   }
-  return `Toggle ${({ hooks: "hook", agents: "subagent", mcp: "tool server", commands: "command", mods: "mod" } as const)[entry.kind]} ${entry.name}`
+  return `Toggle ${({ hooks: "hook", agents: "subagent", mcp: "MCP server", commands: "command", mods: "mod" } as const)[entry.kind]} ${entry.name}`
 }
 
 const above = "relative z-10"

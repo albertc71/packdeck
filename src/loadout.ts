@@ -1142,7 +1142,7 @@ function antigravityCopies(
 
     if (!configChecked) {
       configChecked = true;
-      const why = agy.configInvalid ? "Could not verify installed skills, subagents or tool servers: invalid JSON in config.json"
+      const why = agy.configInvalid ? "Could not verify installed skills, subagents or MCP servers: invalid JSON in config.json"
         : agy.configUnread ? agy.configWarnings[0] ?? "Could not check Antigravity plugin settings" : agy.ignoredConfigWarning;
       if (why) warnings.push({ scope: "user", path: configFile, message: why });
     }
@@ -1375,7 +1375,7 @@ function antigravityCopies(
         serverFile,
         serverDisplay,
         warnings,
-        "Antigravity plugin tool servers",
+        "Antigravity plugin MCP servers",
         () => limitHit,
         (text) => parseAntigravityJsonText(text, !portableMcpSchema),
       );

@@ -11,7 +11,7 @@ import { agentName } from "../../../src/harness-registry"
 import { ContentsSummary } from "./contents-summary"
 import { MENU, MENU_ITEM, MEDIUM, Refusal, Sheet, SheetEnd, SMALL } from "./home-parts"
 import { isUpdatablePack } from "./hub-shared"
-import { TYPES, type LibraryKind } from "./library-model"
+import { typeNoun, type LibraryKind } from "./library-model"
 import { count, grokOnly, installedPackInfo, isWholePackMember, packName, packSwitchState, packTitle, request, SAVED_COPY_PACK_ID, type Pack, type Profile } from "./model"
 import { modCounts, type ModRecord } from "./mods-model"
 import { usePanel, type State } from "./panel-state"
@@ -53,7 +53,7 @@ export function PackHeading({ packId, size, mods, kind }: { packId: string; size
   const info = pack ? installedPackInfo(pack) : null
   const joining = care?.joins ? profiles : []
   const title = packName({ packId, pack })
-  const noun = TYPES.find(([id]) => id === kind)![1].toLowerCase()
+  const noun = typeNoun(kind)
   // A pack's switch and count, and an agent's folder, are about skills alone, so no other type shows them.
   const skills = kind === "skills"
   const sub = [

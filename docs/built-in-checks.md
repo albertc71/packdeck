@@ -37,9 +37,9 @@ Warnings never block saving:
 - broad `allowed-tools`
 - hidden HTML comments
 - a skill name already in the library
-- hooks and tool servers, each with the exact command it starts, including those a kept command's, subagent's or skill's front matter declares
+- hooks and MCP servers, each with the exact command it starts, including those a kept command's, subagent's or skill's front matter declares
 
-By default, a tool server started through a package runner such as `npx` or `uvx` is listed under `switchOnBlocked`, and Packdeck will not switch it on. If you turn on Allow package runners in Settings (`packdeck setting package-runners on`), you can review direct `npx`, `uvx`, `bunx`, `pnpm dlx` and `pipx run` invocations pinned to an exact version for exact-byte approval. Wrappers, downloaders, unpinned versions and other runners stay blocked. A server started in a way Packdeck cannot follow is listed there too and marked `unverified`. [Tool servers](#tool-servers) lists every case.
+By default, an MCP server started through a package runner such as `npx` or `uvx` is listed under `switchOnBlocked`, and Packdeck will not switch it on. If you turn on Allow package runners in Settings (`packdeck setting package-runners on`), you can review direct `npx`, `uvx`, `bunx`, `pnpm dlx` and `pipx run` invocations pinned to an exact version for exact-byte approval. Wrappers, downloaders, unpinned versions and other runners stay blocked. A server started in a way Packdeck cannot follow is listed there too and marked `unverified`. [MCP servers](#mcp-servers) lists every case.
 
 ## More about checks
 
@@ -87,17 +87,17 @@ The `description` is measured as YAML decodes it. A `|` or `>` block keeps its l
 
 An anchor, alias or tag is not read as text.
 
-## Tool servers
+## MCP servers
 
-Hooks and tool servers are listed as warnings, each with the exact command it starts, including those a kept command's, subagent's or skill's front matter declares, which say that only Claude Code runs a skill's hooks, while that skill is in use, and that no agent runs the rest. Packdeck also keeps some tool servers from being switched on.
+Hooks and MCP servers are listed as warnings, each with the exact command it starts, including those a kept command's, subagent's or skill's front matter declares, which say that only Claude Code runs a skill's hooks, while that skill is in use, and that no agent runs the rest. Packdeck also keeps some MCP servers from being switched on.
 
 ### `switchOnBlocked`
 
-A tool server started through a package runner is listed under `switchOnBlocked` by its config file, kind and server name, and Packdeck will not switch it on. Package runners include `npx`, `uvx`, `bunx`, `pnpm dlx`, `npm exec`, `uv tool run`, `pipx run` and a `create` subcommand, started directly or through `env`, `sh -c`, `cmd /c` or PowerShell `-Command`. When Allow package runners is turned on in Settings (`packdeck setting package-runners on`, off by default), direct, exact-version-pinned `npx`, `uvx`, `bunx`, `pnpm dlx` and `pipx run` invocations without unsafe pre-package options or runner-redirecting environment variables leave `switchOnBlocked` for review and still emit a warning requiring an exact-byte yes for the command and pack files before switching on; unpinned, wrapped, and non-opt-in runner invocations remain in `switchOnBlocked` in all modes. Downloaders and non-runner subcommands listed in `FETCHERS` are refused by `packdeck parts` (not listed in `switchOnBlocked`).
+An MCP server started through a package runner is listed under `switchOnBlocked` by its config file, kind and server name, and Packdeck will not switch it on. Package runners include `npx`, `uvx`, `bunx`, `pnpm dlx`, `npm exec`, `uv tool run`, `pipx run` and a `create` subcommand, started directly or through `env`, `sh -c`, `cmd /c` or PowerShell `-Command`. When Allow package runners is turned on in Settings (`packdeck setting package-runners on`, off by default), direct, exact-version-pinned `npx`, `uvx`, `bunx`, `pnpm dlx` and `pipx run` invocations without unsafe pre-package options or runner-redirecting environment variables leave `switchOnBlocked` for review and still emit a warning requiring an exact-byte yes for the command and pack files before switching on; unpinned, wrapped, and non-opt-in runner invocations remain in `switchOnBlocked` in all modes. Downloaders and non-runner subcommands listed in `FETCHERS` are refused by `packdeck parts` (not listed in `switchOnBlocked`).
 
 ### `unverified`
 
-These tool servers are listed under `switchOnBlocked` too, and are marked `unverified`:
+These MCP servers are listed under `switchOnBlocked` too, and are marked `unverified`:
 
 - one started through a shell script;
 - one started with a launcher option Packdeck does not know;
@@ -147,13 +147,13 @@ Each pack that registers a folder is checked against its own boundary. So the sa
 
 ## Compatibility rules
 
-Each draft also stores compatibility rules for Claude Code, Codex, Antigravity and the Grok Build terminal. For every kind of plugin part the draft holds (skills, commands, subagents, hooks, tool servers and language servers), it records whether the agent:
+Each draft also stores compatibility rules for Claude Code, Codex, Antigravity and the Grok Build terminal. For every kind of plugin part the draft holds (skills, commands, subagents, hooks, MCP servers and language servers), it records whether the agent:
 
 - loads it;
 - loads it as a skill;
 - or does not load it.
 
-It also records whether each kind runs code. An import draft counts the kinds Save keeps and the language servers it lists; a mix draft counts the kinds in the skill folders it offers. In an import draft, hooks only a skill's front matter declares are shown as loaded by Claude Code alone, and hooks or tool servers no agent runs from front matter are not counted; when a config declares that kind too, its rule stands with a note that those in front matter run only in Claude Code, and an agent that cannot load them fits only partly.
+It also records whether each kind runs code. An import draft counts the kinds Save keeps and the language servers it lists; a mix draft counts the kinds in the skill folders it offers. In an import draft, hooks only a skill's front matter declares are shown as loaded by Claude Code alone, and hooks or MCP servers no agent runs from front matter are not counted; when a config declares that kind too, its rule stands with a note that those in front matter run only in Claude Code, and an agent that cannot load them fits only partly.
 
 ## Prompts
 

@@ -228,7 +228,7 @@ export function summarizeRestoreLeftovers(input: {
     if (removable) {
       if (kinds.has("claude-cache")) {
         summary = observed === "parts"
-          ? `Claude Code kept Packdeck's old plugin copies here, still holding hooks or tool servers${noYes}; you can delete this folder.`
+          ? `Claude Code kept Packdeck's old plugin copies here, still holding hooks or MCP servers${noYes}; you can delete this folder.`
           : observed === "manifest"
             ? "Claude Code kept Packdeck's old plugin copies here with an unexpected plugin manifest; you can delete this folder."
             : observed === "files"
@@ -236,7 +236,7 @@ export function summarizeRestoreLeftovers(input: {
               : "Claude Code kept Packdeck's old plugin copies here; you can delete this folder.";
       } else if (cacheParent) {
         summary = observed === "parts"
-          ? `Claude Code kept this old plugin copy, still holding hooks or tool servers${noYes}; you can remove this folder or delete the cache folder.`
+          ? `Claude Code kept this old plugin copy, still holding hooks or MCP servers${noYes}; you can remove this folder or delete the cache folder.`
           : observed === "manifest"
             ? "Claude Code kept this old plugin copy with an unexpected plugin manifest; you can remove this folder or delete the cache folder."
             : observed === "files"
@@ -244,7 +244,7 @@ export function summarizeRestoreLeftovers(input: {
               : "Claude Code kept this old plugin copy; you can remove this folder or delete the cache folder.";
       } else {
         summary = observed === "parts"
-          ? `Still holds hooks or tool servers${noYes}; remove this folder to take them out.`
+          ? `Still holds hooks or MCP servers${noYes}; remove this folder to take them out.`
           : observed === "manifest"
             ? "Plugin manifest does not match what Packdeck writes; remove this folder to take it out."
             : observed === "files"
@@ -264,16 +264,16 @@ export function summarizeRestoreLeftovers(input: {
       }
       // Unfinished takes precedence: a folder Restore stopped rewriting must never be described as left as it was.
       if (kinds.has("unfinished")) {
-        parts.push("Packdeck did not finish rewriting or checking this folder; parts of it may have been changed and it may still hold hooks or tool servers.");
+        parts.push("Packdeck did not finish rewriting or checking this folder; parts of it may have been changed and it may still hold hooks or MCP servers.");
       } else if (kinds.has("unverified")) {
-        parts.push("Packdeck could not check or verify this folder and left it as it is; it may still hold hooks or tool servers.");
+        parts.push("Packdeck could not check or verify this folder and left it as it is; it may still hold hooks or MCP servers.");
       } else if (kinds.has("kept")) {
-        parts.push(group.entries.find((entry) => entry.kind === "kept" && entry.reason)?.reason ?? "Packdeck kept this folder as it is without checking it; it may still hold hooks or tool servers.");
+        parts.push(group.entries.find((entry) => entry.kind === "kept" && entry.reason)?.reason ?? "Packdeck kept this folder as it is without checking it; it may still hold hooks or MCP servers.");
       } else {
         if (kinds.has("antigravity-copy")) {
           parts.push(
             observed === "parts"
-              ? "Antigravity's copy was left as it is and still holds hooks or tool servers."
+              ? "Antigravity's copy was left as it is and still holds hooks or MCP servers."
               : observed === "manifest"
                 ? "Antigravity's copy was left as it is with an unexpected plugin manifest."
                 : observed === "files"

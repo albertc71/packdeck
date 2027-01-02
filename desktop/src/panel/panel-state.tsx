@@ -1399,7 +1399,7 @@ function usePanelState() {
       )
     },
     addManyMembers: (name: string, items: Array<{ packId: string; skillName?: string; relativePath?: string; kind?: ProfileMemberKind; memberId?: string; memberName?: string }>) => {
-      const noun = items[0]?.kind === "hook" ? "hook" : items[0]?.kind === "agent" ? "agent" : items[0]?.kind === "mcp" ? "tool server" : items[0]?.kind === "command" ? "command" : "skill"
+      const noun = items[0]?.kind === "hook" ? "hook" : items[0]?.kind === "agent" ? "agent" : items[0]?.kind === "mcp" ? "MCP server" : items[0]?.kind === "command" ? "command" : "skill"
       void run(() => request("packdeck.profile.addMany", { name, items }), `Adding ${count(items.length, noun)} to ${name}`)
     },
     addEntityToProfile: (name: string, pack: string, kind: "hook" | "agent" | "mcp" | "command", memberId: string, memberName: string) =>
@@ -1503,7 +1503,7 @@ function usePanelState() {
       const forAgent = harness ? ` for ${labels[harness] ?? harness}` : ""
       void run(
         () => request("packdeck.mcp.toggle", { id, enabled: nextEnabled, ...(harness ? { harness } : {}) }),
-        `Switching tool server ${what} ${nextEnabled ? "on" : "off"}${forAgent}`,
+        `Switching MCP server ${what} ${nextEnabled ? "on" : "off"}${forAgent}`,
         undefined,
         undefined,
         undoOne(mcpUndoItem(mcp, nextEnabled, harness), switchesOneAgent("mcp", mcp?.states, harness) ? `${what}${forAgent}` : what),
@@ -1512,16 +1512,16 @@ function usePanelState() {
     toggleMcpBatch: (items: Array<{ expect?: string; id: string; enabled: boolean; harness?: HarnessId }>, nextEnabled: boolean) => {
       void run(
         () => request("packdeck.mcp.toggleMany", { items }),
-        `${nextEnabled ? "Enabling" : "Disabling"} ${count(items.length, "tool server")}`,
+        `${nextEnabled ? "Enabling" : "Disabling"} ${count(items.length, "MCP server")}`,
         undefined,
         undefined,
-        undoMany("mcp", "tool server", items, nextEnabled),
+        undoMany("mcp", "MCP server", items, nextEnabled),
       )
     },
     approveMcpPart: (id: string, hash: string, name?: string) =>
       void run(
         () => request("packdeck.part.allow", { id, hash }),
-        `Allowing tool server ${name ?? id}`,
+        `Allowing MCP server ${name ?? id}`,
       ),
     denyMcpPart: (id: string, name?: string) =>
       void run(
@@ -1796,7 +1796,7 @@ function usePanelState() {
     },
     openMcpInspector: (mcpId: string, section?: "config") => {
       if (!viewOn(state.data, "inspector")) {
-        set({ notice: "The panel beside the list is switched off in Plugins. Switch view:inspector on to open a tool server." })
+        set({ notice: "The panel beside the list is switched off in Plugins. Switch view:inspector on to open an MCP server." })
         return
       }
       rememberTrigger()

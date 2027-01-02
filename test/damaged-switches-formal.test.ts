@@ -125,7 +125,7 @@ test("bounded check: no change replaces a switches.json that is not a list, each
 
     fs.writeFileSync(at("approvals.json"), ledger);
     const denied = files();
-    assert.throws(() => engine.restore(), (thrown: Error) => /^every yes for hooks and tool servers was taken back, but Packdeck could not read its skill switches/.test(thrown.message) && thrown.message.includes(error), what);
+    assert.throws(() => engine.restore(), (thrown: Error) => /^every yes for hooks and MCP servers was taken back, but Packdeck could not read its skill switches/.test(thrown.message) && thrown.message.includes(error), what);
     assert.equal(yeses(), 0, what);
     fs.writeFileSync(at("approvals.json"), ledger);
     assert.deepEqual(files(), denied, `${what}: Restore changes nothing besides the yes`);

@@ -40,7 +40,7 @@ const leftPluginsDir = (closedPath: string) =>
   `Packdeck could not open ${closedPath} (EACCES), so it left ${GROK_NAME}'s plugins as they are. Once you can open it, your next profile switch brings them up to date.`;
 
 const uncheckedAudit = (closedPath: string) =>
-  `Packdeck could not check ${closedPath}, since it cannot open it; it may still hold hooks or tool servers`;
+  `Packdeck could not check ${closedPath}, since it cannot open it; it may still hold hooks or MCP servers`;
 
 const grokList = (home: string, key: "enabled" | "disabled") => {
   const file = path.join(home, GROK_CONFIG);

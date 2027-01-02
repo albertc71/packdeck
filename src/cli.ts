@@ -1461,9 +1461,9 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     return;
   }
   if (command === "parts" && rest[0] === "allow") {
-    const id = required(rest[1], "parts allow needs a hook or tool server id");
+    const id = required(rest[1], "parts allow needs a hook or MCP server id");
     const part = whileShowing(() => engine.parts()).find((item) => "hash" in item && item.id === id);
-    if (!part || !("hash" in part)) throw new PackdeckError(`no hook or tool server ${id}`, "NOT_FOUND");
+    if (!part || !("hash" in part)) throw new PackdeckError(`no hook or MCP server ${id}`, "NOT_FOUND");
     if (part.refused) throw new PackdeckError(`the ${part.label} cannot be switched on: ${part.refused}`, "REFUSED");
     // The yes is a person's: a script or an agent without a terminal cannot give it.
     if (!process.stdin.isTTY || !process.stderr.isTTY) throw new PackdeckError("parts allow asks you in a terminal; run it yourself, not from a script or an agent", "REFUSED");
@@ -1494,7 +1494,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     return;
   }
   if (command === "parts" && rest[0] === "deny") {
-    const report = engine.denyPart(required(rest[1], "parts deny needs a hook or tool server id"));
+    const report = engine.denyPart(required(rest[1], "parts deny needs a hook or MCP server id"));
     emit({ denied: rest[1] });
     printReport(report);
     return;
@@ -3051,7 +3051,7 @@ function showRestorePlan(plan: RestorePlan, nameOf?: (id: string) => string): vo
   if (asJson) return emit(plan);
   console.log(visible(restorePlanLines(plan, nameOf).join("\n")));
   if (!plan.scope || plan.scope.kind !== "switched-off") {
-    console.log("Agent copies that still hold a hook or tool server are named after Restore runs.");
+    console.log("Agent copies that still hold a hook or MCP server are named after Restore runs.");
   }
   const scopeFlags = restoreScopeCliArgs(plan.scope);
   const runCmd = ["packdeck", "restore", ...scopeFlags, "--hash", plan.sha256].join(" ");

@@ -1108,7 +1108,7 @@ test("one plugin's parts share one bounded file budget in the content comparison
   const sourceEnv = makeTempEnv("packdeck-src-");
   const targetEnv = makeTempEnv("packdeck-dst-");
   try {
-    const tooMany = "the files its plugin's hooks and tool servers bring are too many or too large";
+    const tooMany = "the files its plugin's hooks and MCP servers bring are too many or too large";
     for (const home of [sourceEnv.packdeckHome, targetEnv.packdeckHome]) {
       writeHookPack(home, { id: "acme/wide", source: "https://github.com/acme/wide", commit: "6666666666666666666666666666666666666666", skills: ["wide-helper"] });
       const files = packFilesRoot(home, "acme/wide");
@@ -1176,7 +1176,7 @@ test("the content comparison reads no more of a plugin's files than its budget a
     const outcomes = [...namedFilesDigests(filesRoot, parts, reader).values()].map((reading) => ("unreadable" in reading ? reading.unreadable : "compared"));
     return { reads: reader.reads, listed: reader.listed.length, outcomes };
   };
-  const tooMany = "the files its plugin's hooks and tool servers bring are too many or too large";
+  const tooMany = "the files its plugin's hooks and MCP servers bring are too many or too large";
   try {
     // Four folders of 400 small files: the 1000-file limit holds the first two and half of the third, in part id order.
     const byCount = hookPack("acme/wide", { lint: { count: 400, bytes: 16 }, format: { count: 400, bytes: 16 }, audit: { count: 400, bytes: 16 }, types: { count: 400, bytes: 16 } });
@@ -2299,7 +2299,7 @@ const serverFrom = (home: string, profile: string, name: string) => {
 // Approves each MCP server of this name in these packs on this computer, as a person does from the parts list.
 function approveServers(env: ReturnType<typeof makeTempEnv>, packIds: string[], name: string): void {
   for (const packId of packIds) {
-    const row = (env.engine.parts() as Array<{ id?: string; hash?: string; packId?: string; label?: string }>).find((item) => item.packId === packId && item.label === `tool server ${name}` && item.hash);
+    const row = (env.engine.parts() as Array<{ id?: string; hash?: string; packId?: string; label?: string }>).find((item) => item.packId === packId && item.label === `MCP server ${name}` && item.hash);
     assert.ok(row?.id && row.hash, `the MCP server ${name} of ${packId} is listed`);
     env.engine.allowPart(row.id, row.hash);
   }
@@ -2410,9 +2410,9 @@ test("a pack choice names the pack whose MCP server waits for a yes here, Apply 
     writePacks(target.packdeckHome);
     approveServers(target, ["acme/a"], "issues");
     const rows = target.engine.parts() as Array<{ id?: string; hash?: string; packId?: string; label?: string; config?: string; refused?: string | null }>;
-    const second = rows.find((row) => row.packId === "acme/d" && row.label === "tool server issues" && row.config === ".mcp.json")!;
+    const second = rows.find((row) => row.packId === "acme/d" && row.label === "MCP server issues" && row.config === ".mcp.json")!;
     target.engine.allowPart(second.id!, second.hash!);
-    assert.ok(rows.some((row) => row.packId === "acme/r" && row.label === "tool server issues" && row.refused), "acme/r's server is refused");
+    assert.ok(rows.some((row) => row.packId === "acme/r" && row.label === "MCP server issues" && row.refused), "acme/r's server is refused");
 
     const preview = target.engine.previewProfileImport(json);
     assert.deepEqual(preview.packChoices.map(({ packs, names, waiting }) => ({ packs, names, waiting })), [

@@ -1437,7 +1437,7 @@ test("Undo restores a mixed removal and active-profile edit without re-enabling 
   engine.on("Daily");
   const parts = () => engine.parts().flatMap((part) => "hash" in part ? [part] : []);
   const hook = parts().find((part) => part.label === "hook on PostToolUse matching Edit|Write")!;
-  const server = parts().find((part) => part.label === "tool server notes")!;
+  const server = parts().find((part) => part.label === "MCP server notes")!;
   for (const part of [hook, server]) engine.allowPart(part.id, part.hash);
   const generated = path.join(home, "generated", "marketplace", "plugins", "pd-daily");
   const hookFile = path.join(generated, "hooks", "hooks.json");
@@ -1592,7 +1592,7 @@ test("a pack with a standing yes is removed only after the yes is taken back, un
   const pack = engine.add(path.join(fixtures, "toolkit"));
   const parts = () => engine.parts().flatMap((part) => "hash" in part ? [part] : []);
   const hook = parts().find((part) => part.label === "hook on PostToolUse matching Edit|Write")!;
-  const server = parts().find((part) => part.label === "tool server notes")!;
+  const server = parts().find((part) => part.label === "MCP server notes")!;
   for (const part of [hook, server]) engine.allowPart(part.id, part.hash);
   const set = { operations: [{ op: "remove", id: `pack:${pack.id}` }] };
   const start = tree(dir);

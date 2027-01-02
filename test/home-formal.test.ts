@@ -29,7 +29,7 @@ test("bounded check: a first, changed, clashing or code-running switch opens the
         !confirmed && "first or changed",
         clash && !exclusive && "clashes with a profile that stays on",
         some.includes(members[2]) && "hook",
-        some.includes(members[3]) && "tool server",
+        some.includes(members[3]) && "MCP server",
         some.includes(members[1]) && wholeRunsCode && "whole pack with code",
         singleSkillSwitch === "on" && "one-skill switches are on",
         partsError && "parts unread",

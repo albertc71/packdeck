@@ -95,7 +95,7 @@ const LEFT = {
   edit: "so it changed nothing there and kept its record of what it wrote there. Once you can open that folder, your next profile switch brings it up to date.",
   singleSkill: "so it saved the setting, changed nothing there and kept its record of what it wrote there. Once you can open that folder, your next profile switch brings it up to date.",
   grokSetting: "so it saved the setting but changed nothing there. Once you can open that folder, run packdeck dedupe --fix.",
-  Restore: "so it restored nothing there and kept its record of what it wrote there; hooks and tool servers there may still run. Once you can open that folder, run Restore again.",
+  Restore: "so it restored nothing there and kept its record of what it wrote there; hooks and MCP servers there may still run. Once you can open that folder, run Restore again.",
   fix: "so it changed nothing there and kept its record of what it wrote there. Once you can open that folder, run packdeck dedupe --fix again.",
   // Of a folder of subagents, which holds no hook or tool server of its own.
   subagents: "so it restored nothing there and kept its record of what it wrote there. Once you can open that folder, run Restore again.",
