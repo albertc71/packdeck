@@ -17,8 +17,8 @@ import { insideClosed, whileShowing } from "./closed-folders.ts";
 import { shownMod } from "./mods.ts";
 import { createSharedReads } from "./dedupe.ts";
 import { isExactExcludeMatch } from "./harness-state.ts";
+import { savedCopySkillNames } from "./saved-copies.ts";
 import { skillLinkName } from "./paths.ts";
-import { skillNamesIn } from "./skill-folder.ts";
 import { createSnapshotSource, type SnapshotStamp } from "./snapshot-parts.ts";
 import type { RestoreScope } from "./restore-groups.ts";
 import type { RestoreLeftoverDetail } from "./restore-leftovers.ts";
@@ -500,7 +500,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       // The desktop app has its profiles' skills from Claude Code's saved copies, which no folder or plugin it is written shows.
       if (savedCopies.length && !unknown.has("cursor")) {
         const names = [...packs.flatMap((pack) => pack.skills), ...installed].map((skill) => skill.name);
-        const loaded = skillNamesIn(savedCopies.flatMap((copy) => copy.skills), names);
+        const loaded = savedCopies.flatMap((copy) => savedCopySkillNames(copy, copy.skills, names));
         skillsLoaded.cursor = [...new Set([...skillsLoaded.cursor ?? [], ...loaded])].sort();
       }
       const allClashes = status.profiles.every((profile) => profile.on)

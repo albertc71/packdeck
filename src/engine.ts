@@ -41,8 +41,8 @@ import { agentRegistry, prepareLogos } from "./agent-plugins.ts";
 import { HARNESSES, agentName, reloadLine } from "./harness-registry.ts";
 import { absentAgents, harnessReports, unreadableGeminiCliFiles, withPresentAgents } from "./harnesses.ts";
 import { crewBadge, crewScanner, crewSource, crewState, infinitaryDataFolder, readCrewSkills } from "./infinitary-crew.ts";
-import { savedProfileCopies } from "./saved-copies.ts";
-import { holdsSkill, skillNamesIn } from "./skill-folder.ts";
+import { desktopSavedCopies, renewSavedCopyEffects } from "./saved-copies.ts";
+import { copyHoldsFolders } from "./skill-folder.ts";
 import { CREW_ID, CREW_LABEL, CREW_RELOAD, CREW_ROOTS, type CrewBadge, type CrewConfig, type CrewCopy } from "./crew-reader-contract.ts";
 import { checkQuarantineRestore, isStrictDescendant, orderQuarantineRestores, pruneQuarantinedAncestors, quarantineSkill, restoreAllQuarantined, restoreAllQuarantinedEntities, restoreQuarantinedSkill, skillQuarantinePaths, SkillStaysOnError, switchRoutes, undoMergedRestore, type MergeRestoreUndo } from "./quarantine.ts";
 import { publicHookRecord } from "./hook-env.ts";
@@ -1057,16 +1057,14 @@ export function openEngine(options: EngineOptions) {
       }
     }
     if (index < 0) throw new PackdeckError(`profile ${name} does not contain that member`);
-    // By copy: a skill one saved copy already lags on can be new to another.
-    const behindBefore = new Map(desktopCopies(profiles).map((copy) => [copy.profile, new Set(copy.behind)]));
     profile.members.splice(index, 1);
-    const report = apply(options.home, options, { profiles, plugins: { base }, ...(checkedHomes ? { checkedHomes } : {}) });
+    const report = apply(options.home, options, {
+      profiles,
+      plugins: { base },
+      ...(checkedHomes ? { checkedHomes } : {}),
+      ...(skillName === undefined ? {} : { removedSkillNames: [skillName] }),
+    });
     saveProfiles(base, profiles);
-    // The profiles are saved by now, so naming must not throw as profileSkills does on a pack or skill that is gone. The
-    // removed one may be gone from every pack.
-    const held = [...loadPacks(options.home).flatMap((pack) => pack.skills.map((skill) => skill.name)), ...(skillName === undefined ? [] : [skillName])];
-    report.effects.push(...desktopCopies(profiles).flatMap((copy) =>
-      renewEffects(copy, skillNamesIn(copy.behind.filter((folder) => !behindBefore.get(copy.profile)?.has(folder)), held))));
     return { profile, report };
   };
   // Undo asks only after it has put the plugin list back, so its plugins suit the agents that list names and, as in a switch,
@@ -1171,12 +1169,10 @@ export function openEngine(options: EngineOptions) {
     });
     return lines.length ? [...lines, CREW_RELOAD] : [];
   };
-  const desktopCopies = (profiles: Profile[]) => absentAgents(options.homes).has("cursor") || options.homes.inactiveAgents?.includes("cursor")
-    ? [] : savedProfileCopies(resolveHarnessHomes(options.homes).userHome, options.home, profiles);
-  // Claude Code's own switch and Packdeck's plugin leave the saved copy as it was, so a switch off says how to renew it.
-  const renewEffects = (copy: SavedCopy, names: string[]) => names.length ? [`${agentName("cursor")} still loads ${names.join(", ")} from Claude Code's saved copy of ${copy.profile}. To take ${names.length === 1 ? "it" : "them"} out, run ${copy.refresh.map((command) => `\`${command}\``).join(" and then ")}.`] : [];
-  const desktopCopyEffects = (off: string[]) => desktopCopies(loadProfiles(options.home))
-    .flatMap((copy) => renewEffects(copy, [...new Set(off)].filter((name) => holdsSkill(copy.behind, name))));
+  const desktopCopies = (profiles: Profile[]) => desktopSavedCopies(options.home, options.homes, profiles);
+  const desktopCopyEffects = (off: string[], copies: readonly SavedCopy[]) => off.length
+    ? copies.flatMap((copy) => renewSavedCopyEffects(copy, [...new Set(off)].filter((name) => copyHoldsFolders(copy.behind, copy.names, name))))
+    : [];
   const libraryReaders = () => {
     const readers = configHarnessesForRoot("library");
     const active = readers.filter((id) => !options.homes.inactiveAgents?.includes(id));
@@ -1211,9 +1207,11 @@ export function openEngine(options: EngineOptions) {
     });
     const targeted = paused.length ? changes.flatMap((change) => active.map((harness) => ({ ...change, harness }))) : changes;
     const crew = crewReading();
+    const off = changes.filter((change) => !change.enabled).map((change) => change.name);
+    const copiesBefore = off.length ? desktopCopies(readProfiles(options.home).profiles) : [];
     const result = applySwitches(packs, remaining, targeted);
     if (crew.state === "on") result.effects.push(...crewSwitchEffects(crew.skills, readCrewSkills(crewHome), changes.map((change) => skillLinkName(change.name))));
-    result.effects.push(...desktopCopyEffects(changes.filter((change) => !change.enabled).map((change) => change.name)));
+    result.effects.push(...desktopCopyEffects(off, copiesBefore));
     return result;
   };
   const assertSendRoute = (agent: string) => {
@@ -1226,7 +1224,12 @@ export function openEngine(options: EngineOptions) {
   };
   // apply() filters out absent agents, so a skill switch writes only found agents' settings and names only their reload
   // steps. A library switch is still kept for every reader, so an agent installed later gets it with its first profile switch.
-  const applySwitches = (packs: PackRecord[], remaining: SkillSwitch[], selected: SkillSwitch[], plugins?: PluginWrites) => {
+  const applySwitches = (
+    packs: PackRecord[],
+    remaining: SkillSwitch[],
+    selected: SkillSwitch[],
+    plugins?: PluginWrites,
+  ) => {
     const switches = [...remaining, ...selected];
     const isCopy = copySwitch(packs);
     return apply(options.home, options, {
@@ -2812,7 +2815,10 @@ export function openEngine(options: EngineOptions) {
       }
       if (inventory) retireInventory(options.home, packId);
       else removeCopy(options.home, packId);
-      return [...effects, ...stillActive(options.home, options.homes, approvals)];
+      const removedNames = [...new Set(pack.skills.map((skill) => skill.name))];
+      const staleCopies = desktopCopies(loadProfiles(options.home)).flatMap((copy) =>
+        renewSavedCopyEffects(copy, removedNames.filter((name) => copyHoldsFolders(copy.behind, copy.names, name))));
+      return [...effects, ...stillActive(options.home, options.homes, approvals), ...staleCopies];
     },
     on(name: string): ApplyReport {
       return setProfile(options, name, true);
@@ -3092,6 +3098,8 @@ export function openEngine(options: EngineOptions) {
       // By folder: the agents that asked for it to be moved away and still load it, and why it stayed.
       const staysOn = new Map<string, { name: string; why: string; readers: HarnessId[] }>();
       let leftOn: string[] = [];
+      let desktopOff: string[] = [];
+      let copiesBefore: SavedCopy[] = [];
       let report: ApplyReport = { clashes: clashes(options.home), effects: [], commands: [] };
       // Settings cannot be written without this file, so a damaged one stops the switch before any folder is moved.
       if (configOps.length > 0) loadState(options.home);
@@ -3144,6 +3152,10 @@ export function openEngine(options: EngineOptions) {
           rescanned = true;
           scanInstalled(options.homes, options.home);
         }
+
+        desktopOff = [...configOps.filter((op) => !op.enabled).map((op) => op.name),
+          ...appliedQuarantine.filter((op) => op.action === "quarantine").map((op) => op.entry.name)];
+        if (desktopOff.length) copiesBefore = desktopCopies(readProfiles(options.home).profiles);
 
         if (configOps.length > 0) {
           const existingSwitches = loadSwitches(options.home);
@@ -3255,8 +3267,7 @@ export function openEngine(options: EngineOptions) {
           ...appliedQuarantine.map((op) => path.basename(op.entry.originalPath))];
         report.effects.push(...crewSwitchEffects(crew.skills, readCrewSkills(crewHome), touched));
       }
-      report.effects.push(...desktopCopyEffects([...configOps.filter((op) => !op.enabled).map((op) => op.name),
-        ...appliedQuarantine.filter((op) => op.action === "quarantine").map((op) => op.entry.name)]));
+      report.effects.push(...desktopCopyEffects(desktopOff, copiesBefore));
       return report;
     },
     crewHarness() {
@@ -5378,12 +5389,13 @@ function refreshWithdrawnApprovals(
     const { state, error } = readState(base);
     const writtenSlugs = new Set<string>();
     const grokOverrides = new Map<string, GrokPluginOverrides>();
+    const savedCopiesBefore = holds ? desktopSavedCopies(base, options.homes, readProfiles(base).profiles) : undefined;
     effects.push(...writeProfilePlugins(configured, approvals, inventory, undefined, undefined, options.homes, { base, withdrawalState: state }, grokOverrides, writtenSlugs));
     // The last record write may have reported a moved link only as a warning. Never register that new marketplace.
     destination.check();
     if (error !== undefined) throw new PackdeckError(error);
     if (holds) {
-      const report = apply(configured, options, { approvals, plugins: { base } });
+      const report = apply(configured, options, { approvals, plugins: { base }, savedCopiesBefore });
       return { ...report, effects: [...orphans, ...report.effects] };
     }
     effects.push(...refreshWithdrawnGrokCopies(base, options, writtenSlugs, grokOverrides));

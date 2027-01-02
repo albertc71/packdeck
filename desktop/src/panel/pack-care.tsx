@@ -12,7 +12,7 @@ import { ContentsSummary } from "./contents-summary"
 import { MENU, MENU_ITEM, MEDIUM, Refusal, Sheet, SheetEnd, SMALL } from "./home-parts"
 import { isUpdatablePack } from "./hub-shared"
 import { TYPES, type LibraryKind } from "./library-model"
-import { count, grokOnly, installedPackInfo, isWholePackMember, packName, packSwitchState, packTitle, request, type Pack, type Profile } from "./model"
+import { count, grokOnly, installedPackInfo, isWholePackMember, packName, packSwitchState, packTitle, request, SAVED_COPY_PACK_ID, type Pack, type Profile } from "./model"
 import { modCounts, type ModRecord } from "./mods-model"
 import { usePanel, type State } from "./panel-state"
 import { PackBadge, PanelSwitch } from "./parts"
@@ -67,7 +67,7 @@ export function PackHeading({ packId, size, mods, kind }: { packId: string; size
   ].filter(Boolean).join(" · ")
   return (
     <div className="flex h-full items-center gap-2.5 pt-3">
-      {packId.startsWith("installed:") ? <HarnessIcon packId={packId} className="size-[18px] shrink-0" /> : <LibraryIcon className="size-[18px] shrink-0 text-muted-foreground" />}
+      {packId.startsWith("installed:") ? <HarnessIcon packId={packId} className="size-[18px] shrink-0" /> : packId === SAVED_COPY_PACK_ID ? <HarnessIcon harness="cursor" className="size-[18px] shrink-0" /> : <LibraryIcon className="size-[18px] shrink-0 text-muted-foreground" />}
       <div className="min-w-0 flex-1">
         <h2 tabIndex={-1} data-pack-heading={packId} title={title} className="truncate text-sm leading-5 font-semibold outline-none">{title}</h2>
         <p title={pack && (skills || !info) ? `${sub} · ${pack.source}` : sub} className="truncate text-[13px] leading-[18px] text-muted-foreground">{sub}</p>

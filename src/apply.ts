@@ -29,7 +29,8 @@ import { assertPlainWritableSettingsTarget, type SettingsAccess } from "./settin
 import { whileLinksSettle } from "./settings-staging.ts";
 import { atomicRemoveSettings, atomicWrite, atomicWriteSettings } from "./transaction.ts";
 import { assignmentValue, CodexSkillConfigError, editTomlStringArray, findTables, hasDottedTableConflict, removeAssignment, replaceAssignmentValue, skillsConfigValue, tableExists, tableIsBare, tableIsEmpty, arrayIsBare, tomlArrayValueItems, tomlKeyExists, tomlStringArrayItems, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
-import type { AgentId, ApplyReport, Clash, CommandRunner, FileJournal, GrokDedupeMode, HarnessId, Homes, InstalledCopy, PackRecord, Profile, ProfileMember, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
+import type { AgentId, ApplyReport, Clash, CommandRunner, FileJournal, GrokDedupeMode, HarnessId, Homes, InstalledCopy, PackRecord, Profile, ProfileMember, SavedCopy, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
+import { desktopSavedCopies, newlyBehindSavedCopyEffects } from "./saved-copies.ts";
 import { agentName } from "./harness-registry.ts";
 import { outermostClosed } from "./closed-folders.ts";
 import { briefly } from "./restore-leftovers.ts";
@@ -378,7 +379,7 @@ export function publicationPacks(home: string, configured: string, packs = loadP
 export function apply(
   configured: string,
   rawOptions: ApplyOptions,
-  pending?: { profiles?: Profile[]; switches?: SkillSwitch[]; selectedSwitches?: SkillSwitch[]; keepSwitches?: SkillSwitch[]; approvals?: Approval[]; checkedHomes?: Homes; agentsOff?: SwitchedOffAgent[]; plugins?: PluginWrites; profileSwitch?: boolean },
+  pending?: { profiles?: Profile[]; switches?: SkillSwitch[]; selectedSwitches?: SkillSwitch[]; keepSwitches?: SkillSwitch[]; approvals?: Approval[]; checkedHomes?: Homes; agentsOff?: SwitchedOffAgent[]; plugins?: PluginWrites; profileSwitch?: boolean; removedSkillNames?: string[]; savedCopiesBefore?: SavedCopy[] },
 ): ApplyReport {
   const destination = publicationHome(configured, pending?.plugins?.base);
   const home = destination.base;
@@ -461,6 +462,7 @@ export function apply(
   if (!pluginWriteActive()) {
     assertPlainGeneratedMarketplace(home, profiles.filter((profile) => only?.has(pluginSlug(profile.name)) !== false));
   }
+  const copiesBefore = only ? null : (pending?.savedCopiesBefore ?? desktopSavedCopies(home, options.homes, profiles));
   let writtenFiles = new Set<string>();
   try {
     // Inside the rollback: when one plugin or the settings cannot be written, each plugin already changed is written again
@@ -662,6 +664,10 @@ export function apply(
     if (!afterPluginCommit("register agents", () => { runRegistration(); audit(true); })) runRegistration();
     if (!deferred) audit();
   } else audit();
+  if (copiesBefore !== null) {
+    const known = [...storedPacks.flatMap((pack) => pack.skills.map((skill) => skill.name)), ...(pending?.removedSkillNames ?? [])];
+    for (const line of newlyBehindSavedCopyEffects(copiesBefore, desktopSavedCopies(home, options.homes, profiles), known)) addEffect(line);
+  }
   return report;
 }
 
@@ -4776,7 +4782,8 @@ export function writeProfilePlugins(configured: string, approvals: Approval[], i
     }
     return !route.absent(slug);
   });
-  return targets.flatMap((profile) => {
+  const copiesBefore = !route && homes && writes?.only === undefined ? desktopSavedCopies(home, homes, profileList) : null;
+  const effects = targets.flatMap((profile) => {
       const slug = pluginSlug(profile.name);
       const linkProblem = skippedLinks.get(slug);
       if (linkProblem !== undefined) return [`Packdeck left ${path.join(plugins, slug)} as it is: ${linkProblem}`];
@@ -4810,6 +4817,14 @@ export function writeProfilePlugins(configured: string, approvals: Approval[], i
         return [];
       }
     });
+  if (copiesBefore !== null) {
+    effects.push(...newlyBehindSavedCopyEffects(
+      copiesBefore,
+      desktopSavedCopies(home, homes!, profileList),
+      packs.flatMap((pack) => pack.skills.map((skill) => skill.name)),
+    ));
+  }
+  return effects;
 }
 
 // Writes the saved profiles again after a switch of a person's own hook. An agent that loads a hook from its own settings

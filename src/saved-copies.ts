@@ -6,9 +6,13 @@
 import fs from "node:fs";
 import path from "node:path";
 
-import { isPluginSlug, pluginSlug } from "./paths.ts";
-import { holdsSkill } from "./skill-folder.ts";
-import type { Profile, SavedCopy } from "./types.ts";
+import { whileShowing } from "./closed-folders.ts";
+import { frontMatterText, SKILL_MD_BYTES } from "./front-matter.ts";
+import { absentAgents } from "./harnesses.ts";
+import { agentName } from "./harness-registry.ts";
+import { isPluginSlug, pluginSlug, resolveHarnessHomes } from "./paths.ts";
+import { holdsSkill, skillNamesIn } from "./skill-folder.ts";
+import type { Homes, Profile, SavedCopy } from "./types.ts";
 
 const record = (value: unknown): Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -22,22 +26,74 @@ function hasSkillFile(folder: string): boolean {
   try { return fs.statSync(path.join(folder, "SKILL.md")).isFile(); } catch { return false; }
 }
 
+function declaredSkillName(folder: string): string | null {
+  try {
+    const file = path.join(folder, "SKILL.md");
+    const stat = fs.statSync(file);
+    if (!stat.isFile() || stat.size > SKILL_MD_BYTES) return null;
+    return frontMatterText(fs.readFileSync(file, "utf8"), "name");
+  } catch {
+    return null;
+  }
+}
+
 function folders(dir: string): string[] {
   try { return fs.readdirSync(dir); } catch { return []; }
 }
 
 // The skill folders a plugin holds for Claude Code: the app reads the folders the manifest lists, not the ones Packdeck
 // keeps beside them for another agent.
-function pluginSkills(root: string): string[] {
+function pluginSkills(root: string, readNames = false): { skills: string[]; names: Record<string, string> } {
   const listed = json(path.join(root, ".claude-plugin", "plugin.json")).skills;
   const entries = typeof listed === "string" ? [listed] : Array.isArray(listed) ? listed : ["skills"];
-  const names = entries.flatMap((entry) => {
-    if (typeof entry !== "string") return [];
+  const names: Record<string, string> = {};
+  const found: string[] = [];
+  for (const entry of entries) {
+    if (typeof entry !== "string") continue;
     const dir = path.resolve(root, entry);
-    if (!dir.startsWith(path.resolve(root) + path.sep)) return [];
-    return folders(dir).filter((name) => hasSkillFile(path.join(dir, name)));
+    if (!dir.startsWith(path.resolve(root) + path.sep)) continue;
+    for (const folder of folders(dir)) {
+      const skillDir = path.join(dir, folder);
+      if (!hasSkillFile(skillDir)) continue;
+      found.push(folder);
+      if (readNames && !(folder in names)) {
+        const declared = declaredSkillName(skillDir);
+        if (declared && declared !== folder) names[folder] = declared;
+      }
+    }
+  }
+  return { skills: [...new Set(found)].sort(), names };
+}
+
+export function desktopSavedCopies(home: string, homes: Homes, profiles: Pick<Profile, "name">[]): SavedCopy[] {
+  return whileShowing(() => absentAgents(homes)).has("cursor") || homes.inactiveAgents?.includes("cursor")
+    ? [] : savedProfileCopies(resolveHarnessHomes(homes).userHome, home, profiles);
+}
+
+export function savedCopySkillNames(copy: Pick<SavedCopy, "names">, folders: string[], known: string[]): string[] {
+  return [...new Set(folders.flatMap((folder) => {
+    const declared = copy.names?.[folder];
+    return declared ? [declared] : skillNamesIn([folder], known);
+  }))];
+}
+
+// Claude Code's own switch and Packdeck's plugin leave the saved copy as it was, so an action that leaves a copy behind
+// names the commands that renew it.
+export function renewSavedCopyEffects(copy: SavedCopy, names: string[]): string[] {
+  return names.length && copy.refresh.length
+    ? [`${agentName("cursor")} still loads ${names.join(", ")} from Claude Code's saved copy of ${copy.profile}. To take ${names.length === 1 ? "it" : "them"} out, run ${copy.refresh.map((command) => `\`${command}\``).join(" and then ")}.`]
+    : [];
+}
+
+// Reports only skills newly behind or newly enabled in a saved copy after apply(), so already-stale profiles are not
+// repeated on unrelated switches.
+export function newlyBehindSavedCopyEffects(before: readonly SavedCopy[], after: readonly SavedCopy[], known: string[]): string[] {
+  const previous = new Map(before.map((copy) => [copy.profile, new Set(copy.behind.map((folder) => folder.toLowerCase()))]));
+  return after.flatMap((copy) => {
+    const seen = previous.get(copy.profile);
+    const added = copy.behind.filter((folder) => !seen?.has(folder.toLowerCase()));
+    return renewSavedCopyEffects(copy, savedCopySkillNames(copy, added, known));
   });
-  return [...new Set(names)].sort();
 }
 
 // The profile plugins the desktop app loads from Claude Code's saved copies now.
@@ -52,15 +108,16 @@ export function savedProfileCopies(userHome: string, library: string, profiles: 
     const entries = Array.isArray(installed[id]) ? installed[id] as unknown[] : [];
     const root = entries.map(record).find((entry) => entry.scope === "user")?.installPath;
     if (typeof root !== "string" || !path.isAbsolute(root)) return [];
-    const skills = pluginSkills(root);
+    const { skills, names } = pluginSkills(root, true);
     const generated = path.join(library, "generated", "marketplace", "plugins", slug);
-    const current = pluginSkills(generated);
+    const current = pluginSkills(generated, false).skills;
     const behind = skills.filter((skill) => !holdsSkill(current, skill));
     // A profile that is gone has no plugin to install again.
     const commands = [`claude plugin uninstall ${id} --scope user --keep-data`, ...(fs.existsSync(generated) ? [`claude plugin install ${id} --scope user`] : [])];
     return [{
       profile: profiles.find((profile) => pluginSlug(profile.name) === slug)?.name ?? slug,
       skills, behind, refresh: behind.length ? commands : [],
+      ...(Object.keys(names).length ? { names } : {}),
     }];
   });
 }

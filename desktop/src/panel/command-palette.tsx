@@ -350,7 +350,8 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
       subtitle: `${skill.sourceLabel} · ${skill.compactPath}${skill.tags.length ? ` · #${skill.tags.join(" #")}` : ""}`,
       words: skill.sourceHarness ? oldAgentNames([skill.sourceHarness]).join(" ") : undefined,
       // The main switch shows Packdeck's own switch; an agent the engine kept on still runs the skill.
-      badge: skill.isOn ? skillSwitchText(skill) : skill.kept.length ? `${agentList(skill.kept)} kept on` : skillSwitchText(skill),
+      badge: skill.savedOnly ? (skill.saved?.refresh.length ? "Still on in Grok Build desktop" : "Saved copy")
+        : skill.isOn ? skillSwitchText(skill) : skill.kept.length ? `${agentList(skill.kept)} kept on` : skillSwitchText(skill),
       badgeTitle: skill.omissions?.map(omissionLabel).join("; "),
       icon: skill.sourceHarness
         ? <HarnessIcon harness={skill.sourceHarness} className="size-4 text-muted-foreground" />

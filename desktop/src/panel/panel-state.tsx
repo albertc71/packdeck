@@ -10,7 +10,7 @@ import { joinNotices } from "./notice-rule"
 import { flushSync } from "react-dom"
 
 import { needsPreview, switchClashes } from "../../../src/profile-preview-rule"
-import { buildCatalogSkills, count, findOpenHook, frontMatter, grokOnly, keptByLink, notesOf, packTitle, report, request, requestWithNotes, restorable, skillFile, type AgentSourceRead, type CatalogSkill, type Clash, type CommandSourceRead, type DraftSummary, type HarnessId, type HealthReport, type HookLeftOut, type HookRecord, type HookSharedReaders, type HookSourceRead, type InstalledSkill, type McpSourceRead, type PartItem, type Profile, type ProfileMemberKind, type Reload, type SkillDetails, type Snapshot, type TerminalTestTarget, type TrayCommand } from "./model"
+import { buildCatalogSkills, count, findOpenHook, frontMatter, grokOnly, keptByLink, notesOf, packTitle, report, request, requestWithNotes, restorable, SAVED_COPY_PACK_ID, skillFile, type AgentSourceRead, type CatalogSkill, type Clash, type CommandSourceRead, type DraftSummary, type HarnessId, type HealthReport, type HookLeftOut, type HookRecord, type HookSharedReaders, type HookSourceRead, type InstalledSkill, type McpSourceRead, type PartItem, type Profile, type ProfileMemberKind, type Reload, type SkillDetails, type Snapshot, type TerminalTestTarget, type TrayCommand } from "./model"
 import { buildSkillDuplicateMap, dedupeIssueCounts, hookTitle, type SkillDuplicateStatus } from "./hub-shared"
 import { NO_FILTERS, type LibraryFilters } from "./library-model"
 import { modRecords, type ModRecord } from "./mods-model"
@@ -1662,6 +1662,15 @@ function usePanelState() {
       }
       rememberTrigger()
       const source = { pack, skill, studioKey, ...(resolvedRel ? { relativePath: resolvedRel } : {}) }
+      if (pack === SAVED_COPY_PACK_ID) {
+        readSeq.current++
+        set({
+          reader: { kind: "skill", ...source, ...(skillKey ? { key: skillKey } : {}), from: state.view },
+          files: [], file: "", text: null, skillDetails: null, readerError: "", readerRefreshing: false,
+          hookRead: null, agentRead: null, mcpRead: null, commandRead: null,
+        })
+        return
+      }
       read({
         reader: { kind: "skill", ...source, ...(skillKey ? { key: skillKey } : {}), from: state.view },
         files: [], file: "", hookRead: null, agentRead: null, mcpRead: null, commandRead: null,
@@ -1671,7 +1680,7 @@ function usePanelState() {
     // reason on show gives way to the current one, with the current list.
     rereadSkill: () => {
       const open = currentReader.current
-      if (!open || (open.kind && open.kind !== "skill") || open.draft) return
+      if (!open || (open.kind && open.kind !== "skill") || open.draft || open.pack === SAVED_COPY_PACK_ID) return
       const seq = readSeq.current
       const { pack, skill, studioKey, relativePath } = open
       void readSkill({ pack, skill, studioKey, ...(relativePath ? { relativePath } : {}) }).then(

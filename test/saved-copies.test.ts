@@ -12,8 +12,10 @@ import { clashEffect, desktopLeftovers, desktopServer } from "../desktop/src/pan
 import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes } from "../src/paths.ts";
+import { scopeExecutableSearch, writeExecutableStandIn } from "./executable-stand-in.ts";
 
 const matt = fileURLToPath(new URL("fixtures/matt/", import.meta.url));
+const toolkit = fileURLToPath(new URL("fixtures/toolkit/", import.meta.url));
 const RENEW = ["claude plugin uninstall pd-daily@packdeck --scope user --keep-data", "claude plugin install pd-daily@packdeck --scope user"];
 
 function library(t: test.TestContext) {
@@ -200,4 +202,234 @@ test("taking a skill out of a profile, and switching off one whose folder is not
   names(engine.removeFromProfile("Review", pack.id, "team:notes").report!.effects, "team:notes", "Review");
 
   names(engine.skillSwitch("team:notes", false, pack.id).effects, "team:notes", "Daily");
+});
+
+// Turning a profile back on after editing it while off, removing a pack whose skill a saved copy still holds, or
+// rebuilding an active profile after a gone installed skill names the renew commands using real skill names, without
+// repeating unrelated already-stale profiles or firing when the app is absent.
+test("turning an edited profile back on, rebuilding after a gone skill, and removing a pack name renew commands", (t) => {
+  const { root, homes, engine, snapshot, install } = library(t);
+  const source = path.join(root, "kit");
+  for (const [folder, name] of [["notes", "team:notes"], ["plain", "plain"]]) {
+    fs.mkdirSync(path.join(source, "skills", folder), { recursive: true });
+    fs.writeFileSync(path.join(source, "skills", folder, "SKILL.md"), `---\nname: ${name}\ndescription: ${name} notes.\n---\nNotes.\n`);
+  }
+  const pack = engine.add(source);
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", pack.id, "team:notes");
+  engine.addToProfile("Daily", pack.id, "plain");
+  engine.on("Daily");
+  install();
+
+  engine.off("Daily");
+  engine.removeFromProfile("Daily", pack.id, "team:notes");
+  const turnedOn = engine.on("Daily").effects;
+  const expectRenew = (effects: string[], skill: string, profile: string) => {
+    const found = effects.find((effect) => effect.startsWith(`Grok Build desktop still loads ${skill} from Claude Code's saved copy of ${profile}.`));
+    assert.ok(found, `${skill} in ${profile}: ${effects.join("\n")}`);
+    assert.ok(found.includes(`\`claude plugin uninstall pd-${profile.toLowerCase()}@packdeck --scope user --keep-data\``), found);
+    assert.ok(found.includes(`\`claude plugin install pd-${profile.toLowerCase()}@packdeck --scope user\``), found);
+  };
+  expectRenew(turnedOn, "team:notes", "Daily");
+
+  engine.createProfile("Extra");
+  engine.addToProfile("Extra", pack.id, "plain");
+  const extraOn = engine.on("Extra").effects;
+  assert.ok(!extraOn.some((effect) => effect.includes("Daily")), extraOn.join("\n"));
+
+  engine.off("Daily");
+  const used = engine.useProfile("Daily", { exclusive: false }).report.effects;
+  expectRenew(used, "team:notes", "Daily");
+
+  engine.off("Extra");
+  engine.removeFromProfile("Extra", pack.id, "plain");
+  engine.removeFromProfile("Daily", pack.id, "plain");
+  const removedNotices = engine.removePack(pack.id);
+  expectRenew(removedNotices, "plain, team:notes", "Daily");
+  const snap = snapshot();
+  assert.deepEqual(snap.skillsLoaded.cursor, ["plain", "team:notes"]);
+  assert.equal(snap.savedCopies[0].names?.["team-notes"], "team:notes");
+
+  const installedDir = path.join(root, ".codex", "skills", "audit");
+  fs.mkdirSync(installedDir, { recursive: true });
+  fs.writeFileSync(path.join(installedDir, "SKILL.md"), "---\nname: team:audit\ndescription: Audit.\n---\nAudit.\n");
+  const keepSrc = path.join(root, "keep");
+  fs.mkdirSync(path.join(keepSrc, "skills", "helper"), { recursive: true });
+  fs.writeFileSync(path.join(keepSrc, "skills", "helper", "SKILL.md"), "---\nname: helper\ndescription: Helper.\n---\nHelper.\n");
+  const keepPack = engine.add(keepSrc);
+  engine.scan();
+  engine.addToProfile("Daily", "installed:codex", "team:audit");
+  install();
+  fs.rmSync(installedDir, { recursive: true, force: true });
+  engine.scan();
+  const rebuilt = engine.addToProfile("Daily", keepPack.id, "helper").report!.effects;
+  expectRenew(rebuilt, "team:audit", "Daily");
+
+  const secondDir = path.join(root, ".codex", "skills", "lint");
+  fs.mkdirSync(secondDir, { recursive: true });
+  fs.writeFileSync(path.join(secondDir, "SKILL.md"), "---\nname: team:lint\ndescription: Lint.\n---\nLint.\n");
+  engine.scan();
+  engine.addToProfile("Daily", "installed:codex", "team:lint");
+  install();
+  fs.rmSync(secondDir, { recursive: true, force: true });
+  engine.scan();
+  const deduped = engine.dedupe({ fix: true }).applied!.effects;
+  expectRenew(deduped, "team:lint", "Daily");
+
+  engine.off("Daily");
+  engine.plugins.apply({ title: "Pause Grok Build desktop", operations: [{ op: "switch", id: "agent:cursor", enabled: false }] });
+  assert.ok(!engine.on("Daily").effects.some((effect) => effect.includes("Grok Build desktop")), "paused cursor emits no renew notice");
+  engine.off("Daily");
+  engine.plugins.apply({ title: "Resume Grok Build desktop", operations: [{ op: "switch", id: "agent:cursor", enabled: true }] });
+  fs.rmSync(path.join(root, ".cursor"), { recursive: true, force: true });
+  assert.ok(!engine.on("Daily").effects.some((effect) => effect.includes("Grok Build desktop")), "absent ~/.cursor emits no renew notice");
+});
+
+test("setting Grok dedupe mode or single skill switch rolls back settings.json when profiles.json is unreadable", (t) => {
+  const { root, homes, engine, install } = library(t);
+  const pack = engine.add(matt);
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", pack.id, "tdd");
+  engine.on("Daily");
+  install();
+
+  const settingsFile = path.join(homes.packdeck, "settings.json");
+  const readSettings = () => fs.existsSync(settingsFile) ? JSON.parse(fs.readFileSync(settingsFile, "utf8")) as Record<string, unknown> : {};
+  const profilesFile = path.join(homes.packdeck, "profiles.json");
+  const savedProfiles = fs.readFileSync(profilesFile, "utf8");
+  fs.writeFileSync(profilesFile, "{");
+
+  assert.throws(() => engine.setGrokDedupeMode("disable-compat"), /profiles\.json|JSON/i);
+  assert.notEqual(readSettings().grokDedupeMode, "disable-compat", "grokDedupeMode must be rolled back on unreadable profiles.json");
+
+  assert.throws(() => engine.setSingleSkillSwitch(true), /profiles\.json|JSON/i);
+  assert.notEqual(readSettings().singleSkillSwitch, "on", "singleSkillSwitch must be rolled back on unreadable profiles.json");
+
+  fs.writeFileSync(profilesFile, savedProfiles);
+  const goneA = path.join(root, ".codex", "skills", "gone-a");
+  fs.mkdirSync(goneA, { recursive: true });
+  fs.writeFileSync(path.join(goneA, "SKILL.md"), "---\nname: team:gone-a\ndescription: Gone A.\n---\nGone A.\n");
+  engine.scan();
+  engine.addToProfile("Daily", "installed:codex", "team:gone-a");
+  install();
+  fs.rmSync(goneA, { recursive: true, force: true });
+  engine.scan();
+  const modeEffects = engine.setGrokDedupeMode("disable-compat").effects;
+  assert.ok(modeEffects.some((effect) => effect.startsWith("Grok Build desktop still loads team:gone-a from Claude Code's saved copy of Daily.")), modeEffects.join("\n"));
+
+  const goneB = path.join(root, ".codex", "skills", "gone-b");
+  fs.mkdirSync(goneB, { recursive: true });
+  fs.writeFileSync(path.join(goneB, "SKILL.md"), "---\nname: team:gone-b\ndescription: Gone B.\n---\nGone B.\n");
+  engine.scan();
+  engine.addToProfile("Daily", "installed:codex", "team:gone-b");
+  install();
+  fs.rmSync(goneB, { recursive: true, force: true });
+  engine.scan();
+  const switchEffects = engine.setSingleSkillSwitch(true).effects;
+  assert.ok(switchEffects.some((effect) => effect.startsWith("Grok Build desktop still loads team:gone-b from Claude Code's saved copy of Daily.")), switchEffects.join("\n"));
+});
+
+test("rebuilds through skillSwitch and applyAfterMove report newly behind saved copies without duplicates", (t) => {
+  const { root, engine, install } = library(t);
+  const source = path.join(root, "kit");
+  for (const [folder, name] of [["plain", "plain"], ["extra", "extra"]]) {
+    fs.mkdirSync(path.join(source, "skills", folder), { recursive: true });
+    fs.writeFileSync(path.join(source, "skills", folder, "SKILL.md"), `---\nname: ${name}\ndescription: ${name}.\n---\nNotes.\n`);
+  }
+  const auditDir = path.join(root, ".codex", "skills", "audit");
+  fs.mkdirSync(auditDir, { recursive: true });
+  fs.writeFileSync(path.join(auditDir, "SKILL.md"), "---\nname: team:audit\ndescription: Audit.\n---\nAudit.\n");
+  const movedDir = path.join(root, ".codex", "skills", "moved");
+  fs.mkdirSync(movedDir, { recursive: true });
+  fs.writeFileSync(path.join(movedDir, "SKILL.md"), "---\nname: team:moved\ndescription: Moved.\n---\nMoved.\n");
+  const otherDir = path.join(root, ".claude", "skills", "other-skill");
+  fs.mkdirSync(otherDir, { recursive: true });
+  fs.writeFileSync(path.join(otherDir, "SKILL.md"), "---\nname: other-skill\ndescription: Other.\n---\nOther.\n");
+
+  const pack = engine.add(source);
+  engine.scan();
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", pack.id, "plain");
+  engine.addToProfile("Daily", pack.id, "extra");
+  engine.addToProfile("Daily", "installed:codex", "team:audit");
+  engine.addToProfile("Daily", "installed:codex", "team:moved");
+  engine.on("Daily");
+  install();
+
+  // applySwitches rebuild drops both the switched-off skill and the gone installed skill, naming each once.
+  fs.rmSync(auditDir, { recursive: true, force: true });
+  engine.scan();
+  const switched = engine.skillSwitch("plain", false, pack.id).effects;
+  const renewLines = switched.filter((effect) => effect.startsWith("Grok Build desktop still loads") && effect.includes("saved copy of Daily"));
+  assert.equal(renewLines.length, 1, switched.join("\n"));
+  assert.ok(renewLines[0].startsWith("Grok Build desktop still loads plain, team:audit from Claude Code's saved copy of Daily."), renewLines[0]);
+
+  // applyAfterMove rebuild triggered by moving an unrelated installed skill folder drops team:moved and reports renew commands.
+  fs.rmSync(movedDir, { recursive: true, force: true });
+  engine.scan();
+  const afterMove = engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: "other-skill", harness: "claude", enabled: false }).effects;
+  const movedLines = afterMove.filter((effect) => effect.startsWith("Grok Build desktop still loads") && effect.includes("saved copy of Daily"));
+  assert.equal(movedLines.length, 1, afterMove.join("\n"));
+  assert.ok(movedLines[0].startsWith("Grok Build desktop still loads team:moved from Claude Code's saved copy of Daily."), movedLines[0]);
+});
+
+test("withdrawing a package-runner part or hook still removes it from the generated plugin when ~/.agents cannot be opened", { skip: process.platform === "win32" ? "POSIX folder permissions and symlink loops" : false }, (t) => {
+  const cases: Array<{ name: string; lock: (agentsDir: string) => () => void }> = [
+    ...(process.getuid?.() !== 0 ? [{
+      name: "closed ~/.agents (0o000)",
+      lock(agentsDir: string) {
+        fs.mkdirSync(agentsDir, { recursive: true });
+        fs.chmodSync(agentsDir, 0o000);
+        return () => fs.chmodSync(agentsDir, 0o755);
+      },
+    }] : []),
+    {
+      name: "symlink loop at ~/.agents (ELOOP)",
+      lock(agentsDir: string) {
+        fs.symlinkSync(path.basename(agentsDir), agentsDir);
+        return () => {};
+      },
+    },
+  ];
+
+  for (const scenario of cases) {
+    const { root, homes, engine } = library(t);
+    const bin = path.join(root, "bin");
+    for (const name of ["node", "npx"]) writeExecutableStandIn(bin, name);
+    const restorePath = scopeExecutableSearch(bin);
+    let unlock = () => {};
+    try {
+      const source = path.join(root, "toolkit");
+      fs.cpSync(toolkit, source, { recursive: true });
+      const servers = path.join(source, ".mcp.json");
+      fs.writeFileSync(servers, fs.readFileSync(servers, "utf8").replace('server-github"', 'server-github@2025.4.8"'));
+      const pack = engine.add(source);
+      engine.setPackageRunners(true);
+      const findPart = (label: string) => engine.parts().find((item) => "hash" in item && item.label === label) as { id: string; hash: string };
+      const runner = findPart("tool server github");
+      const hook = findPart("hook on PostToolUse matching Edit|Write");
+      engine.allowPart(runner.id, runner.hash);
+      engine.allowPart(hook.id, hook.hash);
+      engine.createProfile("Daily");
+      engine.addToProfile("Daily", pack.id);
+      engine.on("Daily");
+
+      const pluginDir = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-daily");
+      assert.ok(fs.readFileSync(path.join(pluginDir, ".mcp.json"), "utf8").includes("server-github@2025.4.8"), scenario.name);
+      assert.ok(fs.readFileSync(path.join(pluginDir, "hooks", "hooks.json"), "utf8").includes("format.js"), scenario.name);
+
+      unlock = scenario.lock(path.join(root, ".agents"));
+
+      engine.setPackageRunners(false);
+      const mcpAfter = fs.existsSync(path.join(pluginDir, ".mcp.json")) ? fs.readFileSync(path.join(pluginDir, ".mcp.json"), "utf8") : "";
+      assert.ok(!mcpAfter.includes("server-github@2025.4.8"), `${scenario.name}: withdrawn package-runner server must leave generated plugin`);
+
+      engine.denyPart(hook.id);
+      const hooksAfter = fs.existsSync(path.join(pluginDir, "hooks", "hooks.json")) ? fs.readFileSync(path.join(pluginDir, "hooks", "hooks.json"), "utf8") : "";
+      assert.ok(!hooksAfter.includes("format.js"), `${scenario.name}: denied hook must leave generated plugin`);
+    } finally {
+      unlock();
+      restorePath();
+    }
+  }
 });
