@@ -1305,23 +1305,49 @@ function pruneSaves(home: string, sets: HistoryEntry[], id: string): void {
 
 // A set that writes plain files of its own, such as one harness skill switch, kept in History like a change set so it has
 // the same Undo, conflict refusal and interrupted-write recovery. The caller holds the library write lock.
-export function applyFileSet(home: string, summary: string, files: Array<string | Target>, write: () => void, now = new Date()): string {
-  const history = readHistory(home);
+export function applyFileSet(
+  configuredHome: string,
+  summary: string,
+  files: Array<string | Target>,
+  write: (home: string) => void,
+  now = new Date(),
+  destination = publicationHome(configuredHome, lockedWriteHome()),
+): string {
+  destination.check();
+  const home = destination.base;
+  const mapHome = (file: string) => underResolved(configuredHome, home, file) ?? file;
+  const spellHome = (file: string) => underResolved(home, configuredHome, file) ?? file;
   const historyPath = path.join(home, HISTORY_FILE);
+  assertPlainHistoryFile(historyPath);
+  const history = readHistory(home);
   const historyText = readText(historyPath);
   const id = newId();
   const folder = saves(home, id);
+  const targets = files.map((file) => {
+    const target = typeof file === "string" ? { path: file } : file;
+    return { ...target, path: mapHome(target.path) };
+  });
   try {
-    const saved = capture(files.map((file) => (typeof file === "string" ? { path: file } : file)), path.join(folder, "before"));
+    destination.check();
+    const saved = capture(targets, path.join(folder, "before"));
     if (historyText !== null) fs.writeFileSync(path.join(folder, "history.json"), historyText);
+    destination.check();
     withPluginWrites(home, () => {
-      write();
-      const entry: HistoryEntry = { id, at: now.toISOString(), summary: [summary], touchesSettings: false,
-        targets: saved.map((item) => ({ ...item, after: pluginExpectedDigest(item.path) })) };
+      write(home);
+      destination.check();
+      const entry: HistoryEntry = {
+        id,
+        at: now.toISOString(),
+        summary: [summary],
+        touchesSettings: false,
+        targets: saved.map((item) => ({ ...item, path: spellHome(item.path), after: pluginExpectedDigest(item.path) })),
+      };
       atomicWrite(historyPath, JSON.stringify({ ...history, sets: [...history.sets, entry].slice(-history.keep) }, null, 2) + "\n", () => {
+        destination.check();
+        assertPlainHistoryFile(historyPath);
         if (readText(historyPath) !== historyText) throw new PackdeckError("History changed while this set ran", "CONFLICT");
       });
-    }, saved.map((item) => [item.path, item.before] as const));
+    }, saved.map((item) => [item.path, item.before] as const), undefined, () => destination.check());
   } catch (error) {
     if (!pluginRecoveryPending(home)) {
       try { removeTree(folder, true); } catch { /* The next committed set prunes unused History copies. */ }
@@ -1672,6 +1698,8 @@ const LIBRARY_TARGET_NAMES = new Set([
   "switches.json", "harness-switches.json", "state.json",
 ]);
 
+const LEGACY_HARNESS_SETTINGS_NAMES = new Set(["settings.json", "config.toml"]);
+
 function isKnownLibraryTarget(item: Saved): boolean {
   if (item.journal || item.backups || item.consent || item.pack !== undefined) return true;
   const base = path.basename(item.path);
@@ -1681,10 +1709,41 @@ function isKnownLibraryTarget(item: Saved): boolean {
   return base === "logo" && path.basename(path.dirname(path.dirname(item.path))) === "agents";
 }
 
+function resolvedKey(file: string): string {
+  const full = path.resolve(file);
+  return process.platform === "win32" ? full.toLowerCase() : full;
+}
+
+function readLegacyHarnessSwitchFiles(home: string): ReadonlySet<string> {
+  const recordPath = path.join(home, "harness-switches.json");
+  let fd: number | undefined;
+  try {
+    const named = fs.lstatSync(recordPath, { bigint: true, throwIfNoEntry: false });
+    if (!named?.isFile()) return new Set();
+    fd = fs.openSync(recordPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+    const opened = fs.fstatSync(fd, { bigint: true });
+    if (!opened.isFile() || opened.dev !== named.dev || opened.ino !== named.ino) return new Set();
+    const parsed = JSON.parse(fs.readFileSync(fd, "utf8")) as { version?: unknown; switches?: unknown };
+    if (parsed?.version !== 1 || !Array.isArray(parsed.switches)) return new Set();
+    const files = new Set<string>();
+    for (const item of parsed.switches) {
+      if (item && typeof item === "object" && typeof (item as { file?: unknown }).file === "string") {
+        files.add(resolvedKey((item as { file: string }).file));
+      }
+    }
+    return files;
+  } catch {
+    return new Set();
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+
 export function undoNewest(configuredHome: string, host: Host, expected?: string, destination = publicationHome(configuredHome, lockedWriteHome())): { id: string; steps: string[]; effects: string[]; commands: ApplyReport["commands"] } {
   destination.check();
   const home = destination.base;
-  const mapHome = (file: string) => underResolved(configuredHome, home, file) ?? file;
+  const ownedTarget = (file: string) => underResolved(configuredHome, home, file) ?? underResolved(home, home, file);
+  const mapHome = (file: string) => ownedTarget(file) ?? file;
   assertCommandsStopped(home);
   const historyPath = path.join(home, HISTORY_FILE);
   assertPlainHistoryFile(historyPath);
@@ -1692,17 +1751,30 @@ export function undoNewest(configuredHome: string, host: Host, expected?: string
   const newest = history.sets.at(-1);
   if (!newest) throw new PackdeckError("there is no set to undo", "NOT_FOUND");
   const entry = structuredClone(newest);
+  const harnessRecordPath = path.join(home, "harness-switches.json");
+  // Registered-harness switches run through applyFileSet (touchesSettings: false) and pair this library's
+  // harness-switches.json with one settings.json or config.toml file; pre-settingsFile entries omit the flag.
+  const isLegacyHarnessSwitchEntry = !entry.touchesSettings
+    && entry.targets.length === 2
+    && entry.targets.some((item) => ownedTarget(item.path) === harnessRecordPath && changed(item) && Boolean(item.after?.startsWith("f:")));
+  let legacyHarnessFiles: ReadonlySet<string> | undefined;
   for (const item of entry.targets) {
-    const mapped = underResolved(configuredHome, home, item.path);
+    const mapped = ownedTarget(item.path);
     if (mapped !== null) {
       item.path = mapped;
       continue;
     }
-    if (underResolved(home, home, item.path) !== null) continue;
     // Any target outside both the configured home and the pinned library is allowed only when it is an explicit
-    // external target or a legacy pre-settingsFile agent settings entry, never an unmarked library file from another home.
+    // external target, a legacy pre-settingsFile agent settings entry, or a legacy pre-settingsFile registered-harness
+    // switch target recorded in this library's harness-switches.json, never an unmarked library file from another home.
     const explicitExternal = Boolean(item.settingsFile || item.agentSettings !== undefined || item.grokCopy || item.allowsLink !== undefined);
-    const legacyExternalSettings = entry.touchesSettings && !isKnownLibraryTarget(item) && isSettingsTarget(item, home);
+    const legacyHarnessSettings = isLegacyHarnessSwitchEntry
+      && !isKnownLibraryTarget(item)
+      && isSettingsTarget(item, home)
+      && LEGACY_HARNESS_SETTINGS_NAMES.has(path.basename(item.path))
+      && (legacyHarnessFiles ??= readLegacyHarnessSwitchFiles(home)).has(resolvedKey(item.path));
+    const legacyExternalSettings = (entry.touchesSettings && !isKnownLibraryTarget(item) && isSettingsTarget(item, home))
+      || legacyHarnessSettings;
     if (!explicitExternal && !legacyExternalSettings) {
       throw new PackdeckError(`Undo is refused and nothing changed: ${item.path} does not belong to this Packdeck library`, "REFUSED");
     }

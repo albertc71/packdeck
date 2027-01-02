@@ -1,25 +1,27 @@
-// Change-set writes (packdeck.plugins.apply, such as the desktop ProfileImpact preview dialog), their Undo,
-// and interrupted-write recovery succeed when Packdeck's own home folder (~/.packdeck) is a symlink or beneath
-// a linked parent, while still refusing symlinks below the resolved Packdeck home, dangling home links, linked
-// agent settings files on Apply, post-Apply linked agent homes on Undo, foreign copied-library targets/quarantine
-// copies, and home-link redirects across locking, capture, writes, History publication, durable commit, and recovery.
+// Change-set writes (packdeck.plugins.apply, such as the desktop ProfileImpact preview dialog), file-set writes
+// (applyFileSet), their Undo (including legacy pre-settingsFile registered-harness switches), and interrupted-write
+// recovery succeed when Packdeck's own home folder (~/.packdeck) is a symlink or beneath a linked parent, while still
+// refusing symlinks below the resolved Packdeck home, dangling home links, linked agent settings files on Apply,
+// post-Apply linked agent homes on Undo, foreign copied-library targets/quarantine copies, forged unmarked targets,
+// and home-link redirects across locking, capture, writes, History publication, durable commit, and recovery.
 //
 // Checks in this file:
 // 1. Bounded layout, copied-home, case-only, and descendant-link checks:
 //    - Across plain, linked-home, and linked-parent layouts, previewed profile switches, multi-op library/agent
-//      change sets, and Undo match; Undo works on History recorded before ~/.packdeck became a link and on a
-//      case-only PACKDECK_HOME reopening on case-insensitive volumes without following descendant links.
+//      change sets, applyFileSet, and Undo (including legacy pre-settingsFile registered-harness switches) match;
+//      Undo works on History recorded before ~/.packdeck became a link and on a case-only PACKDECK_HOME reopening
+//      on case-insensitive volumes without following descendant links.
 //    - Copying a linked library keeps Undo inside the copy when configured spelling matches, refuses Undo when
-//      unmarked History targets come from a different configured spelling, and refuses pack/agent removal when a
-//      quarantinePath points outside the locked library.
+//      unmarked History targets come from a different configured spelling or forged foreign targets, and refuses
+//      pack/agent removal when a quarantinePath points outside the locked library.
 //    - Every tested symlink below the resolved Packdeck home (including staged-sets on Apply/Undo and readLogo with
 //      a valid canonical SVG hash), dangling home link, linked/dangling agent settings file on Apply, and post-Apply
 //      linked agent home on Undo are refused without modifying external targets.
 // 2. Real-engine replays of the bounded event-order spec (evidence/changeset-order-spec.mjs):
-//    - Redirect after acquiring .write-lock before callback (Apply, Undo, stagedSets.decide, stagedSets.undo);
-//    - Redirect after capture before withPluginWrites starts (Apply);
-//    - Redirect mid-Apply (settings and library-only), mid-Undo, and between History publication and durable journal
-//      commit (Apply and Undo);
+//    - Redirect after acquiring .write-lock before callback (Apply, applyFileSet, Undo, stagedSets.decide, stagedSets.undo);
+//    - Redirect after capture before withPluginWrites starts (Apply, applyFileSet);
+//    - Redirect mid-Apply (settings and library-only), mid-applyFileSet, mid-Undo, and between History publication
+//      and durable journal commit (Apply, applyFileSet, and Undo);
 //    - Abrupt child-process mid-write crash -> linked-home approval withdrawal -> locked recovery rebuilding plugins.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -30,13 +32,15 @@ import { pathToFileURL } from "node:url";
 import { loadApprovals, saveApprovals } from "../src/approvals.ts";
 import { checkedLogo, logoHash, readLogo } from "../src/agent-logo.ts";
 import { openEngine } from "../src/engine.ts";
+import { RECORD_FILE, recordText, switchRecord, type Binding } from "../src/harness-switch.ts";
 import { validateImport } from "../src/import-draft.ts";
 import { defaultHomes, entityAllowRoots, packFilesRoot } from "../src/paths.ts";
-import { applyChangeSet, undoNewest } from "../src/plugins.ts";
+import { applyChangeSet, applyFileSet, undoNewest } from "../src/plugins.ts";
 import { writeDigest } from "../src/plugin-writes.ts";
 import { quarantineSkill } from "../src/quarantine.ts";
 import { removeTree } from "../src/remove-tree.ts";
 import { loadPacks, loadProfiles, loadQuarantine, PackdeckError } from "../src/store.ts";
+import { atomicWrite, atomicWriteSettings, withWriteLock } from "../src/transaction.ts";
 import { installStandIns, stripAgentEnv } from "./agent-env.ts";
 import { canLinkFiles } from "./link-swap.ts";
 import { scratchFolder } from "./scratch-folder.ts";
@@ -1314,4 +1318,362 @@ test("approval withdrawal through a linked home after an interrupted change set 
   assert.match(fs.readFileSync(path.join(grokPluginDir, "commands", "draft-notes.md"), "utf8"), /Draft release notes/);
   assert.equal(fs.existsSync(path.join(pluginDir, ".mcp.json")), false, "withdrawn server stripped from generated plugin");
   assert.equal(fs.existsSync(path.join(grokPluginDir, ".mcp.json")), false, "withdrawn server stripped from Grok copy");
+});
+
+test("applyFileSet and legacy pre-settingsFile registered-harness Undo succeed across linked homes while preserving cross-library confinement and redirect rollback", (t) => {
+  const posix = process.platform !== "win32";
+  const allowFileLinks = canLinkFiles(t, scratchFolder(t, "packdeck-fileset-link-probe-"));
+  const formats = [
+    {
+      template: "json-disabled-list" as const,
+      fileName: "settings.json",
+      field: "skills.disabled",
+      before: '{"skills":{"disabled":["beta"]}}\n',
+      after: '{"skills":{"disabled":["beta","alpha"]}}\n',
+    },
+    {
+      template: "toml-disabled-list" as const,
+      fileName: "config.toml",
+      field: "skills.disabled",
+      before: '[skills]\ndisabled = ["beta"]\n',
+      after: '[skills]\ndisabled = ["beta", "alpha"]\n',
+    },
+  ];
+
+  function runHarnessFileSet(configuredHome: string, orbitDir: string, spec: typeof formats[number], existingSwitches: ReturnType<typeof switchRecord>[] = []) {
+    const settingsPath = path.join(orbitDir, spec.fileName);
+    const orbitStat = fs.statSync(orbitDir, { bigint: true });
+    const binding: Binding = {
+      agent: "agent:orbit",
+      name: "Orbit",
+      reload: "Restart Orbit.",
+      template: spec.template,
+      file: settingsPath,
+      field: spec.field,
+      folders: [],
+      identity: `${orbitStat.dev}:${orbitStat.ino}`,
+    };
+    const record = path.join(configuredHome, RECORD_FILE);
+    return withWriteLock(configuredHome, () =>
+      applyFileSet(
+        configuredHome,
+        `Switch alpha off for Orbit in ${settingsPath}`,
+        [record, { path: settingsPath, settingsFile: true }],
+        (resolvedHome) => {
+          atomicWrite(path.join(resolvedHome, RECORD_FILE), recordText([...existingSwitches, switchRecord(binding, "alpha", false, spec.before, spec.after)]));
+          atomicWriteSettings(settingsPath, spec.after);
+        },
+      ));
+  }
+
+  function stripSettingsFile(targetDir: string) {
+    const historyPath = path.join(targetDir, "plugin-history.json");
+    const history = JSON.parse(fs.readFileSync(historyPath, "utf8")) as { sets: Array<{ targets: Array<Record<string, unknown>> }> };
+    for (const set of history.sets) {
+      for (const target of set.targets) delete target.settingsFile;
+    }
+    fs.writeFileSync(historyPath, JSON.stringify(history, null, 2) + "\n");
+  }
+
+  // 1. applyFileSet + Undo (both modern settingsFile: true and legacy pre-settingsFile) across all 3 home layouts and JSON/TOML.
+  for (const layout of LAYOUTS) {
+    for (const spec of formats) {
+      for (const legacy of [false, true]) {
+        const { root, homes, target, engine } = makeFixture(t, layout);
+        const orbitDir = path.join(root, ".orbit");
+        fs.mkdirSync(orbitDir, { recursive: true });
+        const settingsPath = path.join(orbitDir, spec.fileName);
+        fs.writeFileSync(settingsPath, spec.before);
+        if (posix) fs.chmodSync(settingsPath, 0o600);
+
+        const setId = runHarnessFileSet(homes.packdeck, orbitDir, spec);
+        assert.equal(fs.readFileSync(settingsPath, "utf8"), spec.after);
+        assert.ok(fs.existsSync(path.join(target, RECORD_FILE)));
+
+        // Library-owned target in plugin-history.json keeps configured-home spelling; external settings stays as written.
+        const rawHistory = JSON.parse(fs.readFileSync(path.join(target, "plugin-history.json"), "utf8")) as {
+          sets: Array<{ id: string; touchesSettings: boolean; targets: Array<{ path: string; settingsFile?: boolean }> }>;
+        };
+        assert.equal(rawHistory.sets[0].touchesSettings, false);
+        assert.equal(rawHistory.sets[0].targets[0].path, path.join(homes.packdeck, RECORD_FILE));
+        assert.equal(rawHistory.sets[0].targets[1].path, settingsPath);
+
+        if (legacy) stripSettingsFile(target);
+
+        const undone = engine.plugins.undo(setId);
+        assert.equal(undone.id, setId);
+        assert.equal(fs.readFileSync(settingsPath, "utf8"), spec.before, `${layout} ${spec.template} legacy=${legacy}`);
+        assert.equal(fs.existsSync(path.join(target, RECORD_FILE)), false);
+        assert.equal(engine.plugins.history().sets.length, 0);
+        if (posix) assert.equal(fs.lstatSync(settingsPath).mode & 0o777, 0o600);
+      }
+    }
+  }
+
+  // 2. Legacy registered-harness Undo recorded before ~/.packdeck became a symlink, plus post-switch tightening.
+  {
+    const { root, homes, engine } = makeFixture(t, "plain");
+    const orbitDir = path.join(root, ".orbit");
+    fs.mkdirSync(orbitDir, { recursive: true });
+    const settingsPath = path.join(orbitDir, formats[0].fileName);
+    fs.writeFileSync(settingsPath, formats[0].before);
+    if (posix) fs.chmodSync(settingsPath, 0o644);
+    const setId = runHarnessFileSet(homes.packdeck, orbitDir, formats[0]);
+    if (posix) fs.chmodSync(settingsPath, 0o600);
+    stripSettingsFile(homes.packdeck);
+
+    const relocated = path.join(root, "relocated-harness-home");
+    fs.renameSync(homes.packdeck, relocated);
+    fs.symlinkSync(relocated, homes.packdeck, "junction");
+    const linkedEngine = openEngine({ home: homes.packdeck, homes, allowRoots: entityAllowRoots(homes), registerWithCli: false });
+    const undone = linkedEngine.plugins.undo(setId);
+    assert.equal(undone.id, setId);
+    assert.equal(fs.readFileSync(settingsPath, "utf8"), formats[0].before);
+    assert.equal(fs.existsSync(path.join(relocated, RECORD_FILE)), false);
+    if (posix) assert.equal(fs.lstatSync(settingsPath).mode & 0o777, 0o600, "post-switch tightening kept on legacy Undo");
+    assert.equal(linkedEngine.plugins.history().sets.length, 0);
+  }
+
+  // 3. Copied linked library keeps legacy registered-harness Undo inside the copy when configured spelling matches,
+  // and refuses when copied under a different configured spelling.
+  {
+    const { root, homes, target: libA } = makeFixture(t, "linked home");
+    const orbitDir = path.join(root, ".orbit");
+    fs.mkdirSync(orbitDir, { recursive: true });
+    const settingsPath = path.join(orbitDir, formats[0].fileName);
+    fs.writeFileSync(settingsPath, formats[0].before);
+    const setId = runHarnessFileSet(homes.packdeck, orbitDir, formats[0]);
+    stripSettingsFile(libA);
+
+    const libB = path.join(root, "packdeck-harness-copy");
+    fs.cpSync(libA, libB, { recursive: true, verbatimSymlinks: true });
+    const beforeA = writeDigest(libA);
+    fs.unlinkSync(homes.packdeck);
+    fs.symlinkSync(libB, homes.packdeck, "junction");
+
+    const copiedEngine = openEngine({ home: homes.packdeck, homes, allowRoots: entityAllowRoots(homes), registerWithCli: false });
+    const undone = copiedEngine.plugins.undo(setId);
+    assert.equal(undone.id, setId);
+    assert.equal(writeDigest(libA), beforeA, "original library untouched when copied linked library undoes legacy harness switch");
+    assert.equal(fs.existsSync(path.join(libA, RECORD_FILE)), true);
+    assert.equal(fs.existsSync(path.join(libB, RECORD_FILE)), false);
+    assert.equal(fs.readFileSync(settingsPath, "utf8"), formats[0].before);
+  }
+  {
+    const orig = makeFixture(t, "plain");
+    const orbitDir = path.join(orig.root, ".orbit");
+    fs.mkdirSync(orbitDir, { recursive: true });
+    const settingsPath = path.join(orbitDir, formats[0].fileName);
+    fs.writeFileSync(settingsPath, formats[0].before);
+    const setId = runHarnessFileSet(orig.homes.packdeck, orbitDir, formats[0]);
+    stripSettingsFile(orig.target);
+    const beforeOrig = writeDigest(orig.target);
+
+    const otherRoot = scratchFolder(t, "packdeck-foreign-harness-");
+    const otherHomes = defaultHomes(otherRoot);
+    const copiedLib = path.join(otherRoot, "copied-packdeck");
+    fs.cpSync(orig.target, copiedLib, { recursive: true, verbatimSymlinks: true });
+    fs.symlinkSync(copiedLib, otherHomes.packdeck, "junction");
+    const beforeCopied = writeDigest(copiedLib);
+
+    const otherEngine = openEngine({ home: otherHomes.packdeck, homes: otherHomes, allowRoots: entityAllowRoots(otherHomes), registerWithCli: false });
+    assert.throws(
+      () => otherEngine.plugins.undo(setId),
+      (error: unknown) => error instanceof PackdeckError && error.cliCode === "REFUSED" && /does not belong to this Packdeck library/.test(error.message),
+    );
+    assert.equal(writeDigest(orig.target), beforeOrig, "original library untouched on foreign legacy harness Undo");
+    assert.equal(writeDigest(copiedLib), beforeCopied, "copied library untouched on foreign legacy harness Undo");
+    assert.equal(fs.readFileSync(settingsPath, "utf8"), formats[0].after, "external harness settings untouched on refusal");
+  }
+
+  // 4. Forged touchesSettings: false entries pairing owned harness-switches.json with unrecorded or non-harness foreign
+  // files (including a foreign library's settings.json, unknown library file, 3-target list, or unchanged record) stay refused.
+  {
+    const foreign = makeFixture(t, "plain");
+    const foreignProfiles = path.join(foreign.target, "profiles.json");
+    const foreignBindings = path.join(foreign.target, "bindings.json");
+    const foreignSettings = path.join(foreign.target, "settings.json");
+    fs.writeFileSync(foreignBindings, '{"version":1,"bindings":[]}\n');
+    fs.writeFileSync(foreignSettings, '{"singleSkillSwitch":"on"}\n');
+    const beforeForeign = writeDigest(foreign.target);
+
+    const cases: Array<{ name: string; mutate: (entry: { targets: Array<Record<string, unknown>> }, beforeCopy: string) => void }> = [
+      {
+        name: "foreign profiles.json",
+        mutate: (entry, beforeCopy) => {
+          fs.writeFileSync(beforeCopy, '{"version":1,"profiles":[]}\n');
+          entry.targets[1] = { path: foreignProfiles, before: writeDigest(beforeCopy), after: writeDigest(foreignProfiles) };
+        },
+      },
+      {
+        name: "foreign unmarked bindings.json",
+        mutate: (entry, beforeCopy) => {
+          fs.writeFileSync(beforeCopy, '{"version":1,"bindings":[{"forged":true}]}\n');
+          entry.targets[1] = { path: foreignBindings, before: writeDigest(beforeCopy), after: writeDigest(foreignBindings) };
+        },
+      },
+      {
+        name: "unrecorded foreign settings.json",
+        mutate: (entry, beforeCopy) => {
+          fs.writeFileSync(beforeCopy, '{"singleSkillSwitch":"off"}\n');
+          entry.targets[1] = { path: foreignSettings, before: writeDigest(beforeCopy), after: writeDigest(foreignSettings) };
+        },
+      },
+      {
+        name: "three-target entry appending foreign settings.json",
+        mutate: (entry, beforeCopy) => {
+          const extraCopy = path.join(path.dirname(beforeCopy), "2");
+          fs.writeFileSync(extraCopy, '{"singleSkillSwitch":"off"}\n');
+          entry.targets.push({ path: foreignSettings, before: writeDigest(extraCopy), after: writeDigest(foreignSettings) });
+        },
+      },
+      {
+        name: "unchanged harness-switches.json paired with recorded settings.json",
+        mutate: (entry) => {
+          entry.targets[0].before = entry.targets[0].after;
+        },
+      },
+    ];
+
+    for (const testCase of cases) {
+      const fx = makeFixture(t, "linked home");
+      const orbitDir = path.join(fx.root, ".orbit");
+      fs.mkdirSync(orbitDir, { recursive: true });
+      const orbitSettings = path.join(orbitDir, formats[0].fileName);
+      fs.writeFileSync(orbitSettings, formats[0].before);
+      const setId = runHarnessFileSet(fx.homes.packdeck, orbitDir, formats[0]);
+      stripSettingsFile(fx.target);
+
+      const historyPath = path.join(fx.target, "plugin-history.json");
+      const history = JSON.parse(fs.readFileSync(historyPath, "utf8")) as { sets: Array<{ targets: Array<Record<string, unknown>> }> };
+      const beforeCopy = path.join(fx.target, "plugin-history", setId, "before", "1");
+      testCase.mutate(history.sets[0], beforeCopy);
+      fs.writeFileSync(historyPath, JSON.stringify(history, null, 2) + "\n");
+      const beforeFx = writeDigest(fx.target);
+
+      assert.throws(
+        () => fx.engine.plugins.undo(setId),
+        (error: unknown) => error instanceof PackdeckError && error.cliCode === "REFUSED" && /does not belong to this Packdeck library/.test(error.message),
+        `expected cross-library refusal for ${testCase.name}`,
+      );
+      assert.equal(writeDigest(foreign.target), beforeForeign, `foreign library untouched for ${testCase.name}`);
+      assert.equal(writeDigest(fx.target), beforeFx, `local library untouched for ${testCase.name}`);
+      assert.equal(fs.readFileSync(orbitSettings, "utf8"), formats[0].after, `orbit settings untouched for ${testCase.name}`);
+    }
+  }
+
+  // 5. applyFileSet refuses dangling home links and symlinks below resolved home, and legacy Undo refuses symlinked harness-switches.json.
+  {
+    const root = scratchFolder(t, "packdeck-fileset-dangling-");
+    const dangling = path.join(root, ".packdeck");
+    fs.symlinkSync(path.join(root, "missing"), dangling, "junction");
+    assert.throws(
+      () => applyFileSet(dangling, "dangling", [path.join(dangling, RECORD_FILE)], () => {}),
+      (error: unknown) => error instanceof PackdeckError && error.cliCode === "REFUSED" && /reached through a link/.test(error.message),
+    );
+  }
+  {
+    const fx = makeFixture(t, "linked home");
+    const outsideHistory = path.join(fx.root, "outside-fileset-history");
+    fs.mkdirSync(outsideHistory);
+    fs.writeFileSync(path.join(outsideHistory, "sentinel.txt"), "keep\n");
+    const beforeOutside = writeDigest(outsideHistory);
+    fs.symlinkSync(outsideHistory, path.join(fx.target, "plugin-history"), "junction");
+    const orbitDir = path.join(fx.root, ".orbit");
+    fs.mkdirSync(orbitDir, { recursive: true });
+    const settingsPath = path.join(orbitDir, formats[0].fileName);
+    fs.writeFileSync(settingsPath, formats[0].before);
+    assert.throws(() => runHarnessFileSet(fx.homes.packdeck, orbitDir, formats[0]), /not reached through a plain directory/);
+    assert.equal(writeDigest(outsideHistory), beforeOutside);
+    assert.equal(fs.readFileSync(settingsPath, "utf8"), formats[0].before);
+  }
+  if (allowFileLinks) {
+    const fx = makeFixture(t, "linked home");
+    const orbitDir = path.join(fx.root, ".orbit");
+    fs.mkdirSync(orbitDir, { recursive: true });
+    const settingsPath = path.join(orbitDir, formats[0].fileName);
+    fs.writeFileSync(settingsPath, formats[0].before);
+    const outsideHistFile = path.join(fx.root, "outside-history.json");
+    fs.writeFileSync(outsideHistFile, '{"version":1,"keep":20,"sets":[]}\n');
+    const beforeOutside = writeDigest(outsideHistFile);
+    fs.symlinkSync(outsideHistFile, path.join(fx.target, "plugin-history.json"), "file");
+    assert.throws(
+      () => runHarnessFileSet(fx.homes.packdeck, orbitDir, formats[0]),
+      (error: unknown) => error instanceof PackdeckError && error.cliCode === "REFUSED" && /not a plain file/.test(error.message),
+    );
+    assert.equal(writeDigest(outsideHistFile), beforeOutside);
+    assert.equal(fs.readFileSync(settingsPath, "utf8"), formats[0].before);
+
+    // Symlinked harness-switches.json below resolved home refused on legacy Undo without following the link.
+    const fx2 = makeFixture(t, "linked home");
+    const orbit2 = path.join(fx2.root, ".orbit");
+    fs.mkdirSync(orbit2, { recursive: true });
+    const settings2 = path.join(orbit2, formats[0].fileName);
+    fs.writeFileSync(settings2, formats[0].before);
+    const setId = runHarnessFileSet(fx2.homes.packdeck, orbit2, formats[0]);
+    stripSettingsFile(fx2.target);
+    const movedRecord = path.join(fx2.root, "moved-harness-switches.json");
+    fs.renameSync(path.join(fx2.target, RECORD_FILE), movedRecord);
+    fs.symlinkSync(movedRecord, path.join(fx2.target, RECORD_FILE), "file");
+    const beforeMoved = writeDigest(movedRecord);
+    assert.throws(
+      () => fx2.engine.plugins.undo(setId),
+      (error: unknown) => error instanceof PackdeckError && error.cliCode === "REFUSED" && /does not belong to this Packdeck library/.test(error.message),
+    );
+    assert.equal(writeDigest(movedRecord), beforeMoved);
+    assert.equal(fs.readFileSync(settings2, "utf8"), formats[0].after);
+  }
+
+  // 6. applyFileSet refuses home-link redirects across lock acquisition, post-capture pre-write, mid-write, and durable commit.
+  for (const stage of ["lock", "post-capture", "mid-write", "post-history"] as const) {
+    const libA = makeFixture(t, "linked home");
+    const orbitDir = path.join(libA.root, ".orbit");
+    fs.mkdirSync(orbitDir, { recursive: true });
+    const settingsPath = path.join(orbitDir, formats[0].fileName);
+    fs.writeFileSync(settingsPath, formats[0].before);
+    // Seed History so post-capture history.json write fires on stage === "post-capture".
+    libA.engine.plugins.apply({ operations: [{ op: "add", id: "profile:Seed" }] });
+    const libB = path.join(libA.root, `libB-fileset-${stage}`);
+    fs.cpSync(libA.target, libB, { recursive: true, verbatimSymlinks: true });
+    const beforeA = writeDigest(libA.target);
+    const beforeB = writeDigest(libB);
+
+    let redirected = false;
+    let startedJournal = false;
+    const redirect = () => {
+      redirected = true;
+      fs.unlinkSync(libA.homes.packdeck);
+      fs.symlinkSync(libB, libA.homes.packdeck, "junction");
+    };
+
+    const realRename = fs.renameSync;
+    const realWriteFile = fs.writeFileSync;
+    const mockRename = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+      if (stage === "post-capture" && String(to) === path.join(libA.target, ".plugin-write.json")) startedJournal = true;
+      realRename(from, to);
+      if (!redirected && stage === "lock" && String(to) === path.join(libA.target, ".write-lock")) redirect();
+      if (!redirected && stage === "mid-write" && String(to) === path.join(libA.target, RECORD_FILE)) redirect();
+      if (!redirected && stage === "post-history" && String(to) === path.join(libA.target, "plugin-history.json")) redirect();
+    });
+    const mockWrite = t.mock.method(fs, "writeFileSync", ((file: fs.PathOrFileDescriptor, data: string | NodeJS.ArrayBufferView, options?: fs.WriteFileOptions) => {
+      realWriteFile(file, data, options);
+      if (!redirected && stage === "post-capture" && typeof file === "string" && file.endsWith(`${path.sep}history.json`) && file.includes(`${path.sep}plugin-history${path.sep}`)) {
+        redirect();
+      }
+    }) as typeof fs.writeFileSync);
+
+    assert.throws(
+      () => runHarnessFileSet(libA.homes.packdeck, orbitDir, formats[0]),
+      (error: unknown) => error instanceof PackdeckError && error.cliCode === "REFUSED" && /moved while Packdeck was writing it/.test(error.message),
+      `expected redirect refusal during applyFileSet (${stage})`,
+    );
+    mockRename.mock.restore();
+    mockWrite.mock.restore();
+    assert.equal(redirected, true, `redirect triggered (${stage})`);
+    if (stage === "post-capture") assert.equal(startedJournal, false, "applyFileSet must not start journal after post-capture redirect");
+    assert.equal(writeDigest(libA.target), beforeA, `libA untouched after applyFileSet redirect (${stage})`);
+    assert.equal(writeDigest(libB), beforeB, `libB untouched after applyFileSet redirect (${stage})`);
+    assert.equal(fs.readFileSync(settingsPath, "utf8"), formats[0].before, `external settings rolled back (${stage})`);
+    assert.equal(fs.existsSync(path.join(libA.target, ".write-lock")), false);
+  }
 });
