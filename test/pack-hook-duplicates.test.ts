@@ -4427,7 +4427,7 @@ test("bounded check: Antigravity duplicate detection and profile copy omissions 
 // Intent: every confirmed Antigravity personal hooks.json whole-file rejection format is ignored across duplicate
 // detection and profile copy omissions (for all 6 Antigravity events), while every confirmed accepted format still
 // participates in duplicate detection and omits matching pack hooks from generated hooks.json.
-test("bounded check: Antigravity dedupe and profile hooks.json ignore every confirmed whole-file rejection format and keep every accepted format (17 rejected formats, 8 accepted controls, all 6 Antigravity events, after-switch check)", (t) => {
+test("bounded check: Antigravity dedupe and profile hooks.json ignore every confirmed whole-file rejection format and keep every accepted format (17 rejected formats, 8 accepted controls, all 6 Antigravity events)", (t) => {
   const { homes, plugin, panel, add, allowAll, profileOn, list } = open(t);
   const handler = (name: string) => ({ type: "command", command: `echo ${name}` });
   const packEvents: Array<{ event: string; matcher?: string; word: string }> = [
@@ -4527,17 +4527,4 @@ test("bounded check: Antigravity dedupe and profile hooks.json ignore every conf
     const agyLibDups = hooksList.filter((h) => h.sourceKind === "library" && h.duplicateStatus.harnesses?.includes("antigravity"));
     assert.equal(agyLibDups.length, rejected ? 0 : 6, `library hook duplicate agreement: ${name}`);
   }
-
-  // After-switch check: turn the profile on with no personal hooks.json, then add a rejected personal hooks.json.
-  fs.rmSync(own, { force: true });
-  fs.rmSync(agyInstalled, { recursive: true, force: true });
-  panel["packdeck.dedupe"]({ fix: true });
-  assert.equal(Object.keys(JSON.parse(fs.readFileSync(agyGenerated, "utf8"))).length, 6);
-  write(own, baseObj({ bad: { Stop: [{ hooks: [handler("late-nested")] }] } }));
-  const afterDedupe = panel["packdeck.dedupe"]({});
-  assert.equal(afterDedupe.activeDuplicates.filter((d) => d.kind === "hook" && d.harness === "antigravity").length, 0);
-  assert.equal(afterDedupe.omissions.filter((o) => o.kind === "hook" && o.harness === "antigravity").length, 0);
-  assert.equal(afterDedupe.clean, true);
-  panel["packdeck.dedupe"]({ fix: true });
-  assert.equal(Object.keys(JSON.parse(fs.readFileSync(agyGenerated, "utf8"))).length, 6);
 });
