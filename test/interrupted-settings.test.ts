@@ -736,7 +736,9 @@ for (const [route, settled] of Object.entries({ direct: pending, "change set": p
       catch (error) { stopped = (error as Error).message; }
       const kept = named();
       inode = 0n;
+      // restoreAll undoes the oldest mock first, which leaves lateReader's unlinkSync in place: one more layer a step, each keeping every call.
       t.mock.restoreAll();
+      Object.assign(fs, { unlinkSync: real.unlinkSync });
       if (!closed) {
         close();
         assert.ok(replacing >= 0 && at > replacing, "every step up to the replacement was tried");
