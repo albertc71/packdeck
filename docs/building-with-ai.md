@@ -11,7 +11,7 @@
 Then:
 
 1. Run `packdeck stage build --text <request>`.
-2. Run `packdeck request <draft-id>`. It prints the whole built-in build prompt, with your words and the agents in it, for you to read and copy. On standard error it also prints the `packdeck send` command that would send the prompt through a connected AI instead. Packdeck sends it only when you run that command (see [AI routes and Send](ai-routes.md)). The fix and review requests below work the same way.
+2. Run `packdeck request <draft-id>`. It prints the whole built-in build prompt, with your words and the agents in it, for you to read and copy. On standard error it also prints the `packdeck send` command that would send the prompt through a connected AI instead. Packdeck sends it only when you run that command (see [AI routes and Send](ai-routes.md)). The fix request below and [review requests](review-requests.md) work the same way.
 3. Save the AI's reply, unchanged, as a JSON file and run `packdeck validate <draft-id> --draft <json-file>`. Packdeck runs the built-in checks on it.
 4. If there are findings to fix, run `packdeck request <draft-id> --fix`. It prints the fix prompt with the current skill files and findings. Validate its reply, and repeat until the checks pass.
 5. Save it. Saving writes the checked files, and only those, as new files in a library pack named `built:<name>`. A build draft made through the `packdeck` command counts as agent-made, so you save it as [Build with your own agent](build-with-your-own-agent.md) describes. No profile holds the pack, so it is off until you add it to one.
