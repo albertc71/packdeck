@@ -677,4 +677,29 @@ test("example: scoped cursor restore, opt-in while stashed, and single-agent swi
     assert.throws(() => f.engine.switchNamedHooks([badEntry.id], true, "cursor"), /cannot be switched for cursor alone/, `CLI on refuses --harness cursor: ${sc.label}`);
     assert.equal(f.engine.restorePlan({ kind: "agent", agent: "cursor" }).changes.length, 0, `scoped cursor restore skips entry that breaks Grok sibling: ${sc.label}`);
   }
+
+  // Beside a malformed Grok config.toml, the Hooks list drops Grok, but hookReaders still treats Grok as a reader
+  // for a nested Cursor hook and a valid flat preToolUse hook so fixing the typo later cannot lose a hook unasked.
+  for (const [label, doc, cmd] of [
+    [
+      "nested PreToolUse beside malformed config.toml",
+      { hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "echo nested-malformed" }] }] } },
+      "echo nested-malformed",
+    ],
+    [
+      "flat preToolUse beside malformed config.toml",
+      { version: 1, hooks: { preToolUse: [{ command: "echo flat-malformed" }] } },
+      "echo flat-malformed",
+    ],
+  ] as const) {
+    const f = makeFixture(t);
+    writeFile(path.join(f.homes.grok, "config.toml"), "=broken\n");
+    writeFile(path.join(f.homes.cursor!, "hooks.json"), `${JSON.stringify(doc, null, 2)}\n`);
+    const row = f.panel["packdeck.hooks.list"]({}).find((h) => h.command === cmd)!;
+    assert.deepEqual(row.harnesses, ["cursor"], `Hooks list drops Grok while config.toml is malformed: ${label}`);
+    const ask = f.panel["packdeck.hooks.toggle"]({ id: row.id, enabled: false, harness: "cursor", singleAgent: true });
+    assert.equal(ask.changed, false, `single-agent switch asks confirmation beside malformed config.toml: ${label}`);
+    assert.deepEqual([...(ask.needsConfirmation?.readers ?? [])].sort(), ["cursor", "grok"], `confirmation names grok: ${label}`);
+    assert.throws(() => f.engine.switchNamedHooks([row.id], false, "cursor"), /cannot be switched for cursor alone/, `CLI --harness cursor refuses: ${label}`);
+  }
 });

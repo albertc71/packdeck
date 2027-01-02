@@ -5711,13 +5711,18 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
     ? parseJsonOrJsonc(stripUtf8Bom(cursorHooksBytes.toString("utf8")))
     : null;
   const cursorStrictJson = cursorHooksBytes !== null && isStrictUtf8JsonObject(cursorHooksBytes);
-  const grokCursorConfig = !grokCanReadCursor
+  const rawGrokCursorConfig = !grokCanReadCursor
     ? { cursorHookEntries: false as boolean | null, malformed: false }
     : grokLeftOut
       ? { cursorHookEntries: true as boolean | null, malformed: false }
       : cursorHooksBytes !== null || forReaders
         ? readGrokCursorConfig(homes, { skipLeftOut: forReaders })
         : { cursorHookEntries: false as boolean | null, malformed: false };
+  // When hookReaders asks who reads the file, a malformed or unreadable Grok settings layer still counts as
+  // reading (like a left-out ~/.grok) so a one-agent Cursor switch never changes a hook for Grok unasked.
+  const grokCursorConfig = forReaders && (rawGrokCursorConfig.malformed || rawGrokCursorConfig.cursorHookEntries === null)
+    ? { cursorHookEntries: true as boolean | null, malformed: false }
+    : rawGrokCursorConfig;
   const grokCursorFlatFeature = grokCursorConfig.cursorHookEntries;
   const cursorFileAnalysis = grokCanReadCursor && grokCursorFlatFeature === true && !grokCursorConfig.malformed && cursorHooksBytes !== null
     ? analyzeGrokCursorFile(cursorHooksBytes, cursorHooksFile)
