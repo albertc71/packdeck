@@ -344,7 +344,7 @@ export function closedAgentFolders(homes: Homes): ClosedFolder[] {
 // Built-in (and resolved manifest) skills folders such as ~/.claude/skills that cannot be opened while the agent's
 // own folder stays open. Manifest roots check plainFolderRoute first so a replacement symlink is never followed.
 // Folders already inside covered are dropped, and each returned entry is marked exact for leavingOut.
-export function closedSkillFolders(homes: Homes, covered: readonly ClosedFolder[] = []): ClosedFolder[] {
+export function closedSkillFolders(homes: Homes, covered: ClosedFolder[] = []): ClosedFolder[] {
   const closed = new Map<string, ClosedFolder>();
   for (const root of homes.skillRoots) {
     if (root.custom) continue;
