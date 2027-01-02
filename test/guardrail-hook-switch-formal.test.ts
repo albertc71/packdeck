@@ -472,12 +472,19 @@ test("bounded check: switching hooks off or on keeps every hook's saved guardrai
 
       for (const offSeq of offSeqs) {
         // Distinct hooks test BOTH reverse and same-order restores; identical hooks test reverse order
-        // (non-reverse restore of identical hooks is a separate restore-order issue where IDs themselves swap).
-        const restoreOrders: Array<{ name: string; order: number[] }> = offSeq.length === 2 && !layout.identical
-          ? [
-              { name: "reverse", order: [...offSeq].reverse() },
-              { name: "same-order", order: [...offSeq] },
-            ]
+        // (full non-reverse restore of identical hooks swaps IDs due to restore order) plus, for 2-hook
+        // off sequences, switching only the first hook back on (second still stashed), where IDs remain
+        // distinct and neither hook may pick up the other's guardrail.
+        const restoreOrders: Array<{ name: string; order: number[]; partial?: boolean }> = offSeq.length === 2
+          ? layout.identical
+            ? [
+                { name: "reverse", order: [...offSeq].reverse() },
+                { name: "first-back-on", order: [offSeq[0]], partial: true },
+              ]
+            : [
+                { name: "reverse", order: [...offSeq].reverse() },
+                { name: "same-order", order: [...offSeq] },
+              ]
           : [{ name: "reverse", order: [...offSeq].reverse() }];
 
         for (const restore of restoreOrders) {
@@ -491,12 +498,14 @@ test("bounded check: switching hooks off or on keeps every hook's saved guardrai
           }
 
           // While hooks are switched off, save a new guardrail on the first remaining live hook (if any).
-          const survivor = env.engine.hooks({ harness: layout.harness }).find((h) => h.kind === "command" && !h.stashed);
-          if (survivor && survivor.timeout !== undefined) {
-            const extra = `added-while-off-${survivor.timeout}`;
-            env.engine.saveHookGuardrail(survivor.id, { name: extra, expect: "deny" });
-            expected.get(survivor.timeout)!.push(extra);
-            assertExpected(`${seqTag} after save while off`, expected);
+          if (!restore.partial) {
+            const survivor = env.engine.hooks({ harness: layout.harness }).find((h) => h.kind === "command" && !h.stashed);
+            if (survivor && survivor.timeout !== undefined) {
+              const extra = `added-while-off-${survivor.timeout}`;
+              env.engine.saveHookGuardrail(survivor.id, { name: extra, expect: "deny" });
+              expected.get(survivor.timeout)!.push(extra);
+              assertExpected(`${seqTag} after save while off`, expected);
+            }
           }
 
           for (const idx of restore.order) {
@@ -709,7 +718,7 @@ test("standalone script quarantine, Antigravity named groups, shell variants, an
     assert.deepEqual(engine.hookGuardrails(zshShell.id), []);
   }
 
-  // 3b. Editing the shared script while one of two identical hooks is stashed never leaks the stashed hook's guardrails onto the live sibling.
+  // 3b. Editing the shared script while the earlier of two identical hooks is stashed never leaks the stashed hook's guardrails onto the live sibling.
   {
     const { homes, engine } = openEnv(t);
     const script = path.join(homes.claude, "hooks", "dup.mjs");
@@ -732,6 +741,63 @@ test("standalone script quarantine, Antigravity named groups, shell variants, an
     assert.deepEqual(engine.hookGuardrails(hook0.id).map((c) => c.name), ["dup-zero"]);
     assert.deepEqual(engine.hookGuardrails(liveAfterEdit.id), []);
     assert.throws(() => engine.saveHookGuardrail(liveAfterEdit.id, { name: "new", expect: "allow" }), /More than one hook shares this declaration key/);
+  }
+
+  // 3c. Editing the shared script while the later of two identical hooks is stashed keeps both hooks' occurrence slots distinct and writable.
+  {
+    const { homes, engine } = openEnv(t);
+    const script = path.join(homes.claude, "hooks", "dup-later.mjs");
+    write(script, "process.exit(0);\n");
+    const cmd = `${JSON.stringify(process.execPath)} ${JSON.stringify(script)}`;
+    write(path.join(homes.claude, "settings.json"), JSON.stringify({
+      hooks: {
+        PreToolUse: [
+          { matcher: "Bash", hooks: [{ type: "command", command: cmd, timeout: 11 }] },
+          { matcher: "Bash", hooks: [{ type: "command", command: cmd, timeout: 22 }] },
+        ],
+      },
+    }));
+    const [hook0, hook1] = engine.hooks({ harness: "claude" });
+    engine.saveHookGuardrail(hook0.id, { name: "later-zero", expect: "allow" });
+    engine.saveHookGuardrail(hook1.id, { name: "later-one", expect: "deny" });
+    engine.toggleHook(hook1.id, false);
+    write(script, "process.exit(0);\n// edited while hook1 is stashed\n");
+    const liveAfterEdit = engine.hooks({ harness: "claude" }).find((h) => !h.stashed)!;
+    assert.deepEqual(engine.hookGuardrails(liveAfterEdit.id).map((c) => c.name), ["later-zero"]);
+    assert.deepEqual(engine.hookGuardrails(hook1.id).map((c) => c.name), ["later-one"]);
+    engine.saveHookGuardrail(liveAfterEdit.id, { name: "later-zero-extra", expect: "deny" });
+    engine.saveHookGuardrail(hook1.id, { name: "later-one-extra", expect: "allow" });
+    assert.deepEqual(engine.hookGuardrails(liveAfterEdit.id).map((c) => c.name).sort(), ["later-zero", "later-zero-extra"]);
+    assert.deepEqual(engine.hookGuardrails(hook1.id).map((c) => c.name).sort(), ["later-one", "later-one-extra"]);
+  }
+
+  // 3d. When another command sharing the same script hash is also stashed alongside an alike copy and the script is edited,
+  // copies stay treated as unclear so the live copy never jumps ahead of the stashed copy's slot.
+  {
+    const { homes, engine } = openEnv(t);
+    const script = path.join(homes.claude, "hooks", "shared-hash.mjs");
+    write(script, "process.exit(0);\n");
+    const plainCmd = `${process.execPath} ${script}`;
+    const quotedCmd = `${JSON.stringify(process.execPath)} ${JSON.stringify(script)}`;
+    write(path.join(homes.claude, "settings.json"), JSON.stringify({
+      hooks: {
+        PreToolUse: [
+          { matcher: "Bash", hooks: [{ type: "command", command: quotedCmd, timeout: 11 }] },
+          { matcher: "Bash", hooks: [{ type: "command", command: plainCmd, timeout: 22 }] },
+          { matcher: "Bash", hooks: [{ type: "command", command: plainCmd, timeout: 33 }] },
+        ],
+      },
+    }));
+    const [quotedHook, plain0, plain1] = engine.hooks({ harness: "claude" });
+    engine.saveHookGuardrail(plain0.id, { name: "plain-zero", expect: "allow" });
+    engine.saveHookGuardrail(plain1.id, { name: "plain-one", expect: "deny" });
+    engine.toggleHook(quotedHook.id, false);
+    engine.toggleHook(plain0.id, false);
+    write(script, "process.exit(0);\n// edited while quoted and plain0 are stashed\n");
+    const livePlain1 = engine.hooks({ harness: "claude" }).find((h) => !h.stashed)!;
+    assert.deepEqual(engine.hookGuardrails(plain0.id).map((c) => c.name), ["plain-zero"]);
+    assert.deepEqual(engine.hookGuardrails(livePlain1.id), []);
+    assert.throws(() => engine.saveHookGuardrail(livePlain1.id, { name: "new", expect: "allow" }), /More than one hook shares this declaration key/);
   }
 
   // 4. Symlinked agent home directory (settingsPlace resolves parent dir on stash)
@@ -768,4 +834,32 @@ test("standalone script quarantine, Antigravity named groups, shell variants, an
     assert.deepEqual(engine.hookGuardrails(hookA.id).map((c) => c.name), ["link-a"]);
     assert.deepEqual(engine.hookGuardrails(hookB.id).map((c) => c.name), ["link-b"]);
   }
+});
+
+test("pre-existing v1 guardrails on two alike hooks stay isolated when both go off and the first comes back on", (t) => {
+  const { homes, engine } = openEnv(t);
+  const script = path.join(homes.claude, "hooks", "v1-alike.mjs");
+  write(script, "process.exit(0);\n");
+  const cmd = `${JSON.stringify(process.execPath)} ${JSON.stringify(script)}`;
+  write(path.join(homes.claude, "settings.json"), JSON.stringify({
+    hooks: {
+      PreToolUse: [
+        { matcher: "Bash", hooks: [{ type: "command", command: cmd, timeout: 11 }] },
+        { matcher: "Bash", hooks: [{ type: "command", command: cmd, timeout: 22 }] },
+      ],
+    },
+  }));
+  const [hook0, hook1] = engine.hooks({ harness: "claude" });
+  write(path.join(homes.packdeck, "hook-guardrails.json"), JSON.stringify({
+    version: 1,
+    cases: [
+      { id: "50000000-0000-4000-8000-000000000001", hookId: hook0.id, hookKey: legacyV1Key(hook0), name: "v1-alike-0", expect: "allow", dialect: "claude", event: "PreToolUse", stdinJson: "{}" },
+      { id: "50000000-0000-4000-8000-000000000002", hookId: hook1.id, hookKey: legacyV1Key(hook1), name: "v1-alike-1", expect: "deny", dialect: "claude", event: "PreToolUse", stdinJson: "{}" },
+    ],
+  }, null, 2));
+  engine.toggleHook(hook0.id, false);
+  engine.toggleHook(hook1.id, false);
+  engine.toggleHook(hook0.id, true);
+  assert.deepEqual(engine.hookGuardrails(hook0.id).map((c) => c.name), ["v1-alike-0"]);
+  assert.deepEqual(engine.hookGuardrails(hook1.id).map((c) => c.name), ["v1-alike-1"]);
 });

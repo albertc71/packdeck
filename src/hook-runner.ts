@@ -2537,7 +2537,8 @@ function indexGuardrailHooks(hooks: readonly HookRecord[], home: string): Guardr
   const byLegacyKey = new Map<string, HookRecord[]>();
   const byId = new Map<string, HookRecord[]>();
   const byIdBase = new Map<string, HookRecord[]>();
-  const currentBaseCounts = new Map<string, number>();
+  const idBaseCounts = new Map<string, number>();
+  const byDeclarationBase = new Map<string, HookRecord[]>();
   const eventStats = new Map<string, { count: number; maxGi: number; maxHi: number; stashed: number }>();
 
   const stashedByEvent = new Map<string, StashedHookEntry[]>();
@@ -2548,91 +2549,47 @@ function indexGuardrailHooks(hooks: readonly HookRecord[], home: string): Guardr
     else stashedByEvent.set(scope, [entry]);
   }
 
-  interface Entry {
-    hook: HookRecord;
-    ref: ReturnType<typeof legacyHookRefOf>;
-    currentBase: string;
-    legacyBase: string;
-    currentV2Key?: string;
-    legacyV2Key?: string;
-  }
-  const entries: Entry[] = [];
-  const legacyCopies = new Map<string, Entry[]>();
-  const keptHashesByBase = new Map<string, Set<string | null>>();
-
   for (const hook of hooks) {
-    const ref = legacyHookRefOf(hook);
-    const currentBase = guardrailDeclarationBase(hook, hook.matcher);
-    const legacyBase = ref ? guardrailDeclarationBase(hook, ref.legacyMatcher) : currentBase;
-    const entry: Entry = { hook, ref, currentBase, legacyBase };
-    entries.push(entry);
-    currentBaseCounts.set(currentBase, (currentBaseCounts.get(currentBase) ?? 0) + 1);
-    const group = legacyCopies.get(legacyBase);
-    if (group) group.push(entry);
-    else legacyCopies.set(legacyBase, [entry]);
-  }
-
-  const reservedV2Keys = new Set<string>();
-  for (const [legacyBase, group] of legacyCopies) {
-    const infos = group.map((entry) => ({ entry, ...inlineIdInfo(entry.ref?.legacyId ?? entry.hook.id) }));
-    const colliding = group.length > 1 && (
-      new Set(infos.map((i) => i.occ)).size !== group.length ||
-      new Set(infos.map((i) => i.hash)).size > 1
-    );
-    infos.sort((a, b) => a.occ - b.occ);
-    infos.forEach(({ entry, hash }, idx) => {
-      const slotKey = guardrailSlotKey(legacyBase, colliding ? 0 : idx);
-      reservedV2Keys.add(slotKey);
-      if (entry.ref) {
-        entry.legacyV2Key = slotKey;
-      } else {
-        entry.currentV2Key = slotKey;
-        const hashes = keptHashesByBase.get(entry.currentBase);
-        if (hashes) hashes.add(hash);
-        else keptHashesByBase.set(entry.currentBase, new Set([hash]));
-      }
-    });
-  }
-
-  const partedByCurrentBase = new Map<string, Entry[]>();
-  for (const entry of entries) {
-    if (!entry.ref) continue;
-    const list = partedByCurrentBase.get(entry.currentBase);
-    if (list) list.push(entry);
-    else partedByCurrentBase.set(entry.currentBase, [entry]);
-  }
-  for (const [currentBase, group] of partedByCurrentBase) {
-    const infos = group.map((entry) => ({ entry, ...inlineIdInfo(entry.hook.id) }));
-    const allHashes = new Set<string | null>([...(keptHashesByBase.get(currentBase) ?? []), ...infos.map((i) => i.hash)]);
-    const colliding = (group.length > 1 && new Set(infos.map((i) => i.occ)).size !== group.length) || allHashes.size > 1;
-    infos.sort((a, b) => a.occ - b.occ);
-    let nextSlot = 0;
-    for (const { entry } of infos) {
-      if (colliding) {
-        entry.currentV2Key = guardrailSlotKey(currentBase, 0);
-        continue;
-      }
-      let candidate = guardrailSlotKey(currentBase, nextSlot);
-      while (reservedV2Keys.has(candidate)) {
-        nextSlot += 1;
-        candidate = guardrailSlotKey(currentBase, nextSlot);
-      }
-      nextSlot += 1;
-      reservedV2Keys.add(candidate);
-      entry.currentV2Key = candidate;
-    }
+    const idBase = inlineIdBase(hook.id);
+    if (idBase) idBaseCounts.set(idBase, (idBaseCounts.get(idBase) ?? 0) + 1);
+    const base = guardrailDeclarationBase(hook, hook.matcher);
+    const group = byDeclarationBase.get(base);
+    if (group) group.push(hook);
+    else byDeclarationBase.set(base, [hook]);
   }
 
   const uniqueDeclarationHooks = new Set<HookRecord>();
-  for (const entry of entries) {
-    const { hook, ref, currentV2Key, legacyV2Key, currentBase, legacyBase } = entry;
-    keyOf.set(hook, currentV2Key!);
-    addHookBucket(byCurrentKey, currentV2Key!, hook);
-    if (legacyV2Key) addHookBucket(byLegacyKey, legacyV2Key, hook);
-
-    if ((currentBaseCounts.get(currentBase) ?? 0) === 1 && (legacyCopies.get(legacyBase)?.length ?? 0) === 1) {
+  for (const [base, group] of byDeclarationBase) {
+    if (group.length === 1) {
+      const [hook] = group;
       uniqueDeclarationHooks.add(hook);
+      const slotKey = guardrailSlotKey(base, 0);
+      keyOf.set(hook, slotKey);
+      addHookBucket(byCurrentKey, slotKey, hook);
+      continue;
     }
+    const infos = group.map((hook) => ({ hook, idBase: inlineIdBase(hook.id), ...inlineIdInfo(hook.id) }));
+    const groupIdBaseCounts = new Map<string, number>();
+    for (const info of infos) {
+      if (info.idBase) groupIdBaseCounts.set(info.idBase, (groupIdBaseCounts.get(info.idBase) ?? 0) + 1);
+    }
+    const hashes = new Set(infos.map((i) => i.hash));
+    // Copies remain unambiguous by occurrence order unless two share an occurrence number, or a script edit splits
+    // hashes while another declaration outside this group shares a stashed copy's ID hash prefix.
+    const stashedSharedHash = hashes.size > 1 && infos.some(({ hook, idBase }) =>
+      hook.stashed && idBase !== null && (idBaseCounts.get(idBase) ?? 0) > (groupIdBaseCounts.get(idBase) ?? 0),
+    );
+    const colliding = new Set(infos.map((i) => i.occ)).size !== group.length || stashedSharedHash;
+    infos.sort((a, b) => a.occ - b.occ);
+    infos.forEach(({ hook }, idx) => {
+      const slotKey = guardrailSlotKey(base, colliding ? 0 : idx);
+      keyOf.set(hook, slotKey);
+      addHookBucket(byCurrentKey, slotKey, hook);
+    });
+  }
+
+  for (const hook of hooks) {
+    const ref = legacyHookRefOf(hook);
 
     addHookBucket(byId, hook.id, hook);
     const idBase = inlineIdBase(hook.id);
@@ -2712,12 +2669,14 @@ function resolveGuardrailFixture(
   const add = (hook: HookRecord) => {
     if (!seen.has(hook)) { seen.add(hook); candidates.push(hook); }
   };
-  for (const hook of index.byCurrentKey.get(fixture.hookKey) ?? []) add(hook);
+  const currentMatches = index.byCurrentKey.get(fixture.hookKey) ?? [];
+  for (const hook of currentMatches) add(hook);
   for (const hook of index.byLegacyKey.get(fixture.hookKey) ?? []) add(hook);
-  if (candidates.length === 0) {
-    // Bounded fallback for pre-existing positional v1 keys after non-reverse restores cleared earlier stash entries.
+  if (currentMatches.length === 0) {
+    // Also consider the hook whose current or legacy ID is the saved hookId when its declaration fits the legacy
+    // positional key within the bound, so a shifted alike sibling's historical position cannot claim it first.
     for (const hook of index.byId.get(fixture.hookId) ?? []) {
-      if (matchesLegacyPositionalWithinBound(index, hook, fixture.hookKey)) add(hook);
+      if (!seen.has(hook) && matchesLegacyPositionalWithinBound(index, hook, fixture.hookKey)) add(hook);
     }
     // Two distinct commands with identical script bytes share an inline ID hash prefix, so a non-reverse restore can
     // trade their occurrence suffixes while keeping the slot occupied. Match only when the declaration itself is unique.

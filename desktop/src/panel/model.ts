@@ -617,7 +617,7 @@ function sameHookDeclaration(a: HookRecord, b: HookRecord): boolean {
 }
 
 // Inline hook IDs include a short hash of script bytes, so an external edit rotates hook.id;
-// fall back to a unique declaration match (mirroring guardrailHookKey) instead of showing Hook not found.
+// fall back to a unique declaration match instead of showing Hook not found.
 export function findOpenHook(hooks: readonly HookRecord[], hookId: string, previous?: HookRecord | null): HookRecord | null {
   const exact = hooks.find((item) => item.id === hookId)
   if (exact) return exact
