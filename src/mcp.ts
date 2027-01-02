@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { activeCopies, discoverTakeovers, placesOf, publicationHome, unlistedParts, settingsPlace, type ApplyOptions } from "./apply.ts";
-import { approvedNow, loadApprovals } from "./approvals.ts";
+import { approvedNow, declinedNow, loadApprovals, loadRefusals } from "./approvals.ts";
 import { couldNotOpen, leftOutAt, refuseLeftOut } from "./closed-folders.ts";
 import { libraryCommandId } from "./commands.ts";
 import { PACKDECK_WRITES, PACKDECK_WRITES_IN_TEXT } from "./compatibility.ts";
@@ -832,23 +832,8 @@ function generatedProfilesForServer(
 
 export const LIBRARY_SERVER_HARNESSES: readonly HarnessId[] = ["claude", "codex", "grok"];
 
-function libraryServerRecord(
-  generatedIndex: GeneratedMcpIndex,
-  part: ExecPart,
-  approvals: ReturnType<typeof loadApprovals>,
-  active: { id: string; where: string; claude?: true; reader?: HarnessId }[],
-  native: { agent: string; pluginId: string }[],
-  profiles: Profile[],
-  profilesError: string | undefined,
-): McpServerRecord {
-  const agreed = approvals.some((approval) => approval.id === part.id);
-  const { activeIn, activeFor, oldCopies } = placesOf(active, part.id);
-  const isApproved = approvedNow(approvals, part);
-  const withoutCopies = part.refused ? "refused" : isApproved ? "allowed" : agreed ? "changed" : "needs-yes";
-  const approvalStatus: NonNullable<McpServerRecord["approvalStatus"]> = activeIn.length > 0 ? "still-active" : withoutCopies;
-  const emitted = isApproved && !part.refused ? generatedProfilesForServer(generatedIndex, profiles, part) : { activeProfiles: [], compatibleHarnesses: [] };
-  const activeInProfiles = emitted.activeProfiles;
-  const effectiveActive = activeIn.length > 0 || activeInProfiles.length > 0;
+// A pack server's command or address as a person may be shown it, with secret values hidden.
+export function shownLaunch(part: ExecPart): { command?: string; args?: string[]; url?: string; host: string | null; envKeys: string[]; headerKeys: string[] } {
   // Select address vs command fields by the full declaration URL_FIELDS set (url, serverUrl, httpUrl).
   const rawUrl =
     typeof part.entry.url === "string"
@@ -866,6 +851,36 @@ function libraryServerRecord(
       ? redactMcpArg(part.launch[0])
       : redactCommandString(part.command);
   const args = !hasUrlDecl && part.launch && part.launch.length > 1 ? redactMcpArgs(part.launch.slice(1)) : undefined;
+  return {
+    ...(command !== undefined ? { command } : {}),
+    ...(args !== undefined ? { args } : {}),
+    ...(urlInfo.url !== undefined ? { url: urlInfo.url } : {}),
+    host: urlInfo.host ?? part.host,
+    envKeys: redactMcpMap(part.entry.env).keys,
+    headerKeys: redactMcpMap(part.entry.headers ?? part.entry.http_headers).keys,
+  };
+}
+
+function libraryServerRecord(
+  generatedIndex: GeneratedMcpIndex,
+  part: ExecPart,
+  approvals: ReturnType<typeof loadApprovals>,
+  active: { id: string; where: string; claude?: true; reader?: HarnessId }[],
+  native: { agent: string; pluginId: string }[],
+  profiles: Profile[],
+  profilesError: string | undefined,
+): McpServerRecord {
+  const agreed = approvals.some((approval) => approval.id === part.id);
+  const { activeIn, activeFor, oldCopies } = placesOf(active, part.id);
+  const isApproved = approvedNow(approvals, part);
+  const withoutCopies = part.refused ? "refused" : isApproved ? "allowed" : agreed ? "changed" : "needs-yes";
+  const approvalStatus: NonNullable<McpServerRecord["approvalStatus"]> = activeIn.length > 0 ? "still-active" : withoutCopies;
+  const emitted = isApproved && !part.refused ? generatedProfilesForServer(generatedIndex, profiles, part) : { activeProfiles: [], compatibleHarnesses: [] };
+  const activeInProfiles = emitted.activeProfiles;
+  const effectiveActive = activeIn.length > 0 || activeInProfiles.length > 0;
+  const launch = shownLaunch(part);
+  const { command, args } = launch;
+  const urlInfo = { url: launch.url, host: launch.host };
   const envInfo = redactMcpMap(part.entry.env);
   const headerInfo = redactMcpMap(part.entry.headers ?? part.entry.http_headers);
   const transport = detectTransport(part.entry, urlInfo.url, command);
@@ -897,7 +912,7 @@ function libraryServerRecord(
     ...(command !== undefined ? { command } : {}),
     ...(args !== undefined ? { args } : {}),
     ...(urlInfo.url !== undefined ? { url: urlInfo.url } : {}),
-    host: urlInfo.host ?? part.host,
+    host: urlInfo.host,
     ...(envInfo.keys.length > 0 ? { envKeys: envInfo.keys, env: envInfo.redacted } : {}),
     ...(headerInfo.keys.length > 0 ? { headerKeys: headerInfo.keys, headers: headerInfo.redacted } : {}),
     ...(redactedWrites ? { writes: redactedWrites } : {}),
@@ -1002,6 +1017,8 @@ export interface RedactedPartSummary {
   status?: "needs-yes" | "allowed" | "changed" | "refused" | "still-active" | "kept";
   refused?: string | null;
   hash?: string;
+  // The person refused this hash on the pack's list, so Home no longer asks about it.
+  declined?: true;
   declaredIn?: string;
   loadedBy?: string[];
   activeIn?: string[];
@@ -1177,6 +1194,7 @@ export function scanMcpAndPartSummaries(
   const active = audit.audited.filter((item) => !item.kept);
   const listed = new Set<string>();
   const allowPackageRunners = packageRunnersAllowed(home);
+  const refusals = loadRefusals(home);
   for (const pack of audit.packs) {
     const filesRoot = packFilesRoot(home, pack.id);
     const native = audit.takeovers.filter((item) => item.packId === pack.id).map(({ agent, pluginId }) => ({ agent, pluginId }));
@@ -1201,6 +1219,7 @@ export function scanMcpAndPartSummaries(
             status: rec.approvalStatus,
             refused: server.refused,
             hash: server.hash,
+            ...(declinedNow(refusals, server) ? { declined: true as const } : {}),
             ...(server.inText ? { declaredIn: server.config } : {}),
             ...(rec.activeIn ? { activeIn: rec.activeIn } : {}),
             ...(rec.oldCopies ? { oldCopies: rec.oldCopies } : {}),
@@ -1226,6 +1245,7 @@ export function scanMcpAndPartSummaries(
           status,
           refused: hook.refused,
           hash: hook.hash,
+          ...(declinedNow(refusals, hook) ? { declined: true as const } : {}),
           ...(hook.inText ? { declaredIn: hook.config } : {}),
           ...(activeIn.length > 0 ? { activeIn } : {}),
           ...(oldCopies.length > 0 ? { oldCopies } : {}),

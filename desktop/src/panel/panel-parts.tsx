@@ -134,7 +134,7 @@ export type AgentLine = { harness: HarnessId; on: boolean; idle?: boolean; text:
 
 // A character that draws nothing, or turns the text around, could make a command read as another one. It shows as the
 // `packdeck` command prints it, such as \u{202e}. Line breaks and tabs can be seen as they are.
-const seen = (text: string) => text.replace(/(?![\n\t])[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, (character) => `\\u{${character.codePointAt(0)!.toString(16)}}`)
+export const seen = (text: string) => text.replace(/(?![\n\t])[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, (character) => `\\u{${character.codePointAt(0)!.toString(16)}}`)
 
 // The whole command or address, never shortened: a yes covers exactly this.
 export function RunsExactly({ what, text }: { what: string; text: string }) {

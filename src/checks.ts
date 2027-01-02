@@ -876,6 +876,18 @@ export function mcpReach(server: Pick<McpServerRecord, "relativePath" | "command
   return facts.card();
 }
 
+// The same reading for one part of a pack before it has a yes: what it declares, and every file the yes would cover.
+export function partReach(
+  part: { config: string; event?: string; command?: string; args?: string[]; url?: string; credentialNames?: string[] },
+  files: { file: string; text: string }[],
+): ReachCard {
+  const facts = new ReachFacts();
+  if (part.event !== undefined) facts.hook(part.config, part.event, part.command, part.url);
+  else facts.server(part.config, part.command, part.args, part.url, part.credentialNames);
+  for (const { file, text } of files) text.split(/\r?\n/).forEach((line, index) => facts.text(file, index + 1, line));
+  return facts.card();
+}
+
 export function skillDetails(text: string, file: string) {
   const facts = new ReachFacts();
   addReachText(facts, file, text, true);

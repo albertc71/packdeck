@@ -27,7 +27,7 @@ export interface RebuildReads {
 
 const PACKDECK_FILES = [
   "approvals.json", "bindings.json", "codex-profile-files.json", "disabled-hooks.json", "disabled-mcp.json", "held-names.json", "plugin-history.json", "plugins.json",
-  "profiles.json", "settings.json", "state.json", "switch-receipts.json", "switches.json", "tags.json", "translated-mcp.json",
+  "profiles.json", "refusals.json", "settings.json", "state.json", "switch-receipts.json", "switches.json", "tags.json", "translated-mcp.json",
   path.join("disabled", "entities.json"), path.join("disabled", "manifest.json"),
 ];
 

@@ -6,6 +6,7 @@ import { engineFromEnv, type SendStage } from "./engine.ts";
 import { liveText } from "./live-text.ts";
 import { AskRequestChanged } from "./conversation.ts";
 import { collectingSettingsErrors, PackdeckError, StopNotConfirmed } from "./store.ts";
+import type { ShownPart } from "./pack-review.ts";
 import type { SignInEvent } from "./sign-in.ts";
 import { AGENT_LABELS, DEFAULT_MODELS, SEND_OUTPUT_BYTES, sendableAgents, type AgentId } from "./ai-runner.ts";
 import { CLAUDE_DEFAULT_MODEL } from "./claude-code.ts";
@@ -139,6 +140,16 @@ function signInSessions(engine: Engine) {
 type ReplyKind = "reply" | "security" | "compatibility";
 
 type AskInput = { conversation?: string | null; text: string; library?: boolean; attachment?: string };
+
+type PackDecision = { packId: string; shown: ShownPart[]; picked: string[] };
+
+function packDecision(packId: unknown, shown: unknown, picked: unknown): [string, ShownPart[], string[]] {
+  const exact = (part: ShownPart | null) => typeof part?.id === "string" && (part.refused === null || typeof part.refused === "string") && /^[0-9a-f]{64}$/.test(String(part.hash));
+  if (typeof packId !== "string" || !Array.isArray(shown) || !shown.every(exact) || !Array.isArray(picked) || !picked.every((id) => typeof id === "string")) {
+    throw new PackdeckError("a decision on a pack's list needs the pack, the exact list shown with each SHA-256, and the picked ids");
+  }
+  return [packId, shown, picked];
+}
 
 function askInput({ conversation, text, library, attachment }: AskInput) {
   return { conversation: conversation ?? null, text, library: library === true, attachment };
@@ -811,6 +822,9 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       return engine.allowPart(id, hash);
     },
     "packdeck.part.deny": ({ id }: { id: string }) => engine.denyPart(id),
+    "packdeck.pack.review": ({ packId }: { packId: string }) => engine.packReview(packId),
+    "packdeck.pack.allow": ({ packId, shown, picked }: PackDecision) => engine.allowPack(...packDecision(packId, shown, picked)),
+    "packdeck.pack.refuse": ({ packId, shown, picked }: PackDecision) => engine.refusePack(...packDecision(packId, shown, picked)),
     "packdeck.pack.remove": ({ pack }: { pack: string }) => { const effects = engine.removePack(pack); return { removed: true, effects }; },
     "packdeck.fingerprint": () => engine.fingerprint(),
     "packdeck.profile.switch": ({ name, enabled }: { name: string; enabled: boolean }) => enabled ? engine.on(name) : engine.off(name),

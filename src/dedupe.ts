@@ -1,3 +1,4 @@
+import { isUtf8 } from "node:buffer";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
@@ -5,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { agentPluginHooksSchema } from "./agent-plugin-format.ts";
 import { approvedNow, loadApprovals, type Approval } from "./approvals.ts";
+import { codexAcceptsHooksJsonText } from "./codex-hooks.ts";
 import { COPY_HARNESSES, givenHarnesses } from "./copy-switches.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { HARNESSES, agentName, harnessSpec, loadsSkillAt } from "./harness-registry.ts";
@@ -14,7 +16,7 @@ import { antigravityExcludes, antigravityRefusedEntries, buildInstalledInventory
 import { normalizeHookEvent } from "./hook-blocking.ts";
 import { plainlyQuoted, readHookHome, unknownHome, withoutComments, type HomeReading, type HookHome } from "./hook-home.ts";
 import { antigravityPluginStates, type AntigravityPluginInspection, type AntigravityPluginState, resolveManifestSubpath, resolveWithinPlugin } from "./native-plugins.ts";
-import { insideRoot, insideSource, isPluginSlug, linkedTargets, lstatOrAbsent, packFilesRoot, pluginSlug, readRegularText, resolveHarnessHomes, skillLinkName, skillNameKey } from "./paths.ts";
+import { insideRoot, insideSource, isPluginSlug, linkedTargets, lstatOrAbsent, packFilesRoot, pluginSlug, readRegularBytes, readRegularText, resolveHarnessHomes, skillLinkName, skillNameKey } from "./paths.ts";
 import { ANTIGRAVITY_EVENTS, askedProgram, CODEX_EVENTS, COMMAND_SKILL_FILE_RE, COMMANDS_RECORD, firstLineProgram, gateFrontMatter, installedAt, isSafeRelativeCommandPath, packParts, PARTS_RECORD, PLAIN_WORD, readCommandRecord, ROOT_WORD, targetEntry, withoutQuestion, type Inventory } from "./plugin-parts.ts";
 import type { PlannedFile, PlannedSkills } from "./planned-skills.ts";
 import { parkedNames } from "./plugin-writes.ts";
@@ -1495,13 +1497,29 @@ export function isInterpreterName(token: string): boolean {
   return interpreterName(token) !== null;
 }
 
-function readJsonSafe(filePath: string, warnings: DedupeWarning[], harness?: HarnessId, within?: string, planned?: PlannedSkills): Record<string, unknown> | null {
+function readJsonSafe(
+  filePath: string,
+  warnings: DedupeWarning[],
+  harness?: HarnessId,
+  within?: string,
+  planned?: PlannedSkills,
+  opts?: { strictUtf8?: boolean; accept?: (text: string, parsed: Record<string, unknown>) => boolean },
+): Record<string, unknown> | null {
   const lstat = planned ? undefined : within !== undefined ? lstatIf(filePath) : fs.lstatSync(filePath, { throwIfNoEntry: false });
   if (!planned && !lstat) return null;
   let text: string;
   try {
     const source = planned?.textAt(filePath) ?? filePath;
-    text = typeof source === "string" ? readRegularText(source) : source.toString("utf8");
+    if (opts?.strictUtf8) {
+      const bytes = typeof source === "string" ? readRegularBytes(source) : source;
+      if (!isUtf8(bytes)) {
+        pushWarningOnce(warnings, { code: "unreadable-path", harness, path: filePath, message: `${filePath} is not valid UTF-8` });
+        return null;
+      }
+      text = bytes.toString("utf8");
+    } else {
+      text = typeof source === "string" ? readRegularText(source) : source.toString("utf8");
+    }
   } catch (error) {
     if (planned && !isGone(error)) throw error;
     if (lstat) pushLinkWarning(warnings, filePath, error, harness, lstat.isSymbolicLink());
@@ -1509,7 +1527,10 @@ function readJsonSafe(filePath: string, warnings: DedupeWarning[], harness?: Har
   }
   try {
     const raw = JSON.parse(text);
-    return raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : null;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const obj = raw as Record<string, unknown>;
+    if (opts?.accept && !opts.accept(text, obj)) return null;
+    return obj;
   } catch (error) {
     pushWarningOnce(warnings, { code: "unreadable-path", harness, path: filePath, message: `${filePath} is not valid JSON (${(error as Error).message})` });
     return null;
@@ -2712,7 +2733,7 @@ function readRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, rea
   if (cursorParsed) extractHooksFromObject(cursorParsed, "cursor", cursorHooks, items, path.dirname(cursorHooks), hookHome);
 
   const codexHooks = path.join(homes.codex, "hooks.json");
-  const codexParsed = readJsonSafe(codexHooks, warnings, "codex", homeScope);
+  const codexParsed = readJsonSafe(codexHooks, warnings, "codex", homeScope, undefined, { strictUtf8: true, accept: codexAcceptsHooksJsonText });
   if (codexParsed) extractHooksFromObject({ hooks: runHooks(Object(codexParsed.hooks), codexRuns) }, "codex", codexHooks, items, homes.codex, hookHome);
 
   const geminiHooks = path.join(homes.gemini, "hooks.json");

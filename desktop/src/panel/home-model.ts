@@ -132,7 +132,7 @@ export function homeNeeds(input: { clashes: Clash[]; parts: PartItem[]; dedupe: 
   }
   const waiting = new Map<string, PartItem[]>()
   for (const part of input.parts) {
-    if (part.status !== "needs-yes" && part.status !== "changed") continue
+    if (part.declined || (part.status !== "needs-yes" && part.status !== "changed")) continue
     const key = part.packId ?? part.root ?? part.id ?? part.name ?? ""
     const group = waiting.get(key) ?? []
     if (!group.some((other) => other.id !== undefined && other.id === part.id)) waiting.set(key, [...group, part])

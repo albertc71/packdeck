@@ -10,6 +10,7 @@ import path from "node:path";
 import { parse as parseToml } from "smol-toml";
 import { AGENT_PLUGIN_MCP_FILE, AGENT_PLUGIN_SCHEMA_1_0, AGENT_PLUGIN_SCHEMA_PREFIX, agentPluginMcpSchema } from "./agent-plugin-format.ts";
 import { closedBy, outermostClosed, type ClosedFolder } from "./closed-folders.ts";
+import { codexHookNumber, isValidCodexHooksFile } from "./codex-hooks.ts";
 import { givenHarnesses } from "./copy-switches.ts";
 import { agentName } from "./harness-registry.ts";
 import { antigravityRefusedEntries, antigravityRepeatedKeyLabels, parseAntigravityConfig } from "./harness-state.ts";
@@ -809,78 +810,6 @@ function isValidCodexLegacyManifest(manifest: Record<string, unknown>): boolean 
       if (!isOptionalText(manifest.interface[field])) return false;
     }
     if (!isOptionalStringArray(manifest.interface.capabilities) || !isOptionalStringArray(manifest.interface.screenshots)) return false;
-  }
-  return true;
-}
-
-// The last valid u64 and the first invalid one round to the same Number. Preserve integer tokens for the
-// warning check only, after the depth check: JSON.parse with a reviver traverses the entire tree recursively.
-function codexHookNumber(_key: string, value: unknown, context?: { source?: string }): unknown {
-  if (typeof value !== "number") return value;
-  const token = context?.source;
-  return token && /^\d{1,20}$/.test(token) ? BigInt(token) : value;
-}
-
-const isOptionalU64 = (value: unknown): boolean =>
-  value === undefined || value === null || (typeof value === "bigint" && value >= 0n && value < 2n ** 64n);
-const isOptionalFailurePolicy = (value: unknown): boolean =>
-  value === undefined || value === null || value === "continue" || value === "block";
-
-function isValidCodexTomlValue(value: unknown): boolean {
-  if (typeof value === "string" || typeof value === "boolean") return true;
-  // Codex rejects only unsigned integers outside TOML's signed range. serde_json represents
-  // larger-than-u64 tokens and decimal or exponent tokens as floats, not unsigned integers.
-  if (typeof value === "bigint") return value < 2n ** 63n || value >= 2n ** 64n;
-  if (typeof value === "number") return Number.isFinite(value);
-  if (Array.isArray(value)) return value.every(isValidCodexTomlValue);
-  if (isRecord(value)) return Object.values(value).every(isValidCodexTomlValue);
-  return false;
-}
-
-function isValidCodexHookHandler(value: unknown): boolean {
-  if (!isRecord(value) || typeof value.type !== "string") return false;
-  if (value.type === "prompt" || value.type === "agent") return true;
-  if (value.type === "command") {
-    if (typeof value.command !== "string") return false;
-    if (Object.hasOwn(value, "commandWindows") && Object.hasOwn(value, "command_windows")) return false;
-    if (!isOptionalText(value.commandWindows) || !isOptionalText(value.command_windows)) return false;
-    if (!isOptionalU64(value.timeout) || !isOptionalU64(value.additionalContextLimit)) return false;
-    if (value.async !== undefined && typeof value.async !== "boolean") return false;
-    if (value.includeWorkspaceRoots !== undefined && typeof value.includeWorkspaceRoots !== "boolean") return false;
-    return isOptionalText(value.statusMessage) && isOptionalFailurePolicy(value.onFailure);
-  }
-  if (value.type === "mcp_tool") {
-    if (typeof value.server !== "string" || typeof value.tool !== "string") return false;
-    if (value.input !== undefined && (!isRecord(value.input) || !Object.values(value.input).every(isValidCodexTomlValue))) return false;
-    if (!isOptionalU64(value.timeout) || !isOptionalU64(value.additionalContextLimit)) return false;
-    if (value.includeWorkspaceRoots !== undefined && typeof value.includeWorkspaceRoots !== "boolean") return false;
-    return isOptionalText(value.statusMessage) && isOptionalFailurePolicy(value.onFailure);
-  }
-  return false;
-}
-
-const CODEX_HOOK_EVENT_KEYS = [
-  "PreModelRequest", "PostModelRequest", "PreToolUse", "PermissionRequest", "PostToolUse", "PreCompact", "PostCompact",
-  "SessionStart", "SessionEnd", "UserPromptSubmit", "SubagentStart", "SubagentStop", "Stop", "Interrupt",
-] as const;
-
-// Mirrors HooksFile (deny_unknown_fields) and HookEventsToml in Codex 0.180.0.
-function isValidCodexHooksFile(value: unknown): boolean {
-  if (!isRecord(value)) return false;
-  for (const key of Object.keys(value)) {
-    if (key !== "description" && key !== "hooks") return false;
-  }
-  if (!isOptionalText(value.description)) return false;
-  if (value.hooks === undefined) return true;
-  if (!isRecord(value.hooks)) return false;
-  for (const event of CODEX_HOOK_EVENT_KEYS) {
-    const groups = value.hooks[event];
-    if (groups === undefined) continue;
-    if (!Array.isArray(groups)) return false;
-    for (const group of groups) {
-      if (!isRecord(group) || !isOptionalText(group.matcher)) return false;
-      if (group.hooks !== undefined && (!Array.isArray(group.hooks) || !group.hooks.every(isValidCodexHookHandler))) return false;
-    }
   }
   return true;
 }

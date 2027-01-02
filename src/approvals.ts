@@ -43,3 +43,40 @@ export function saveApprovals(home: string, approvals: Approval[], withdraw?: "a
 export function approvedNow(approvals: Approval[], part: { id: string; hash: string; refused: string | null }): boolean {
   return part.refused === null && approvals.some((approval) => approval.id === part.id && approval.hash === part.hash);
 }
+
+// A person's no to one hook or tool server as it was shown. It only stops Packdeck asking until that hash changes;
+// nothing runs or stops because of it, so a record that cannot be read is treated as none and the part is asked again.
+export interface Refusal {
+  id: string;
+  packId: string;
+  hash: string;
+  at: string;
+}
+
+function refusalFile(home: string): string {
+  return path.join(home, "refusals.json");
+}
+
+export function loadRefusals(home: string): Refusal[] {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(refusalFile(home), "utf8")) as { refusals?: unknown };
+    return Array.isArray(parsed.refusals) ? (parsed.refusals as Refusal[]).filter((item) => [item?.id, item?.packId, item?.hash].every((field) => typeof field === "string")) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function declinedNow(refusals: Refusal[], part: { id: string; hash: string }): boolean {
+  return refusals.some((refusal) => refusal.id === part.id && refusal.hash === part.hash);
+}
+
+// Writes nothing when no refusal is dropped, so a person who never refused one gets no file.
+export function dropRefusals(home: string, drop: (refusal: Refusal) => boolean): void {
+  const standing = loadRefusals(home);
+  const kept = standing.filter((refusal) => !drop(refusal));
+  if (kept.length !== standing.length) saveRefusals(home, kept);
+}
+
+export function saveRefusals(home: string, refusals: Refusal[]): void {
+  atomicWrite(refusalFile(home), JSON.stringify({ version: 1, refusals }, null, 2) + "\n");
+}

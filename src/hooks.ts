@@ -19,6 +19,7 @@ import {
   type NativeHook,
 } from "./apply.ts";
 import { programKind } from "./checks.ts";
+import { codexAcceptsHooksJson } from "./codex-hooks.ts";
 import { publicHookRecord } from "./hook-env.ts";
 import { closedBy, couldNotOpen, folderEntries, isLeftOut, isShowing, leftOutAt, leftOutItem, leftOutSwitch, outermostClosed, refuseLeftOut, reportClosedEntry, type ClosedFolder } from "./closed-folders.ts";
 import { parseHookBackground, parseHookOnFailure } from "./hook-blocking.ts";
@@ -118,7 +119,7 @@ const DISPLAY_EVENTS: Record<string, string> = {
   aftertool: "PostToolUse",
 };
 
-function displayHookEvent(rawEvent: string): string {
+export function displayHookEvent(rawEvent: string): string {
   const norm = normalizeHookEvent(rawEvent);
   return DISPLAY_EVENTS[norm] ?? rawEvent;
 }
@@ -143,11 +144,23 @@ function safeRealPath(target: string): string | null {
   }
 }
 
-function readScanText(filePath: string): string {
+function readScanBytes(filePath: string): Buffer {
   const stat = fs.statSync(filePath);
   if (!stat.isFile()) throw new Error("not a regular file");
   if (stat.size > MAX_SCAN_FILE_BYTES) throw new Error(`exceeds the ${MAX_SCAN_FILE_BYTES} byte scan limit`);
-  return fs.readFileSync(filePath, "utf8");
+  return fs.readFileSync(filePath);
+}
+
+function readScanText(filePath: string): string {
+  return readScanBytes(filePath).toString("utf8");
+}
+
+function safeReadBytes(filePath: string): Buffer | null {
+  try {
+    return readScanBytes(filePath);
+  } catch {
+    return null;
+  }
 }
 
 function safeReadText(filePath: string, settings = false): string | null {
@@ -274,9 +287,14 @@ export interface LegacyHookRef {
 }
 
 const legacyHookRefs = new WeakMap<HookRecord, LegacyHookRef>();
+const refusedCodexHooks = new WeakSet<HookRecord>();
 
 export function legacyHookRefOf(hook: HookRecord): LegacyHookRef | undefined {
   return legacyHookRefs.get(hook);
+}
+
+export function isRefusedCodexHook(hook: HookRecord): boolean {
+  return refusedCodexHooks.has(hook);
 }
 
 function missingHookMessage(hooks: readonly HookRecord[], id: string): string {
@@ -4883,11 +4901,11 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held, un
   // A yes alone runs nothing, and a still-active copy runs the pack's current hook only while that loaded copy still holds it.
   // Two profiles can each hold a copy, and one that does not stand by runs whatever the other does.
   const copiesIn = (hook: HookRecord, harness: HarnessId) => (loaded.get(hook.id) ?? []).filter((copy) => copy.harness === harness);
-  // Antigravity and Codex ignore a settings hook whose event name they do not take, and Codex also ignores a flat entry
-  // written straight under an event without a hooks list, though the hook's own switch says on.
+  // Antigravity and Codex ignore a settings hook whose event name they do not take; Codex also ignores flat entries
+  // without a hooks list, and refuses its entire hooks.json when any part fails to parse, though a row's switch says on.
   const takes: Partial<Record<HarnessId, (hook: HookRecord) => boolean>> = {
     antigravity: (hook) => antigravityRuns(hook.rawEvent ?? hook.event),
-    codex: (hook) => codexRuns(hook.rawEvent ?? hook.event, hook.flatEntry),
+    codex: (hook) => !refusedCodexHooks.has(hook) && codexRuns(hook.rawEvent ?? hook.event, hook.flatEntry),
   };
   const readIn = (hook: HookRecord) =>
     hook.states.filter((s) => isHookFile(hook) || parts.has(hook.id) || takes[s.harness]?.(hook) !== false);
@@ -5559,7 +5577,11 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
     unopened,
   });
 
-  scanStandardJsonHookFile(path.join(homes.codex, "hooks.json"), {
+  const codexHooksFile = path.join(homes.codex, "hooks.json");
+  const codexHooksBytes = Array.isArray(records) ? safeReadBytes(codexHooksFile) : null;
+  const codexParsed = codexHooksBytes ? parseJsonOrJsonc(codexHooksBytes.toString("utf8")) : null;
+  const codexBefore = Array.isArray(records) ? records.length : 0;
+  scanStandardJsonHookFile(codexHooksFile, {
     rootId: "codex",
     packId: "installed:codex",
     harnesses: ["codex"],
@@ -5569,7 +5591,11 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
     seenIds,
     reservedIds,
     records,
+    ...(codexParsed ? { parsed: codexParsed } : {}),
   });
+  if (Array.isArray(records) && records.length > codexBefore && (!codexHooksBytes || !codexAcceptsHooksJson(codexHooksBytes))) {
+    for (let i = codexBefore; i < records.length; i += 1) refusedCodexHooks.add(records[i]);
+  }
   scanTomlHookFile(homes, path.join(homes.codex, "config.toml"), {
     rootId: "codex",
     packId: "installed:codex",

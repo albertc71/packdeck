@@ -19,7 +19,7 @@ import { PanelSwitch } from "./parts"
 import { CapabilityReach, reachNote } from "./reach-card"
 
 // Quoted where a space or a hidden character would make one argument read as two.
-const shown = (word: string) => /^[^\s"'\\\p{C}]+$/u.test(word) ? word : JSON.stringify(word)
+export const shown = (word: string) => /^[^\s"'\\\p{C}]+$/u.test(word) ? word : JSON.stringify(word)
 
 export function McpInspector({ mcpId }: { mcpId: string }) {
   const { state, mcpServers, needs, profiles, labels, actions } = usePanel()
