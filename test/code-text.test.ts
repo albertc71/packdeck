@@ -1,7 +1,7 @@
 // The ask behind colored code: "The exact text never changes ... and hidden or direction-changing characters are
 // shown, not dropped."
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import { codeLines, fenceLanguage, HIDDEN_OR_RETURN, languageOf, PAGE_MARKS, pagesOf, previewStart, type Lang, type Piece } from '../desktop/src/panel/code/text.ts';
 import { hookTitle } from '../desktop/src/panel/hub-shared.ts';
 
@@ -95,7 +95,12 @@ test('a script is colored by what its words are', () => {
   assert.equal(settings['3'], 'number');
 });
 
-test('a script of many parts keeps its text, and its colors past the first part', () => {
+// The highlighter stops coloring after 200 ms. A test of the colors holds its clock, so a busy computer cannot change
+// what is colored.
+const holdClock = (t: TestContext) => t.mock.method(performance, 'now', () => 0);
+
+test('a script of many parts keeps its text, and its colors past the first part', (t) => {
+  holdClock(t);
   // Windows line endings, a hidden character and one line longer than a part, over several parts.
   const text = `${'# step\r\necho "d\u200bone"\r\n\r\n'.repeat(120)}echo ${'x'.repeat(1500)}\r\n# last\r\n`;
   const lines = codeLines(text, 'bash');
@@ -117,7 +122,8 @@ test('a script the highlighter cannot color in time reads plain from there on', 
 const colored = (text: string) => codeLines(text, 'mixed').flat().filter((piece) => piece.kind && piece.kind !== 'url').map((piece) => [piece.text, piece.kind]);
 const kindOfWord = (text: string, word: string) => colored(text).find(([piece]) => piece.trim() === word)?.[1];
 
-test('a request or reply colors its JSON and fenced blocks, and leaves its prose plain', () => {
+test('a request or reply colors its JSON and fenced blocks, and leaves its prose plain', (t) => {
+  holdClock(t);
   const request = [
     'Return one object for the "skill" if true:',
     '{"selection": ["S1"], "done": true}',
@@ -137,7 +143,8 @@ test('a request or reply colors its JSON and fenced blocks, and leaves its prose
   assert.deepEqual(prose.map((line) => line.some((piece) => piece.kind)), [false, false, false]);
 });
 
-test('a reply that is one long line of JSON, and a block still being written, are colored', () => {
+test('a reply that is one long line of JSON, and a block still being written, are colored', (t) => {
+  holdClock(t);
   const reply = JSON.stringify({ name: 'x', files: [{ path: 'SKILL.md', text: 'word '.repeat(1000) }] });
   assert.equal(kindOfWord(reply, '"files"'), 'function');
   assert.equal(kindOfWord('{"selection":["S1"],', '"selection"'), 'function');
@@ -145,7 +152,8 @@ test('a reply that is one long line of JSON, and a block still being written, ar
   assert.equal(kindOfWord('Writing it now.\n{ "answer": "The skill', '"answer"'), 'function');
 });
 
-test('output that holds no code or JSON has no colors', () => {
+test('output that holds no code or JSON has no colors', (t) => {
+  holdClock(t);
   assert.deepEqual(colored('[1] see the notes, if "a" is true then run it\ncurl: (6) Could not resolve host\n'), []);
   assert.deepEqual(colored('[ ] rename "a" to "b"\n[x] run the 2 checks\n[INFO] "done" after 5 s\n'), []);
   // What a hook prints after its JSON answer stays plain, on the same line and on the next.

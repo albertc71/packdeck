@@ -38,6 +38,11 @@ export function panelWindow(t: import('node:test').TestContext) {
     dom.window.requestAnimationFrame = (cb: FrameRequestCallback) => setTimeout(() => cb(Date.now()), 0) as unknown as number;
     dom.window.cancelAnimationFrame = (id: number) => clearTimeout(id);
   }
+  // The highlighter leaves the rest of a text plain once 200 ms have passed, which on a busy computer can happen to any
+  // text. This window's clock counts its readings instead of the time, so a test sees the colors; code-text.test.ts
+  // checks the limit itself.
+  let readings = 0;
+  dom.window.performance.now = () => ++readings / 100;
   // jsdom calls every page hidden, and a hidden panel waits with its refreshes.
   Object.defineProperty(dom.window.document, 'hidden', { configurable: true, value: false });
   // Packdeck refuses to write through a linked folder, and macOS reaches its own temporary folder through the /var link.

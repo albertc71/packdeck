@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { codeLines, languageOf } from "../desktop/src/panel/code/text.ts";
 
+// The highlighter stops coloring after 200 ms; with the clock held, a busy computer cannot change what is colored.
+performance.now = () => 0;
 const pieces = (text: string, path: string) => codeLines(text, languageOf(path, text)).flat();
 const colored = (text: string, path: string) => pieces(text, path).filter(({ kind }) => kind).map(({ kind, text }) => [kind, text]);
 
