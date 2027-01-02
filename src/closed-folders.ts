@@ -18,6 +18,8 @@ export interface ClosedFolder {
   missing?: true;
   // Where Packdeck wrote in it, when its links no longer lead there.
   recordedAt?: string[];
+  // Match only this path (not where a link leads) in leavingOut, so a redirected link cannot hide errors elsewhere.
+  exact?: true;
 }
 
 let showing = false;
@@ -55,15 +57,15 @@ export function noteSkippedWhileShowing(folder: string, error: NodeJS.ErrnoExcep
   if (showing) shownSkipped?.(folder, error);
 }
 
-// For a switch or Restore while an agent's own folder is closed, lost, emptied or missing. Only the folders found so
-// before it started read as absent, for as long as it runs: one that opens meanwhile stays left out, since part of the
-// work has already passed it by, and one that closes meanwhile stops the work, which then rolls back. Whatever Packdeck
-// has on record about a place where isLeftOut is true must stay on record, because it cannot see whether that is still so.
-// Files passed as files are added by their own path without placesOf, so a link pointing into another agent's
-// folder cannot hide an error there.
-export function leavingOut<T>(closed: ClosedFolder[], work: () => T, files: ClosedFolder[] = []): T {
+// For a switch or Restore while an agent's own folder is closed, lost, emptied or missing, or while a built-in skills
+// folder or Gemini CLI marker file cannot be opened. Only the entries found so before it started read as absent, for as
+// long as it runs: one that opens meanwhile stays left out, since part of the work has already passed it by, and one that
+// closes meanwhile stops the work, which then rolls back. Whatever Packdeck has on record about a place where isLeftOut
+// is true must stay on record, because it cannot see whether that is still so. Entries marked exact match only their own
+// path without placesOf, so a link pointing into another agent's folder cannot hide an error there.
+export function leavingOut<T>(closed: ClosedFolder[], work: () => T): T {
   const outer = leftOut;
-  leftOut = [...outer, ...closed.map((folder) => ({ folder, places: placesOf(folder) })), ...files.map((folder) => ({ folder, places: [folder.path] }))];
+  leftOut = [...outer, ...closed.map((folder) => ({ folder, places: folder.exact ? [folder.path] : placesOf(folder) }))];
   try {
     return work();
   } finally {
@@ -260,16 +262,21 @@ function plainFolderRoute(folder: string, manifestHome: string): "plain" | "reje
   return "rejected";
 }
 
+// Checks manifestHome -> folder with plainFolderRoute first when manifestHome is set, then checks outermostClosed.
+function closedRootFolder(folder: string, manifestHome?: string): ClosedFolder | "rejected" | undefined {
+  if (manifestHome !== undefined) {
+    const route = plainFolderRoute(folder, manifestHome);
+    if (route !== "plain") return route;
+  }
+  return outermostClosed(folder);
+}
+
 // The outermost closed folder keeping Packdeck from looking inside folder, or the first folder inside it (including
 // folder itself when its listing cannot be read, or a linked folder when followLinks is true) that cannot be opened.
 // When manifestHome is given, checks the plain-folder route first without following links.
 export function unopenedInSkillsFolder(folder: string, followLinks = true, manifestHome?: string): ClosedFolder | undefined {
-  if (manifestHome !== undefined) {
-    const route = plainFolderRoute(folder, manifestHome);
-    if (route === "rejected") return undefined;
-    if (route !== "plain") return route;
-  }
-  const closed = outermostClosed(folder);
+  const closed = closedRootFolder(folder, manifestHome);
+  if (closed === "rejected") return undefined;
   if (closed) return closed;
   let found: ClosedFolder | undefined;
   walkSkillFolders(
@@ -330,6 +337,21 @@ export function closedAgentFolders(homes: Homes): ClosedFolder[] {
       const key = path.resolve(found.path);
       if (!closed.has(key)) closed.set(key, found);
     }
+  }
+  return [...closed.values()];
+}
+
+// Built-in (and resolved manifest) skills folders such as ~/.claude/skills that cannot be opened while the agent's
+// own folder stays open. Manifest roots check plainFolderRoute first so a replacement symlink is never followed.
+// Folders already inside covered are dropped, and each returned entry is marked exact for leavingOut.
+export function closedSkillFolders(homes: Homes, covered: ClosedFolder[] = []): ClosedFolder[] {
+  const closed = new Map<string, ClosedFolder>();
+  for (const root of homes.skillRoots) {
+    if (root.custom) continue;
+    const found = closedRootFolder(root.path, root.manifestHome);
+    if (!found || found === "rejected" || insideClosed(covered, found.path)) continue;
+    const key = path.resolve(found.path);
+    if (!closed.has(key)) closed.set(key, { ...found, exact: true });
   }
   return [...closed.values()];
 }

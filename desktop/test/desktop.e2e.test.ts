@@ -1768,6 +1768,89 @@ journey("a profile holding a whole installed skills folder says Packdeck could n
   await shot(page, "profile-reopened-whole-folder");
 });
 
+// Intent: "When a built-in skills folder such as ~/.claude/skills links into a closed folder while the agent folder
+// itself is open, profile edits and switches do not crash with raw EACCES in isFolder and instead handle or name the
+// unopened folder cleanly."
+journey("profile edits and switches work cleanly beside a built-in skills folder linked into a closed folder while its agent home stays open", {
+  skip: readsEverything || (windows && "Windows lets a path pass through a folder it may not list"), timeout: 90_000 + 3 * SHOT_ROOM_MS,
+}, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  const claudeHome = env.PACKDECK_CLAUDE_HOME!;
+  const claudeSettings = path.join(claudeHome, "settings.json");
+  const claudeSkills = path.join(claudeHome, "skills");
+  env.PACKDECK_CLAUDE_SKILLS = claudeSkills;
+  const dotfiles = path.join(root, "dotfiles");
+  const backed = path.join(dotfiles, "claude-skills");
+  for (const [folder, name, description] of [
+    [backed, "code-review", "Reviews a pull request for regressions"],
+    [path.join(root, "notes", "skills"), "release-notes", "Drafts concise release notes"],
+    [path.join(root, "extra", "skills"), "triage", "Triages incoming defect reports"],
+  ]) {
+    fs.mkdirSync(path.join(folder, name), { recursive: true });
+    fs.writeFileSync(path.join(folder, name, "SKILL.md"), `---\nname: ${name}\ndescription: ${description}\n---\n\nFollow the team checklist.\n`);
+  }
+  fs.symlinkSync(backed, claudeSkills, "dir");
+
+  const engine = engineFromEnv(env);
+  engine.add(path.join(root, "notes"));
+  engine.add(path.join(root, "extra"));
+  engine.scan();
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", "notes");
+  engine.addToProfile("Daily", "extra");
+  engine.on("Daily");
+  assert.equal(plugins(claudeSettings)["pd-daily@packdeck"], true);
+
+  const reopen = denyRead(dotfiles);
+  const { page } = await launch(root, env).catch((error) => { reopen(); throw error; });
+  try {
+    assert.equal(await page.locator("#messages .error").count(), 0, "opening shows no error");
+
+    await openProfile(page, "Daily");
+    await chooseMenu(page, "More for triage", "Remove extra from Daily");
+    await settled(page);
+    const afterRemove = await page.locator("#messages").innerText();
+    assert.equal(await page.locator("#messages .error").count(), 0, `profile edit shows no error: ${afterRemove}`);
+    assert.ok(afterRemove.includes(`Packdeck could not open ${claudeSkills} (EACCES)`), `profile edit names linked closed skills root: ${afterRemove}`);
+    assert.doesNotMatch(afterRemove, /, stat '/, `profile edit hides raw stat error: ${afterRemove}`);
+    const pageAfterRemove = await page.locator('[data-testid="profile-page"]').innerText();
+    assert.match(pageAfterRemove, /release-notes/);
+    assert.doesNotMatch(pageAfterRemove, /triage/);
+    await shot(page, "linked-closed-skills-profile-edit");
+
+    await profileSwitch(page, "Daily").click();
+    await confirmImpactIfOpen(page);
+    await settled(page);
+    const afterOff = await page.locator("#messages").innerText();
+    assert.equal(await page.locator("#messages .error").count(), 0, `turning profile off shows no error: ${afterOff}`);
+    assert.ok(afterOff.includes(`Packdeck could not open ${claudeSkills} (EACCES)`), `turning profile off names linked closed skills root: ${afterOff}`);
+    assert.doesNotMatch(afterOff, /, stat '/);
+    assert.equal(plugins(claudeSettings)["pd-daily@packdeck"], false, "open Claude settings updated on switch off");
+
+    await profileSwitch(page, "Daily").click();
+    await confirmImpactIfOpen(page);
+    await settled(page);
+    const afterOn = await page.locator("#messages").innerText();
+    assert.equal(await page.locator("#messages .error").count(), 0, `turning profile on shows no error: ${afterOn}`);
+    assert.ok(afterOn.includes(`Packdeck could not open ${claudeSkills} (EACCES)`), `turning profile on names linked closed skills root: ${afterOn}`);
+    assert.equal(plugins(claudeSettings)["pd-daily@packdeck"], true, "open Claude settings updated on switch on");
+
+    await tab(page, "Installed");
+    const folderNotice = page.getByRole("region", { name: "Skill folders Packdeck could not open" });
+    await folderNotice.waitFor();
+    assert.deepEqual(await folderNotice.getByRole("listitem").allInnerTexts(), [`${claudeSkills} (permission denied, EACCES)`]);
+    await shot(page, "linked-closed-skills-library");
+  } finally {
+    reopen();
+  }
+
+  await rescan(page);
+  await page.getByRole("region", { name: "Skill folders Packdeck could not open" }).waitFor({ state: "detached" });
+  await page.locator('[data-skill-key="installed:claude:code-review"]').waitFor();
+  await shot(page, "linked-closed-skills-reopened");
+});
+
 const hubTab = (page: Page, id: string) => page.locator(`[data-focus-key="hub-tab:${id}"]`);
 type ClosedKind = "Subagent" | "Hook" | "Command" | "Plugins" | "Profile plugin";
 const closedNotice = (page: Page, kind: ClosedKind) => page.getByRole("region", { name: `${kind} folders Packdeck could not open` });
