@@ -2,6 +2,7 @@
 // paused connected AI Disconnect behavior, and line disclosure + Search or ask non-sending.
 import assert from "node:assert/strict";
 import test from "node:test";
+import { sendableAgents } from "../src/ai-runner.ts";
 import {
   aiConnectionAction,
   classifyCreateJob,
@@ -10,13 +11,13 @@ import {
   fullRequestText,
   paletteAskAction,
   pickEligibleRoute,
+  preparedLinePrefix,
   selectableRowsForChoices,
   toggleSelectAll,
   visibleListItems,
-  type CreateJob,
   type CreateRoute,
   type DraftChoiceLike,
-  type RequestRouteJob,
+  type LineRouteJob,
 } from "../desktop/src/panel/create-rules.ts";
 
 const CLAUDE_READY: CreateRoute = { agent: "claude", label: "Claude Code", route: "claude-code", state: "ready", model: "sonnet", account: "user@example.com" };
@@ -27,7 +28,7 @@ const GROK_OFF: CreateRoute = { agent: "grok", label: "Grok Build", route: "grok
 // Rule 1: Pressing Enter in Create never sends a request when the input holds a credential, the job is unclear,
 // no eligible connected AI is ready, no target agent is chosen for a build, the input is empty or composing,
 // a request is already running, a Mix lacks a name or source profiles, or the opened request preview is stale.
-test("bounded check: Create Enter gate enforces every safety block across 4,800 input/state combinations", () => {
+test("bounded check: Create Enter gate enforces every safety block across 5,760 input/state combinations", () => {
   type TextCase = { text: string; kind: "empty" | "credential" | "unclear" | "check-pack" | "build-skill" | "build-plugin" | "mix" | "tidy" | "ask" };
   const texts: TextCase[] = [
     { text: "", kind: "empty" },
@@ -36,11 +37,14 @@ test("bounded check: Create Enter gate enforces every safety block across 4,800 
     { text: "Make a skill to organize my notes", kind: "build-skill" },
     { text: "Build a plugin to tidy repositories and run checks", kind: "build-plugin" },
     { text: "Mix a profile from Daily and Review", kind: "mix" },
+    { text: "Mix a new profile from my writing skills", kind: "mix" },
     { text: "github.com/example-labs/review-kit", kind: "check-pack" },
     { text: "~/skills/local-pack", kind: "check-pack" },
     { text: "Tidy my skills and suggest tags", kind: "tidy" },
+    { text: "Tidy my new skills", kind: "tidy" },
     { text: "Organize library", kind: "tidy" },
     { text: "Which skills help me write?", kind: "ask" },
+    { text: "Which of my skills can create plugins?", kind: "ask" },
     { text: "Which skills help me organize my notes?", kind: "ask" },
     { text: "Release stuff", kind: "unclear" },
     { text: "Deploy with key sk-ant-1234567890abcdefghij12345", kind: "credential" },
@@ -60,9 +64,13 @@ test("bounded check: Create Enter gate enforces every safety block across 4,800 
   assert.equal(classifyCreateJob("Make a skill to mix profiles"), "build-skill");
   assert.equal(classifyCreateJob("Build a plugin to suggest tags"), "build-plugin");
   assert.equal(classifyCreateJob("Build a plugin to tidy repositories"), "build-plugin");
-  assert.equal(classifyCreateJob("Which skills help me organize my notes?"), "ask");
+  assert.equal(classifyCreateJob("Mix a new profile from my writing skills"), "mix");
+  assert.equal(classifyCreateJob("Tidy my new skills"), "tidy");
+  assert.equal(classifyCreateJob("Organize my new skills"), "tidy");
   assert.equal(classifyCreateJob("Tidy my skills and suggest tags"), "tidy");
   assert.equal(classifyCreateJob("Organize library"), "tidy");
+  assert.equal(classifyCreateJob("Which of my skills can create plugins?"), "ask");
+  assert.equal(classifyCreateJob("Which skills help me organize my notes?"), "ask");
 
   let cases = 0;
   for (const tc of texts) {
@@ -136,10 +144,10 @@ test("bounded check: Create Enter gate enforces every safety block across 4,800 
       }
     }
   }
-  assert.equal(cases, 4800);
+  assert.equal(cases, 5760);
 
-  // Single route picker: even when Antigravity is preferred in Settings, file-sharing requests never pick Antigravity.
-  for (const job of ["revise", "security", "compatibility", "tidy", "ask"] as const) {
+  // Single route picker for Create line jobs the app calls describeCreateLine with (revise, tidy, ask).
+  for (const job of ["revise", "tidy", "ask"] as const) {
     const line = describeCreateLine({
       text: "Check this carefully",
       jobOverride: job,
@@ -150,7 +158,30 @@ test("bounded check: Create Enter gate enforces every safety block across 4,800 
     assert.equal(line.kind, "ready", job);
     assert.equal(line.route.agent, "claude", `${job} picks Claude Code instead of Antigravity`);
   }
-  assert.equal(pickEligibleRoute(["codex", "grok", "claude"], [AGY_READY], "antigravity"), null);
+
+  // Real engine sendableAgents lists fed through pickEligibleRoute (exact path PreparedRequestPanel uses).
+  const enginePurposes: Array<{ prompt: string; draft: string; copied?: boolean; allowAgy: boolean }> = [
+    { prompt: "build-skill", draft: "build", copied: false, allowAgy: true },
+    { prompt: "build-plugin", draft: "build", copied: false, allowAgy: true },
+    { prompt: "mix", draft: "mix", copied: false, allowAgy: true },
+    { prompt: "fix-findings", draft: "build", copied: false, allowAgy: true },
+    { prompt: "fix-findings", draft: "build", copied: true, allowAgy: false },
+    { prompt: "revise", draft: "build", copied: false, allowAgy: false },
+    { prompt: "security-review", draft: "build", copied: false, allowAgy: false },
+    { prompt: "compatibility-review", draft: "build", copied: false, allowAgy: false },
+    { prompt: "security-review", draft: "import", copied: false, allowAgy: false },
+    { prompt: "compatibility-review", draft: "import", copied: false, allowAgy: false },
+    { prompt: "organize", draft: "organize", allowAgy: false },
+    { prompt: "converse", draft: "converse", allowAgy: false },
+  ];
+  for (const purpose of enginePurposes) {
+    const sendable = sendableAgents(purpose);
+    const chosen = pickEligibleRoute(sendable, [AGY_READY, CLAUDE_READY], "antigravity", ["antigravity"]);
+    assert.ok(chosen, `${purpose.prompt}/${purpose.draft}`);
+    assert.equal(chosen.agent, purpose.allowAgy ? "antigravity" : "claude", `${purpose.prompt}/${purpose.draft} copied=${Boolean(purpose.copied)}`);
+    const agyOnly = pickEligibleRoute(sendable, [AGY_READY], "antigravity");
+    assert.equal(agyOnly?.agent ?? null, purpose.allowAgy ? "antigravity" : null);
+  }
 });
 
 // Rule 2: Select all on a long list built from real draft choices only toggles eligible non-code items in scope,
@@ -180,29 +211,24 @@ test("bounded check: selectableRowsForChoices + Select all never approves hooks 
     const eligibleIds = spec.map((k, idx) => (k === "skill" ? `C${idx + 1}` : null)).filter((id): id is string => id !== null);
     const codeIds = new Set(spec.map((k, idx) => (k !== "skill" ? `C${idx + 1}` : null)).filter((id): id is string => id !== null));
 
-    // Production mapper marks every hook and tool server as requiring code approval.
     for (const item of items) {
       assert.equal(Boolean(item.requiresCodeApproval), codeIds.has(item.id));
     }
 
-    // Initial fold shows at most 5 items with exact hiddenCount.
     const folded = visibleListItems(items, "", false, 5);
     assert.equal(folded.visible.length, Math.min(items.length, 5));
     assert.equal(folded.hiddenCount, Math.max(0, items.length - 5));
 
-    // Searching finds even the last item past row 5.
     if (items.length === 6) {
       const searched = visibleListItems(items, "item-5", false, 5);
       assert.deepEqual(searched.visible.map((i) => i.id), ["C6"]);
       assert.equal(searched.hiddenCount, 0);
     }
 
-    // Select all from empty selects every skill and zero hook/tool-server items.
     const afterFirst = toggleSelectAll(items, [], allIds);
     assert.deepEqual([...afterFirst].sort(), [...eligibleIds].sort());
     for (const id of afterFirst) assert.equal(codeIds.has(id), false);
 
-    // Second Select all clears every eligible item.
     const afterSecond = toggleSelectAll(items, afterFirst, allIds);
     assert.deepEqual(afterSecond, []);
   }
@@ -211,9 +237,7 @@ test("bounded check: selectableRowsForChoices + Select all never approves hooks 
 // Rule 3: In AI connections, every Codex or Grok Build route with a saved account shows Disconnect even when paused,
 // every Codex or Grok Build route without a saved account shows Connect, and program-owned routes show neither.
 test("bounded check: AI connection action matches an independent table across all 36 route/state/account combinations", () => {
-  // Independent specification table written directly from the product rule, not derived from the implementation expression.
   const EXPECTED: ReadonlyArray<{ route: string; state: string; account: string | null; action: "connect" | "disconnect" | "none" }> = [
-    // Codex (Packdeck-managed sign-in)
     { route: "codex", state: "ready", account: null, action: "disconnect" },
     { route: "codex", state: "ready", account: "connected", action: "disconnect" },
     { route: "codex", state: "ready", account: "alice@example.com", action: "disconnect" },
@@ -223,7 +247,6 @@ test("bounded check: AI connection action matches an independent table across al
     { route: "codex", state: "not set up", account: null, action: "connect" },
     { route: "codex", state: "not set up", account: "connected", action: "disconnect" },
     { route: "codex", state: "not set up", account: "alice@example.com", action: "disconnect" },
-    // Grok Build (Packdeck-managed sign-in)
     { route: "grok", state: "ready", account: null, action: "disconnect" },
     { route: "grok", state: "ready", account: "connected", action: "disconnect" },
     { route: "grok", state: "ready", account: "alice@example.com", action: "disconnect" },
@@ -233,7 +256,6 @@ test("bounded check: AI connection action matches an independent table across al
     { route: "grok", state: "not set up", account: null, action: "connect" },
     { route: "grok", state: "not set up", account: "connected", action: "disconnect" },
     { route: "grok", state: "not set up", account: "alice@example.com", action: "disconnect" },
-    // Claude Code (program-owned sign-in)
     { route: "claude-code", state: "ready", account: null, action: "none" },
     { route: "claude-code", state: "ready", account: "connected", action: "none" },
     { route: "claude-code", state: "ready", account: "alice@example.com", action: "none" },
@@ -243,7 +265,6 @@ test("bounded check: AI connection action matches an independent table across al
     { route: "claude-code", state: "not set up", account: null, action: "none" },
     { route: "claude-code", state: "not set up", account: "connected", action: "none" },
     { route: "claude-code", state: "not set up", account: "alice@example.com", action: "none" },
-    // Antigravity (program-owned sign-in)
     { route: "antigravity", state: "ready", account: null, action: "none" },
     { route: "antigravity", state: "ready", account: "connected", action: "none" },
     { route: "antigravity", state: "ready", account: "alice@example.com", action: "none" },
@@ -265,11 +286,11 @@ test("bounded check: AI connection action matches an independent table across al
   }
 });
 
-// Rule 4: Every AI job (including draft follow-up revisions) that shares data beyond the person's typed words names
-// that shared data in the line before sending, and Search or ask's Ask action always opens Create for review with
-// autoSend disabled.
-test("bounded check: Create line names every extra shared source and Search or ask never auto-sends", () => {
-  const jobs: Array<{ job: Exclude<RequestRouteJob, "unclear">; text: string; expectExtra: (lib: boolean, att: boolean) => string | null }> = [
+// Rule 4: Every AI job (CreateStart, follow-up revise, and PreparedRequestPanel cards for waiting/Fix/AI review)
+// that shares data beyond the person's typed words names that shared data on the line before sending,
+// and Search or ask's Ask action always opens Create for review with autoSend disabled.
+test("bounded check: Create and prepared request lines name every extra shared source and Search or ask never auto-sends", () => {
+  const jobs: Array<{ job: Exclude<LineRouteJob, "unclear">; text: string; expectExtra: (lib: boolean, att: boolean) => string | null }> = [
     { job: "build-skill", text: "Write release notes from merged changes", expectExtra: () => null },
     { job: "build-plugin", text: "Build a plugin for release checks", expectExtra: () => null },
     { job: "mix", text: "Mix a profile from Daily and Review", expectExtra: () => "your profile skills" },
@@ -309,6 +330,19 @@ test("bounded check: Create line names every extra shared source and Search or a
     }
   }
   assert.equal(lineCases, 28);
+
+  // PreparedRequestPanel disclosure line for every draft request kind the app renders.
+  const preparedExpected: Record<string, string> = {
+    build: "Ready to send this to ",
+    mix: "Ready to send this and your profile skills to ",
+    fix: "Ready to send this and the draft files to ",
+    revise: "Ready to send this and the draft files to ",
+    security: "Ready to send this and the draft files to ",
+    compatibility: "Ready to send this and the draft files to ",
+  };
+  for (const [kind, expected] of Object.entries(preparedExpected)) {
+    assert.equal(preparedLinePrefix(kind), expected, kind);
+  }
 
   const queries = ["", "   ", "which skills help me write?", "sk-ant-1234567890abcdefghij12345", "a".repeat(200)];
   for (const createEnabled of [false, true]) {

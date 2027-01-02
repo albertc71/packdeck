@@ -151,7 +151,7 @@ import {
 } from "./store.ts";
 import type { AgentId, AgentKind, AgentRecord, AntigravityHookFileRejection, ApplyReport, AskPerson, Clash, GrokDedupeMode, OnText, HarnessId, HarnessSkillState, Homes, HookRecord, KeptByPlugin, McpServerRecord, PackRecord, Profile, ProfileMember, ProfileMemberKind, EntityQuarantineEntry, QuarantineEntry, SavedCopy, SkillRecord, SkillSwitch, SlashCommandRecord, UnreadPackFile } from "./types.ts";
 import { atomicWrite, LOCK_WARNING, withWriteLock, withWriteLockYielding } from "./transaction.ts";
-import { assertMixCurrent, cancelMix, checkMix, confirmMix, formatMixChoiceLabel, inspectMix, previewMixRequest, stageMix, validateMix } from "./mix-draft.ts";
+import { assertMixCurrent, cancelMix, checkMix, confirmMix, inspectMix, previewMixRequest, renderMixPrompt, stageMix, validateMix } from "./mix-draft.ts";
 import { cancelImport, checkImport, confirmImport, inspectImport, listTree, previewImport, reviewFilesOfImport, stageFolder, stageImport, validateImport } from "./import-draft.ts";
 import { buildRequest, cancelBuild, checkBuild, confirmBuild, fixRequest, improveDiff, inspectBuild, previewBuildRequest, reviewFilesOfBuild, reviseRequest, stageBuild, stageImprove, validateBuild, type DraftMaker, type PersonConfirmation } from "./build-draft.ts";
 import { AskRequestChanged, CONVERSATION_LIMITS, conversationRouteUses, converseRequest, decideSuggestion, deleteConversation, forgetConversation, keepExchange, listConversations, parseConverseReply, readConversation, requireConversationSpace, type ConverseInput, type ConverseTarget } from "./conversation.ts";
@@ -2016,22 +2016,18 @@ export function openEngine(options: EngineOptions) {
         if (text !== undefined) throw new PackdeckError("a build draft keeps the text given when it was staged");
         return seal(buildRequest(options.home, id));
       }
+      if (kind === "mix") {
+        const draft = inspectMix(options.home, id);
+        return seal(renderMixPrompt(options.home, draft.choices, text ?? "", promptCopies()));
+      }
       if (text === undefined || text === "") throw new PackdeckError("request needs --text");
       if (text.length > 4096) throw new PackdeckError("request is too long");
       assertNoCredential(text, "the request");
-      const draft = kind === "import" ? inspectImport(options.home, id) : inspectMix(options.home, id);
+      const draft = inspectImport(options.home, id);
       if (!("choices" in draft)) throw new PackdeckError("import is still running");
-      const publicSource = draft.kind === "import" && "publicSource" in draft && draft.publicSource;
-      const choices = draft.choices.map((choice) => {
-        if ("name" in choice) return { code: choice.code, label: publicSource ? choice.name : `Skill ${choice.code}` };
-        return { code: choice.code, label: formatMixChoiceLabel(choice.member) };
-      });
-      // The sha256 binds a Send to exactly this text: send renders it again and refuses any other.
-      const prompt = draft.kind === "mix" ? renderPrompt("mix", { request: text, choices: choices.map((choice) => `${choice.code}: ${choice.label}`).join("\n") }, promptCopies()) : null;
-      // A request built by finishRequest is screened there; this one is built here.
-      if (prompt) assertNoCredential(prompt.text, "the request");
-      const selection = { request: text, choices, response: { selection: ["selection codes"] } };
-      return prompt ? seal({ ...selection, prompt, sha256: sha256(prompt.text) }) : selection;
+      const publicSource = "publicSource" in draft && draft.publicSource;
+      const choices = draft.choices.map((choice) => ({ code: choice.code, label: publicSource ? choice.name : `Skill ${choice.code}` }));
+      return { request: text, choices, response: { selection: ["selection codes"] } };
     },
     check(id: string, review?: { kind: "security" | "compatibility"; reply: unknown }) {
       return shownDraft(checkDraft(id, review));

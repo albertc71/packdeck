@@ -2003,7 +2003,10 @@ test('a running build Send lists the files written so far and shows the current 
   await openDraft('A skill that writes release notes');
   await until('the waiting build offers its request', () => [...doc.querySelectorAll('button')].some(node => node.textContent?.trim() === 'Show request'));
   button('Show request').click();
-  await until('Send is offered', () => [...doc.querySelectorAll('button')].some(node => node.textContent?.trim() === 'Send'));
+  await until('Show request opens the request text and offers Send', () =>
+    doc.querySelector('[data-testid="create-request-text"]')?.textContent?.includes('release notes')
+    && [...doc.querySelectorAll('button')].some(node => node.textContent?.trim() === 'Send'),
+  );
   button('Send').click();
   await expandLive();
   await until('the files show', () => doc.querySelector('[aria-label="Files in the reply"]')?.querySelectorAll('li').length === 2);

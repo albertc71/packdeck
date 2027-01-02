@@ -5,7 +5,8 @@ import type { SendRoute } from "./send-rule"
 
 export type CreateJob = "build-skill" | "build-plugin" | "mix" | "check-pack" | "tidy" | "ask" | "unclear"
 export type AiCreateJob = "build-skill" | "build-plugin" | "mix" | "tidy" | "ask"
-export type RequestRouteJob = CreateJob | "revise" | "fix" | "security" | "compatibility"
+export type LineRouteJob = CreateJob | "revise"
+export type SharedRequestKind = LineRouteJob | "build" | "fix" | "security" | "compatibility"
 
 export type CreateExample = { job: Exclude<CreateJob, "unclear">; text: string }
 
@@ -44,10 +45,12 @@ export function extractCheckSource(raw: string): { source: string; sourceKind: "
   return null
 }
 
+const TIDY_LEAD_RE = /^(?:tidy|organi[sz]e|auto[- ]?tag|suggest\s+tags?|tag\s+(?:my\s+)?skills?|find\s+duplicates?|clean\s+up\s+(?:(?:my|the)\s+)?(?:skills?|library)|sort\s+(?:(?:my|the)\s+)?(?:skills?|library)|check\s+(?:for\s+)?(?:duplicates?|drift))\b/i
 const TIDY_RE = /\b(?:tidy(?:\s+(?:up\s+)?)?(?:(?:my|the)\s+)?(?:skills?|library)|organi[sz](?:e|ing)\s+(?:(?:my|the)\s+)?(?:skills?|library)|auto[- ]?tag|suggest\s+tags?|tag\s+(?:my\s+)?skills?|find\s+duplicates?|clean\s+up\s+(?:(?:my|the)\s+)?(?:skills?|library)|sort\s+(?:(?:my|the)\s+)?(?:skills?|library)|check\s+(?:for\s+)?(?:duplicates?|drift))\b|^\s*(?:tidy|organi[sz]e)\s*$/i
-const MIX_RE = /\b(?:mix(?:\s+a|\s+my|\s+new)?\s+profiles?|combine\s+(?:my\s+)?profiles?|blend\s+profiles?|merge\s+profiles?|(?:new|make|build|create)\s+(?:a\s+)?profile\s+from)\b|^\s*mix\s+\S/i
-const BUILD_PLUGIN_RE = /\b(?:make|build|create|write|generate|draft|new)\b[\s\S]*\bplugins?\b|^\s*(?:a\s+|new\s+)?plugin\b/i
-const BUILD_SKILL_WORD_RE = /\b(?:make|build|create|write|generate|draft|new)\b[\s\S]*\bskills?\b|^\s*(?:a\s+|new\s+)?skill\b/i
+const MIX_LEAD_RE = /^(?:mix|combine|blend|merge)\b/i
+const MIX_RE = /\b(?:mix(?:\s+(?:a|my|new|a\s+new))?\s+profiles?|combine\s+(?:my\s+)?profiles?|blend\s+profiles?|merge\s+profiles?|(?:new|make|build|create)\s+(?:a\s+)?profile\s+from)\b|^\s*mix\s+\S/i
+const BUILD_PLUGIN_RE = /\b(?:make|build|create|write|generate|draft)\b[^.?!]*\bplugins?\b|^\s*(?:a\s+|new\s+)?plugin\b/i
+const BUILD_SKILL_WORD_RE = /\b(?:make|build|create|write|generate|draft)\b[^.?!]*\bskills?\b|^\s*(?:a\s+|new\s+)?skill\b/i
 const ASK_LEAD_RE = /^(?:which|what|who|where|when|why|how|do\s+i|does|is|are|can\s+i|could\s+i|have\s+i|explain|compare|describe|list|show|find|look\s+in|search|tell\s+me)\b/i
 const ASK_ABOUT_LIBRARY_RE = /\b(?:my\s+skills?|in\s+my\s+library|which\s+skills?|what\s+skills?|look\s+in\s+(?:mine|my\s+skills?))\b/i
 const IMPERATIVE_BUILD_RE = /^(?:write|make|build|create|draft|generate|turn|convert|summari[sz]e|format|lint|audit|review|deploy|test|refactor|scaffold|extract|parse|translate|document|prepare|automate|enforce|validate|detect|fix|check|analyze|analyse|plan|verify|run|sync|track|monitor|clean|debug)\b/i
@@ -57,30 +60,30 @@ export function classifyCreateJob(raw: string): CreateJob {
   const text = raw.trim()
   if (!text) return "unclear"
   if (extractCheckSource(text)) return "check-pack"
+  if (ASK_LEAD_RE.test(text) || text.endsWith("?")) return "ask"
+  if (MIX_LEAD_RE.test(text) && MIX_RE.test(text)) return "mix"
+  if (TIDY_LEAD_RE.test(text)) return "tidy"
   if (BUILD_PLUGIN_RE.test(text)) return "build-plugin"
   if (BUILD_SKILL_WORD_RE.test(text)) return "build-skill"
   if (MIX_RE.test(text)) return "mix"
   if (TIDY_RE.test(text)) return "tidy"
-  if (text.endsWith("?") || ASK_LEAD_RE.test(text) || ASK_ABOUT_LIBRARY_RE.test(text)) return "ask"
+  if (ASK_ABOUT_LIBRARY_RE.test(text)) return "ask"
   const words = text.split(/\s+/).filter(Boolean)
   if (words.length >= 3 && IMPERATIVE_BUILD_RE.test(text)) return "build-skill"
   return "unclear"
 }
 
-export function allowedAgentsForJob(job: RequestRouteJob, opts: { copied?: boolean } = {}): readonly string[] {
+export function allowedAgentsForJob(job: LineRouteJob, opts: { copied?: boolean } = {}): readonly string[] {
   if (job === "build-skill" || job === "build-plugin" || job === "mix") {
     return opts.copied ? ["codex", "grok", "claude"] : ["codex", "grok", "claude", "antigravity"]
   }
-  if (job === "fix") {
-    return opts.copied ? ["codex", "grok", "claude"] : ["codex", "grok", "claude", "antigravity"]
-  }
-  if (job === "tidy" || job === "ask" || job === "revise" || job === "security" || job === "compatibility") {
+  if (job === "tidy" || job === "ask" || job === "revise") {
     return ["codex", "grok", "claude"]
   }
   return []
 }
 
-export function extraSharedForJob(job: RequestRouteJob, opts: { shareLibrary?: boolean; attachment?: boolean } = {}): string | null {
+export function extraSharedForJob(job: SharedRequestKind, opts: { shareLibrary?: boolean; attachment?: boolean } = {}): string | null {
   if (job === "ask") {
     const parts: string[] = []
     if (opts.shareLibrary !== false) parts.push("your skill list")
@@ -91,6 +94,12 @@ export function extraSharedForJob(job: RequestRouteJob, opts: { shareLibrary?: b
   if (job === "mix") return "your profile skills"
   if (job === "revise" || job === "fix" || job === "security" || job === "compatibility") return "the draft files"
   return null
+}
+
+// Disclosure prefix for a prepared request card (waiting build/mix, Fix, or AI security/compatibility review).
+export function preparedLinePrefix(kind: string): string {
+  const extra = extraSharedForJob(kind as SharedRequestKind)
+  return extra ? `Ready to send this and ${extra} to ` : "Ready to send this to "
 }
 
 export type CreateRoute = SendRoute & { account?: string | null; signIn?: string | null; note?: string }
@@ -117,7 +126,7 @@ export function pickEligibleRoute<R extends CreateRoute>(
 }
 
 export function activeCreateRoute<R extends CreateRoute>(
-  job: RequestRouteJob,
+  job: LineRouteJob,
   routes: readonly R[] | null,
   preferredRoute = "",
   recentRoutes: readonly string[] = [],
@@ -205,7 +214,7 @@ export type CreateLineState =
 
 export function describeCreateLine(input: {
   text: string
-  jobOverride?: Exclude<RequestRouteJob, "unclear"> | null
+  jobOverride?: Exclude<LineRouteJob, "unclear"> | null
   routes: readonly CreateRoute[] | null
   preferredRoute?: string
   recentRoutes?: readonly string[]
@@ -230,7 +239,7 @@ export function describeCreateLine(input: {
     return { kind: "credential", text: "Take out the password or key to send." }
   }
 
-  const job: RequestRouteJob = input.jobOverride ?? classifyCreateJob(input.text)
+  const job: LineRouteJob = input.jobOverride ?? classifyCreateJob(input.text)
   if (job === "unclear") {
     return { kind: "unclear", text: "Enter asks you one question first" }
   }

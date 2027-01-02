@@ -25,12 +25,15 @@ import {
   CREATE_EXAMPLES,
   createSubmitDecision,
   describeCreateLine,
+  extraSharedForJob,
   fullRequestText,
   pickEligibleRoute,
+  preparedLinePrefix,
   selectableRowsForChoices,
   splitHighlightedWords,
   type CreateJob,
-  type RequestRouteJob,
+  type LineRouteJob,
+  type SharedRequestKind,
 } from "./create-rules"
 import { CreateSkillPage, type DraftChecks } from "./create-skill-page"
 import { MEDIUM, MENU, MENU_ITEM, ScreenHeading, SMALL } from "./home-parts"
@@ -385,12 +388,14 @@ function ManualPasteBox({
   value,
   disabled,
   copyFailed = false,
+  primary = true,
   onChange,
   onCheck,
 }: {
   value: string
   disabled: boolean
   copyFailed?: boolean
+  primary?: boolean
   onChange: (value: string) => void
   onCheck: () => void
 }) {
@@ -412,7 +417,7 @@ function ManualPasteBox({
         className="h-[96px] min-h-[96px] max-h-[180px] [field-sizing:fixed] resize-none overflow-y-auto rounded-[14px] border border-input bg-background px-4 py-3 text-sm leading-relaxed"
       />
       <div>
-        <Button variant="brand" className={MEDIUM} data-focus-key="check-reply" disabled={disabled || !value.trim()} onClick={onCheck}>
+        <Button variant={primary ? "brand" : "outline"} className={MEDIUM} data-focus-key="check-reply" disabled={disabled || !value.trim()} onClick={onCheck}>
           Check the reply
         </Button>
       </div>
@@ -468,11 +473,15 @@ function useDraftThread(id: string, autoValidateImport: boolean) {
   const [chosen, setChosen] = React.useState<string[]>(checkedSelection ?? listRows.filter((r) => !r.requiresCodeApproval).map((r) => r.id))
   const selectionKey = JSON.stringify(checkedSelection)
   const choiceCodesKey = JSON.stringify(listRows.map((c) => c.id))
+  const lastSyncedSelectionKey = React.useRef<string>(selectionKey)
 
   React.useEffect(() => {
     if (inFlightValidations.current > 0) return
     if (checkedSelection) {
-      setChosen(checkedSelection)
+      if (selectionKey !== lastSyncedSelectionKey.current) {
+        lastSyncedSelectionKey.current = selectionKey
+        setChosen(checkedSelection)
+      }
     } else if (autoValidateImport && summary?.kind === "import" && listRows.length > 0 && !autoValidated.current && !checks?.blocked) {
       const allCodes = listRows.filter((r) => !r.requiresCodeApproval).map((c) => c.id)
       autoValidated.current = true
@@ -485,6 +494,7 @@ function useDraftThread(id: string, autoValidateImport: boolean) {
         async (updated) => {
           inFlightValidations.current = Math.max(0, inFlightValidations.current - 1)
           if (validateSeq.current !== seq) return
+          lastSyncedSelectionKey.current = JSON.stringify(updated?.selection ?? null)
           setDraft(updated)
           setValidatingChoices(false)
           await actions.refreshDrafts()
@@ -502,7 +512,12 @@ function useDraftThread(id: string, autoValidateImport: boolean) {
   const onChoicesChange = (next: string[]) => {
     setChosen(next)
     if (!summary || summary.kind === "build") return
-    if (next.length === 0) return
+    if (next.length === 0) {
+      // Invalidate any in-flight validation so an earlier tick cannot snap back after clearing all boxes.
+      validateSeq.current++
+      setValidatingChoices(false)
+      return
+    }
     const seq = ++validateSeq.current
     inFlightValidations.current++
     setValidatingChoices(true)
@@ -510,6 +525,7 @@ function useDraftThread(id: string, autoValidateImport: boolean) {
       async (updated) => {
         inFlightValidations.current = Math.max(0, inFlightValidations.current - 1)
         if (validateSeq.current !== seq) return
+        lastSyncedSelectionKey.current = JSON.stringify(updated?.selection ?? null)
         setDraft(updated)
         setValidatingChoices(false)
         await actions.refreshDrafts()
@@ -547,24 +563,28 @@ function PreparedRequestPanel({
   title,
   words,
   defaultOpen = true,
+  primary = true,
   busy,
   sending,
   allowCodeRoutes = false,
   onDismiss,
   onSent,
   onChecked,
+  onManualPasteChange,
 }: {
   id: string
   msg: RequestMessage
   title?: string
   words: string
   defaultOpen?: boolean
+  primary?: boolean
   busy: boolean
   sending: boolean
   allowCodeRoutes?: boolean
   onDismiss?: () => void
   onSent?: () => void
   onChecked?: () => void
+  onManualPasteChange?: (open: boolean) => void
 }) {
   const { state, set, run, actions, recentRoutes } = usePanel()
   const [requestOpen, setRequestOpen] = React.useState(defaultOpen)
@@ -573,6 +593,14 @@ function PreparedRequestPanel({
   const [pastedReply, setPastedReply] = React.useState("")
   const [routeChoice, setRouteChoice] = React.useState<RouteChoice | null>(null)
   const prevMsgRef = React.useRef<{ sha256: string; revision?: string }>({ sha256: msg.sha256, revision: msg.revision })
+
+  React.useEffect(() => {
+    if (defaultOpen) setRequestOpen(true)
+  }, [defaultOpen])
+
+  React.useEffect(() => {
+    onManualPasteChange?.(manualPasteOpen)
+  }, [manualPasteOpen, onManualPasteChange])
 
   React.useEffect(() => {
     if (prevMsgRef.current.sha256 !== msg.sha256 || prevMsgRef.current.revision !== msg.revision) {
@@ -585,6 +613,8 @@ function PreparedRequestPanel({
   const codeRoutes = useCodePlugins("route", Boolean(allowCodeRoutes && !msg.ask?.revise))
   const routesLoaded = state.routes !== null
   const activeRoute = pickEligibleRoute(msg.sendable ?? [], state.routes, state.createAi, recentRoutes)
+  const linePrefix = preparedLinePrefix(msg.kind)
+  const sharedExtra = extraSharedForJob(msg.kind as SharedRequestKind)
 
   const handleCopy = async () => {
     const ok = await copyToClipboard(msg.text)
@@ -645,7 +675,7 @@ function PreparedRequestPanel({
       <div className="flex min-h-8 flex-wrap items-center gap-1.5 text-[13px] text-muted-foreground" data-testid="prepared-request-line">
         {!routesLoaded ? (
           <>
-            <span>Checking connected AIs…</span>
+            <span>{sharedExtra ? `Checking connected AIs (shares ${sharedExtra})…` : "Checking connected AIs…"}</span>
             <span className="ml-auto flex items-center gap-1">
               <button type="button" className={QUIET_LINK} onClick={() => void handleCopy()}>Copy the request</button>
               <button type="button" aria-expanded={requestOpen} className={QUIET_LINK} onClick={() => setRequestOpen((v) => !v)}>
@@ -661,7 +691,7 @@ function PreparedRequestPanel({
               onClick={() => setRequestOpen((v) => !v)}
               className="inline-flex items-center gap-1.5 rounded-[7px] py-1 pr-1.5 text-[13px] text-muted-foreground outline-none hover:text-foreground focus-visible:outline-2 focus-visible:outline-brand"
             >
-              <span>Ready to send to</span>
+              <span>{linePrefix}</span>
               <HarnessIcon harness={activeRoute.agent} className="size-4 shrink-0" />
               <b className="font-medium text-foreground">{activeRoute.label}</b>
               <ChevronDownIcon className={`size-3.5 transition-transform duration-150 ${requestOpen ? "rotate-180" : ""}`} />
@@ -669,7 +699,7 @@ function PreparedRequestPanel({
             <span className="ml-auto flex items-center gap-1">
               <button type="button" className={QUIET_LINK} onClick={() => actions.openSettingsPage(null, { focusCreateAi: true })}>Change AI</button>
               <button type="button" className={QUIET_LINK} onClick={() => void handleCopy()}>Copy</button>
-              <Button variant="brand" size="sm" disabled={busy || sending} onClick={handleSend}>
+              <Button variant={primary && !manualPasteOpen ? "brand" : "outline"} size="sm" disabled={busy || sending} onClick={handleSend}>
                 Send
               </Button>
             </span>
@@ -683,6 +713,7 @@ function PreparedRequestPanel({
             <button type="button" className={QUIET_LINK} onClick={() => void handleCopy()}>
               Copy the request
             </button>
+            {sharedExtra ? <span>{`(includes ${sharedExtra})`}</span> : null}
             <button type="button" aria-expanded={requestOpen} className={`${QUIET_LINK} ml-auto`} onClick={() => setRequestOpen((v) => !v)}>
               {requestOpen ? "Hide request" : "Read request"}
             </button>
@@ -730,6 +761,7 @@ function PreparedRequestPanel({
           value={pastedReply}
           disabled={busy || sending}
           copyFailed={copyFailed}
+          primary={primary}
           onChange={setPastedReply}
           onCheck={handleCheckManual}
         />
@@ -793,8 +825,10 @@ function CreateStart() {
   const [tidyNonce, setTidyNonce] = React.useState(0)
   const [catalog, setCatalog] = React.useState<{ source: string; entries: Array<{ name: string; description: string; stageable: boolean; refused: string | null }> } | null>(null)
   const previewSeq = React.useRef(0)
+  const inFlightKeyRef = React.useRef("")
   const prevOpenRef = React.useRef(session.requestOpen)
-  const prevTextRef = React.useRef(session.text)
+  const trimmedText = session.text.trim()
+  const prevTextRef = React.useRef(trimmedText)
 
   const enabledAgents = AGENT_CHOICES.filter(([id]) => !state.data?.pluginsOff?.includes(`agent:${id}`))
   const targetAgents = enabledAgents.map(([id]) => id).filter((id) => !state.createAgentsExcluded.includes(id))
@@ -825,22 +859,23 @@ function CreateStart() {
   const previewKey = effectiveJob === "tidy"
     ? JSON.stringify(["tidy", tidyNonce])
     : effectiveJob === "mix"
-      ? JSON.stringify(["mix", session.text, session.mixName.trim(), session.mixProfiles])
+      ? JSON.stringify(["mix", trimmedText, session.mixName.trim(), session.mixProfiles])
       : effectiveJob === "ask"
-        ? JSON.stringify(["ask", session.text, state.ask.library, state.ask.attachment])
-        : JSON.stringify([effectiveJob, session.text, targetAgents])
+        ? JSON.stringify(["ask", trimmedText, state.ask.library, state.ask.attachment])
+        : JSON.stringify([effectiveJob, trimmedText, targetAgents])
 
   const loadPreview = React.useCallback(async (job: CreateJob, text: string, agents: string[]): Promise<PreviewPayload> => {
+    const clean = text.trim()
     if (job === "build-skill" || job === "build-plugin") {
       return (await request("packdeck.create.preview", {
-        text,
+        text: clean,
         agents,
         kind: job === "build-plugin" ? "plugin" : "skill",
       })) as PreviewPayload
     }
     if (job === "mix") {
       return (await request("packdeck.create.preview", {
-        text,
+        text: clean,
         kind: "mix",
         name: session.mixName.trim(),
         profiles: session.mixProfiles,
@@ -849,7 +884,7 @@ function CreateStart() {
     if (job === "ask") {
       return (await request("packdeck.ask.request", {
         conversation: null,
-        text,
+        text: clean,
         library: state.ask.library,
         attachment: state.ask.attachment || undefined,
       })) as PreviewPayload
@@ -862,27 +897,30 @@ function CreateStart() {
 
   React.useEffect(() => {
     const wasOpen = prevOpenRef.current
-    const textChanged = prevTextRef.current !== session.text
+    const textChanged = prevTextRef.current !== trimmedText
     prevOpenRef.current = session.requestOpen
-    prevTextRef.current = session.text
+    prevTextRef.current = trimmedText
 
-    if (!session.requestOpen || !previewable || !session.text.trim() || line.kind === "credential" || line.kind === "no-agents") {
+    if (!session.requestOpen || !previewable || !trimmedText || line.kind === "credential" || line.kind === "no-agents") {
       return
     }
-    if (preview.key === previewKey && preview.data && !preview.loading && !preview.error) {
+    if (inFlightKeyRef.current === previewKey || (preview.key === previewKey && preview.data && !preview.error)) {
       return
     }
 
     const fetchNow = () => {
       const seq = ++previewSeq.current
+      inFlightKeyRef.current = previewKey
       setPreview((prev) => ({ key: previewKey, data: prev.data, error: "", loading: true }))
-      void loadPreview(effectiveJob, session.text, targetAgents).then(
+      void loadPreview(effectiveJob, trimmedText, targetAgents).then(
         (data) => {
           if (previewSeq.current !== seq) return
+          inFlightKeyRef.current = ""
           setPreview({ key: previewKey, data, error: "", loading: false })
         },
         (error: unknown) => {
           if (previewSeq.current !== seq) return
+          inFlightKeyRef.current = ""
           setPreview({ key: previewKey, data: null, error: (error as Error)?.message || String(error), loading: false })
         },
       )
@@ -893,7 +931,7 @@ function CreateStart() {
       return () => clearTimeout(timer)
     }
     fetchNow()
-  }, [session.requestOpen, previewable, previewKey, effectiveJob, session.text, targetAgents.join(","), line.kind, loadPreview])
+  }, [session.requestOpen, previewable, previewKey, effectiveJob, trimmedText, targetAgents.join(","), line.kind, loadPreview])
 
   const previewStale = session.requestOpen && (preview.key !== previewKey || !preview.data || preview.loading)
   const example = CREATE_EXAMPLES[session.exampleIndex % CREATE_EXAMPLES.length]
@@ -916,9 +954,11 @@ function CreateStart() {
   ) => {
     const text = (overrideText ?? session.text).trim()
     if (!text) return
+    // Compare against any request already shown for these words, even after the user folded it closed.
+    const shownDigest = preview.key === previewKey && preview.data ? preview.data.sha256 : undefined
+
     if (job === "build-skill" || job === "build-plugin") {
       if (!route) return
-      const shownDigest = session.requestOpen && preview.key === previewKey ? preview.data?.sha256 : undefined
       let staged: { draftId: string; message: RequestMessage; changed: boolean } | null = null
       await run(async () => {
         const draft = await request("packdeck.draft.build", { text, agents: targetAgents, kind: job === "build-plugin" ? "plugin" : "skill" })
@@ -927,7 +967,7 @@ function CreateStart() {
         const msg = [...(thread?.messages ?? [])].reverse().find((m): m is RequestMessage => m.role === "request")
         const changed = Boolean(shownDigest && req?.sha256 && req.sha256 !== shownDigest)
         actions.resetCreateSession()
-        set({ thread: draft.id })
+        set({ thread: draft.id, openThreadRequest: changed })
         if (msg) staged = { draftId: draft.id, message: msg, changed }
       }, job === "build-plugin" ? "Starting plugin" : "Starting skill")
       const built = staged as { draftId: string; message: RequestMessage; changed: boolean } | null
@@ -943,9 +983,11 @@ function CreateStart() {
     if (job === "ask") {
       if (!route) return
       const currentKey = JSON.stringify(["ask", text, state.ask.library, state.ask.attachment])
+      const savedJob = session.jobOverride
+      const savedJobText = session.jobOverrideText
       let asked: AskRequest | null = null
       await run(async () => {
-        const shown = (session.requestOpen && preview.key === currentKey && preview.data
+        const shown = (preview.key === currentKey && preview.data
           ? preview.data
           : await request("packdeck.ask.request", { conversation: null, text, library: state.ask.library, attachment: state.ask.attachment || undefined })) as AskRequest
         actions.updateAsk({ current: null, text, shown, pasted: "" })
@@ -955,14 +997,26 @@ function CreateStart() {
       }, "Preparing question")
       if (asked) {
         const sendRoute = pickEligibleRoute((asked as AskRequest).sendable ?? [], state.routes, state.createAi, recentRoutes) ?? route
-        void actions.sendAsk(sendRoute, { current: null, shown: asked, text, library: state.ask.library, attachment: state.ask.attachment })
+        void actions.sendAsk(sendRoute, { current: null, shown: asked, text, library: state.ask.library, attachment: state.ask.attachment }).then((checked) => {
+          if (checked) return
+          // Keep the person's first question when a send fails, stops, or is refused instead of dropping them into an empty box.
+          set((s) => (!s.ask.current && !s.createSession.text.trim()
+            ? {
+                createSession: {
+                  ...s.createSession,
+                  text,
+                  jobOverride: savedJob ?? "ask",
+                  jobOverrideText: savedJobText ?? text,
+                },
+              }
+            : {}))
+        })
       }
       return
     }
 
     if (job === "tidy") {
       if (!route) return
-      const shownDigest = session.requestOpen && preview.key === previewKey ? preview.data?.sha256 : undefined
       let shownOrg: { next: OrganizerRequest; changed: boolean } | null = null
       await run(async () => {
         const next = (await request("packdeck.organize.request", { page: 0 })) as OrganizerRequest
@@ -971,6 +1025,7 @@ function CreateStart() {
         actions.resetCreateSession()
         set((s) => ({
           compose: "organize",
+          openThreadRequest: changed,
           ...(reply ? receivedOrganizerReply(s.organizerSelections, next, reply) : { organizer: { shown: next, reply, picked: [] } }),
         }))
         shownOrg = { next, changed }
@@ -989,11 +1044,10 @@ function CreateStart() {
 
     if (job === "mix") {
       if (!session.mixReady || !session.mixName.trim() || session.mixProfiles.length === 0) {
-        actions.updateCreateSession({ mixSetupOpen: true, jobOverride: "mix" })
+        actions.updateCreateSession({ mixSetupOpen: true, manualPasteOpen: false, jobOverride: "mix" })
         return
       }
       if (!route) return
-      const shownDigest = session.requestOpen && preview.key === previewKey ? preview.data?.sha256 : undefined
       let stagedMix: { draftId: string; message?: RequestMessage; changed: boolean } | null = null
       await run(async () => {
         const draft = await request("packdeck.draft.mix", { name: session.mixName.trim(), profiles: session.mixProfiles })
@@ -1002,7 +1056,7 @@ function CreateStart() {
         const msg = [...(thread?.messages ?? [])].reverse().find((m): m is RequestMessage => m.role === "request")
         const changed = Boolean(shownDigest && req?.sha256 && req.sha256 !== shownDigest)
         actions.resetCreateSession()
-        set({ thread: draft.id })
+        set({ thread: draft.id, openThreadRequest: changed })
         stagedMix = { draftId: draft.id, message: msg, changed }
       }, "Staging profile mix")
       const mix = stagedMix as { draftId: string; message?: RequestMessage; changed: boolean } | null
@@ -1039,7 +1093,7 @@ function CreateStart() {
       return
     }
     if (decision.action === "mix-setup") {
-      actions.updateCreateSession({ mixSetupOpen: true, jobOverride: "mix" })
+      actions.updateCreateSession({ mixSetupOpen: true, manualPasteOpen: false, jobOverride: "mix" })
       return
     }
     if (decision.action === "check-pack") {
@@ -1056,10 +1110,19 @@ function CreateStart() {
     }
     if (decision.action === "refresh") {
       const seq = ++previewSeq.current
+      inFlightKeyRef.current = previewKey
       setPreview((prev) => ({ ...prev, loading: true, error: "" }))
-      void loadPreview(effectiveJob, session.text, targetAgents).then(
-        (data) => { if (previewSeq.current === seq) setPreview({ key: previewKey, data, error: "", loading: false }) },
-        (error: unknown) => { if (previewSeq.current === seq) setPreview({ key: previewKey, data: null, error: (error as Error)?.message || String(error), loading: false }) },
+      void loadPreview(effectiveJob, trimmedText, targetAgents).then(
+        (data) => {
+          if (previewSeq.current !== seq) return
+          inFlightKeyRef.current = ""
+          setPreview({ key: previewKey, data, error: "", loading: false })
+        },
+        (error: unknown) => {
+          if (previewSeq.current !== seq) return
+          inFlightKeyRef.current = ""
+          setPreview({ key: previewKey, data: null, error: (error as Error)?.message || String(error), loading: false })
+        },
       )
       return
     }
@@ -1067,14 +1130,15 @@ function CreateStart() {
   }
 
   const handleCopy = async () => {
-    if (!previewable || !session.text.trim()) return
+    if (!previewable || !trimmedText) return
     try {
-      const data = preview.key === previewKey && preview.data ? preview.data : await loadPreview(effectiveJob, session.text, targetAgents)
+      const data = preview.key === previewKey && preview.data ? preview.data : await loadPreview(effectiveJob, trimmedText, targetAgents)
       setPreview({ key: previewKey, data, error: "", loading: false })
       const ok = await copyToClipboard(data.prompt.text)
       actions.updateCreateSession({
         manualPasteOpen: true,
         manualCopyFailed: !ok,
+        copiedSha256: data.sha256,
         pastedReply: "",
         ...(ok ? {} : { requestOpen: true }),
       })
@@ -1087,9 +1151,24 @@ function CreateStart() {
   const handleCheckPasted = () => {
     const pasted = session.pastedReply
     if (!pasted.trim()) return
+    const copiedDigest = session.copiedSha256
+    const changedCopyRefusal = async () => {
+      const fresh = await loadPreview(effectiveJob, trimmedText, targetAgents).catch(() => null)
+      if (fresh) setPreview({ key: previewKey, data: fresh, error: "", loading: false })
+      actions.updateCreateSession({ requestOpen: true })
+      throw new Error("The request changed since you copied it. Review and copy the updated request, then paste the reply to it.")
+    }
     void run(async () => {
       if (effectiveJob === "build-skill" || effectiveJob === "build-plugin") {
-        const stageKey = JSON.stringify([effectiveJob, session.text, targetAgents])
+        if (copiedDigest) {
+          const fresh = await loadPreview(effectiveJob, trimmedText, targetAgents)
+          if (fresh.sha256 !== copiedDigest) {
+            setPreview({ key: previewKey, data: fresh, error: "", loading: false })
+            actions.updateCreateSession({ requestOpen: true })
+            throw new Error("The request changed since you copied it. Review and copy the updated request, then paste the reply to it.")
+          }
+        }
+        const stageKey = JSON.stringify([effectiveJob, trimmedText, targetAgents])
         const closedInList = session.stagedDraftId ? state.drafts.some((d) => d.id === session.stagedDraftId && !OPEN_DRAFT.has(d.status)) : false
         const existing = session.stagedDraftId && session.stagedDraftKey === stageKey && !closedInList
           ? session.stagedDraftId
@@ -1097,11 +1176,16 @@ function CreateStart() {
         let draftId: string
         if (existing) {
           draftId = existing
+          if (copiedDigest) {
+            const req = await request("packdeck.draft.request", { id: draftId }) as { sha256?: string }
+            if (req?.sha256 && req.sha256 !== copiedDigest) await changedCopyRefusal()
+          }
         } else {
-          const draft = await request("packdeck.draft.build", { text: session.text, agents: targetAgents, kind: effectiveJob === "build-plugin" ? "plugin" : "skill" }) as { id: string }
-          await request("packdeck.draft.request", { id: draft.id })
+          const draft = await request("packdeck.draft.build", { text: trimmedText, agents: targetAgents, kind: effectiveJob === "build-plugin" ? "plugin" : "skill" }) as { id: string }
+          const req = await request("packdeck.draft.request", { id: draft.id }) as { sha256?: string }
           draftId = draft.id
           actions.updateCreateSession({ stagedDraftId: draftId, stagedDraftKey: stageKey })
+          if (copiedDigest && req?.sha256 && req.sha256 !== copiedDigest) await changedCopyRefusal()
         }
         try {
           await request("packdeck.draft.validate", { id: draftId, reply: pasted })
@@ -1117,7 +1201,15 @@ function CreateStart() {
         return
       }
       if (effectiveJob === "mix") {
-        const stageKey = JSON.stringify(["mix", session.text, session.mixName.trim(), session.mixProfiles])
+        if (copiedDigest) {
+          const fresh = await loadPreview("mix", trimmedText, targetAgents)
+          if (fresh.sha256 !== copiedDigest) {
+            setPreview({ key: previewKey, data: fresh, error: "", loading: false })
+            actions.updateCreateSession({ requestOpen: true })
+            throw new Error("The request changed since you copied it. Review and copy the updated request, then paste the reply to it.")
+          }
+        }
+        const stageKey = JSON.stringify(["mix", trimmedText, session.mixName.trim(), session.mixProfiles])
         const closedInList = session.stagedDraftId ? state.drafts.some((d) => d.id === session.stagedDraftId && !OPEN_DRAFT.has(d.status)) : false
         const existing = session.stagedDraftId && session.stagedDraftKey === stageKey && !closedInList
           ? session.stagedDraftId
@@ -1125,11 +1217,16 @@ function CreateStart() {
         let draftId: string
         if (existing) {
           draftId = existing
+          if (copiedDigest) {
+            const req = await request("packdeck.draft.request", { id: draftId, text: trimmedText }) as { sha256?: string }
+            if (req?.sha256 && req.sha256 !== copiedDigest) await changedCopyRefusal()
+          }
         } else {
           const draft = await request("packdeck.draft.mix", { name: session.mixName.trim(), profiles: session.mixProfiles }) as { id: string }
-          await request("packdeck.draft.request", { id: draft.id, text: session.text })
+          const req = await request("packdeck.draft.request", { id: draft.id, text: trimmedText }) as { sha256?: string }
           draftId = draft.id
           actions.updateCreateSession({ stagedDraftId: draftId, stagedDraftKey: stageKey })
+          if (copiedDigest && req?.sha256 && req.sha256 !== copiedDigest) await changedCopyRefusal()
         }
         try {
           await request("packdeck.draft.validate", { id: draftId, reply: pasted })
@@ -1145,19 +1242,33 @@ function CreateStart() {
         return
       }
       if (effectiveJob === "ask") {
-        const shown = (preview.data ?? (await loadPreview("ask", session.text, targetAgents))) as AskRequest
-        const result = await request("packdeck.ask.reply", { conversation: null, text: session.text, library: state.ask.library, attachment: state.ask.attachment || undefined, request: shown.sha256, reply: pasted })
-        if (result.status === "stale-preview") throw new Error(result.message)
+        const shown = (preview.data ?? (await loadPreview("ask", trimmedText, targetAgents))) as AskRequest
+        const result = await request("packdeck.ask.reply", { conversation: null, text: trimmedText, library: state.ask.library, attachment: state.ask.attachment || undefined, request: copiedDigest ?? shown.sha256, reply: pasted })
+        if (result.status === "stale-preview") {
+          const fresh = await loadPreview("ask", trimmedText, targetAgents).catch(() => null)
+          if (fresh) setPreview({ key: previewKey, data: fresh, error: "", loading: false })
+          actions.updateCreateSession({ requestOpen: true })
+          throw new Error(result.message)
+        }
         await actions.keepAsk(result)
         actions.resetCreateSession()
         set({ compose: "ask" })
         return
       }
       if (effectiveJob === "tidy") {
-        const shown = (preview.data ?? (await loadPreview("tidy", session.text, targetAgents))) as OrganizerRequest
-        const checked: OrganizerReply = await request("packdeck.organize.check", { reply: pasted, request: shown.sha256, snapshot: shown.snapshot, page: shown.page })
-        actions.resetCreateSession()
-        set((s) => ({ compose: "organize", ...receivedOrganizerReply(s.organizerSelections, shown, checked) }))
+        const shown = (preview.data ?? (await loadPreview("tidy", trimmedText, targetAgents))) as OrganizerRequest
+        try {
+          const checked: OrganizerReply = await request("packdeck.organize.check", { reply: pasted, request: copiedDigest ?? shown.sha256, snapshot: shown.snapshot, page: shown.page })
+          actions.resetCreateSession()
+          set((s) => ({ compose: "organize", ...receivedOrganizerReply(s.organizerSelections, shown, checked) }))
+        } catch (error) {
+          if (/library changed/i.test((error as Error)?.message ?? "")) {
+            const fresh = await loadPreview("tidy", trimmedText, targetAgents).catch(() => null)
+            if (fresh) setPreview({ key: previewKey, data: fresh, error: "", loading: false })
+            actions.updateCreateSession({ requestOpen: true })
+          }
+          throw error
+        }
       }
     }, "Checking the reply")
   }
@@ -1202,6 +1313,7 @@ function CreateStart() {
                   mixReady: false,
                   manualPasteOpen: false,
                   manualCopyFailed: false,
+                  copiedSha256: null,
                   pastedReply: "",
                   stagedDraftId: null,
                   stagedDraftKey: "",
@@ -1328,7 +1440,7 @@ function CreateStart() {
         {mixReady && !session.mixSetupOpen && effectiveJob === "mix" ? (
           <div className="mt-1 flex flex-wrap items-center gap-2 text-[13px] text-muted-foreground" data-testid="create-mix-summary">
             <span>{`Mixing into ${session.mixName.trim()} from ${session.mixProfiles.join(", ")}`}</span>
-            <button type="button" className={QUIET_LINK} onClick={() => actions.updateCreateSession({ mixSetupOpen: true })}>
+            <button type="button" className={QUIET_LINK} onClick={() => actions.updateCreateSession({ mixSetupOpen: true, manualPasteOpen: false })}>
               Edit
             </button>
             <button
@@ -1542,7 +1654,12 @@ function CreateThreadView({ id }: { id: string }) {
   const [saved, setSaved] = React.useState<{ id?: string; name?: string; libraryOnly?: boolean } | null>(null)
   const [comparedHash, setComparedHash] = React.useState<string | null>(null)
   const [preparedRequest, setPreparedRequest] = React.useState<RequestMessage | null>(null)
+  const [waitingPasteOpen, setWaitingPasteOpen] = React.useState(false)
   const [followUpRequestOpen, setFollowUpRequestOpen] = React.useState(false)
+
+  React.useEffect(() => {
+    if (summary?.status !== "waiting") setWaitingPasteOpen(false)
+  }, [summary?.status])
   const [followUpRequest, setFollowUpRequest] = React.useState<RequestMessage | null>(null)
   const [followUpPasteOpen, setFollowUpPasteOpen] = React.useState(false)
   const [followUpCopyFailed, setFollowUpCopyFailed] = React.useState(false)
@@ -1631,7 +1748,7 @@ function CreateThreadView({ id }: { id: string }) {
     )
   }
 
-  const followJob: Exclude<RequestRouteJob, "unclear"> = summary.kind === "mix" ? "mix" : "revise"
+  const followJob: Exclude<LineRouteJob, "unclear"> = summary.kind === "mix" ? "mix" : "revise"
   const followLine = describeCreateLine({
     text: followUp,
     jobOverride: followJob,
@@ -1670,7 +1787,8 @@ function CreateThreadView({ id }: { id: string }) {
     if (composing || busy || sending || !followUp.trim()) return
     if (followLine.kind !== "ready") return
     const text = followUp.trim()
-    const shown = followUpRequestOpen && followUpRequest?.ask?.text === text ? followUpRequest : null
+    // Compare against any request already shown for these words, even after closing its preview.
+    const shown = followUpRequest?.ask?.text === text ? followUpRequest : null
     const fresh = await prepareFollowUpMessage(text)
     if (!fresh) return
     if (shown && (fresh.sha256 !== shown.sha256 || fresh.revision !== shown.revision)) {
@@ -1683,11 +1801,16 @@ function CreateThreadView({ id }: { id: string }) {
       setFollowUpRequestOpen(true)
       return
     }
-    actions.setDraftFollowUp(id, "")
     setFollowUpRequestOpen(false)
     setFollowUpPasteOpen(false)
-    setFollowUpRequest(null)
-    void actions.send(id, fresh, sendRoute)
+    void actions.send(id, fresh, sendRoute).then((checked) => {
+      if (checked) {
+        actions.setDraftFollowUp(id, "")
+        setFollowUpRequest(null)
+      } else {
+        setFollowUpRequest(fresh)
+      }
+    })
   }
 
   const toggleFollowUpPreview = () => {
@@ -1853,7 +1976,7 @@ function CreateThreadView({ id }: { id: string }) {
           {!lastRequest ? (
             <div className="flex flex-wrap items-center gap-2.5 text-sm text-muted-foreground">
               <span className="flex-1">No request has been prepared for this draft yet.</span>
-              <Button variant="outline" className={SMALL} disabled={busy} onClick={() => void prepareDraftRequest({})}>
+              <Button variant="outline" className={SMALL} disabled={busy} onClick={() => void prepareDraftRequest(summary.kind === "mix" ? { text: promptText } : {})}>
                 Show request
               </Button>
             </div>
@@ -1862,61 +1985,31 @@ function CreateThreadView({ id }: { id: string }) {
               id={id}
               msg={lastRequest}
               words={promptText}
-              defaultOpen={Boolean(preparedRequest && preparedRequest.sha256 === lastRequest.sha256)}
+              defaultOpen={Boolean(state.openThreadRequest || (preparedRequest && preparedRequest.sha256 === lastRequest.sha256))}
+              primary={!followUpPasteOpen && !(summary.kind === "mix" && chosen.length > 0 && Boolean(checkedSelection))}
               busy={busy}
               sending={Boolean(sending)}
               allowCodeRoutes
+              onManualPasteChange={setWaitingPasteOpen}
             />
           )}
-
-          {/* Mix skills can be ticked by hand even without an AI reply. */}
-          {summary.kind === "mix" && listRows.length > 0 ? (
-            <div className="mt-4 flex flex-col" data-testid="mix-by-hand">
-              <h2 className="text-base font-[650] text-foreground">{replyTitle}</h2>
-              <p className="mt-0.5 text-[13px] text-muted-foreground">Pick skills by hand, or send the request above.</p>
-              <SelectableList
-                ariaLabel="Skills in this profile"
-                items={listRows}
-                selectedIds={chosen}
-                onChange={onChoicesChange}
-                disabled={busy}
-                searchPlaceholder="Find a skill"
-              />
-              <div className="mt-4 flex flex-wrap items-center gap-2.5">
-                <Button
-                  variant="brand"
-                  className={MEDIUM}
-                  data-focus-key="save-draft"
-                  disabled={busy || validatingChoices || !canSave || chosen.length === 0}
-                  onClick={save}
-                >
-                  Save profile
-                </Button>
-                {validatingChoices ? <span className="text-[13px] text-muted-foreground">Checking selection…</span> : null}
-              </div>
-            </div>
-          ) : null}
         </div>
       ) : null}
 
-      {/* Full-page frameless reply */}
-      {open && preview && summary.status !== "waiting" && (checks || (summary.kind === "mix" && draft?.selection)) ? (
+      {/* Full-page frameless reply (for builds and imports) */}
+      {open && preview && summary.kind !== "mix" && summary.status !== "waiting" && checks ? (
         <section className="mt-6 flex flex-col" data-testid="create-reply">
-          {summary.kind !== "mix" ? (
-            <h2 className="text-lg leading-snug font-[650] tracking-[-.01em]">
-              <button
-                type="button"
-                data-testid="open-skill-page"
-                onClick={() => openSkillPage([])}
-                className="inline-flex items-center gap-1 rounded-md text-left text-foreground outline-none hover:text-brand-foreground focus-visible:outline-2 focus-visible:outline-brand"
-              >
-                <span>{replyTitle}</span>
-                <ChevronRightIcon className="size-[18px] shrink-0 text-muted-foreground" />
-              </button>
-            </h2>
-          ) : (
-            <h2 className="text-lg leading-snug font-[650] tracking-[-.01em] text-foreground">{replyTitle}</h2>
-          )}
+          <h2 className="text-lg leading-snug font-[650] tracking-[-.01em]">
+            <button
+              type="button"
+              data-testid="open-skill-page"
+              onClick={() => openSkillPage([])}
+              className="inline-flex items-center gap-1 rounded-md text-left text-foreground outline-none hover:text-brand-foreground focus-visible:outline-2 focus-visible:outline-brand"
+            >
+              <span>{replyTitle}</span>
+              <ChevronRightIcon className="size-[18px] shrink-0 text-muted-foreground" />
+            </button>
+          </h2>
 
           {replySentence ? <p className="mt-1 text-sm text-muted-foreground [overflow-wrap:anywhere]">{replySentence}</p> : null}
 
@@ -1925,7 +2018,7 @@ function CreateThreadView({ id }: { id: string }) {
           ) : null}
 
           {/* Blockers */}
-          {checks?.blocked && blockerFinding ? (
+          {checks.blocked && blockerFinding ? (
             <StateBox
               tone="bad"
               testId="reply-blocker"
@@ -1943,11 +2036,9 @@ function CreateThreadView({ id }: { id: string }) {
               title={finding.message}
               detail="Off until you say yes."
             >
-              {summary.kind !== "mix" ? (
-                <Button variant="outline" className={`${SMALL} shrink-0 text-foreground`} onClick={() => openSkillPage(["safety-check"])}>
-                  Read it
-                </Button>
-              ) : null}
+              <Button variant="outline" className={`${SMALL} shrink-0 text-foreground`} onClick={() => openSkillPage(["safety-check"])}>
+                Read it
+              </Button>
             </StateBox>
           ))}
 
@@ -1972,13 +2063,11 @@ function CreateThreadView({ id }: { id: string }) {
           ))}
 
           {/* Combined risk or other warnings */}
-          {checks?.reach?.trifecta ? (
+          {checks.reach?.trifecta ? (
             <StateBox tone="warn" testId="reply-trifecta" title="Combined risk" detail="Private data, outside content and network access appear together.">
-              {summary.kind !== "mix" ? (
-                <Button variant="outline" className={`${SMALL} shrink-0 text-foreground`} onClick={() => openSkillPage(["safety-check"])}>
-                  Read it
-                </Button>
-              ) : null}
+              <Button variant="outline" className={`${SMALL} shrink-0 text-foreground`} onClick={() => openSkillPage(["safety-check"])}>
+                Read it
+              </Button>
             </StateBox>
           ) : warningFindings.length > 0 ? (
             <StateBox
@@ -1987,11 +2076,9 @@ function CreateThreadView({ id }: { id: string }) {
               title={warningFindings[0].message}
               detail={warningFindings.length > 1 ? `And ${count(warningFindings.length - 1, "more warning")}.` : undefined}
             >
-              {summary.kind !== "mix" ? (
-                <Button variant="outline" className={`${SMALL} shrink-0 text-foreground`} onClick={() => openSkillPage(["safety-check"])}>
-                  Read it
-                </Button>
-              ) : null}
+              <Button variant="outline" className={`${SMALL} shrink-0 text-foreground`} onClick={() => openSkillPage(["safety-check"])}>
+                Read it
+              </Button>
             </StateBox>
           ) : null}
 
@@ -2002,10 +2089,10 @@ function CreateThreadView({ id }: { id: string }) {
             </div>
           ) : null}
 
-          {/* Long selectable list for Mix and Check a pack */}
-          {summary.kind !== "build" && listRows.length > 0 ? (
+          {/* Long selectable list for Check a pack */}
+          {summary.kind === "import" && listRows.length > 0 ? (
             <SelectableList
-              ariaLabel={summary.kind === "mix" ? "Skills in this profile" : "Skills in this pack"}
+              ariaLabel="Skills in this pack"
               items={listRows}
               selectedIds={chosen}
               onChange={onChoicesChange}
@@ -2014,23 +2101,84 @@ function CreateThreadView({ id }: { id: string }) {
             />
           ) : null}
 
-          {/* One main filled button */}
+          {/* At most one filled button on screen: demote while a prepared request or manual paste is open. */}
           <div className="mt-4 flex flex-wrap items-center gap-2.5">
-            {checks?.blocked && summary.kind === "build" ? (
-              <Button variant="brand" className={MEDIUM} disabled={busy || !checks.findings.length} onClick={() => void prepareDraftRequest({ fix: true })}>
+            {checks.blocked && summary.kind === "build" ? (
+              <Button
+                variant={!preparedRequest && !followUpPasteOpen ? "brand" : "outline"}
+                className={MEDIUM}
+                disabled={busy || !checks.findings.length}
+                onClick={() => void prepareDraftRequest({ fix: true })}
+              >
                 Fix it
               </Button>
             ) : (
               <Button
-                variant="brand"
+                variant={!preparedRequest && !followUpPasteOpen ? "brand" : "outline"}
                 className={MEDIUM}
                 data-focus-key="save-draft"
-                disabled={busy || validatingChoices || !canSave || !compared || (summary.kind !== "build" && listRows.length > 0 && chosen.length === 0)}
+                disabled={busy || validatingChoices || !canSave || !compared || (summary.kind === "import" && listRows.length > 0 && chosen.length === 0)}
                 onClick={save}
               >
-                {summary.kind === "mix" ? "Save profile" : "Save to Library"}
+                Save to Library
               </Button>
             )}
+            {validatingChoices ? <span className="text-[13px] text-muted-foreground">Checking selection…</span> : null}
+          </div>
+        </section>
+      ) : null}
+
+      {/* Unified Mix profile selection: stays mounted across waiting -> ready so the first tick keeps search text. */}
+      {open && preview && summary.kind === "mix" && (summary.status !== "waiting" || listRows.length > 0) ? (
+        <section className="mt-6 flex flex-col" data-testid={summary.status === "waiting" ? "mix-by-hand" : "create-reply"}>
+          <h2 className="text-lg leading-snug font-[650] tracking-[-.01em] text-foreground">{replyTitle}</h2>
+          <p className="mt-1 text-sm text-muted-foreground [overflow-wrap:anywhere]">
+            {summary.status === "waiting" ? "Pick skills by hand, or send the request above." : replySentence}
+          </p>
+
+          {checks?.blocked && blockerFinding ? (
+            <StateBox
+              tone="bad"
+              testId="reply-blocker"
+              title={blockerFinding.message}
+              detail={blockerFinding.file ? `${blockerFinding.file}${blockerFinding.line ? `, line ${blockerFinding.line}` : ""}` : "Fix this before saving."}
+            />
+          ) : null}
+
+          {codeFindings.map((finding, index) => (
+            <StateBox key={`code-${index}`} tone="warn" testId="reply-code-warning" title={finding.message} detail="Off until you say yes." />
+          ))}
+
+          {warningFindings.length > 0 ? (
+            <StateBox
+              tone="warn"
+              testId="reply-warning"
+              title={warningFindings[0].message}
+              detail={warningFindings.length > 1 ? `And ${count(warningFindings.length - 1, "more warning")}.` : undefined}
+            />
+          ) : null}
+
+          {listRows.length > 0 ? (
+            <SelectableList
+              ariaLabel="Skills in this profile"
+              items={listRows}
+              selectedIds={chosen}
+              onChange={onChoicesChange}
+              disabled={busy}
+              searchPlaceholder="Find a skill"
+            />
+          ) : null}
+
+          <div className="mt-4 flex flex-wrap items-center gap-2.5">
+            <Button
+              variant={summary.status !== "waiting" && !preparedRequest && !followUpPasteOpen && !waitingPasteOpen && chosen.length > 0 ? "brand" : "outline"}
+              className={MEDIUM}
+              data-focus-key="save-draft"
+              disabled={busy || validatingChoices || !canSave || (listRows.length > 0 && chosen.length === 0)}
+              onClick={save}
+            >
+              Save profile
+            </Button>
             {validatingChoices ? <span className="text-[13px] text-muted-foreground">Checking selection…</span> : null}
           </div>
         </section>
@@ -2045,6 +2193,7 @@ function CreateThreadView({ id }: { id: string }) {
             title={REQUEST_TITLES[preparedRequest.kind] ?? "Prepared request"}
             words=""
             defaultOpen
+            primary={!followUpPasteOpen}
             busy={busy}
             sending={Boolean(sending)}
             allowCodeRoutes
@@ -2243,7 +2392,7 @@ function SavedReply({
 // Frameless Ask conversation inside Create.
 function CreateAskView() {
   const { state, set, run, actions, recentRoutes, installed, packs } = usePanel()
-  const { current, list, text, library, attachment, shown, pasted, refused } = state.ask
+  const { current, text, library, attachment, shown, pasted, refused } = state.ask
   const sending = state.sending.ask
   const [requestOpen, setRequestOpen] = React.useState(false)
   const [manualPasteOpen, setManualPasteOpen] = React.useState(false)
@@ -2337,12 +2486,6 @@ function CreateAskView() {
     return { effects: [...(result.applied?.effects ?? []), ...[result.warning, result.applied?.cleanupWarning].filter(Boolean)], commands: result.applied?.commands ?? [] }
   }, decision === "switch-off" ? "Switching skill off" : "Keeping skill on")
 
-  const openConv = (convId: string) => void run(async () => {
-    actions.updateAsk({ current: convId ? await request("packdeck.ask.get", { id: convId }) : null, shown: null, text: "", pasted: "" })
-    setManualPasteOpen(false)
-    setRequestOpen(false)
-  }, "Opening conversation")
-
   return (
     <div className="mx-auto w-[min(560px,calc(100%-64px))] max-[700px]:w-[calc(100%-32px)] pt-5 pb-12" data-testid="create-ask-view">
       <div className="mb-4 flex flex-wrap items-center gap-2">
@@ -2357,32 +2500,28 @@ function CreateAskView() {
           <ChevronLeftIcon className="size-[17px]" />
           Create
         </button>
-        {list.length > 0 ? (
-          <NativeSelect size="sm" aria-label="Choose a conversation" className="ml-auto max-w-[200px]" value={current?.id ?? ""} disabled={state.busy || Boolean(sending)} onChange={(e) => openConv(e.target.value)}>
-            <NativeSelectOption value="">New question</NativeSelectOption>
-            {list.map((item) => <NativeSelectOption key={item.id} value={item.id}>{item.title || "Conversation"}</NativeSelectOption>)}
-          </NativeSelect>
-        ) : null}
-        {current ? (
-          <div className={`${list.length > 0 ? "" : "ml-auto "}flex items-center gap-1.5`}>
-            <Button variant="outline" size="sm" disabled={state.busy || Boolean(sending)} onClick={() => void run(async () => {
-              await request("packdeck.ask.forget", { id: current.id })
-              actions.updateAsk({ shown: null, pasted: "", current: await request("packdeck.ask.get", { id: current.id }) })
-              await actions.refreshAsk()
-            }, "Forgetting history")}>
-              Forget history
-            </Button>
-            <Button variant="outline" size="sm" aria-label="Delete conversation" disabled={state.busy || Boolean(sending)} onClick={() => void run(async () => {
-              await request("packdeck.ask.delete", { id: current.id })
-              actions.updateAsk({ current: null, shown: null, pasted: "", text: "", attachment: "" })
-              await actions.refreshAsk()
-              actions.resetCreateSession()
-            }, "Deleting conversation")}>
-              <Trash2Icon className="size-4" />
-            </Button>
-          </div>
-        ) : null}
-        <DraftsCorner inThread />
+        <div className="ml-auto flex items-center gap-1.5">
+          {current ? (
+            <>
+              <Button variant="outline" size="sm" disabled={state.busy || Boolean(sending)} onClick={() => void run(async () => {
+                await request("packdeck.ask.forget", { id: current.id })
+                actions.updateAsk({ shown: null, pasted: "", current: await request("packdeck.ask.get", { id: current.id }) })
+                await actions.refreshAsk()
+              }, "Forgetting history")}>
+                Forget history
+              </Button>
+              <Button variant="outline" size="sm" aria-label="Delete conversation" disabled={state.busy || Boolean(sending)} onClick={() => void run(async () => {
+                await request("packdeck.ask.delete", { id: current.id })
+                actions.updateAsk({ current: null, shown: null, pasted: "", text: "", attachment: "" })
+                await actions.refreshAsk()
+                actions.resetCreateSession()
+              }, "Deleting conversation")}>
+                <Trash2Icon className="size-4" />
+              </Button>
+            </>
+          ) : null}
+          <DraftsCorner inThread />
+        </div>
       </div>
 
       {refused ? <StateBox tone="bad" title="Could not read conversations" detail={refused} /> : null}
@@ -2560,10 +2699,14 @@ function CreateTidyView() {
   const reply = state.organizer?.reply ?? null
   const picked = state.organizer?.picked ?? []
   const sending = state.sending.organizer
-  const [requestOpen, setRequestOpen] = React.useState(false)
+  const [requestOpen, setRequestOpen] = React.useState(Boolean(state.openThreadRequest))
   const [manualPasteOpen, setManualPasteOpen] = React.useState(false)
   const [copyFailed, setCopyFailed] = React.useState(false)
   const [pasted, setPasted] = React.useState("")
+
+  React.useEffect(() => {
+    if (state.openThreadRequest) setRequestOpen(true)
+  }, [state.openThreadRequest])
 
   const setPicked = (next: TagPick[]) => set((s) => {
     if (!s.organizer?.reply) return {}
@@ -2729,7 +2872,7 @@ function CreateTidyView() {
             <div className="flex flex-wrap items-center gap-2 text-[13px] text-muted-foreground">
               {route ? (
                 <>
-                  <Button variant="brand" className={MEDIUM} disabled={state.busy} onClick={() => void actions.sendOrganizer(shown.sha256, shown.snapshot, shown.page, route)}>
+                  <Button variant={manualPasteOpen ? "outline" : "brand"} className={MEDIUM} disabled={state.busy} onClick={() => void actions.sendOrganizer(shown.sha256, shown.snapshot, shown.page, route)}>
                     {`Send to ${route.label}`}
                   </Button>
                   <button type="button" className={QUIET_LINK} onClick={() => actions.openSettingsPage(null, { focusCreateAi: true })}>Change AI</button>
@@ -3089,7 +3232,7 @@ function AddPackThread({ id }: { id: string }) {
 
           <div className="flex flex-wrap items-center gap-2 border-t pt-3">
             <Button
-              variant="brand"
+              variant={reviewRequest ? "outline" : "brand"}
               className={MEDIUM}
               data-focus-key="save-draft"
               disabled={busy || validatingChoices || !canSave || (listRows.length > 0 && chosen.length === 0)}

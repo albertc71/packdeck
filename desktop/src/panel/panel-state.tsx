@@ -39,6 +39,7 @@ export type CreateSession = {
   requestOpen: boolean
   manualPasteOpen: boolean
   manualCopyFailed: boolean
+  copiedSha256: string | null
   pastedReply: string
   stagedDraftId: string | null
   stagedDraftKey: string
@@ -175,6 +176,7 @@ export type State = {
   createAgentsExcluded: string[]
   createSession: CreateSession
   draftFollowUps: Record<string, string>
+  openThreadRequest: boolean
   // Home's Review waits here until the Plugins view has drawn the change card.
   focusStaged: boolean
   // The sets a coding agent staged, for Home's row and the change card: null until first read.
@@ -296,6 +298,7 @@ const emptyCreateSession = (exampleIndex = 0): CreateSession => ({
   requestOpen: false,
   manualPasteOpen: false,
   manualCopyFailed: false,
+  copiedSha256: null,
   pastedReply: "",
   stagedDraftId: null,
   stagedDraftKey: "",
@@ -311,7 +314,7 @@ const initial: State = {
   partsError: "",
   selectedKeys: [], paletteOpen: false, addOpen: false, addThread: "", captureProfileOpen: false, customRootInput: "", loadoutWorkspace: "",
   create: false,
-  name: "", error: "", notice: "", reload: [], busy: true, activity: "", readerRefreshing: false, confirmPack: "", confirmOff: null, sharedSwitch: null, profileImpact: null, focusConnections: false, focusAgents: false, focusCreateAi: false, settingsPage: null, createAi: "", createAgentsExcluded: [], createSession: emptyCreateSession(0), draftFollowUps: {}, focusStaged: false, staged: null, stagedError: "",
+  name: "", error: "", notice: "", reload: [], busy: true, activity: "", readerRefreshing: false, confirmPack: "", confirmOff: null, sharedSwitch: null, profileImpact: null, focusConnections: false, focusAgents: false, focusCreateAi: false, settingsPage: null, createAi: "", createAgentsExcluded: [], createSession: emptyCreateSession(0), draftFollowUps: {}, openThreadRequest: false, focusStaged: false, staged: null, stagedError: "",
   profileOpen: "", packReview: "", undo: null, skipped: [], firstDone: null, restoreOpen: false, health: { report: null, error: "" }, refusalsShown: [],
   fingerprints: null, reader: null, readerError: "", refusedChange: null, files: [], file: "", text: null, skillDetails: null, hookRead: null, openHook: null, agentRead: null, mcpRead: null, commandRead: null,
   terminalTarget: null, lastTerminalCwd: "",
@@ -1369,6 +1372,7 @@ function usePanelState() {
     resetCreateSession: () => set((s) => ({
       thread: "",
       compose: "build-skill",
+      openThreadRequest: false,
       createSession: emptyCreateSession(nextCreateExample(s.createSession.exampleIndex)),
     })),
     openCreateWithAsk: (words: string) => {
@@ -1377,6 +1381,7 @@ function usePanelState() {
         view: "studio",
         thread: "",
         compose: "ask",
+        openThreadRequest: false,
         reader: null,
         confirmPack: "",
         sharedSwitch: null,
@@ -1393,6 +1398,7 @@ function usePanelState() {
           requestOpen: true,
           manualPasteOpen: false,
           manualCopyFailed: false,
+          copiedSha256: null,
           pastedReply: "",
           stagedDraftId: null,
           stagedDraftKey: "",
@@ -2026,7 +2032,7 @@ function usePanelState() {
             },
       }
     }),
-    openThread: (id: string) => set({ view: "studio", thread: id, reader: null, sharedSwitch: null }),
+    openThread: (id: string) => set({ view: "studio", thread: id, openThreadRequest: false, reader: null, sharedSwitch: null }),
     // Staging a link and cancelling it run beside other requests, so the list is read again on their own answers.
     refreshDrafts: async () => { try { set({ drafts: await request("packdeck.draft.list") }) } catch { /* the next request reads it again */ } },
     refreshAfterSwitchRefusal: async (error: unknown): Promise<never> => {
@@ -2094,7 +2100,7 @@ function usePanelState() {
       const text = override?.text ?? state.ask.text
       const library = override?.library ?? state.ask.library
       const attachment = override?.attachment ?? state.ask.attachment
-      if (!shown || state.sending.ask) return
+      if (!shown || state.sending.ask) return false
       const active = beginSend("ask", route, "ask", shown.sha256)
       let outcome: SendOutcome
       try {
@@ -2104,6 +2110,7 @@ function usePanelState() {
         outcome = failedSend(active.send, error)
       }
       await finishSend(active, outcome, { shown })
+      return outcome.status === "checked"
     },
     // The engine checks the Send against the SHA-256 of the request shown before contacting a route.
     send: async (id: string, message: { sha256: string; kind?: string; revision?: string; ask?: { text?: string; fix?: boolean; revise?: boolean; review?: string } }, route: SendRoute, code?: { route: string; destination: string }) => {

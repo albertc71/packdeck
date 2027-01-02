@@ -194,7 +194,7 @@ export function formatMixChoiceLabel(member: ProfileMember): string {
 }
 
 export function renderMixPrompt(home: string, choices: MixDraft["choices"], text: string, promptCopies = pluginEffects(home).prompts) {
-  if (typeof text !== "string" || !text.trim()) throw new PackdeckError("request needs --text");
+  if (typeof text !== "string" || text === "") throw new PackdeckError("request needs --text");
   if (text.length > 4096) throw new PackdeckError("request is too long");
   assertNoCredential(text, "the request");
   const formatted = choices.map((choice) => ({ code: choice.code, label: formatMixChoiceLabel(choice.member) }));
@@ -211,8 +211,10 @@ export function renderMixPrompt(home: string, choices: MixDraft["choices"], text
 
 // Read-only rendering of a mix request before staging, so opening the line writes no draft to disk.
 export function previewMixRequest(home: string, roots: Roots, name: string, sources: string[], text: string) {
+  const trimmed = typeof text === "string" ? text.trim() : "";
+  if (!trimmed) throw new PackdeckError("request needs --text");
   const choices = resolveMixChoices(home, roots, name, sources);
-  return renderMixPrompt(home, choices, text);
+  return renderMixPrompt(home, choices, trimmed);
 }
 
 export function stageMix(home: string, roots: Roots, name: string, sources: string[]) {
