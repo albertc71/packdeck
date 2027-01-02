@@ -571,6 +571,7 @@ test("whole held linked skills root, Kimi-only root, relocated root, closed pare
     closed([homes.claude, dotfiles], () => {
       const effects = engine.on("Daily").effects;
       assertCleanNotice(effects, homes.claude, "EACCES", "closed home names ~/.claude");
+      assert.equal(effects.filter((line) => line.includes(homes.claude)).length, 1, `must name ${homes.claude} once: ${JSON.stringify(effects)}`);
       assert.equal(effects.some((line) => line.includes(claudeSkills)), false, `must not also name ${claudeSkills}: ${JSON.stringify(effects)}`);
     });
   }
@@ -712,23 +713,28 @@ test("whole held linked skills root, Kimi-only root, relocated root, closed pare
       beforeWrite: (file) => onWrite(file),
     });
     const claudeSkills = homes.skillRoots.find((item) => item.id === "claude")!.path;
+    const codexSkills = homes.skillRoots.find((item) => item.id === "codex")!.path;
     const dotfiles = path.join(root, "dotfiles");
     const real = path.join(dotfiles, "claude-skills");
     writeSkill(path.join(real, "code-review"), "code-review");
     fs.symlinkSync(real, claudeSkills, "dir");
+    // A Codex-disabled installed skill sharing a name with Daily exercises apply() rollback's dedupe inventory read.
+    writeSkill(path.join(codexSkills, "open-skill"), "open-skill");
 
     const notes = path.join(root, "notes");
-    writeSkill(path.join(notes, "skills", "release-notes"), "release-notes");
+    writeSkill(path.join(notes, "skills", "open-skill"), "open-skill");
     const extra = path.join(root, "extra");
     writeSkill(path.join(extra, "skills", "triage"), "triage");
     engine.add(notes);
     engine.add(extra);
+    engine.scan();
+    engine.toggleInstalledSkill({ packId: "installed:codex", relativePath: "open-skill", harness: "codex", enabled: false });
     engine.createProfile("Daily");
     engine.addToProfile("Daily", "notes");
-    engine.createProfile("Release");
-    engine.addToProfile("Release", "extra");
     engine.on("Daily");
 
+    const pdDaily = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-daily");
+    const beforeDailyFiles = fs.readdirSync(pdDaily, { recursive: true, encoding: "utf8" }).sort();
     const beforeClaude = fs.readFileSync(claudeSettings, "utf8");
     let reopen: (() => void) | undefined;
     onWrite = (file) => {
@@ -736,13 +742,17 @@ test("whole held linked skills root, Kimi-only root, relocated root, closed pare
     };
     try {
       assert.throws(
-        () => engine.on("Release"),
+        () => engine.addToProfile("Daily", "extra"),
         (error: unknown) => error instanceof Error && !(error instanceof AggregateError) && error.message.includes(claudeSkills),
       );
       assert.ok(reopen, "dotfiles closed mid-switch");
       assert.equal(fs.readFileSync(claudeSettings, "utf8"), beforeClaude, "Claude settings rolled back");
-      assert.equal(engine.status().profiles.find((p) => p.name === "Daily")!.on, true, "prior profile stayed on");
-      assert.equal(engine.status().profiles.find((p) => p.name === "Release")!.on, false, "failed profile stayed off");
+      assert.deepEqual(
+        fs.readdirSync(pdDaily, { recursive: true, encoding: "utf8" }).sort(),
+        beforeDailyFiles,
+        "pd-daily plugin layout rolled back intact without dropping Codex disabled state",
+      );
+      assert.equal(engine.status().profiles.find((p) => p.name === "Daily")!.members.length, 1, "Daily members rolled back");
     } finally {
       onWrite = () => {};
       reopen?.();
