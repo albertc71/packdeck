@@ -16,7 +16,7 @@ import { closedBy, closedFolderCliCode, couldNotOpen, emptiedAgentFolders, folde
 import { absentAgents, blockedSettingsAgents, isFolder, readersOfRoot, withPresentAgents } from "./harnesses.ts";
 import { antigravityConfigFaults, antigravityRepeatedKeyLabels, normalizePath, parseAntigravityConfig, readAntigravitySettings, readGrokDisabled, type SettingsReader } from "./harness-state.ts";
 import { modLeftOut, modsBesideParts } from "./mods.ts";
-import { antigravityHookGrouped, byName, COMMANDS_RECORD, commandSkill, literal, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, lostWith, packParts, PART_WORDS, PARTS_RECORD, readPayload, targetEntry, toolsAsList, unexpectedPayload, unreadMayBe, unreadMayHold, unsearchedFolders, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
+import { antigravityHookGrouped, byName, COMMANDS_RECORD, commandSkill, literal, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, lostWith, packParts, PART_WORDS, PARTS_RECORD, readPayload, targetEntry, toolsAsList, unexpectedPayload, unreadMayBe, unreadMayHold, unsearchedFolders, type HookTarget, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
 import { discoverSkills, frontmatter, isGone, listSkillFiles, readSkillText, skillTextFile } from "./skills.ts";
 import { CommandStillRunning, PackdeckError, availableMembers, collectingSettingsErrors, inventorySkills, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, packageRunnersAllowed, packStorage, presentSkills, readProfiles, readSwitches, loadSwitches, pluginSkills, recordedName, removeTree, saveState, saveSwitches, scanInstalled, settingsRead, settingsText, skillPlace, skillRealFolder, loadProfilesFile, readState, STATE_FILE, type LeaveOut, type PackdeckSettings } from "./store.ts";
 import { claudeInstalls, forgetInstall, forgetInstalls, installsDone, rememberInstall } from "./agent-installs.ts";
@@ -3081,11 +3081,15 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
           }
           for (const file of part.entryPoints) partFiles.get(`parts/${part.alias}/${file}`)!.executable = true;
           written.push({ id: part.id, hash: part.hash });
-          const forAgent = (target: Target, into: (entry: { entry: Record<string, unknown>; matcher?: string }) => void, asks = false, name = target === "claude" ? "Claude Code" : target === "codex" ? "Codex" : "Antigravity") => {
+          const forAgent = (target: HookTarget, into: (entry: { entry: Record<string, unknown>; matcher?: string }) => void, asks = false): boolean => {
             const result = targetEntry(part, target, asks);
             if ("reason" in result) {
+              const name = target === "claude" ? "Claude Code" : target === "grok" ? GROK_NAME : target === "codex" ? "Codex" : "Antigravity";
               if (!part.inText || target === "claude") notices.push(`${name}: left out the ${part.label} from ${pack.id}; ${result.reason}`);
-            } else into(result);
+              return false;
+            }
+            into(result);
+            return true;
           };
           if (part.inText) {
             const file = path.resolve(parts.root, part.config);
@@ -3105,9 +3109,9 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
           const wantGrokHook = !omittedHooks?.has("grok");
           const asking = dedupe?.askHooks.get(part.id);
           const claudeAsks = asking?.has("claude") ?? false, grokAsks = asking?.has("grok") ?? false;
-          if (wantClaudeHook) forAgent("claude", (result) => addGroup(hooks, part.event!, group(result)), claudeAsks);
-          if (wantGrokHook) forAgent("claude", (result) => addGroup(grokHooks, part.event!, group(result)), grokAsks, GROK_NAME);
-          if (wantClaudeHook !== wantGrokHook || claudeAsks !== grokAsks) grokHookDiffers = true;
+          const wroteClaude = wantClaudeHook && forAgent("claude", (result) => addGroup(hooks, part.event!, group(result)), claudeAsks);
+          const wroteGrok = wantGrokHook && forAgent("grok", (result) => addGroup(grokHooks, part.event!, group(result)), grokAsks);
+          if (wroteClaude !== wroteGrok || (wroteClaude && claudeAsks !== grokAsks)) grokHookDiffers = true;
           if (!omittedHooks?.has("codex")) forAgent("codex", (result) => addGroup(codexHooks, part.event!, group(result)), asking?.has("codex"));
           if (!omittedHooks?.has("antigravity")) forAgent("antigravity", (result) => {
             const grouped = antigravityHookGrouped(part.event);

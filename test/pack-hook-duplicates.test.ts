@@ -2963,6 +2963,224 @@ test("bounded check: an unusable PreToolUse spelling does not displace the appro
   }
 });
 
+// Intent (docs/plugin-parts.md and README.md): for every documented Claude Code or Grok Build hook event, a pack hook
+// on a spelling that agent ignores must never displace or mark as duplicate a matching approved hook on an accepted
+// spelling in either order, while documented aliases stay accepted and unknown events remain untouched.
+test("bounded check: wrong-case spellings of all documented Claude Code and Grok Build events never displace accepted hooks, while documented aliases and unknown events stay intact", async (t) => {
+  // Independent event tables from https://code.claude.com/docs/en/hooks (35 events) and
+  // xai-org/grok-build xai-grok-hooks/src/event.rs (16 PascalCase names including SubagentEnd).
+  const claudeDocumented = new Set([
+    "SessionStart", "Setup", "UserPromptSubmit", "UserPromptExpansion", "PreSkillShellCommand",
+    "PreToolUse", "PermissionRequest", "PermissionDenied", "PostToolUse", "PostToolUseFailure",
+    "PostToolBatch", "Notification", "MessageDisplay", "SubagentStart", "SubagentStop",
+    "TaskCreated", "TaskCompleted", "Stop", "StopFailure", "Interrupt", "TeammateIdle",
+    "InstructionsLoaded", "ConfigChange", "CwdChanged", "DirectoryAdded", "FileChanged",
+    "WorktreeCreate", "WorktreeRemove", "PreCompact", "PostCompact", "PreModelSwitch",
+    "PostModelSwitch", "Elicitation", "ElicitationResult", "SessionEnd",
+  ]);
+  const grokDocumented = new Set([
+    "SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure",
+    "PermissionDenied", "Stop", "StopFailure", "StopCancelled", "Notification",
+    "SubagentStart", "SubagentStop", "SubagentEnd", "PreCompact", "PostCompact", "SessionEnd",
+  ]);
+  const allDocumented = [...new Set([...claudeDocumented, ...grokDocumented])];
+  const wrongCaseOf = (event: string) =>
+    /[A-Z]/.test(event.slice(1)) ? event[0] + event.slice(1).toLowerCase() : event.toUpperCase();
+  const unknownEvents = ["CustomEvent", "BeforeTool", "AfterTool", "PreInvocation", "PostInvocation"];
+
+  for (const order of ["wrong-first", "exact-first"] as const) {
+    await t.test(`all 35 Claude Code and 16 Grok Build events (${order})`, (t) => {
+      const { homes, panel, plugin, add, allowAll, list } = open(t);
+      const declaredHooks: Hook[] = [];
+      for (const event of allDocumented) {
+        const wrong = wrongCaseOf(event);
+        const command = `echo evt-${event}`;
+        const pair = order === "wrong-first" ? [wrong, event] : [event, wrong];
+        for (const name of pair) declaredHooks.push({ event: name, command });
+      }
+      declaredHooks.push(
+        { event: "PostToolUse", matcher: "Read", command: "echo control-dup" },
+        { event: "PostToolUse", matcher: "Read", command: "echo control-dup" },
+      );
+      for (const event of unknownEvents) declaredHooks.push({ event, command: `echo unk-${event}` });
+      add("guard", declaredHooks);
+      allowAll();
+      panel["packdeck.profile.create"]({ name: "Work" });
+      panel["packdeck.profile.add"]({ name: "Work", pack: "guard" });
+      const { effects } = panel["packdeck.profile.switch"]({ name: "Work", enabled: true });
+
+      const claudeWritten = JSON.parse(fs.readFileSync(path.join(plugin, "hooks", "hooks.json"), "utf8")).hooks as Record<string, unknown[]>;
+      const grokWritten = JSON.parse(fs.readFileSync(path.join(homes.grok, "plugins", "pd-work", "hooks", "hooks.json"), "utf8")).hooks as Record<string, unknown[]>;
+      const library = list("library");
+      const { omissions, activeDuplicates } = panel["packdeck.dedupe"]({});
+      assert.equal(activeDuplicates.some((item) => item.kind === "hook"), false, "zero active hook duplicates");
+      assert.deepEqual(activeCopies(homes.packdeck, homes, loadApprovals(homes.packdeck)), [], "activeCopies clean");
+
+      for (const event of allDocumented) {
+        const wrong = wrongCaseOf(event);
+        const claudeHas = claudeDocumented.has(event);
+        const grokHas = grokDocumented.has(event);
+        const claudeNotice = `Claude Code: left out the hook on ${wrong} from guard; event names are case-sensitive; use ${event}`;
+        const grokNotice = `Grok Build terminal: left out the hook on ${wrong} from guard; event names are case-sensitive; use ${event}`;
+        assert.equal(effects.filter((line) => line === claudeNotice).length, claudeHas ? 1 : 0, `Claude notice for ${event}`);
+        assert.equal(effects.filter((line) => line === grokNotice).length, grokHas ? 1 : 0, `Grok notice for ${event}`);
+        if (claudeHas) {
+          assert.ok(Object.hasOwn(claudeWritten, event), `Claude keeps ${event}`);
+          assert.equal(Object.hasOwn(claudeWritten, wrong), false, `Claude drops ${wrong}`);
+        } else {
+          const winner = order === "wrong-first" ? wrong : event;
+          assert.ok(Object.hasOwn(claudeWritten, winner), `Claude leaves unknown ${winner} alone`);
+        }
+        if (grokHas) {
+          assert.ok(Object.hasOwn(grokWritten, event), `Grok keeps ${event}`);
+          assert.equal(Object.hasOwn(grokWritten, wrong), false, `Grok drops ${wrong}`);
+        } else {
+          const winner = order === "wrong-first" ? wrong : event;
+          assert.ok(Object.hasOwn(grokWritten, winner), `Grok leaves unknown ${winner} alone`);
+        }
+        const exactRow = library.find((row) => row.rawEvent === event && !row.matcher)!;
+        const wrongRow = library.find((row) => row.rawEvent === wrong && !row.matcher)!;
+        if (claudeHas) {
+          assert.equal(exactRow.duplicateStatus.harnesses?.includes("claude") ?? false, false, `exact ${event} not dup in claude`);
+          assert.equal(wrongRow.duplicateStatus.harnesses?.includes("claude") ?? false, false, `wrong ${wrong} not dup in claude`);
+        }
+        if (grokHas) {
+          assert.equal(exactRow.duplicateStatus.harnesses?.includes("grok") ?? false, false, `exact ${event} not dup in grok`);
+          assert.equal(wrongRow.duplicateStatus.harnesses?.includes("grok") ?? false, false, `wrong ${wrong} not dup in grok`);
+        }
+      }
+
+      for (const event of unknownEvents) {
+        assert.ok(Object.hasOwn(claudeWritten, event), `Claude keeps unknown ${event}`);
+        assert.ok(Object.hasOwn(grokWritten, event), `Grok keeps unknown ${event}`);
+        assert.equal(effects.some((line) => line.includes(`hook on ${event}`) && line.includes("case-sensitive")), false, `no case notice for ${event}`);
+      }
+
+      // Control genuine duplicate on PostToolUse matching Read is omitted once in Claude and Grok, while no documented
+      // event's wrong-case spelling produces a false omission in either declaration order.
+      const partEvent = new Map(library.map((row) => [row.id, `${row.rawEvent}:${row.matcher}`]));
+      const expectedClaudeOmissions = [
+        "PostToolUse:Read",
+        ...allDocumented.filter((event) => !claudeDocumented.has(event)).map((event) => `${order === "wrong-first" ? event : wrongCaseOf(event)}:`),
+      ].sort();
+      const expectedGrokOmissions = [
+        "PostToolUse:Read",
+        ...allDocumented.filter((event) => !grokDocumented.has(event)).map((event) => `${order === "wrong-first" ? event : wrongCaseOf(event)}:`),
+      ].sort();
+      assert.deepEqual(
+        omissions.filter((item) => item.harness === "claude").map((item) => partEvent.get(item.partId!)).sort(),
+        expectedClaudeOmissions,
+        "exact Claude omissions (no false documented-event omissions)",
+      );
+      assert.deepEqual(
+        omissions.filter((item) => item.harness === "grok").map((item) => partEvent.get(item.partId!)).sort(),
+        expectedGrokOmissions,
+        "exact Grok omissions (no false documented-event omissions)",
+      );
+
+      // Loadout agrees with the per-agent documented event rules.
+      const loadout = computeLoadout(homes, homes.packdeck);
+      const claudeLoadout = loadout.agents.find((agent) => agent.harness === "claude")!.entries.filter((entry) => entry.kind === "hook");
+      const grokLoadout = loadout.agents.find((agent) => agent.harness === "grok")!.entries.filter((entry) => entry.kind === "hook");
+      assert.equal(claudeLoadout.some((entry) => entry.event === "Posttooluse"), false, "Loadout excludes Posttooluse for claude");
+      assert.equal(claudeLoadout.some((entry) => entry.event === "Permissionrequest"), false, "Loadout excludes Permissionrequest for claude");
+      assert.equal(claudeLoadout.some((entry) => entry.event === "PostToolUse"), true, "Loadout keeps PostToolUse for claude");
+      assert.equal(grokLoadout.some((entry) => entry.event === "Posttooluse"), false, "Loadout excludes Posttooluse for grok");
+      assert.equal(grokLoadout.some((entry) => entry.event === "Stopcancelled"), false, "Loadout excludes Stopcancelled for grok");
+      assert.equal(grokLoadout.some((entry) => entry.event === "Subagentend"), false, "Loadout excludes Subagentend for grok");
+      assert.equal(grokLoadout.some((entry) => entry.event === "SubagentEnd"), true, "Loadout keeps SubagentEnd alias for grok");
+      assert.equal(grokLoadout.some((entry) => entry.event === "StopCancelled"), true, "Loadout keeps StopCancelled for grok");
+    });
+  }
+
+  await t.test("Grok settings alias preservation, approval refusals, and skill front-matter hooks", (t) => {
+    const { homes, panel, plugin, add, list } = open(t);
+    const grokSettings: Record<string, unknown[]> = {
+      post_tool_use: [{ matcher: "Edit", hooks: [{ type: "command", command: "echo settings-post" }] }],
+      subagent_end: [{ hooks: [{ type: "command", command: "echo settings-subend" }] }],
+      stop_cancelled: [{ hooks: [{ type: "command", command: "echo settings-stopcancel" }] }],
+    };
+    write(path.join(homes.grok, "hooks", "own.json"), JSON.stringify({ hooks: grokSettings }, null, 2));
+    write(path.join(homes.claude, "settings.json"), declared([{ event: "PostToolUse", matcher: "Bash", command: "echo skill-post" }]));
+
+    const refusedEvents = ["post_tool_use", "postToolUse", "stop_cancelled", "subagent_end", "subagentEnd", "beforeSubmitPrompt", "afterShellExecution"];
+    add("guard", [
+      { event: "PostToolUse", matcher: "Edit", command: "echo settings-post" },
+      { event: "SubagentEnd", command: "echo settings-subend" },
+      { event: "StopCancelled", command: "echo settings-stopcancel" },
+      ...refusedEvents.map((event) => ({ event, command: `echo bad-${event}` })),
+    ], {
+      "skills/ship/SKILL.md": [
+        "---",
+        "name: ship",
+        "description: Ships a release.",
+        "hooks:",
+        "  Posttooluse:",
+        "    - matcher: Bash",
+        "      hooks:",
+        "        - type: command",
+        "          command: echo skill-post",
+        "  PostToolUse:",
+        "    - matcher: Bash",
+        "      hooks:",
+        "        - type: command",
+        "          command: echo skill-post",
+        "---",
+        "Ship it.",
+        "",
+      ].join("\n"),
+    });
+
+    for (const hook of list("library")) {
+      const approve = () => panel["packdeck.part.allow"]({ id: hook.id, hash: hook.approvalHash! });
+      if (refusedEvents.includes(hook.rawEvent ?? "")) assert.throws(approve, /not a plain event name/, hook.rawEvent);
+      else approve();
+    }
+    panel["packdeck.profile.create"]({ name: "Work" });
+    panel["packdeck.profile.add"]({ name: "Work", pack: "guard" });
+    const { effects } = panel["packdeck.profile.switch"]({ name: "Work", enabled: true });
+
+    const claudeWritten = JSON.parse(fs.readFileSync(path.join(plugin, "hooks", "hooks.json"), "utf8")).hooks as Record<string, unknown[]>;
+    assert.deepEqual(Object.keys(claudeWritten).sort(), ["PostToolUse", "StopCancelled", "SubagentEnd"]);
+    const grokHooksPath = path.join(homes.grok, "plugins", "pd-work", "hooks", "hooks.json");
+    assert.equal(fs.existsSync(grokHooksPath), false, "Grok plugin omits hooks.json when every hook is covered by settings aliases");
+
+    const library = list("library");
+    for (const event of ["PostToolUse", "SubagentEnd", "StopCancelled"]) {
+      const row = library.find((item) => item.rawEvent === event && !item.sourceFile.endsWith("SKILL.md"))!;
+      assert.equal(row.duplicateStatus.status, "inactive-duplicate", `${event} omitted by preserved Grok settings alias`);
+      assert.deepEqual(row.duplicateStatus.harnesses, ["grok"], `${event} omitted only in Grok`);
+    }
+    // Skill front-matter hooks: Claude skips Posttooluse and keeps PostToolUse.
+    assert.ok(effects.includes("Claude Code: left out the hook on Posttooluse matching Bash in skills/ship/SKILL.md from guard; event names are case-sensitive; use PostToolUse"));
+    const publishedSkill = fs.readFileSync(path.join(plugin, "skills", "ship", "SKILL.md"), "utf8");
+    assert.match(publishedSkill, /"PostToolUse"/);
+    assert.doesNotMatch(publishedSkill, /"Posttooluse"/);
+    const skillWrong = library.find((row) => row.sourceFile.endsWith("SKILL.md") && row.rawEvent === "Posttooluse")!;
+    const skillExact = library.find((row) => row.sourceFile.endsWith("SKILL.md") && row.rawEvent === "PostToolUse")!;
+    assert.deepEqual(skillWrong.duplicateStatus, { status: "unique" }, "skill front-matter Posttooluse is not duplicate");
+    assert.equal(skillExact.duplicateStatus.status, "active-duplicate", "skill front-matter PostToolUse still matches Claude settings");
+    assert.deepEqual(activeCopies(homes.packdeck, homes, loadApprovals(homes.packdeck)), [], "activeCopies clean");
+  });
+
+  await t.test("single-hook asymmetric plugins write hooks/hooks.json only for the agent that accepts the event", (t) => {
+    for (const [event, claudeGets, grokGets] of [["Permissionrequest", false, true], ["Stopcancelled", true, false]] as const) {
+      const { homes, panel, plugin, add, allowAll, list } = open(t);
+      add("guard", [{ event, command: `echo solo-${event}` }]);
+      allowAll();
+      panel["packdeck.profile.create"]({ name: "Work" });
+      panel["packdeck.profile.add"]({ name: "Work", pack: "guard" });
+      panel["packdeck.profile.switch"]({ name: "Work", enabled: true });
+      const claudeFile = path.join(plugin, "hooks", "hooks.json");
+      const grokFile = path.join(homes.grok, "plugins", "pd-work", "hooks", "hooks.json");
+      assert.equal(fs.existsSync(claudeFile), claudeGets, `claude hooks.json for ${event}`);
+      assert.equal(fs.existsSync(grokFile), grokGets, `grok hooks.json for ${event}`);
+      assert.deepEqual(activeCopies(homes.packdeck, homes, loadApprovals(homes.packdeck)), [], `activeCopies clean for ${event}`);
+      assert.deepEqual(list("library")[0].duplicateStatus, { status: "unique" }, `unique in library for ${event}`);
+    }
+  });
+});
+
 test("packdeck dedupe --fix leaves a pack's hook out of the plugin whichever way the settings name its program or every tool, and nothing is listed after it", (t) => {
   for (const word of ["bare name", "full path", ...(process.platform === "win32" ? [] : ["linked folder", "~", "$HOME"])]) {
     const { root, home, bin, homes, panel, add, allowAll, profileOn, held, list, reported } = open(t);
