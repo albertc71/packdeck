@@ -1803,7 +1803,6 @@ export type Written = { entry: Record<string, unknown>; matcher?: string } | { r
 // of an event (or documented alias) that agent documents, or null for accepted spellings and unknown events.
 export function packHookEventRejection(part: ExecPart, target: "claude" | "grok"): string | null {
   if (part.kind !== "hook" || !part.event) return null;
-  if (part.inText && target === "grok") return "Grok Build terminal reads no hooks or tool servers from a command's, subagent's or skill's front matter";
   const event = part.event;
   if (target === "claude") {
     const expected = CLAUDE_EVENT_BY_LOWER.get(event.toLowerCase());
