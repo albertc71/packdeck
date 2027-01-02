@@ -42,7 +42,7 @@ import { agentRegistry, prepareLogos } from "./agent-plugins.ts";
 import { HARNESSES, agentName, reloadLine } from "./harness-registry.ts";
 import { absentAgents, harnessReports, unreadableGeminiCliFiles, withPresentAgents } from "./harnesses.ts";
 import { crewBadge, crewScanner, crewSource, crewState, infinitaryDataFolder, readCrewSkills } from "./infinitary-crew.ts";
-import { desktopSavedCopies, renewSavedCopyEffects } from "./saved-copies.ts";
+import { desktopSavedCopies, renewSavedCopyEffects, savedProfileCopies } from "./saved-copies.ts";
 import { copyHoldsFolders } from "./skill-folder.ts";
 import { CREW_ID, CREW_LABEL, CREW_RELOAD, CREW_ROOTS, type CrewBadge, type CrewConfig, type CrewCopy } from "./crew-reader-contract.ts";
 import { checkQuarantineRestore, isStrictDescendant, orderQuarantineRestores, pruneQuarantinedAncestors, quarantineSkill, restoreAllQuarantined, restoreAllQuarantinedEntities, restoreQuarantinedSkill, skillQuarantinePaths, SkillStaysOnError, switchRoutes, undoMergedRestore, type MergeRestoreUndo } from "./quarantine.ts";
@@ -1189,8 +1189,8 @@ export function openEngine(options: EngineOptions) {
     return lines.length ? [...lines, CREW_RELOAD] : [];
   };
   const desktopCopies = (profiles: Profile[]) => desktopSavedCopies(options.home, options.homes, profiles);
-  const desktopCopyEffects = (off: string[], copies: readonly SavedCopy[]) => off.length
-    ? copies.flatMap((copy) => renewSavedCopyEffects(copy, [...new Set(off)].filter((name) => copyHoldsFolders(copy.behind, copy.names, name))))
+  const savedCopyEffects = (off: string[], copies: readonly SavedCopy[], how?: { reader?: string; busy?: boolean }) => off.length
+    ? copies.flatMap((copy) => renewSavedCopyEffects(copy, [...new Set(off)].filter((name) => copyHoldsFolders(copy.behind, copy.names, name)), how))
     : [];
   const libraryReaders = () => {
     const readers = configHarnessesForRoot("library");
@@ -3227,14 +3227,26 @@ export function openEngine(options: EngineOptions) {
       // has to read it.
       const look = () => (targets.length > 0 ? standings() : reading(standings));
       const before = look();
-      const crewLines = () => crew.state !== "on" ? [] : crewSwitchEffects(crew.skills, readCrewSkills(crewHome), [
-        ...configOps.flatMap((op) => [op.name, skillLinkName(op.name), ...(op.relativePath ? [path.basename(op.relativePath)] : [])]),
-        ...appliedQuarantine.map((op) => path.basename(op.entry.originalPath)), ...(library?.selected ?? []).map((item) => skillLinkName(item.name))]);
-      // copies: what the crew and Grok Build desktop load from Claude Code's saved copy, which no agent's reload step renews.
-      const lookAgain = (): { now?: typeof before; unread?: unknown; copies: string[] } => {
-        try {
-          return { now: look(), copies: [...crewLines(), ...(desktopOff.length ? desktopCopyEffects(desktopOff, desktopCopies(readProfiles(options.home).profiles)) : [])] };
-        } catch (unread) { return { unread, copies: [] }; }
+      // Grok Build desktop and Infinitary's crew load the copies Claude Code saved, which no agent's reload step renews.
+      // Without that app, the crew's own line names the commands that renew one.
+      const copyReaders = () => {
+        const inCrew = crew.state === "on" ? readCrewSkills(crewHome) : null;
+        const profiles = desktopOff.length > 0 ? readProfiles(options.home).profiles : null;
+        const desktop = profiles ? desktopCopies(profiles) : [];
+        return { inCrew, desktop, crewOnly: inCrew && profiles && desktop.length === 0 ? savedProfileCopies(crewHome, options.home, profiles) : [] };
+      };
+      const copyLines = ({ inCrew, crewOnly }: ReturnType<typeof copyReaders>, desktop: readonly SavedCopy[], busy = false) => {
+        const fromCopy = desktopOff.filter((name) => inCrew?.get(skillLinkName(name))?.plugin?.id.endsWith("@packdeck"));
+        return [
+          ...savedCopyEffects(desktopOff, desktop, { busy }),
+          ...savedCopyEffects(fromCopy, crewOnly, { reader: "Infinitary's crew", busy }),
+          ...(inCrew ? crewSwitchEffects(crew.skills, inCrew, [
+            ...configOps.flatMap((op) => [op.name, skillLinkName(op.name), ...(op.relativePath ? [path.basename(op.relativePath)] : [])]),
+            ...appliedQuarantine.map((op) => path.basename(op.entry.originalPath)), ...(library?.selected ?? []).map((item) => skillLinkName(item.name))]) : []),
+        ];
+      };
+      const lookAgain = (): { now?: typeof before; copies?: ReturnType<typeof copyReaders>; unread?: unknown } => {
+        try { return { now: look(), copies: copyReaders() }; } catch (unread) { return { unread }; }
       };
       // The skills that are not as they were, and the steps that reload the agents that load one otherwise.
       const switchedSince = (now: typeof before | undefined) => {
@@ -3421,7 +3433,7 @@ export function openEngine(options: EngineOptions) {
         const lines = settled
           ? [wentThrough(held, details), ...leftOn]
           : [details, ...(held ? [`Packdeck could not ${now ? "switch" : "check whether it switched"} ${held} back`] : [])];
-        throw new AggregateError(failures, [...lines, ...reloads, ...(settled ? [...installAgain(error), ...copies] : [])].map((line) => line.replace(/\.$/, "")).join(". "),
+        throw new AggregateError(failures, [...lines, ...reloads, ...(settled ? installAgain(error) : []), ...(settled && copies ? copyLines(copies, copies.desktop, error instanceof CommandStillRunning) : [])].map((line) => line.replace(/\.$/, "")).join(". "),
           { cause: failures.length === 1 && error instanceof Error ? error.cause ?? error : error });
       }
 
@@ -3449,7 +3461,7 @@ export function openEngine(options: EngineOptions) {
         for (const { entry } of appliedQuarantine) switched.add(`${entry.packId}:${entry.relativePath}`);
       }
       if (switched.size > 0) report.switched = [...switched];
-      report.effects.push(...crewLines(), ...desktopCopyEffects(desktopOff, copiesBefore));
+      report.effects.push(...copyLines(copyReaders(), copiesBefore));
       return report;
     },
     crewHarness() {

@@ -562,20 +562,21 @@ export function apply(
   // It is told how to ask which plugins that are on an agent has yet to install, by Packdeck's own note of each install.
   // Codex loads the copy it saved, so that is every one whose files changed since. Claude Code loads Packdeck's folder in
   // place once it has the plugin, so there only one that its own records lack counts. Those are read now, since a command
-  // that cannot be stopped may still be writing them.
+  // that cannot be stopped may still be writing them, and only when Packdeck is about to send Claude Code commands.
   if (pending?.settled) {
-    const owing = (agent: "claude" | "codex", place: string, lacks: (slug: string) => boolean) => {
-      if (!place || !options.registerWithCli || !options.runner) return () => [];
+    const wanted = (agent: "claude" | "codex", place: string) => {
+      if (!place || !options.registerWithCli || !options.runner) return [];
       const desired = desiredPlugins(agent, profiles, state.takeovers, singleSkillSwitch);
-      const wanted = profiles.map((profile) => pluginSlug(profile.name)).filter((slug) => desired.get(`${slug}@packdeck`) === true && lacks(slug));
-      return () => {
-        const done = installsDone(home, place);
-        return wanted.map((slug) => `${slug}@packdeck`).filter((id) => !done.has(id));
-      };
+      return profiles.map((profile) => pluginSlug(profile.name)).filter((slug) => desired.get(`${slug}@packdeck`) === true);
     };
-    const inClaude = claudeInstalls(options.homes.claude, marketplace);
-    const [claude, codex] = [owing("claude", claudePlace, (slug) => !inClaude(slug)), owing("codex", codexPlace, () => true)];
-    pending.settled(() => ({ claude: claude(), codex: codex() }));
+    const owed = (place: string, slugs: string[]) => {
+      const done = installsDone(home, place);
+      return slugs.map((slug) => `${slug}@packdeck`).filter((id) => !done.has(id));
+    };
+    const [inClaude, inCodex] = [wanted("claude", claudePlace), wanted("codex", codexPlace)];
+    const installed = inClaude.length > 0 ? claudeInstalls(options.homes.claude, marketplace) : () => true;
+    const lacking = inClaude.filter((slug) => !installed(slug));
+    pending.settled(() => ({ claude: owed(claudePlace, lacking), codex: owed(codexPlace, inCodex) }));
   }
   for (const settle of grok.settle) {
     try {

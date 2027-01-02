@@ -116,8 +116,8 @@ function library(t: TestContext, bySettings: boolean, inner = false) {
   if (bySettings) for (const name of ["code-review", "release-notes"]) skill(own, name, `Steps for ${name}`);
   const settings = path.join(homes.claude, "settings.json");
   fs.writeFileSync(settings, JSON.stringify({ hooks: { PostToolUse: [{ matcher: "Write", hooks: [{ type: "command", command: "npm run lint" }] }] } }));
-  const open = (runner: CommandRunner = commands(homes), beforeWrite?: (file: string) => void) =>
-    openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: true, runner, beforeWrite });
+  const open = (runner: CommandRunner = commands(homes), beforeWrite?: (file: string) => void, registerWithCli = true) =>
+    openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli, runner, beforeWrite });
   const engine = open();
   engine.scan();
   const pack = engine.add(source);
@@ -221,9 +221,12 @@ function library(t: TestContext, bySettings: boolean, inner = false) {
 // The skills an error says are not as they were, each in the words that say so.
 const told = (message: string) => [/could not switch (.+?) back/g, /went through for (.+?), but/g, /([\w-]+) stays switched (?:on|off) at/g]
   .flatMap((words) => [...message.matchAll(words)].flatMap(([, names]) => names.split(/, | and /)));
-// The skills a message says Grok Build desktop still loads, with both commands that renew the copy it loads them from.
-const renewed = (message: string) => [...message.matchAll(/Grok Build desktop still loads (.+?) from Claude Code's saved copy of Daily\. To take (?:it|them) out, run `claude plugin uninstall pd-daily@packdeck --scope user --keep-data` and then `claude plugin install pd-daily@packdeck --scope user`/g)]
-  .flatMap(([, names]) => names.split(", ")).sort();
+// The skills a message says an app still loads from Claude Code's saved copy, with both commands that renew it. Those write
+// Claude Code's files, so beside a command that may still run the message has to say to wait first.
+const renewed = (message: string, { reader = "Grok Build desktop", busy = false } = {}) => message.split(`${reader} still loads `).slice(1).flatMap((line) => {
+  const [names, rest] = line.split(" from Claude Code's saved copy of Daily. To take ");
+  return rest?.replace(/^(it|them) /, "").startsWith(`out, ${busy ? "wait until that command has stopped, then " : ""}run \`claude plugin uninstall pd-daily@packdeck --scope user --keep-data\` and then \`claude plugin install pd-daily@packdeck --scope user\``) ? names.split(", ") : [`not as expected: ${line}`];
+}).sort();
 const steps = (message: string) => HARNESSES.map(reloadLine).filter((line) => message.includes(line)).sort();
 
 const WRITES = ["writeFileSync", "renameSync", "rmSync", "mkdirSync", "cpSync", "openSync", "symlinkSync", "unlinkSync", "rmdirSync", "chmodSync", "fchmodSync",
@@ -307,7 +310,10 @@ for (const [what, { run, first, bySettings, inner, libraryOnly, outcome }] of Ob
           if (!("onward" in how) && !("apart" in how) && changed.length > 0) assert.match(error.message, /^The switch went through for | is switched on at .+, but removal of /, label);
           if (changed.length === 0) for (const [folder, { mode }] of access) assert.equal(fs.lstatSync(folder).mode & 0o777, mode, `${folder}: ${label}`);
         } else assert.deepEqual(now, after, `${label}${effects.join(" | ")}`);
-        if (!error || error.message.startsWith("The switch went through")) assert.deepEqual(renewed(error?.message ?? effects.join("\n")), lab.left(), label);
+        if (!error || error.message.startsWith("The switch went through")) {
+          const busy = error instanceof AggregateError && error.errors[0] instanceof CommandStillRunning;
+          assert.deepEqual(renewed(error?.message ?? effects.join("\n"), { busy }), lab.left(), label);
+        }
         assert.deepEqual(lab.lost(), [], label);
         for (const name of lab.folders.flatMap((folder) => fs.readdirSync(folder))) assert.ok(NAMES.includes(name) || error?.message.includes(name), `${name} left behind: ${label}`);
         seen[!error ? "wentThrough" : !changed.length ? "undone" : error.message.startsWith("The switch went through") ? "finished" : "kept"]++;
@@ -400,13 +406,16 @@ for (const [what, { run, first, inner, libraryOnly, outcome }] of Object.entries
 // An agent command can answer that it failed, or may still run after its time limit. A reload then shows the switch only in
 // an agent that has the plugin: Codex loads the copy it saved, so it needs the new one, and Claude Code loads Packdeck's
 // folder in place, so it needs to have installed it once. Grok Build desktop and Infinitary's crew load the copy Claude
-// Code saved, which no install renews.
-for (const [what, { run, first, bySettings, inner }] of Object.entries(switches)) {
+// Code saved, which no install renews; with that app off, the crew is the only one that loads it.
+const states = { "": {}, ", and Claude Code has no plugin yet": { bare: true }, ", and Grok Build desktop is off": { crewOnly: true } };
+for (const [what, { run, first, bySettings, inner, libraryOnly }] of Object.entries(switches)) {
   test(`whichever agent command fails, the skills that stay switched are named, without reading an agent that may still run: ${what}`, (t) => {
-    for (const installed of [true, false]) for (const how of ["answers that it failed", "may still run"]) for (const [at, command] of ["codex plugin add", "claude plugin marketplace", "claude plugin install"].entries()) {
-      const label = `${command} ${how}${installed ? "" : ", and Claude Code has no plugin yet"}`, lab = library(t, bySettings, inner), sent: string[] = [], reads: string[] = [];
+    for (const [state, { bare = false, crewOnly = false }] of Object.entries(states) as Array<[string, { bare?: boolean; crewOnly?: boolean }]>) for (const how of ["answers that it failed", "may still run"]) for (const [at, command] of ["codex plugin add", "claude plugin marketplace", "claude plugin install"].entries()) {
+      // Without that app, a switch that moves folders has none to move.
+      if (crewOnly && !libraryOnly) continue;
+      const installed = !bare, label = `${command} ${how}${state}`, lab = library(t, bySettings, inner), sent: string[] = [], reads: string[] = [];
       first?.(lab.open());
-      lab.open().plugins.apply({ operations: [{ op: "switch", id: CREW_ID, enabled: true }] });
+      lab.open().plugins.apply({ operations: [{ op: "switch", id: CREW_ID, enabled: true }, ...(crewOnly ? [{ op: "switch" as const, id: "agent:cursor", enabled: false }] : [])] });
       if (!installed) fs.rmSync(path.join(lab.homes.claude, "plugins"), { recursive: true });
       const real = commands(lab.homes), before = lab.loads(), read = fs.readFileSync, opened = fs.openSync;
       const version = (folder: string) => (JSON.parse(read(path.join(folder, ".codex-plugin", "plugin.json"), "utf8")) as { version: string }).version;
@@ -427,30 +436,37 @@ for (const [what, { run, first, bySettings, inner }] of Object.entries(switches)
         return open(...args);
       }) as never;
       const mocks = [t.mock.method(fs, "readFileSync", noting(read)), t.mock.method(fs, "openSync", noting(opened))];
-      let said = "";
+      let said = "", threw = false;
       try {
         said = run(engine).effects.join("\n");
       } catch (error) {
+        threw = true;
         said = (error as Error).message;
       } finally {
         for (const mock of mocks) mock.mock.restore();
       }
       assert.equal(sent[at], command);
-      assert.equal(running !== "", how === "may still run", label);
+      assert.equal(threw, how === "may still run", label);
       assert.deepEqual(reads, [], label);
       const now = lab.loads(), behind = { codex: stale(), claude: !inClaude() };
       assert.match(said, /The switch went through for /, label);
       assert.deepEqual([...new Set(told(said))].sort(), NAMES.filter((name) => !isDeepStrictEqual(now[name], before[name])).sort(), `${label}: ${said}`);
       assert.deepEqual(steps(said), lab.reloads(before, now), `${label}: ${said}`);
       assert.deepEqual(behind, { codex: at === 0, claude: !installed && (at === 2 || how === "may still run") }, label);
-      const again = `${how === "may still run" ? "Once that command has stopped" : "Once the cause is fixed"}, switch any skill or profile again to repeat the install, and then`;
-      assert.equal(said.includes(`Codex may still load its earlier copy of pd-daily@packdeck, because Packdeck could not confirm that Codex installed the new one. ${again} start another session`), behind.codex, `${label}: ${said}`);
-      assert.equal(said.includes(`Claude Code may not have pd-daily@packdeck yet, because Packdeck could not confirm the install. ${again} run /reload-plugins`), behind.claude, `${label}: ${said}`);
-      assert.deepEqual(renewed(said), lab.left(), `${label}: ${said}`);
-      for (const line of [...lab.left().map((name) => `Infinitary's crew still reads ${name} from `), ...(lab.left().length ? [CREW_RELOAD] : [])]) assert.ok(said.includes(line), `${label}: ${said}`);
+      const retry = `${how === "may still run" ? "Once that command has stopped" : "Once the cause is fixed"}, switch any skill or profile again to repeat the install, and then`;
+      assert.equal(said.includes(`Codex may still load its earlier copy of pd-daily@packdeck, because Packdeck could not confirm that Codex installed the new one. ${retry} start another session`), behind.codex, `${label}: ${said}`);
+      assert.equal(said.includes(`Claude Code may not have pd-daily@packdeck yet, because Packdeck could not confirm the install. ${retry} run /reload-plugins`), behind.claude, `${label}: ${said}`);
+      // A new task of the crew reads the copy as it is then, so that step comes after the commands that renew it.
+      const copies = (said: string, busy: boolean) => {
+        const [reader, other] = crewOnly ? ["Infinitary's crew", "Grok Build desktop"] : ["Grok Build desktop", "Infinitary's crew"];
+        assert.deepEqual([renewed(said, { reader, busy }), renewed(said, { reader: other, busy })], [lab.left(), []], `${label}: ${said}`);
+        for (const line of [...lab.left().map((name) => `Infinitary's crew still reads ${name} from `), ...(lab.left().length ? [CREW_RELOAD] : [])]) assert.ok(said.indexOf(line) > said.lastIndexOf("To take "), `${label}: ${said}`);
+      };
+      copies(said, threw);
       // The same switch once more changes nothing but asks for what is missing.
       const asked: string[] = [];
-      run(lab.open({ run: (agent, args) => { asked.push(`${agent} ${args.slice(0, 2).join(" ")}`); return real.run(agent, args); } }));
+      const again = run(lab.open({ run: (agent, args) => { asked.push(`${agent} ${args.slice(0, 2).join(" ")}`); return real.run(agent, args); } }));
+      copies(again.effects.join("\n"), false);
       assert.deepEqual(lab.loads(), now, label);
       assert.deepEqual([stale(), inClaude()], [false, true], `${label}: ${asked.join(", ")}`);
       if (behind.codex) assert.ok(asked.includes("codex plugin add"), label);
@@ -458,6 +474,22 @@ for (const [what, { run, first, bySettings, inner }] of Object.entries(switches)
     }
   });
 }
+
+// Claude Code's list of marketplaces serves only to word what its command has yet to do, and its folder can be one that
+// Packdeck was told to leave alone.
+test("a switch reads what Claude Code has installed only when Packdeck sends it commands", (t) => {
+  const lab = library(t, false), list = path.join(lab.homes.claude, "plugins", "known_marketplaces.json"), read = fs.readFileSync;
+  const reads = (engine: Engine, enabled: boolean) => {
+    const opened: string[] = [];
+    const mock = t.mock.method(fs, "readFileSync", ((...args: Parameters<typeof read>) => { opened.push(String(args[0])); return read(...args); }) as never);
+    try { engine.skillSwitch("sql-review", enabled); } finally { mock.mock.restore(); }
+    return opened.includes(list);
+  };
+  assert.ok(reads(lab.open(), false));
+  assert.ok(!reads(lab.open(undefined, undefined, false), true), "agent commands are off");
+  lab.open().plugins.apply({ operations: [{ op: "switch", id: "agent:claude", enabled: false }] });
+  assert.ok(!reads(lab.open(), false), "Claude Code is off in Plugins");
+});
 
 // The switches of the library alone need neither record, so they went through with both damaged before they told what stays
 // switched. An agent reads a folder in place of a file as one it cannot read, whoever runs this.

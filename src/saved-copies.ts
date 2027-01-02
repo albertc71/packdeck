@@ -78,10 +78,10 @@ export function savedCopySkillNames(copy: Pick<SavedCopy, "names">, folders: str
 }
 
 // Claude Code's own switch and Packdeck's plugin leave the saved copy as it was, so an action that leaves a copy behind
-// names the commands that renew it.
-export function renewSavedCopyEffects(copy: SavedCopy, names: string[]): string[] {
+// names the commands that renew it. busy: an agent command may still be running, and these write the files of Claude Code.
+export function renewSavedCopyEffects(copy: SavedCopy, names: string[], { reader = agentName("cursor"), busy = false } = {}): string[] {
   return names.length && copy.refresh.length
-    ? [`${agentName("cursor")} still loads ${names.join(", ")} from Claude Code's saved copy of ${copy.profile}. To take ${names.length === 1 ? "it" : "them"} out, run ${copy.refresh.map((command) => `\`${command}\``).join(" and then ")}.`]
+    ? [`${reader} still loads ${names.join(", ")} from Claude Code's saved copy of ${copy.profile}. To take ${names.length === 1 ? "it" : "them"} out, ${busy ? "wait until that command has stopped, then " : ""}run ${copy.refresh.map((command) => `\`${command}\``).join(" and then ")}.`]
     : [];
 }
 
