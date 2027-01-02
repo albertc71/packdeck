@@ -460,7 +460,8 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       let rejectedAntigravityHookFile: AntigravityHookFileRejection | undefined;
       // Hook policy failures must be known before the tool server audit caches the shared scan. Only the
       // Inspector action needs the later duplicate report, so finish the same hook scan once it is available.
-      const finishHooks = engine.readPanelHooks(named({ hookFolder: true }), (issue) => { rejectedAntigravityHookFile = issue; });
+      const stashedHooks = engine.stashedHooks();
+      const finishHooks = engine.readPanelHooks(named({ hookFolder: true }), (issue) => { rejectedAntigravityHookFile = issue; }, stashedHooks);
       const commands = engine.commands(undefined, named({ commandFolder: true }));
       // A damaged plugins.json must not blank the whole app, so the panel then shows nothing hidden or off.
       let pluginsOff: string[] = [];
@@ -489,7 +490,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
         harness === "grok" ? grokOff.has(name) : harness === "antigravity" && antigravityOff.some((entry) => isExactExcludeMatch(entry, skillLinkName(name)));
       const agents = engine.harnesses();
       const present = new Set(agents.filter((agent) => agent.folderFound && agent.profile !== "none" && !pluginsOff.includes(`agent:${agent.id}`)).map((agent) => agent.id));
-      const status = engine.status();
+      const status = engine.status(stashedHooks);
       const profiles = status.profiles.map((profile) => {
         const leftOut = engine.profileOmissions(profile, present);
         return leftOut.length ? { ...profile, leftOut } : profile;

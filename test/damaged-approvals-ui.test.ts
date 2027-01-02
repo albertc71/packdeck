@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { isDeepStrictEqual } from "node:util";
 import { hookTitle } from "../desktop/src/panel/hub-shared.ts";
 import { ADVICE, hookedLibrary } from "./hooked-library.ts";
@@ -171,24 +171,32 @@ test("search offers Deduplicate except while a damaged file stops it, also when 
 });
 
 // docs/library.md: whose a saved guardrail is stays unknown while disabled-hooks.json is damaged, for each hook it may hold.
-test("an open hook's saved guardrails go once disabled-hooks.json is damaged and the right ones return with the file, and a pack's hook keeps its own", async (t) => {
+// The window with the Hooks tab open. Claude Code's settings run one script twice, and the first of the two is off.
+async function savedGuardrails(t: TestContext, left: (own: Record<string, string>, off: string) => Record<string, string> = (own) => own) {
   const { dom, mount } = panelWindow(t);
   const doc = dom.window.document;
   let tell = (_event: { paths: string[]; at: number }) => {};
   Object.assign(dom.window, { packdeckWatch: { onChange: (listener: typeof tell) => { tell = listener; return () => {}; } } });
-  const { root, engine, requests, at, part, claudeSettings } = hookedLibrary(t);
+  const { root, homes, engine, requests, at, part, claudeSettings } = hookedLibrary(t);
   const script = path.join(root, "work", "guard.mjs");
   fs.writeFileSync(script, "process.exit(0);\n");
-  const guard = { matcher: "Bash", hooks: [{ type: "command", command: `${JSON.stringify(process.execPath)} ${JSON.stringify(script)}` }] };
+  const command = `${JSON.stringify(process.execPath)} ${JSON.stringify(script)}`, guard = { matcher: "Bash", hooks: [{ type: "command", command }] };
   const settings = JSON.parse(fs.readFileSync(claudeSettings, "utf8")) as { hooks: object };
   fs.writeFileSync(claudeSettings, JSON.stringify({ ...settings, hooks: { ...settings.hooks, PreToolUse: [guard, guard] } }));
-  const [off, on] = engine.hooks().filter((item) => item.command === guard.hooks[0].command).map((item) => item.id);
-  const own = { [off]: "Allow git status", [on]: "Allow git log", [part("Stop").id]: "Allow the end of a turn" };
+  fs.appendFileSync(path.join(homes.codex, "config.toml"), `\n[[hooks.PreToolUse]]\nmatcher = "Bash"\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(command)}\n`);
+  const ids = (rootId: string) => engine.hooks().filter((item) => item.command === command && item.rootId === rootId).map((item) => item.id);
+  const [off, on] = ids("claude"), [codex] = ids("codex"), pack = part("Stop").id;
+  const own = left({ [off]: "Allow git status", [on]: "Allow git log", [pack]: "Allow the end of a turn", [codex]: "Allow git show" }, off);
   for (const [id, name] of Object.entries(own)) engine.saveHookGuardrail(id, { name, expect: "allow" });
   engine.toggleHook(off, false);
   const file = at("disabled-hooks.json"), saved = fs.readFileSync(file, "utf8");
-  const write = (text: string) => { fs.writeFileSync(file, text); tell({ paths: [file], at: Date.now() }); };
-  mount(async (request, input) => requests[request](input));
+  const told = () => tell({ paths: [file], at: Date.now() });
+  const sent: Record<string, number> = {};
+  const answer = { before: (_request: string) => {} };
+  mount(async (request, input) => {
+    answer.before(request);
+    try { return await requests[request](input); } finally { sent[request] = (sent[request] ?? 0) + 1; }
+  });
   await waitForDom(doc, "the first screen", () => doc.querySelector("#app[aria-busy=false] #nav button"));
   doc.querySelector<HTMLElement>('#nav [data-focus-key="nav:skills"]')!.click();
   await waitForDom(doc, "the Hooks button", () => doc.querySelector('[data-focus-key="hub-tab:hooks"]'));
@@ -198,31 +206,108 @@ test("an open hook's saved guardrails go once disabled-hooks.json is damaged and
   // What the part shows of the saved cases, what can be pressed there, and what it says went wrong.
   const shown = () => ({
     cases: Object.values(own).filter((name) => section().textContent!.includes(name)),
+    none: section().textContent!.includes("No guardrails saved for this hook."),
     previewed: Boolean(button("Verify saved cases")),
+    results: section().querySelectorAll('[aria-label="Guardrail results"] li').length,
     pressed: ["Preview saved cases", "Save case"].filter((text) => !button(text)!.disabled),
     error: section().querySelector('[role="alert"]')?.textContent,
   });
-  const error = `disabled-hooks.json is not a list of switched-off hooks; ${ADVICE}`;
-  for (const [id, name] of Object.entries(own)) {
-    await waitForDom(doc, `the row of ${name}`, () => doc.querySelector(`[data-hook-id="${id}"]`));
+  const type = (name: string) => {
+    const typed = section().querySelector<HTMLInputElement>('[aria-label="Guardrail name"]')!;
+    Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value")!.set!.call(typed, name);
+    typed.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+  };
+  const open = async (id: string) => {
+    await waitForDom(doc, `the row of ${id}`, () => doc.querySelector(`[data-hook-id="${id}"]`));
     await openItem(doc, doc.querySelector(`[data-hook-id="${id}"]`));
     await openPart(doc, "try");
-    await waitForDom(doc, name, () => button("Preview saved cases")?.disabled === false);
-    const typed = section().querySelector<HTMLInputElement>('[aria-label="Guardrail name"]')!;
-    Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value")!.set!.call(typed, "Allow git diff");
-    typed.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+    await waitForDom(doc, "its saved guardrails", () => isDeepStrictEqual(shown().cases, own[id] ? [own[id]] : []) && (own[id] ? button("Preview saved cases")?.disabled === false : shown().none));
+    type("Allow git diff");
+    await waitForDom(doc, "Save", () => button("Save case")?.disabled === false);
+  };
+  const preview = async () => {
     button("Preview saved cases")!.click();
-    await waitForDom(doc, `the preview of ${name}`, () => button("Verify saved cases")?.disabled === false && button("Save case")?.disabled === false);
-    const whole = { cases: [name], previewed: true, pressed: ["Preview saved cases", "Save case"], error: undefined };
-    assert.deepEqual(shown(), whole);
+    await waitForDom(doc, "the preview", () => button("Verify saved cases")?.disabled === false && button("Save case")?.disabled === false);
+  };
+  const named = () => doc.querySelector('[data-testid="disabled-hooks-error"]');
+  const error = `disabled-hooks.json is not a list of switched-off hooks; ${ADVICE}`;
+  return {
+    doc, engine, own, off, on, apart: [pack, codex], file, saved, told, sent, answer, button, shown, type, open, preview, named,
+    write: (text: string) => { fs.writeFileSync(file, text); told(); },
+    withheld: { cases: [], none: false, previewed: false, results: 0, pressed: [], error },
+    whole: (name: string) => ({ cases: [name], none: false, previewed: false, results: 0, pressed: ["Preview saved cases"], error: undefined }),
+  };
+}
+
+test("an open hook's saved guardrails go once disabled-hooks.json is damaged and the right ones return with the file, and a hook that never goes there keeps its own", async (t) => {
+  const { doc, own, apart, saved, write, shown, open, preview, named, withheld, whole } = await savedGuardrails(t);
+  for (const [id, name] of Object.entries(own)) {
+    await open(id);
+    await preview();
+    const before = { ...whole(name), previewed: true, pressed: ["Preview saved cases", "Save case"] };
+    assert.deepEqual(shown(), before);
     write("3\n");
-    await waitForDom(doc, "the damaged file named above", () => doc.querySelector('[data-testid="disabled-hooks-error"]'));
-    assert.deepEqual(shown().cases, id === part("Stop").id ? [name] : [], "as soon as the window hears of it");
-    if (id === part("Stop").id) assert.deepEqual(shown(), whole);
-    else await waitForDom(doc, "the damaged file named beside the guardrails", () => isDeepStrictEqual(shown(), { cases: [], previewed: false, pressed: [], error }));
+    await waitForDom(doc, "the damaged file named above", named);
+    assert.deepEqual(shown().cases, apart.includes(id) ? [name] : [], "as soon as the window hears of it");
+    if (apart.includes(id)) assert.deepEqual(shown(), before);
+    else await waitForDom(doc, "the damaged file named beside the guardrails", () => isDeepStrictEqual(shown(), withheld));
     write(saved);
-    await waitForDom(doc, "the file read again", () => !doc.querySelector('[data-testid="disabled-hooks-error"]'));
+    await waitForDom(doc, "the file read again", () => !named());
     await waitForDom(doc, `${name} again`, () => isDeepStrictEqual([shown().cases, shown().error], [[name], undefined]));
     await closePanel(doc);
   }
+});
+
+// A refresh reads the file for the folders it records, then for its hooks. It is damaged for those two reads, and repaired by
+// the next.
+test("an open hook's saved guardrails are not taken for an identical hook's when disabled-hooks.json is repaired while the window reads it", async (t) => {
+  const { doc, engine, own, off, on, file, told, button, shown, type, open, preview, withheld, whole } = await savedGuardrails(t);
+  const read = fs.readFileSync;
+  let damaged = 0;
+  t.mock.method(fs, "readFileSync", ((...args: Parameters<typeof read>) => args[0] === file && damaged-- > 0 ? "3\n" : read(...args)) as typeof read);
+  const state = () => doc.querySelector('[data-testid="hook-state"]')!.textContent!.startsWith("On");
+  for (const id of [off, on]) {
+    for (const verified of [false, true]) {
+      const label = `${own[id]}, with ${verified ? "results" : "a preview"}`;
+      await open(id);
+      await preview();
+      if (verified) {
+        button("Verify saved cases")!.click();
+        await waitForDom(doc, "the results", () => shown().results === 1 && button("Save case")?.disabled === false);
+      }
+      assert.deepEqual([state(), shown()], [id === on, { ...whole(own[id]), previewed: !verified, results: Number(verified), pressed: ["Preview saved cases", "Save case"] }], label);
+      damaged = 2;
+      told();
+      // The hook still on has the other's ID until the next refresh.
+      await waitForDom(doc, `${label}, withheld`, () => isDeepStrictEqual([state(), shown()], [true, withheld]));
+      told();
+      await waitForDom(doc, `${label}, again`, () => isDeepStrictEqual([state(), shown()], [id === on, whole(own[id])]));
+      type("Allow git diff");
+      await waitForDom(doc, "Save", () => button("Save case")?.disabled === false);
+      button("Save case")!.click();
+      const names = () => [off, on].map((one) => engine.hookGuardrails(one).map((item) => item.name));
+      await waitForDom(doc, "the saved case", () => names().flat().length === 3 && shown().pressed.length);
+      assert.deepEqual(names(), [off, on].map((one) => one === id ? [own[one], "Allow git diff"] : [own[one]]), label);
+      engine.removeHookGuardrail(id, engine.hookGuardrails(id)[1].id);
+      await closePanel(doc);
+    }
+  }
+});
+
+// The window hears of a repair after Packdeck already reads the file, when the ID it has for the hook still on is the other's.
+test("an open hook is not said to have no saved guardrails when disabled-hooks.json is repaired before the window hears of it", async (t) => {
+  const { doc, own, off, on, saved, file, told, write, answer, shown, open, preview, named, withheld, whole } = await savedGuardrails(t, ({ ...own }, off) => { delete own[off]; return own; });
+  assert.equal(own[off], undefined);
+  await open(on);
+  await preview();
+  answer.before = (request) => { if (request.startsWith("packdeck.hook.guardrail") && named()) fs.writeFileSync(file, saved); };
+  write("3\n");
+  await waitForDom(doc, "the damaged file named above", named);
+  for (let round = 0; round < 20; round += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.deepEqual(shown(), withheld, `round ${round}`);
+  }
+  fs.writeFileSync(file, saved);
+  told();
+  await waitForDom(doc, "its own again", () => !named() && isDeepStrictEqual(shown(), whole(own[on])));
 });

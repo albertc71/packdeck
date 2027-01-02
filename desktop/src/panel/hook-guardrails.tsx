@@ -14,9 +14,7 @@ import { Cap } from "./parts"
 export function HookGuardrails({ hookId, hookVersion, unread, input, canSave: canSaveInput, unsupported, testRunning }: {
   hookId: string; hookVersion: string; unread: string | undefined; input: Omit<HookGuardrailInput, "name" | "expect">; canSave: boolean; unsupported: boolean; testRunning: boolean
 }) {
-  const [loaded, setFixtures] = React.useState<HookGuardrail[] | null>(null)
-  // Packdeck gives cases once the file reads again, before the window has heard whose ID this is now.
-  const fixtures = unread && loaded?.length ? null : loaded
+  const [fixtures, setFixtures] = React.useState<HookGuardrail[] | null>(null)
   const canSave = canSaveInput && !unread
   const [name, setName] = React.useState("")
   const [expect, setExpect] = React.useState<HookExpectation>("deny")
@@ -50,6 +48,8 @@ export function HookGuardrails({ hookId, hookVersion, unread, input, canSave: ca
   }, [])
 
   React.useEffect(() => {
+    // Packdeck may read the file again before the window hears of it, and then answers for the other hook.
+    if (unread) return
     let stale = false
     void request("packdeck.hook.guardrails", { id: hookId }).then(
       (cases: HookGuardrail[]) => {
@@ -64,7 +64,7 @@ export function HookGuardrails({ hookId, hookVersion, unread, input, canSave: ca
       },
     )
     return () => { stale = true }
-  }, [hookId])
+  }, [hookId, unread])
 
   const work = async (action: () => Promise<void>) => {
     setBusy(true)

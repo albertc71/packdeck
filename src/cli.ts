@@ -906,6 +906,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       const sourceKind = flag(rest, "--source") as "installed" | "library" | "policy" | undefined;
       const event = flag(rest, "--event");
       const reasons: { folder: ClosedFolder; reason: string }[] = [];
+      const stashedHooks = engine.stashedHooks();
       let rejection = "";
       const { result: { list, unread, mods, unseen }, leftOut } = showingClosed(engine, (unopened) => ({
         list: engine.hooks({
@@ -921,7 +922,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
           reason: contents === "skills"
             ? "it could not check all the hooks Claude Code loads from skills there"
             : "this list may not show which agents load a pack's hook from there",
-        })),
+        }), stashedHooks),
         unread: engine.unreadPackFiles({
           kind: "hook",
           ...(harness ? { harness } : {}),
@@ -931,7 +932,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       }));
       // Which events a mod handles is written in its code, which Packdeck does not read, so an event filter cannot drop one.
       const unfiltered = event && mods.length > 0 ? "Mods are listed whatever --event asks: which events one handles is in its code, which Packdeck does not read." : null;
-      nameUnread(readProfiles, readState, readApprovals, readStashedHooks);
+      nameUnread(readProfiles, readState, readApprovals, () => stashedHooks);
       if (asJson) {
         emit(list);
       } else if (list.length === 0) {

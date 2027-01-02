@@ -15,7 +15,8 @@ import { readHookHome, type HomeReading, type HookHome } from "./hook-home.ts";
 import { installedCommandFiles } from "./commands.ts";
 import { closedAgentFolders, closedBy, emptiedAgentFolders, insideClosed, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { harnessReports } from "./harnesses.ts";
-import { antigravityGroupHooks, isCodexConfigTomlHook, isRefusedCodexHook, parseJsonOrJsonc, readStashedHooks, scanLoadoutHooks, STASH_FILE } from "./hooks.ts";
+import { antigravityGroupHooks, isRefusedCodexHook, parseJsonOrJsonc, readStashedHooks, scanLoadoutHooks, STASH_FILE } from "./hooks.ts";
+import { isCodexConfigTomlHook } from "./hook-record-rule.ts";
 import { antigravityPluginStates, parseAntigravityJsonText } from "./native-plugins.ts";
 import { insideSource, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, resolveHarnessHomes, routeLeaf } from "./paths.ts";
 import { antigravityHookGrouped, antigravityMatcher, askedProgram, folderSource, gateFrontMatter, isPackInterpreter, packParts, targetEntry, type ExecPart, type Inventory, type PayloadSource, type PluginParts, type Target } from "./plugin-parts.ts";
@@ -2293,8 +2294,8 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions,
   const packsById = new Map(packs.map((p) => [p.id, p]));
   const { profiles, error: profilesError } = readProfiles(home);
   const { switches, error: switchesError } = readSwitches(home);
-  const approvals = readApprovals(home);
-  for (const [file, error] of [[PROFILES_FILE, profilesError], [SWITCHES_FILE, switchesError], [STATE_FILE, readState(home).error], [APPROVALS_FILE, approvals.error], [STASH_FILE, readStashedHooks(home).error]] as const) {
+  const approvals = readApprovals(home), stash = readStashedHooks(home);
+  for (const [file, error] of [[PROFILES_FILE, profilesError], [SWITCHES_FILE, switchesError], [STATE_FILE, readState(home).error], [APPROVALS_FILE, approvals.error], [STASH_FILE, stash.error]] as const) {
     if (error) warnings.push({ path: path.join(home, file), scope: "library", message: error });
   }
   const given = givenHarnesses(packs, switches);
@@ -2329,7 +2330,7 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions,
   const installedInventory = buildInstalledInventory(homes, home, installedSkills, undefined, readSettings);
   let hookScan: ReturnType<typeof scanLoadoutHooks> | undefined;
   try {
-    hookScan = scanLoadoutHooks(homes, home, { unopened: unopened("a hook folder"), unopenedPlugins: unopened("a plugins folder"), readSettings });
+    hookScan = scanLoadoutHooks(homes, home, { unopened: unopened("a hook folder"), unopenedPlugins: unopened("a plugins folder"), readSettings, stash });
   } catch (error) {
     warnings.push({ scope: "user", message: `Could not scan hooks: ${error instanceof Error ? error.message : String(error)}` });
   }

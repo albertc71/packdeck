@@ -46,7 +46,8 @@ import { copyHoldsFolders } from "./skill-folder.ts";
 import { CREW_ID, CREW_LABEL, CREW_RELOAD, CREW_ROOTS, type CrewBadge, type CrewConfig, type CrewCopy } from "./crew-reader-contract.ts";
 import { checkQuarantineRestore, isStrictDescendant, orderQuarantineRestores, pruneQuarantinedAncestors, quarantineSkill, restoreAllQuarantined, restoreAllQuarantinedEntities, restoreQuarantinedSkill, skillQuarantinePaths, SkillStaysOnError, switchRoutes, undoMergedRestore, type MergeRestoreUndo } from "./quarantine.ts";
 import { publicHookRecord } from "./hook-env.ts";
-import { hookReaders, hookReadersAt, isCodexConfigTomlHook, legacyHookRefOf, LIBRARY_HOOK_HARNESSES, displayHookEvent, loadStashedHooks, readHooks, readHookSource, readStashedHooks, restoreAllStashedHooks, scanHooks, switchNamedHooks, toggleHook, toggleHooksMany, type HookBatchItem, type HookSourceRead, type HookSwitchMode, type HookToggleResult, type HooksToggleManyResult, type UnopenedHookPlugin } from "./hooks.ts";
+import { hookReaders, hookReadersAt, legacyHookRefOf, LIBRARY_HOOK_HARNESSES, displayHookEvent, loadStashedHooks, readHooks, readHookSource, readStashedHooks, restoreAllStashedHooks, scanHooks, switchNamedHooks, toggleHook, toggleHooksMany, type HookBatchItem, type HookSourceRead, type HookSwitchMode, type HookToggleResult, type HooksToggleManyResult, type StashedHooksReading, type UnopenedHookPlugin } from "./hooks.ts";
+import { isCodexConfigTomlHook } from "./hook-record-rule.ts";
 import { hookGuardrails, previewHookGuardrails, previewHookTest, removeHookGuardrail, runHookTest, saveHookGuardrail, verifyHookGuardrails, type HookGuardrailInput, type HookRunOptions, type HookTestOptions, type HookTestPreview, type HookTestResult } from "./hook-runner.ts";
 import { agentReaders, agentReadersAt, LIBRARY_AGENT_HARNESSES, markRemovableAgentLoads, readAgentSource, scanAgents, toggleAgent, toggleAgentsMany, type AgentSourceRead, type AgentSwitch, type AgentToggleResult } from "./agents.ts";
 import { scanNativePlugins, skillsKeptByPlugins, type NativePluginReport } from "./native-plugins.ts";
@@ -3597,7 +3598,10 @@ export function openEngine(options: EngineOptions) {
       if (!file) return { files };
       return { files, text: readSkillFile(skill.directory, file, linksBefore(readableQuarantine(options.home))) };
     },
-    status() {
+    // One reading for a list of hooks and the notice beside it. With two, a file repaired in between leaves IDs that belong to
+    // other hooks by then, and no notice.
+    stashedHooks: () => readStashedHooks(options.home),
+    status({ error: stashedHooksError }: StashedHooksReading = readStashedHooks(options.home)) {
       const settings = loadSettings(options.home);
       const { profiles, error: profilesError } = readProfiles(options.home);
       const { switches, error: switchesError } = readSwitches(options.home);
@@ -3607,7 +3611,6 @@ export function openEngine(options: EngineOptions) {
       const packs = held.length > 0 || hasWhole ? loadPacks(options.home) : [];
       const { goneNames, unopenedWholeFolders } = hasWhole ? wholeFolderStatus(profiles, packs, held, currentHomes()) : { goneNames: [], unopenedWholeFolders: [] };
       const { error: approvalsError } = readApprovals(options.home);
-      const { error: stashedHooksError } = readStashedHooks(options.home);
       return {
         profiles,
         ...(profilesError ? { profilesError } : {}),
@@ -3876,8 +3879,9 @@ export function openEngine(options: EngineOptions) {
     readPanelHooks(
       unopened: DiscoverOptions["unopened"],
       rejectedAntigravityFile?: (issue: AntigravityHookFileRejection) => void,
+      stash?: StashedHooksReading,
     ) {
-      const finish = readHooks(options.homes, options.home, { unopened, rejectedAntigravityFile });
+      const finish = readHooks(options.homes, options.home, { unopened, rejectedAntigravityFile, stash });
       return (harnesses?: DedupeReport["harnesses"]) => {
         const all = finish(harnesses && {
           harnesses,
@@ -3894,8 +3898,9 @@ export function openEngine(options: EngineOptions) {
       unopened?: DiscoverOptions["unopened"],
       rejectedAntigravityFile?: (issue: AntigravityHookFileRejection) => void,
       unopenedPlugins?: UnopenedHookPlugin,
+      stash?: StashedHooksReading,
     ): HookRecord[] {
-      const all = scanHooks(options.homes, options.home, { unopened, unopenedPlugins, rejectedAntigravityFile });
+      const all = scanHooks(options.homes, options.home, { unopened, unopenedPlugins, rejectedAntigravityFile, stash });
       if (!filters) return all.map(publicHookRecord);
       return all.filter((item) => {
         if (filters.harness && !item.harnesses.includes(filters.harness)) return false;

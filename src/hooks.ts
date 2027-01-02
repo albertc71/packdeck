@@ -64,6 +64,7 @@ import { agentName, HARNESSES, reloadLine } from "./harness-registry.ts";
 import { normalizePath, readAntigravitySettings, type SettingsReader } from "./harness-state.ts";
 import { isOpenFolder } from "./harnesses.ts";
 import { isPlainFile, readHookHome, readShHome, unknownHome, type HomeReader, type HomeReading } from "./hook-home.ts";
+import { isCodexConfigTomlHook } from "./hook-record-rule.ts";
 import { isRecord, MAX_SCAN_FILE_BYTES, parseJsonOrJsonc } from "./hook-settings.ts";
 import { HOOK_MATCHER_MAX } from "./hook-trigger-preview.ts";
 import { antigravityPluginStates, type AntigravityPluginState } from "./native-plugins.ts";
@@ -6890,12 +6891,6 @@ const shownSourceRoots = (homes: Homes, home: string) => [
   path.join(home, "library"),
   ...(homes.grokSystem ? [homes.grokSystem] : []),
 ];
-
-export function isCodexConfigTomlHook(hook: Pick<HookRecord, "storage" | "rootId" | "relativePath">): boolean {
-  return hook.storage === "inline-toml"
-    && hook.rootId === "codex"
-    && hook.relativePath === "config.toml";
-}
 
 export function readHookSource(homes: Homes, home: string, id: string, unopened?: DiscoverOptions["unopened"]): HookSourceRead {
   const hooks = scanHooks(homes, home, { unopened });
