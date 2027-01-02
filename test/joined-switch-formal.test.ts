@@ -9,12 +9,13 @@ import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { isDeepStrictEqual } from "node:util";
 import { grokCustodyOf } from "../src/apply.ts";
+import { CREW_ID, CREW_RELOAD } from "../src/crew-reader-contract.ts";
 import { openEngine } from "../src/engine.ts";
 import { agentName, HARNESSES, harnessSpec, reloadLine } from "../src/harness-registry.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { removeTree } from "../src/remove-tree.ts";
 import { CommandStillRunning } from "../src/store.ts";
-import type { CommandRunner, HarnessId } from "../src/types.ts";
+import type { CommandRunner, HarnessId, Homes } from "../src/types.ts";
 import { agents } from "./agent-commands.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
@@ -27,8 +28,8 @@ type Outcome = { claude: string[]; codex: string[]; grok: string[]; cursor: stri
 const NOTHING = { claude: [], codex: [], grok: [], cursor: [] };
 // inner: another skill's folder lies two folders down in the shared skill's own. Each outcome is what the switch is
 // asked to do, for a library with every skill; one without settings has fewer, and no Grok Build terminal.
-// libraryOnly: no folder moves, so it does not matter which disk one is on. Grok Build desktop has nothing to reload here,
-// since this fixture's app has no copy of the profile saved by Claude Code to load a library skill from.
+// libraryOnly: no folder moves, so it does not matter which disk one is on. cursor is what the folders Grok Build desktop
+// reads hold; what it still loads from Claude Code's saved copy of the profile is measured apart, by left().
 const switches: Record<string, { run: (engine: Engine) => { effects: string[] }; first?: (engine: Engine) => unknown; bySettings: boolean; inner?: boolean; libraryOnly?: boolean; outcome: Outcome }> = {
   "every skill off": {
     run: (engine) => engine.allPacksOff(), bySettings: true,
@@ -80,6 +81,20 @@ const switches: Record<string, { run: (engine: Engine) => { effects: string[] };
 
 const reload = (id: HarnessId) => reloadLine(harnessSpec(id)!);
 
+// The stand-in lays a plugin over the copy that Claude Code saved before. Claude Code itself leaves that copy as it is, which
+// is why Grok Build desktop goes on loading a skill from it (src/saved-copies.ts).
+function commands(homes: Homes): CommandRunner {
+  const standIn = agents(homes, {}, []), copy = path.join(homes.claude, "plugins", "cache", "packdeck", "pd-daily");
+  return { run: (agent, args) => {
+    if (agent !== "claude" || args[1] !== "install" || !fs.existsSync(copy)) return standIn.run(agent, args);
+    fs.renameSync(copy, `${copy}.was`);
+    const answer = standIn.run(agent, args);
+    removeTree(copy, true);
+    fs.renameSync(`${copy}.was`, copy);
+    return answer;
+  } };
+}
+
 // Grok Build desktop, which keeps its skills in ~/.cursor, has no setting for a skill, so every folder it reads moves. A
 // profile that is on holds the library's two skills, so a switch also writes its plugin again. With bySettings, Claude Code has
 // skills of its own and Grok Build terminal is found too, so settings are switched as well; without it only folders move
@@ -101,7 +116,7 @@ function library(t: TestContext, bySettings: boolean, inner = false) {
   if (bySettings) for (const name of ["code-review", "release-notes"]) skill(own, name, `Steps for ${name}`);
   const settings = path.join(homes.claude, "settings.json");
   fs.writeFileSync(settings, JSON.stringify({ hooks: { PostToolUse: [{ matcher: "Write", hooks: [{ type: "command", command: "npm run lint" }] }] } }));
-  const open = (runner: CommandRunner = agents(homes, {}, []), beforeWrite?: (file: string) => void) =>
+  const open = (runner: CommandRunner = commands(homes), beforeWrite?: (file: string) => void) =>
     openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: true, runner, beforeWrite });
   const engine = open();
   engine.scan();
@@ -138,6 +153,13 @@ function library(t: TestContext, bySettings: boolean, inner = false) {
       grok: bySettings ? those(({ cursor, own, grok, plugin }) => (cursor || own || plugin.grok) && !grok) : [], cursor: those(({ cursor, own }) => cursor || own),
       libraryOff: those(({ library }) => library.some(({ enabled }) => !enabled)), away: those(({ away }) => away),
     };
+  };
+  // The library's skills that Claude Code's saved copy of the profile still gives and its plugin no longer does. That copy
+  // gives what is in the folders its own manifest lists.
+  const left = () => {
+    const copy = path.join(homes.claude, "plugins", "cache", "packdeck", "pd-daily", "0.0.0");
+    const { skills = "skills" } = JSON.parse(text(path.join(copy, ".claude-plugin", "plugin.json")) || "{}") as { skills?: string | string[] };
+    return [SHARED, "sql-review"].filter((name) => !inPlugin("claude", name) && [skills].flat().some((folder) => fs.existsSync(path.join(copy, folder, name, "SKILL.md"))));
   };
   const texts = (folders: string[]) => folders.filter((folder) => fs.existsSync(folder)).flatMap((folder) => (fs.readdirSync(folder, { recursive: true }) as string[])
     .filter((file) => path.basename(file) === "SKILL.md").map((file) => text(path.join(folder, file))));
@@ -193,12 +215,15 @@ function library(t: TestContext, bySettings: boolean, inner = false) {
       return Object.keys(before).filter((step) => !isDeepStrictEqual(before[step], after[step]));
     }))].sort();
   };
-  return { root, homes, cursor, folders, settings, open, loads, outcome, reloads, lost, files, dirs, keep, back };
+  return { root, homes, cursor, folders, settings, open, loads, outcome, left, reloads, lost, files, dirs, keep, back };
 }
 
 // The skills an error says are not as they were, each in the words that say so.
 const told = (message: string) => [/could not switch (.+?) back/g, /went through for (.+?), but/g, /([\w-]+) stays switched (?:on|off) at/g]
   .flatMap((words) => [...message.matchAll(words)].flatMap(([, names]) => names.split(/, | and /)));
+// The skills a message says Grok Build desktop still loads, with both commands that renew the copy it loads them from.
+const renewed = (message: string) => [...message.matchAll(/Grok Build desktop still loads (.+?) from Claude Code's saved copy of Daily\. To take (?:it|them) out, run `claude plugin uninstall pd-daily@packdeck --scope user --keep-data` and then `claude plugin install pd-daily@packdeck --scope user`/g)]
+  .flatMap(([, names]) => names.split(", ")).sort();
 const steps = (message: string) => HARNESSES.map(reloadLine).filter((line) => message.includes(line)).sort();
 
 const WRITES = ["writeFileSync", "renameSync", "rmSync", "mkdirSync", "cpSync", "openSync", "symlinkSync", "unlinkSync", "rmdirSync", "chmodSync", "fchmodSync",
@@ -220,7 +245,7 @@ function failing(t: TestContext, lab: ReturnType<typeof library>, run: (engine: 
     if (count === how.at) place = what.replaceAll(lab.root, "~");
     return count === how.at || (how.onward === true && count > how.at);
   };
-  const real = agents(lab.homes, {}, []);
+  const real = commands(lab.homes);
   const engine = lab.open({ run: (command, args) => {
     if (turn(`${command} ${args.slice(1, 3).join(" ")}`)) throw new CommandStillRunning(command, lab.homes[command as "claude" | "codex"]);
     return alone(() => real.run(command, args));
@@ -282,6 +307,7 @@ for (const [what, { run, first, bySettings, inner, libraryOnly, outcome }] of Ob
           if (!("onward" in how) && !("apart" in how) && changed.length > 0) assert.match(error.message, /^The switch went through for | is switched on at .+, but removal of /, label);
           if (changed.length === 0) for (const [folder, { mode }] of access) assert.equal(fs.lstatSync(folder).mode & 0o777, mode, `${folder}: ${label}`);
         } else assert.deepEqual(now, after, `${label}${effects.join(" | ")}`);
+        if (!error || error.message.startsWith("The switch went through")) assert.deepEqual(renewed(error?.message ?? effects.join("\n")), lab.left(), label);
         assert.deepEqual(lab.lost(), [], label);
         for (const name of lab.folders.flatMap((folder) => fs.readdirSync(folder))) assert.ok(NAMES.includes(name) || error?.message.includes(name), `${name} left behind: ${label}`);
         seen[!error ? "wentThrough" : !changed.length ? "undone" : error.message.startsWith("The switch went through") ? "finished" : "kept"]++;
@@ -371,18 +397,23 @@ for (const [what, { run, first, inner, libraryOnly, outcome }] of Object.entries
   });
 }
 
-// An agent command can answer that it failed, or may still run after its time limit. Codex loads the copy it saved of the
-// profile's plugin, so until it has installed the new one a new session still shows the old skills.
+// An agent command can answer that it failed, or may still run after its time limit. A reload then shows the switch only in
+// an agent that has the plugin: Codex loads the copy it saved, so it needs the new one, and Claude Code loads Packdeck's
+// folder in place, so it needs to have installed it once. Grok Build desktop and Infinitary's crew load the copy Claude
+// Code saved, which no install renews.
 for (const [what, { run, first, bySettings, inner }] of Object.entries(switches)) {
   test(`whichever agent command fails, the skills that stay switched are named, without reading an agent that may still run: ${what}`, (t) => {
-    for (const how of ["answers that it failed", "may still run"]) for (const [at, command] of ["codex plugin add", "claude plugin marketplace", "claude plugin install"].entries()) {
-      const label = `${command} ${how}`, lab = library(t, bySettings, inner), sent: string[] = [], reads: string[] = [];
+    for (const installed of [true, false]) for (const how of ["answers that it failed", "may still run"]) for (const [at, command] of ["codex plugin add", "claude plugin marketplace", "claude plugin install"].entries()) {
+      const label = `${command} ${how}${installed ? "" : ", and Claude Code has no plugin yet"}`, lab = library(t, bySettings, inner), sent: string[] = [], reads: string[] = [];
       first?.(lab.open());
-      const real = agents(lab.homes, {}, []), before = lab.loads(), read = fs.readFileSync;
+      lab.open().plugins.apply({ operations: [{ op: "switch", id: CREW_ID, enabled: true }] });
+      if (!installed) fs.rmSync(path.join(lab.homes.claude, "plugins"), { recursive: true });
+      const real = commands(lab.homes), before = lab.loads(), read = fs.readFileSync, opened = fs.openSync;
       const version = (folder: string) => (JSON.parse(read(path.join(folder, ".codex-plugin", "plugin.json"), "utf8")) as { version: string }).version;
       const saved = path.join(lab.homes.codex, "plugins", "cache", "packdeck", "pd-daily");
       const stale = () => fs.readdirSync(saved).join() !== version(path.join(lab.homes.packdeck, "generated", "marketplace", "plugins", "pd-daily"));
-      assert.equal(stale(), false, label);
+      const inClaude = () => fs.existsSync(path.join(lab.homes.claude, "plugins", "installed_plugins.json"));
+      assert.deepEqual([stale(), inClaude()], [false, installed], label);
       let running = "";
       const engine = lab.open({ run: (agent, args) => {
         sent.push(`${agent} ${args.slice(0, 2).join(" ")}`);
@@ -391,30 +422,39 @@ for (const [what, { run, first, bySettings, inner }] of Object.entries(switches)
         running = lab.homes[agent as "claude" | "codex"];
         throw new CommandStillRunning(agent, running);
       } });
-      const mock = t.mock.method(fs, "readFileSync", ((...args: Parameters<typeof fs.readFileSync>) => {
+      const noting = <T extends (...args: never[]) => unknown>(open: T) => ((...args: Parameters<T>) => {
         if (running && String(args[0]).startsWith(running + path.sep)) reads.push(String(args[0]));
-        return read(...args);
-      }) as never);
+        return open(...args);
+      }) as never;
+      const mocks = [t.mock.method(fs, "readFileSync", noting(read)), t.mock.method(fs, "openSync", noting(opened))];
       let said = "";
       try {
         said = run(engine).effects.join("\n");
       } catch (error) {
         said = (error as Error).message;
       } finally {
-        mock.mock.restore();
+        for (const mock of mocks) mock.mock.restore();
       }
       assert.equal(sent[at], command);
       assert.equal(running !== "", how === "may still run", label);
       assert.deepEqual(reads, [], label);
-      const now = lab.loads();
+      const now = lab.loads(), behind = { codex: stale(), claude: !inClaude() };
       assert.match(said, /The switch went through for /, label);
       assert.deepEqual([...new Set(told(said))].sort(), NAMES.filter((name) => !isDeepStrictEqual(now[name], before[name])).sort(), `${label}: ${said}`);
       assert.deepEqual(steps(said), lab.reloads(before, now), `${label}: ${said}`);
-      assert.equal(stale(), at === 0, label);
-      assert.equal(said.includes("Codex may still load its earlier copy of pd-daily@packdeck"), at === 0, `${label}: ${said}`);
-      if (at > 0) continue;
-      lab.open().skillSwitch("sql-review", true);
-      assert.equal(stale(), false, label);
+      assert.deepEqual(behind, { codex: at === 0, claude: !installed && (at === 2 || how === "may still run") }, label);
+      const again = `${how === "may still run" ? "Once that command has stopped" : "Once the cause is fixed"}, switch any skill or profile again to repeat the install, and then`;
+      assert.equal(said.includes(`Codex may still load its earlier copy of pd-daily@packdeck, because Packdeck could not confirm that Codex installed the new one. ${again} start another session`), behind.codex, `${label}: ${said}`);
+      assert.equal(said.includes(`Claude Code may not have pd-daily@packdeck yet, because Packdeck could not confirm the install. ${again} run /reload-plugins`), behind.claude, `${label}: ${said}`);
+      assert.deepEqual(renewed(said), lab.left(), `${label}: ${said}`);
+      for (const line of [...lab.left().map((name) => `Infinitary's crew still reads ${name} from `), ...(lab.left().length ? [CREW_RELOAD] : [])]) assert.ok(said.includes(line), `${label}: ${said}`);
+      // The same switch once more changes nothing but asks for what is missing.
+      const asked: string[] = [];
+      run(lab.open({ run: (agent, args) => { asked.push(`${agent} ${args.slice(0, 2).join(" ")}`); return real.run(agent, args); } }));
+      assert.deepEqual(lab.loads(), now, label);
+      assert.deepEqual([stale(), inClaude()], [false, true], `${label}: ${asked.join(", ")}`);
+      if (behind.codex) assert.ok(asked.includes("codex plugin add"), label);
+      if (behind.claude) assert.ok(asked.includes("claude plugin install"), label);
     }
   });
 }

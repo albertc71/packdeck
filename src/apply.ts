@@ -379,7 +379,7 @@ export function publicationPacks(home: string, configured: string, packs = loadP
 export function apply(
   configured: string,
   rawOptions: ApplyOptions,
-  pending?: { profiles?: Profile[]; switches?: SkillSwitch[]; selectedSwitches?: SkillSwitch[]; keepSwitches?: SkillSwitch[]; approvals?: Approval[]; checkedHomes?: Homes; agentsOff?: SwitchedOffAgent[]; plugins?: PluginWrites; profileSwitch?: boolean; removedSkillNames?: string[]; savedCopiesBefore?: SavedCopy[]; settled?: (codexOwes: () => string[]) => void },
+  pending?: { profiles?: Profile[]; switches?: SkillSwitch[]; selectedSwitches?: SkillSwitch[]; keepSwitches?: SkillSwitch[]; approvals?: Approval[]; checkedHomes?: Homes; agentsOff?: SwitchedOffAgent[]; plugins?: PluginWrites; profileSwitch?: boolean; removedSkillNames?: string[]; savedCopiesBefore?: SavedCopy[]; settled?: (owed: () => { claude: string[]; codex: string[] }) => void },
 ): ApplyReport {
   const destination = publicationHome(configured, pending?.plugins?.base);
   const home = destination.base;
@@ -559,12 +559,24 @@ export function apply(
     throw error;
   }
   // From here on nothing takes the settings back, so a caller that moved folders for them must leave those moved too.
-  // The plugins that Codex has not reported installed since their files last changed, by Packdeck's own note of it.
-  pending?.settled?.(() => {
-    if (!codexPlace || !options.registerWithCli || !options.runner) return [];
-    const [desired, done] = [desiredPlugins("codex", profiles, state.takeovers, singleSkillSwitch), installsDone(home, codexPlace)];
-    return profiles.map((profile) => `${pluginSlug(profile.name)}@packdeck`).filter((id) => desired.get(id) === true && !done.has(id));
-  });
+  // It is told how to ask which plugins that are on an agent has yet to install, by Packdeck's own note of each install.
+  // Codex loads the copy it saved, so that is every one whose files changed since. Claude Code loads Packdeck's folder in
+  // place once it has the plugin, so there only one that its own records lack counts. Those are read now, since a command
+  // that cannot be stopped may still be writing them.
+  if (pending?.settled) {
+    const owing = (agent: "claude" | "codex", place: string, lacks: (slug: string) => boolean) => {
+      if (!place || !options.registerWithCli || !options.runner) return () => [];
+      const desired = desiredPlugins(agent, profiles, state.takeovers, singleSkillSwitch);
+      const wanted = profiles.map((profile) => pluginSlug(profile.name)).filter((slug) => desired.get(`${slug}@packdeck`) === true && lacks(slug));
+      return () => {
+        const done = installsDone(home, place);
+        return wanted.map((slug) => `${slug}@packdeck`).filter((id) => !done.has(id));
+      };
+    };
+    const inClaude = claudeInstalls(options.homes.claude, marketplace);
+    const [claude, codex] = [owing("claude", claudePlace, (slug) => !inClaude(slug)), owing("codex", codexPlace, () => true)];
+    pending.settled(() => ({ claude: claude(), codex: codex() }));
+  }
   for (const settle of grok.settle) {
     try {
       const left = settle();

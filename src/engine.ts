@@ -1246,7 +1246,7 @@ export function openEngine(options: EngineOptions) {
     remaining: SkillSwitch[],
     selected: SkillSwitch[],
     plugins?: PluginWrites,
-    settled?: (codexOwes: () => string[]) => void,
+    settled?: (owed: () => { claude: string[]; codex: string[] }) => void,
   ) => {
     const switches = [...remaining, ...selected];
     const isCopy = copySwitch(packs);
@@ -3227,8 +3227,14 @@ export function openEngine(options: EngineOptions) {
       // has to read it.
       const look = () => (targets.length > 0 ? standings() : reading(standings));
       const before = look();
-      const lookAgain = (): { now?: typeof before; unread?: unknown } => {
-        try { return { now: look() }; } catch (unread) { return { unread }; }
+      const crewLines = () => crew.state !== "on" ? [] : crewSwitchEffects(crew.skills, readCrewSkills(crewHome), [
+        ...configOps.flatMap((op) => [op.name, skillLinkName(op.name), ...(op.relativePath ? [path.basename(op.relativePath)] : [])]),
+        ...appliedQuarantine.map((op) => path.basename(op.entry.originalPath)), ...(library?.selected ?? []).map((item) => skillLinkName(item.name))]);
+      // copies: what the crew and Grok Build desktop load from Claude Code's saved copy, which no agent's reload step renews.
+      const lookAgain = (): { now?: typeof before; unread?: unknown; copies: string[] } => {
+        try {
+          return { now: look(), copies: [...crewLines(), ...(desktopOff.length ? desktopCopyEffects(desktopOff, desktopCopies(readProfiles(options.home).profiles)) : [])] };
+        } catch (unread) { return { unread, copies: [] }; }
       };
       // The skills that are not as they were, and the steps that reload the agents that load one otherwise.
       const switchedSince = (now: typeof before | undefined) => {
@@ -3245,13 +3251,15 @@ export function openEngine(options: EngineOptions) {
       // What stands once the settings are final, read before any agent command runs: one that cannot be stopped may still be
       // writing its agent's settings.
       let committed: ReturnType<typeof lookAgain> | undefined;
-      let codexOwes = (): string[] => [];
-      // Codex loads the copy it saved of a plugin, so a new session shows the switch only once Codex has installed the new one.
-      const codexBehind = (again: string) => {
-        const owed = codexOwes();
-        return owed.length > 0
-          ? [`Codex may still load its earlier copy of ${nameList.format(owed)}, because Packdeck could not confirm that Codex installed the new one. ${again} any skill or profile again to repeat the install, and then start another session. If Packdeck answers that it cannot verify that copy, follow the steps it gives`]
-          : [];
+      let owed = (): { claude: string[]; codex: string[] } => ({ claude: [], codex: [] });
+      // A reload shows the switch only once the agent has the plugin, and the next switch of any kind repeats the install.
+      const installAgain = (error?: unknown) => {
+        const { claude, codex } = owed();
+        const again = `${error instanceof CommandStillRunning ? "Once that command has stopped" : "Once the cause is fixed"}, switch any skill or profile again to repeat the install, and then`;
+        return [
+          ...(claude.length > 0 ? [`Claude Code may not have ${nameList.format(claude)} yet, because Packdeck could not confirm the install. ${again} run /reload-plugins`] : []),
+          ...(codex.length > 0 ? [`Codex may still load its earlier copy of ${nameList.format(codex)}, because Packdeck could not confirm that Codex installed the new one. ${again} start another session. If Packdeck answers that it cannot verify that copy, follow the steps it gives`] : []),
+        ];
       };
       let rescanned = false;
       // Restore outer skills before skills inside them using their live originalPath (not quarantinePath or symlinkTarget)
@@ -3338,9 +3346,9 @@ export function openEngine(options: EngineOptions) {
             }
             remaining.push(...kept(item).filter(({ harness }) => matched.some((op) => op.enabled && (!op.harness || op.harness === harness))));
           }
-          report = applySwitches(packs, remaining, [...configOps, ...(library?.selected ?? [])], { base, changed }, (owes) => {
+          report = applySwitches(packs, remaining, [...configOps, ...(library?.selected ?? [])], { base, changed }, (installsOwed) => {
             settled = true;
-            codexOwes = owes;
+            owed = installsOwed;
             committed = lookAgain();
           });
         } else if (appliedQuarantine.length > 0) {
@@ -3405,7 +3413,7 @@ export function openEngine(options: EngineOptions) {
           failures.push(...leftOut.filter((line) => !failures.some((e) => String(e).includes(line))));
         }
         // Read back from the files: a skill can stay switched in a folder or in an agent's settings, whichever undo failed.
-        const { now, unread } = committed ?? lookAgain();
+        const { now, unread, copies } = committed ?? lookAgain();
         if (!now) failures.push(unread);
         const { held, reloads } = switchedSince(now);
         if (failures.length === 1 && !settled && !held) throw error;
@@ -3413,13 +3421,13 @@ export function openEngine(options: EngineOptions) {
         const lines = settled
           ? [wentThrough(held, details), ...leftOn]
           : [details, ...(held ? [`Packdeck could not ${now ? "switch" : "check whether it switched"} ${held} back`] : [])];
-        throw new AggregateError(failures, [...lines, ...reloads, ...(settled ? codexBehind(error instanceof CommandStillRunning ? "Once that command has stopped, switch" : "Switch") : [])].map((line) => line.replace(/\.$/, "")).join(". "),
+        throw new AggregateError(failures, [...lines, ...reloads, ...(settled ? [...installAgain(error), ...copies] : [])].map((line) => line.replace(/\.$/, "")).join(". "),
           { cause: failures.length === 1 && error instanceof Error ? error.cause ?? error : error });
       }
 
       // An agent command can also answer that it failed, which stops nothing.
       const unfinished = report.commands.filter(({ code }) => code !== 0).map(({ command }) => `${command} failed`);
-      if (unfinished.length > 0) report.effects.push(wentThrough(switchedSince((committed ?? lookAgain()).now).held, unfinished.join("; ")), ...codexBehind("Switch"));
+      if (unfinished.length > 0) report.effects.push(wentThrough(switchedSince((committed ?? lookAgain()).now).held, unfinished.join("; ")), ...installAgain());
 
       // With every folder open, a skill another one links to is not moved.
       const moved = appliedQuarantine.filter(({ entry, action }) => action === "quarantine" && !entry.isSymlink).map(({ entry }) => entry.name);
@@ -3441,12 +3449,7 @@ export function openEngine(options: EngineOptions) {
         for (const { entry } of appliedQuarantine) switched.add(`${entry.packId}:${entry.relativePath}`);
       }
       if (switched.size > 0) report.switched = [...switched];
-      if (crew.state === "on") {
-        const touched = [...configOps.flatMap((op) => [op.name, skillLinkName(op.name), ...(op.relativePath ? [path.basename(op.relativePath)] : [])]),
-          ...appliedQuarantine.map((op) => path.basename(op.entry.originalPath)), ...(library?.selected ?? []).map((item) => skillLinkName(item.name))];
-        report.effects.push(...crewSwitchEffects(crew.skills, readCrewSkills(crewHome), touched));
-      }
-      report.effects.push(...desktopCopyEffects(desktopOff, copiesBefore));
+      report.effects.push(...crewLines(), ...desktopCopyEffects(desktopOff, copiesBefore));
       return report;
     },
     crewHarness() {
