@@ -40,6 +40,8 @@ type PaletteItem = {
   words?: string
   // Words a search also finds it by: a name the title shortens, and what its kind or state was called before.
   also?: string
+  // The title before a rename: never shown, and a search ranks it as it ranks the title.
+  formerTitle?: string
   badge?: string
   badgeTitle?: string
   icon?: React.ReactNode
@@ -263,7 +265,7 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
       kind: "action",
       title: "Go to MCP servers",
       subtitle: "The MCP servers your agents can use. Say yes, take it back or switch one",
-      also: "tool servers",
+      formerTitle: "Go to Tool servers",
       badge: "View",
       icon: <ServerIcon className="size-4 text-muted-foreground" />,
       run: () => { close(); latestActions.current.go("skills", "all", "mcp") },
@@ -449,6 +451,7 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
     ...item,
     lowerTitle: item.title.toLowerCase(),
     lowerText: `${item.title} ${item.subtitle} ${item.words ?? ""} ${item.also ?? ""}`.toLowerCase(),
+    lowerFormerTitle: item.formerTitle?.toLowerCase() ?? "",
     lowerWords: item.words?.toLowerCase() ?? "",
   }))
 }
@@ -465,7 +468,7 @@ function rank(allItems: ReturnType<typeof buildItems>, query: string) {
     : allItems
       .map((item) => ({
         item,
-        score: Math.max(fuzzyScoreLowercase(q, item.lowerTitle) * 2, fuzzyScoreLowercase(q, item.lowerText), oldName && item.lowerWords.includes(q) ? 500 : 0),
+        score: Math.max(fuzzyScoreLowercase(q, item.lowerTitle) * 2, fuzzyScoreLowercase(q, item.lowerFormerTitle) * 2, fuzzyScoreLowercase(q, item.lowerText), oldName && item.lowerWords.includes(q) ? 500 : 0),
       }))
       .filter((entry) => entry.score > 0)
       .sort((a, b) => b.score - a.score)

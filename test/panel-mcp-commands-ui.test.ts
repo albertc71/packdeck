@@ -242,6 +242,19 @@ test("all 9 MCP sources, supported command folders, profile membership, hand-edi
   engine.toggleCommand("grok:command:deploy.md", false);
   await chooseMenu(doc, "View", "Refresh");
 
+  // The section's former name and Enter still open the section, not a server that the former words also find
+  doc.querySelector<HTMLElement>('[data-focus-key="open-palette"]')!.click();
+  await waitForDom(doc, "palette search by the former name", () => Boolean(doc.querySelector('input[aria-label="Command palette search"]')));
+  const formerInput = doc.querySelector<HTMLInputElement>('input[aria-label="Command palette search"]')!;
+  Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value")!.set!.call(formerInput, "tool server");
+  formerInput.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+  const options = () => [...doc.querySelectorAll('[role="option"] button')].map((b) => b.textContent ?? "");
+  await waitForDom(doc, "the former name's results", () => options().some((text) => text.includes("Go to MCP servers")));
+  assert.match(options()[0], /^Go to MCP servers/);
+  formerInput.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+  await waitForDom(doc, "the MCP section from Enter", () => doc.querySelector('[data-focus-key="hub-tab:mcp"]')?.getAttribute("aria-pressed") === "true");
+  assert.equal(Boolean(itemPanel(doc)), false, "Enter opened no server's panel");
+
   // Ctrl+K finds a tool server by what its state was called before, shows the state in the Library's words, and opens it
   doc.querySelector<HTMLElement>('[data-focus-key="open-palette"]')!.click();
   await waitForDom(doc, "palette search", () => Boolean(doc.querySelector('input[aria-label="Command palette search"]')));
