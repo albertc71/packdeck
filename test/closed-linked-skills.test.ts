@@ -718,7 +718,8 @@ test("whole held linked skills root, Kimi-only root, relocated root, closed pare
     const real = path.join(dotfiles, "claude-skills");
     writeSkill(path.join(real, "code-review"), "code-review");
     fs.symlinkSync(real, claudeSkills, "dir");
-    // A Codex-disabled installed skill sharing a name with Daily exercises apply() rollback's dedupe inventory read.
+    // A Codex-only profile skill matching a Codex-disabled installed skill forces apply() rollback's dedupe read to
+    // keep the skill only when closedSkillFolders is left out there too.
     writeSkill(path.join(codexSkills, "open-skill"), "open-skill");
 
     const notes = path.join(root, "notes");
@@ -729,11 +730,15 @@ test("whole held linked skills root, Kimi-only root, relocated root, closed pare
     engine.add(extra);
     engine.scan();
     engine.toggleInstalledSkill({ packId: "installed:codex", relativePath: "open-skill", harness: "codex", enabled: false });
+    for (const harness of ["claude", "antigravity", "grok"] as const) {
+      engine.skillSwitch("open-skill", false, "notes", { harness });
+    }
     engine.createProfile("Daily");
     engine.addToProfile("Daily", "notes");
     engine.on("Daily");
 
     const pdDaily = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-daily");
+    assert.equal(fs.existsSync(path.join(pdDaily, "skills", "open-skill", "SKILL.md")), true, "open-skill emitted for Codex before failed edit");
     const beforeDailyFiles = fs.readdirSync(pdDaily, { recursive: true, encoding: "utf8" }).sort();
     const beforeClaude = fs.readFileSync(claudeSettings, "utf8");
     let reopen: (() => void) | undefined;
@@ -817,6 +822,7 @@ test("whole held linked skills root, Kimi-only root, relocated root, closed pare
       const profileLaunch = engine.previewTerminalLaunch({ target: { kind: "profile", name: "Daily" }, harness: "claude", cwd: root });
       assert.equal(profileLaunch.profile?.name, "Daily");
       assert.equal(profileLaunch.profile?.blocked, null);
+      assertCleanNotice(profileLaunch.profile!.notices, claudeSkills, "EACCES", "profile window preview notices");
     });
   }
 
@@ -929,7 +935,9 @@ test("real packdeck CLI profile edits, switches, harnesses, installed, dedupe --
 
     const launchProfile = runCli(root, ["launch-cmd", "--profile", "Daily", "--harness", "claude", "--cwd", root, "--json"]);
     assert.equal(launchProfile.status, 0, launchProfile.stderr);
-    assert.equal(JSON.parse(launchProfile.stdout).profile.name, "Daily");
+    const parsedProfileLaunch = JSON.parse(launchProfile.stdout) as { profile: { name: string; notices: string[] } };
+    assert.equal(parsedProfileLaunch.profile.name, "Daily");
+    assertCleanNotice(parsedProfileLaunch.profile.notices, claudeSkills, "EACCES", "CLI launch-cmd --profile notices");
 
     const restoreClaudeDry = runCli(root, ["restore", "--agent", "claude", "--dry-run"]);
     assert.equal(restoreClaudeDry.status, 0, restoreClaudeDry.stderr);

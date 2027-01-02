@@ -1601,7 +1601,9 @@ export function openEngine(options: EngineOptions) {
       return markBlockedCode({ profile: name, agent, argv: [], env: [], outside: [], blocked, notices: [] }, closedFolderCliCode(own));
     }
     // Beside another agent's folder it goes on as a switch does: the plugin both load keeps what was found there before.
-    return leavingOut([...agents, ...subagents, ...skills, ...geminiCliFiles], () => profileWindow(options.home, options, { name, agent, cwd, write }));
+    const opened = leavingOut([...agents, ...subagents, ...skills, ...geminiCliFiles], () => profileWindow(options.home, options, { name, agent, cwd, write }));
+    const skippedSkills = skills.map((folder) => `${couldNotOpen(folder)}, so Packdeck could not switch off personal skills there.`);
+    return skippedSkills.length ? { ...opened, notices: [...opened.notices, ...skippedSkills] } : opened;
   };
   const resolveTerminalLaunchTarget = (
     target: TerminalTestTarget,
