@@ -1244,7 +1244,7 @@ export function validateImport(home: string, id: string, value: unknown) {
 
 // Validates the draft and returns with it the plugin part files Save keeps for that selection, so confirm saves the
 // files the checks looked at.
-function validated(home: string, id: string, value: unknown, write = true): { draft: ImportDraft; retained: string[] } {
+function validated(home: string, id: string, value: unknown, write = true, configuredHome = home): { draft: ImportDraft; retained: string[] } {
   const dir = directory(home, id);
   if (fs.existsSync(path.join(dir, "running"))) {
     if (runningAlive(dir)) throw new PackdeckError("import is still running", "REFUSED");
@@ -1277,7 +1277,7 @@ function validated(home: string, id: string, value: unknown, write = true): { dr
   const names = selected.map((choice) => skillLinkName(choice.name).toLowerCase());
   if (new Set(names).size !== names.length) throw new PackdeckError("selected skills have conflicting names", "CONFLICT");
   const existing = assertCanImportDraft(home, draft);
-  if (existing) assertRestoredSkills(home, existing, selected, undefined, draft.choices);
+  if (existing) assertRestoredSkills(configuredHome, existing, selected, undefined, draft.choices);
   checkPackSlot(home, draft.packId);
   draft.selection = selection;
   const retained = withRetention(home, draft);
@@ -1288,16 +1288,16 @@ function validated(home: string, id: string, value: unknown, write = true): { dr
 
 // Whether confirm would save this draft now, and what it would add, with nothing written or removed. A string says why
 // it would not.
-export function previewImport(home: string, id: string): { pack: ReturnType<typeof importRecord>; stamp: string } | string {
+export function previewImport(home: string, id: string, configuredHome = home): { pack: ReturnType<typeof importRecord>; stamp: string } | string {
   try {
     const dir = directory(home, id);
     // Asked before the draft is read, since a draft still being staged has no draft.json yet.
     if (fs.existsSync(path.join(dir, "running"))) return runningAlive(dir) ? "import is still running" : "import was interrupted; stage again";
     const { selection } = read(home, id);
     if (!selection) return "choose its skills first";
-    const { draft } = validated(home, id, { selection }, false);
+    const { draft } = validated(home, id, { selection }, false, configuredHome);
     if (draft.checks!.blocked) return `fix or drop the blockers first: ${describeBlockers(draft.checks!)}`;
-    return { pack: importRecord(draft, dir, packDir(home, draft.packId)), stamp: `${draft.hash} ${selection.join(",")}` };
+    return { pack: importRecord(draft, dir, packDir(configuredHome, draft.packId)), stamp: `${draft.hash} ${selection.join(",")}` };
   } catch (error) {
     return error instanceof Error ? error.message : String(error);
   }
@@ -1531,10 +1531,10 @@ function importRecord(draft: ImportDraft, dir: string, target: string) {
   return { ...described, ...(draft.refKind ? { refKind: draft.refKind } : {}), ...(draft.version && draft.version !== draft.commit ? { version: draft.version } : {}), ...(draft.provenance ? { provenance: draft.provenance } : {}), skills: selected.map((choice) => ({ packId: draft.packId, name: choice.name, author: choice.author, directory: path.join(files, choice.folder) })), libraryOnly: draft.choices.length === 0 && (draft.pluginParts?.kept.length ?? 0) === 0 };
 }
 
-export function confirmImport(home: string, id: string, roots: () => Iterable<string>, folderRoots?: WholeFolderRoots) {
+export function confirmImport(home: string, id: string, roots: () => Iterable<string>, folderRoots?: WholeFolderRoots, configuredHome = home) {
   const draft = read(home, id);
   if (!draft.selection) throw new PackdeckError("validate the draft first", "REFUSED");
-  const { draft: valid, retained: keptParts } = validated(home, id, { selection: draft.selection });
+  const { draft: valid, retained: keptParts } = validated(home, id, { selection: draft.selection }, true, configuredHome);
   if (valid.checks!.blocked) throw new PackdeckError(`fix or drop the blockers first: ${describeBlockers(valid.checks!)}`, "REFUSED");
   const dir = directory(home, id);
   const sourceFiles = path.join(dir, "files");
@@ -1546,7 +1546,7 @@ export function confirmImport(home: string, id: string, roots: () => Iterable<st
   const existingBefore = assertCanImportDraft(home, valid);
   const restoreBinding = existingBefore ? bindLostCopySlot(home, existingBefore) : null;
   const selected = valid.choices.filter((choice) => valid.selection!.includes(choice.code));
-  const pack: import("./types.ts").PackRecord = importRecord(valid, dir, target);
+  const pack: import("./types.ts").PackRecord = importRecord(valid, dir, packDir(configuredHome, valid.packId));
   const temporary = fs.mkdtempSync(path.join(path.resolve(home), ".publish-"));
   try {
     const output = path.join(temporary, "files");
@@ -1588,7 +1588,7 @@ export function confirmImport(home: string, id: string, roots: () => Iterable<st
     const existing = assertCanImportDraft(home, valid);
     if (restoreBinding) {
       if (!existing) throw new PackdeckError(`${valid.packId} changed while staging; try again`, "CONFLICT");
-      assertRestoredSkills(home, restoreBinding.record, selected, output, valid.choices);
+      assertRestoredSkills(configuredHome, restoreBinding.record, selected, output, valid.choices);
       commitRecoveredPack(home, valid.packId, temporary, restoreBinding, () => assertProfilesCompatibleWithPack(home, pack, folderRoots));
     } else {
       if (existing) throw new PackdeckError(`${valid.packId} changed while staging; try again`, "CONFLICT");

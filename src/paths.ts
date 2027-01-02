@@ -840,3 +840,45 @@ export function linkedTargets(base: string, ...files: (string | undefined)[]): s
 export function sameSpelling(place: string): string {
   return process.platform === "win32" || process.platform === "darwin" ? place.normalize("NFC").toLowerCase() : place;
 }
+
+export function sameResolvedDirectory(candidate: string, base: string): boolean {
+  const resolvedCandidate = resolvedPlace(candidate);
+  const resolvedBase = resolvedPlace(base);
+  if (resolvedCandidate === null || resolvedBase === null) return false;
+  if (resolvedCandidate === resolvedBase) return true;
+  try {
+    const a = fs.statSync(resolvedCandidate, { bigint: true });
+    const b = fs.statSync(resolvedBase, { bigint: true });
+    return a.isDirectory() && b.isDirectory() && a.ino !== 0n && b.ino !== 0n && a.dev === b.dev && a.ino === b.ino;
+  } catch {
+    return false;
+  }
+}
+
+function plainNestedDir(plainBelow: string, target: string): boolean {
+  const leaf = routeLeaf(target, plainBelow);
+  return leaf !== null && leaf.isDirectory();
+}
+
+// Maps a path spelled beneath root onto base (root's resolved directory), without following any link below root.
+// When plainBelow is given, case-only alias matching also requires every segment of the matched prefix below
+// plainBelow to be a plain directory so a case-distinct symlink below the pinned home is never normalized away.
+export function underResolved(root: string, base: string, place: string, plainBelow?: string): string | null {
+  const fullRoot = path.resolve(root);
+  const fullPlace = path.resolve(place);
+  if (fullPlace === fullRoot) return base;
+  const sep = fullRoot.endsWith(path.sep) ? fullRoot : fullRoot + path.sep;
+  if (fullPlace.startsWith(sep)) return path.join(base, fullPlace.slice(sep.length));
+  // On case-insensitive volumes, accept a letter-case-only difference in the root prefix only after proving that
+  // prefix resolves to the exact same directory as base, without resolving any descendant below it.
+  if (fullPlace.length === fullRoot.length && fullPlace.toLowerCase() === fullRoot.toLowerCase()) {
+    if (plainBelow !== undefined && !plainNestedDir(plainBelow, fullPlace)) return null;
+    return sameResolvedDirectory(fullPlace, base) ? base : null;
+  }
+  if (fullPlace.length >= sep.length && fullPlace.slice(0, sep.length).toLowerCase() === sep.toLowerCase()) {
+    const candidateRoot = fullPlace.slice(0, fullRoot.length);
+    if (plainBelow !== undefined && !plainNestedDir(plainBelow, candidateRoot)) return null;
+    return sameResolvedDirectory(candidateRoot, base) ? path.join(base, fullPlace.slice(sep.length)) : null;
+  }
+  return null;
+}

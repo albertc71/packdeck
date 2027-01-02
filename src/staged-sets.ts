@@ -9,6 +9,8 @@ import path from "node:path";
 import { checkedRecord } from "./change-plan.ts";
 import type { PlanRecord } from "./conversation.ts";
 import { DRAFT_LIFETIME_MS } from "./draft-lifecycle.ts";
+import { resolvedPlace } from "./paths.ts";
+import { checkWriteRoute } from "./plugin-writes.ts";
 import { nothingLeftSince, parseChangeSet, type Applied, type ChangeSet, type Checked } from "./plugins.ts";
 import { PackdeckError } from "./store.ts";
 import { atomicWrite } from "./transaction.ts";
@@ -40,9 +42,23 @@ export function stagedDir(home: string): string {
   return path.join(home, "staged-sets");
 }
 
-function recordPath(home: string, id: unknown): string {
+function plainStagedDir(configuredHome: string): string {
+  const base = resolvedPlace(configuredHome);
+  if (base === null) throw new PackdeckError(`${configuredHome} is reached through a link or could not be checked`, "REFUSED");
+  const dir = stagedDir(base);
+  const info = fs.lstatSync(dir, { throwIfNoEntry: false });
+  if (info && (!info.isDirectory() || info.isSymbolicLink())) throw new PackdeckError(`${dir} is not a plain directory`, "REFUSED");
+  checkWriteRoute(path.join(dir, ".entry"));
+  return dir;
+}
+
+function plainRecordPath(dir: string, id: unknown): string {
   if (typeof id !== "string" || !ID.test(id)) throw new PackdeckError("invalid staged set id", "INVALID_USAGE");
-  return path.join(stagedDir(home), `${id}.json`);
+  const file = path.join(dir, `${id}.json`);
+  checkWriteRoute(file);
+  const info = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (info && !info.isFile()) throw new PackdeckError(`${file} is not a plain file`, "REFUSED");
+  return file;
 }
 
 const isTime = (value: unknown): value is string => typeof value === "string" && !Number.isNaN(Date.parse(value));
@@ -79,16 +95,21 @@ function lastChange(record: StagedSet): number {
 }
 
 function save(home: string, record: StagedSet): void {
-  fs.mkdirSync(stagedDir(home), { recursive: true });
-  atomicWrite(recordPath(home, record.id), JSON.stringify(record, null, 2) + "\n");
+  const dir = plainStagedDir(home);
+  fs.mkdirSync(dir, { recursive: true });
+  const file = plainRecordPath(dir, record.id);
+  atomicWrite(file, JSON.stringify(record, null, 2) + "\n", () => {
+    plainRecordPath(plainStagedDir(home), record.id);
+  });
 }
 
 // Every staged set still in its lifetime, newest first. Expired records, and files this version cannot read once they
 // are as old, are removed here, so an expired set is never shown or applied. Only plain files count: a link or a
 // folder in the staged sets' folder is neither read, followed nor removed.
 export function listStaged(home: string, now = Date.now()): StagedSet[] {
+  const dir = plainStagedDir(home);
   let names: string[];
-  try { names = fs.readdirSync(stagedDir(home)); }
+  try { names = fs.readdirSync(dir); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
     throw error;
@@ -96,13 +117,14 @@ export function listStaged(home: string, now = Date.now()): StagedSet[] {
   const kept: StagedSet[] = [];
   for (const name of names) {
     if (!name.endsWith(".json") || name.startsWith(".")) continue;
-    const file = path.join(stagedDir(home), name);
+    const file = path.join(dir, name);
     const entry = fs.lstatSync(file, { throwIfNoEntry: false });
     if (!entry?.isFile()) continue;
     let record: StagedSet | null = null;
     try { record = asRecord(JSON.parse(fs.readFileSync(file, "utf8"))); } catch { /* read as unreadable below */ }
     const changed = record ? lastChange(record) : entry.mtimeMs;
     if (now - changed > STAGED_LIMITS.lifetimeMs) {
+      plainStagedDir(home);
       fs.rmSync(file, { force: true });
       continue;
     }
@@ -112,9 +134,12 @@ export function listStaged(home: string, now = Date.now()): StagedSet[] {
 }
 
 export function readStaged(home: string, id: unknown, now = Date.now()): StagedSet {
-  const file = recordPath(home, id);
+  if (typeof id !== "string" || !ID.test(id)) throw new PackdeckError("invalid staged set id", "INVALID_USAGE");
+  const dir = plainStagedDir(home);
   const found = listStaged(home, now).find((record) => record.id === id);
-  if (!found || !fs.existsSync(file)) throw new PackdeckError("no such staged set; it was discarded, closed or expired", "NOT_FOUND");
+  if (!found) throw new PackdeckError("no such staged set; it was discarded, closed or expired", "NOT_FOUND");
+  const file = plainRecordPath(dir, id);
+  if (!fs.existsSync(file)) throw new PackdeckError("no such staged set; it was discarded, closed or expired", "NOT_FOUND");
   return found;
 }
 
@@ -149,7 +174,7 @@ export function decideStaged(home: string, input: { id: unknown; decision: unkno
   const found = readStaged(home, input.id, now);
   if (found.decision) throw new PackdeckError("you already chose what to do with this staged set", "CONFLICT");
   if (input.decision === "discard") {
-    fs.rmSync(recordPath(home, found.id), { force: true });
+    fs.rmSync(plainRecordPath(plainStagedDir(home), found.id), { force: true });
     return {};
   }
   assertPersonApply(input);
@@ -194,5 +219,5 @@ export function undoStaged<T>(home: string, input: { id: unknown }, undo: (histo
 export function closeStaged(home: string, input: { id: unknown }, now = Date.now()): void {
   const found = readStaged(home, input.id, now);
   if (!found.decision) throw new PackdeckError("apply or discard this staged set first", "REFUSED");
-  fs.rmSync(recordPath(home, found.id), { force: true });
+  fs.rmSync(plainRecordPath(plainStagedDir(home), found.id), { force: true });
 }

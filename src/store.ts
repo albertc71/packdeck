@@ -6,7 +6,7 @@ import { INVISIBLE } from "./line-diff.ts";
 import { SKILL_MD_BYTES } from "./front-matter.ts";
 import { matchGithubSource, splitLinkPart, versionInPart, versionLink } from "./link-source.ts";
 import { assertCanRecoverPack, assertRecoveredGitRef, assertRestoredSkills, bindLostCopySlot, commitRecoveredPack, copyFilesProblem, inspectCopyFiles, sameFolderIdentity, sameLocalSource, skillRelFolder, type PackSlotBinding } from "./pack-recovery.ts";
-import { encodePackId, envValue, folderSpelling, harnessesForRoot, insideSource, isDirectory, libraryRoot, missingPlainly, packDir, packFilesRoot, pathsOverlap, reachedThroughLink, realPath, routeLeaf, sameFolderSpelledPlainly, skillLinkName, skillNameKey, skillQuarantineRoots } from "./paths.ts";
+import { encodePackId, envValue, folderSpelling, harnessesForRoot, insideSource, isDirectory, libraryRoot, missingPlainly, packDir, packFilesRoot, pathsOverlap, reachedThroughLink, realPath, resolvedPlace, routeLeaf, sameFolderSpelledPlainly, skillLinkName, skillNameKey, skillQuarantineRoots } from "./paths.ts";
 import { discoverSkills, isDeletedSkill, isGone, linksBefore, listSkillFiles, readSkillText, skillTextFile, type DiscoverOptions, type ParsedMatter } from "./skills.ts";
 import { ensurePluginDirectory, pluginWriteActive, replacePluginPath, writeDigest } from "./plugin-writes.ts";
 import { returnPlace, withSkillsBack } from "./returned-skills.ts";
@@ -18,6 +18,19 @@ import type { EntityQuarantineEntry, GitRefKind, GrokDedupeMode, Homes, PackReco
 
 import { cliCodeOf, combineCliErrorCodes, PackdeckError, type CliErrorCode } from "./errors.ts";
 export { cliCodeOf, combineCliErrorCodes, PackdeckError, type CliErrorCode };
+
+// Agent settings name the configured marketplace. All writes, including rollback and change-set recovery, belong to
+// the same physical library even if that name is redirected between two writes.
+export function publicationHome(configured: string, base = resolvedPlace(configured)) {
+  if (base === null) throw new PackdeckError(`${configured} is reached through a link or could not be checked`, "REFUSED");
+  const current = () => resolvedPlace(configured) === base;
+  const check = () => {
+    if (!current()) throw new PackdeckError(`${configured} is reached through a link or moved while Packdeck was writing it`, "REFUSED");
+  };
+  // A completed switch still needs its result after a refusal, but never from the replacement library.
+  const forRead = () => current() ? configured : base;
+  return { base, configured, current, check, forRead };
+}
 
 export function nothingSwitched(reasons: string[], detail = ""): string {
   return `${reasons.join("; ")}${detail}; nothing was switched`;
