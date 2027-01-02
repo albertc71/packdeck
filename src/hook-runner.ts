@@ -2623,7 +2623,8 @@ function indexGuardrailHooks(hooks: readonly HookRecord[], home: string): Guardr
 
   const eventBounds = new Map<string, number>();
   for (const [scope, stat] of eventStats) {
-    eventBounds.set(scope, Math.min(Math.max(stat.count - 1, stat.maxGi + stat.maxHi) + stat.stashed, 64));
+    // Allow up to 16 removed earlier groups/hooks so pre-existing v1 positional guardrails still resolve by saved hookId after hand edits.
+    eventBounds.set(scope, Math.min(Math.max(stat.count - 1, stat.maxGi + stat.maxHi) + stat.stashed + 16, 64));
   }
 
   return { hooks, keyOf, byCurrentKey, byLegacyKey, byId, byIdBase, uniqueDeclarationHooks, eventBounds };

@@ -1262,21 +1262,26 @@ test("saveHookGuardrail isolates shifted identical hooks, refuses duplicate curr
   assert.deepEqual(engine.hookGuardrails(RECOVERY_ID_BASH_0).map((c) => c.name), ["stashed-only"]);
   assert.deepEqual(engine.hookGuardrails(RECOVERY_ID_BASH_1).map((c) => c.name), ["live-only"]);
 
-  // Editing the shared script while one identical copy is stashed creates a genuine duplicate current key (both occ 0
-  // with different script hashes), which saveHookGuardrail refuses for both hooks without modifying the store.
+  // Editing the shared script while a distinct declaration sharing the script hash is also stashed alongside one
+  // identical copy creates a genuine duplicate current key, which saveHookGuardrail refuses for both copies without
+  // modifying the store.
   const dup = openEnv(t, "packdeck-toml parted-");
   const dupConfig = path.join(dup.homes.grok, "config.toml");
   const dupScript = path.join(dup.homes.grok, "check.mjs");
   const dupGuardrails = path.join(dup.homes.packdeck, "hook-guardrails.json");
+  const quotedRecoveryCmd = `"node" "./check.mjs"`;
   write(dupScript, RECOVERY_SCRIPT);
   write(dupConfig, [
+    `[[hooks.PreToolUse]]\nmatcher = "Bash"\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(quotedRecoveryCmd)}\n`,
     `[[hooks.PreToolUse]]\nmatcher = "Bash"\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(RECOVERY_COMMAND)}\n`,
     `[[hooks.PreToolUse]]\nmatcher = "Bash"\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(RECOVERY_COMMAND)}\n`,
   ].join("\n"));
-  dup.engine.toggleHook(RECOVERY_ID_BASH_0, false);
+  const [dupQuoted, dupCopy0] = dup.engine.hooks({ harness: "grok" });
+  dup.engine.toggleHook(dupQuoted.id, false);
+  dup.engine.toggleHook(dupCopy0.id, false);
   write(dupScript, RECOVERY_SCRIPT + "// edited while sibling stashed\n");
   const editedLive = dup.engine.hooks({ harness: "grok" }).find((h) => !h.stashed)!;
-  assert.throws(() => dup.engine.saveHookGuardrail(RECOVERY_ID_BASH_0, { name: "dup-a", expect: "allow" }), /More than one hook shares this declaration key/);
+  assert.throws(() => dup.engine.saveHookGuardrail(dupCopy0.id, { name: "dup-a", expect: "allow" }), /More than one hook shares this declaration key/);
   assert.throws(() => dup.engine.saveHookGuardrail(editedLive.id, { name: "dup-b", expect: "allow" }), /More than one hook shares this declaration key/);
   assert.equal(fs.existsSync(dupGuardrails), false);
 

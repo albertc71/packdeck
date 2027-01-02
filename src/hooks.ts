@@ -74,7 +74,7 @@ import { resolveLinks } from "./resolve-links.ts";
 import { scriptWordIndex } from "./script-word.ts";
 import { isGone, type DiscoverOptions } from "./skills.ts";
 import { cliCodeOf, combineCliErrorCodes, isWholePackMember, loadEntityQuarantine, loadPacks, nothingSwitched, packageRunnersAllowed, PackdeckError, readingLibrary, readProfiles, readState, settingsRead, unreadInLibrary, unreadSetting, visible, type CliErrorCode } from "./store.ts";
-import { extractTomlHookDeclaration, parseTomlHookLayout, parseTomlHooks, readTomlTopLevel, reinsertStashedTomlHook, removeParsedTomlHook, stashedTomlHookText, tomlStatements, type ParsedTomlHook, type RemovedTomlHook } from "./toml-edit.ts";
+import { extractTomlHookDeclaration, parseTomlHookLayout, parseTomlHooks, readTomlTopLevel, reinsertStashedTomlHook, removeParsedTomlHook, stashedTomlHookText, tomlStatements, type ParsedTomlHook, type RemovedTomlHook, type TomlHookOrderBounds } from "./toml-edit.ts";
 import { assertPlainWritableSettingsTarget } from "./settings-access.ts";
 import { atomicWrite, atomicWriteSettings } from "./transaction.ts";
 import type {
@@ -679,7 +679,182 @@ interface HookPositionMutation {
   flatEntry?: boolean;
 }
 
-function reinsertInlineJsonHook(currentText: string, entry: StashedHookEntry): { text: string; mutation: HookPositionMutation } {
+const INLINE_HOOK_ID_PARTS = /^(.+):([0-9a-f]{8})(?::(\d+))?$/;
+
+interface PeerSlotCoord {
+  gi: number;
+  hi: number;
+  flatEntry?: boolean;
+}
+
+function stashedEntryTargetIdentity(entry: StashedHookEntry): { prefix: string; liveHash: string; targetOcc: number } | null {
+  const match = INLINE_HOOK_ID_PARTS.exec(entry.id);
+  if (!match) return null;
+  const tomlText = entry.format === "toml" && entry.hookSnapshot.kind === "command" ? stashedTomlHookText(entry) : null;
+  const tomlHook = tomlText ? parseTomlHooks(tomlText)[0] : undefined;
+  const tomlMeta = tomlHook ? tomlHookType(tomlHook) : undefined;
+  const stashedKind: HookKind = entry.hookSnapshot.kind === "command" && tomlMeta?.kind === "prompt"
+    ? "prompt"
+    : entry.hookSnapshot.kind;
+  const identity = buildHookIdentity(
+    entry.event,
+    entry.matcher,
+    stashedKind,
+    entry.hookSnapshot.command,
+    entry.hookSnapshot.url,
+    path.dirname(entry.sourceFile),
+    entry.hookSnapshot.explicitArgv ? entry.hookSnapshot.argv : undefined,
+  );
+  return {
+    prefix: match[1],
+    liveHash: identity.idHash.slice(0, 8),
+    targetOcc: match[3] ? Number(match[3]) : 0,
+  };
+}
+
+// Reserve each stashed hook under both its saved ID and its current on-disk script hash at the same occurrence slot,
+// so editing a shared script while a sibling is off never shifts another live copy into that stashed hook's slot.
+function stashedReservedIds(entries: readonly StashedHookEntry[], extra?: StashedHookEntry): Set<string> {
+  const reserved = new Set<string>();
+  const add = (entry: StashedHookEntry) => {
+    reserved.add(entry.id);
+    const target = stashedEntryTargetIdentity(entry);
+    if (!target) return;
+    const liveId = target.targetOcc === 0
+      ? `${target.prefix}:${target.liveHash}`
+      : `${target.prefix}:${target.liveHash}:${target.targetOcc}`;
+    reserved.add(liveId);
+  };
+  for (const entry of entries) add(entry);
+  if (extra) add(extra);
+  return reserved;
+}
+
+function jsonPeerOrderBounds(
+  eventList: readonly unknown[],
+  entry: StashedHookEntry,
+  otherStashedForFile: readonly StashedHookEntry[],
+): { prevPeer?: PeerSlotCoord; nextPeer?: PeerSlotCoord } {
+  const target = stashedEntryTargetIdentity(entry);
+  if (!target) return {};
+  const baseDir = path.dirname(entry.sourceFile);
+  const copilot = entry.rootId === "copilot";
+  const targetBase = `${target.prefix}:${target.liveHash}`;
+  const reservedIds = stashedReservedIds(otherStashedForFile, entry);
+  let seenCount = 0;
+  let prevPeer: PeerSlotCoord | undefined;
+  let nextPeer: PeerSlotCoord | undefined;
+
+  const visit = (matcher: string, rec: Record<string, unknown>, gi: number, hi: number, flatEntry: boolean) => {
+    const details = extractHookDetails(rec, { copilot });
+    if (!details) return;
+    const identity = buildHookIdentity(
+      entry.event,
+      matcher,
+      details.kind,
+      details.command,
+      details.url,
+      baseDir,
+      details.explicitArgv ? details.argv : undefined,
+    );
+    if (identity.idHash.slice(0, 8) !== target.liveHash) return;
+    let occ = seenCount;
+    while (reservedIds.has(occ === 0 ? targetBase : `${targetBase}:${occ}`)) occ += 1;
+    seenCount = occ + 1;
+    if (occ < target.targetOcc) {
+      prevPeer = { gi, hi, flatEntry };
+    } else if (!nextPeer) {
+      nextPeer = { gi, hi, flatEntry };
+    }
+  };
+
+  for (let gi = 0; gi < eventList.length; gi += 1) {
+    const group = eventList[gi];
+    if (!isRecord(group)) continue;
+    const matcher = typeof group.matcher === "string" ? group.matcher : "";
+    if (Array.isArray(group.hooks)) {
+      for (let hi = 0; hi < group.hooks.length; hi += 1) {
+        const rec = group.hooks[hi];
+        if (isRecord(rec)) visit(matcher, rec, gi, hi, false);
+      }
+    } else {
+      visit(matcher, group, gi, 0, true);
+    }
+  }
+  return { prevPeer, nextPeer };
+}
+
+function tomlPeerOrderBounds(
+  currentText: string,
+  entry: StashedHookEntry,
+  otherStashedForFile: readonly StashedHookEntry[],
+): { orderBounds: TomlHookOrderBounds; prevPeer?: PeerSlotCoord; nextPeer?: PeerSlotCoord } {
+  const target = stashedEntryTargetIdentity(entry);
+  if (!target || !currentText.trim()) return { orderBounds: {} };
+  const layout = parseTomlHookLayout(currentText);
+  if (layout.hooks.length === 0) return { orderBounds: {} };
+  const baseDir = path.dirname(entry.sourceFile);
+  const targetBase = `${target.prefix}:${target.liveHash}`;
+  const reservedIds = stashedReservedIds(otherStashedForFile, entry);
+  const trackLegacy = (entry.rootId === "grok" || entry.rootId === "grok-system") && layout.hooks.some((item) => item.legacyLostMatcher);
+  let seenCount = 0;
+  let prevHookIndex: number | undefined;
+  let nextHookIndex: number | undefined;
+
+  for (let i = 0; i < layout.hooks.length; i += 1) {
+    const item = layout.hooks[i];
+    if (item.event !== entry.event) continue;
+    const meta = tomlHookIdentityMeta(item, baseDir);
+    const idHash = trackLegacy && item.legacyLostMatcher
+      ? buildHookIdentity(item.event, "", meta.kind, meta.fullCommand, item.url, baseDir, meta.listed).idHash.slice(0, 8)
+      : meta.identity.idHash.slice(0, 8);
+    if (idHash !== target.liveHash) continue;
+    let occ = seenCount;
+    while (reservedIds.has(occ === 0 ? targetBase : `${targetBase}:${occ}`)) occ += 1;
+    seenCount = occ + 1;
+    if (occ < target.targetOcc) {
+      prevHookIndex = i;
+    } else if (nextHookIndex === undefined) {
+      nextHookIndex = i;
+    }
+  }
+  const prevItem = prevHookIndex !== undefined ? layout.hooks[prevHookIndex] : undefined;
+  const nextItem = nextHookIndex !== undefined ? layout.hooks[nextHookIndex] : undefined;
+  return {
+    orderBounds: {
+      ...(prevHookIndex !== undefined ? { prevHookIndex } : {}),
+      ...(nextHookIndex !== undefined ? { nextHookIndex } : {}),
+    },
+    ...(prevItem ? { prevPeer: { gi: prevItem.groupIndex, hi: prevItem.rawHookIndex ?? prevItem.hookIndex } } : {}),
+    ...(nextItem ? { nextPeer: { gi: nextItem.groupIndex, hi: nextItem.rawHookIndex ?? nextItem.hookIndex } } : {}),
+  };
+}
+
+function mutationSatisfiesPeerOrder(
+  mutation: HookPositionMutation,
+  prevPeer?: PeerSlotCoord,
+  nextPeer?: PeerSlotCoord,
+): boolean {
+  if (prevPeer) {
+    const afterPrev = mutation.groupChanged
+      ? prevPeer.gi < mutation.groupIndex
+      : prevPeer.gi < mutation.groupIndex || (prevPeer.gi === mutation.groupIndex && prevPeer.hi < mutation.hookIndex);
+    if (!afterPrev) return false;
+  }
+  if (nextPeer) {
+    const beforeNext = mutation.groupChanged
+      ? mutation.groupIndex <= nextPeer.gi
+      : mutation.groupIndex < nextPeer.gi || (mutation.groupIndex === nextPeer.gi && mutation.hookIndex <= nextPeer.hi);
+    if (!beforeNext) return false;
+  }
+  return true;
+}
+
+function reinsertInlineJsonHook(
+  currentText: string,
+  entry: StashedHookEntry,
+  otherStashedForFile: readonly StashedHookEntry[] = [],
+): { text: string; mutation: HookPositionMutation } {
   if (!entry.entryJson) {
     throw new PackdeckError(`stashed hook ${entry.id} is missing its saved JSON entry`);
   }
@@ -701,12 +876,27 @@ function reinsertInlineJsonHook(currentText: string, entry: StashedHookEntry): {
     throw new PackdeckError(`${entry.sourceFile} hooks.${entry.event} is not an array, so Packdeck could not restore ${entry.id}`);
   }
 
+  const { prevPeer, nextPeer } = jsonPeerOrderBounds(eventList, entry, otherStashedForFile);
+  const minExistGi = prevPeer ? prevPeer.gi : 0;
+  const maxExistGi = nextPeer ? nextPeer.gi : eventList.length - 1;
+  const minNewGi = prevPeer ? prevPeer.gi + 1 : 0;
+  const maxNewGi = nextPeer ? nextPeer.gi : eventList.length;
+  const mustStayInSameGroup = Boolean(prevPeer && nextPeer && prevPeer.gi === nextPeer.gi);
+
   const payload = structuredClone(entry.entryJson);
   let mutation: HookPositionMutation;
   if (entry.flatEntry) {
-    const idx = Math.max(0, Math.min(entry.groupIndex ?? eventList.length, eventList.length));
-    eventList.splice(idx, 0, payload);
-    mutation = { event: entry.event, groupIndex: idx, hookIndex: 0, groupChanged: true, flatEntry: true };
+    if (minNewGi <= maxNewGi) {
+      const idx = Math.max(minNewGi, Math.min(entry.groupIndex ?? eventList.length, maxNewGi));
+      eventList.splice(idx, 0, payload);
+      mutation = { event: entry.event, groupIndex: idx, hookIndex: 0, groupChanged: true, flatEntry: true };
+    } else {
+      const hostGroup = eventList[prevPeer!.gi] as Record<string, unknown>;
+      if (Object.hasOwn(payload, "matcher")) delete payload.matcher;
+      const idx = nextPeer!.hi;
+      (hostGroup.hooks as unknown[]).splice(idx, 0, payload);
+      mutation = { event: entry.event, groupIndex: prevPeer!.gi, hookIndex: idx, groupChanged: false };
+    }
   } else {
     const normalizedMatcher = entry.matcher ?? "";
     const groupIdx = entry.groupIndex ?? eventList.length;
@@ -717,20 +907,45 @@ function reinsertInlineJsonHook(currentText: string, entry: StashedHookEntry): {
 
     let targetGroup: Record<string, unknown> | null = null;
     let targetGroupIndex = -1;
-    if (!entry.removedGroup && groupIdx >= 0 && groupIdx < eventList.length && matchesMatcher(eventList[groupIdx])) {
-      targetGroup = eventList[groupIdx] as Record<string, unknown>;
-      targetGroupIndex = groupIdx;
-    } else if (!entry.removedGroup) {
-      const foundIdx = eventList.findIndex(matchesMatcher);
-      if (foundIdx >= 0) {
-        targetGroup = eventList[foundIdx] as Record<string, unknown>;
-        targetGroupIndex = foundIdx;
+    if (!entry.removedGroup || mustStayInSameGroup) {
+      if (
+        groupIdx >= minExistGi &&
+        groupIdx <= maxExistGi &&
+        groupIdx >= 0 &&
+        groupIdx < eventList.length &&
+        matchesMatcher(eventList[groupIdx])
+      ) {
+        targetGroup = eventList[groupIdx] as Record<string, unknown>;
+        targetGroupIndex = groupIdx;
+      } else {
+        let bestIdx = -1;
+        let bestDist = Infinity;
+        for (let gi = Math.max(0, minExistGi); gi <= Math.min(eventList.length - 1, maxExistGi); gi += 1) {
+          if (!matchesMatcher(eventList[gi])) continue;
+          const dist = Math.abs(gi - groupIdx);
+          if (dist < bestDist) {
+            bestDist = dist;
+            bestIdx = gi;
+          }
+        }
+        if (bestIdx >= 0) {
+          targetGroup = eventList[bestIdx] as Record<string, unknown>;
+          targetGroupIndex = bestIdx;
+        } else if (mustStayInSameGroup) {
+          const same = eventList[prevPeer!.gi];
+          if (isRecord(same) && Array.isArray(same.hooks)) {
+            targetGroup = same;
+            targetGroupIndex = prevPeer!.gi;
+          }
+        }
       }
     }
 
     if (targetGroup) {
       const hooksArr = targetGroup.hooks as unknown[];
-      const idx = Math.max(0, Math.min(entry.hookIndex ?? hooksArr.length, hooksArr.length));
+      const minHi = prevPeer && prevPeer.gi === targetGroupIndex ? prevPeer.hi + 1 : 0;
+      const maxHi = nextPeer && nextPeer.gi === targetGroupIndex ? nextPeer.hi : hooksArr.length;
+      const idx = Math.max(minHi, Math.min(entry.hookIndex ?? hooksArr.length, maxHi));
       hooksArr.splice(idx, 0, payload);
       mutation = { event: entry.event, groupIndex: targetGroupIndex, hookIndex: idx, groupChanged: false };
     } else {
@@ -738,7 +953,7 @@ function reinsertInlineJsonHook(currentText: string, entry: StashedHookEntry): {
         ...(normalizedMatcher ? { matcher: normalizedMatcher } : {}),
         hooks: [payload],
       };
-      const idx = Math.max(0, Math.min(groupIdx, eventList.length));
+      const idx = Math.max(minNewGi, Math.min(groupIdx, maxNewGi));
       eventList.splice(idx, 0, newGroup);
       mutation = { event: entry.event, groupIndex: idx, hookIndex: 0, groupChanged: true };
     }
@@ -775,9 +990,14 @@ function removeInlineTomlHook(beforeText: string, hook: HookRecord): RemovedToml
   return removeParsedTomlHook(beforeText, target);
 }
 
-function reinsertInlineTomlHook(currentText: string, entry: StashedHookEntry): { text: string; mutation: HookPositionMutation } {
+function reinsertInlineTomlHook(
+  currentText: string,
+  entry: StashedHookEntry,
+  otherStashedForFile: readonly StashedHookEntry[] = [],
+): { text: string; mutation: HookPositionMutation } {
   try {
-    return reinsertStashedTomlHook(currentText, entry);
+    const { orderBounds } = tomlPeerOrderBounds(currentText, entry, otherStashedForFile);
+    return reinsertStashedTomlHook(currentText, entry, orderBounds);
   } catch (error) {
     throw new PackdeckError(error instanceof Error ? error.message : String(error));
   }
@@ -900,19 +1120,30 @@ function putHookBack(
 ): { text: string; mutation: HookPositionMutation } {
   assertEntryNotAlreadyLive(entry, currentText, otherStashedForFile);
   if (currentText !== null && sha256Text(currentText) === entry.afterFileSha256 && entry.beforeFileText !== undefined) {
-    return {
-      text: entry.beforeFileText,
-      mutation: {
-        event: entry.event,
-        groupIndex: entry.groupIndex ?? 0,
-        hookIndex: entry.format === "toml" ? (entry.tomlItemIndex ?? entry.hookIndex ?? 0) : (entry.hookIndex ?? 0),
-        groupChanged: Boolean(entry.removedGroup || entry.flatEntry || (entry.format === "toml" && entry.tomlSplice === "block")),
-        ...(entry.flatEntry ? { flatEntry: true } : {}),
-      },
+    const fastMutation: HookPositionMutation = {
+      event: entry.event,
+      groupIndex: entry.groupIndex ?? 0,
+      hookIndex: entry.format === "toml" ? (entry.tomlItemIndex ?? entry.hookIndex ?? 0) : (entry.hookIndex ?? 0),
+      groupChanged: Boolean(entry.removedGroup || entry.flatEntry || (entry.format === "toml" && entry.tomlSplice === "block")),
+      ...(entry.flatEntry ? { flatEntry: true } : {}),
     };
+    let fastOk = true;
+    if (entry.format === "json") {
+      const parsed = currentText.trim() === "" ? { value: {}, hasComments: false } : parseJsonOrJsonc(currentText);
+      const hooksObj = parsed && isRecord(parsed.value) && isRecord(parsed.value.hooks) ? parsed.value.hooks : null;
+      const eventList = hooksObj && Array.isArray(hooksObj[entry.event]) ? hooksObj[entry.event] as unknown[] : [];
+      const { prevPeer, nextPeer } = jsonPeerOrderBounds(eventList, entry, otherStashedForFile);
+      fastOk = mutationSatisfiesPeerOrder(fastMutation, prevPeer, nextPeer);
+    } else {
+      const { prevPeer, nextPeer } = tomlPeerOrderBounds(currentText, entry, otherStashedForFile);
+      fastOk = mutationSatisfiesPeerOrder(fastMutation, prevPeer, nextPeer);
+    }
+    if (fastOk) {
+      return { text: entry.beforeFileText, mutation: fastMutation };
+    }
   }
-  if (entry.format === "json") return reinsertInlineJsonHook(currentText ?? "", entry);
-  return reinsertInlineTomlHook(currentText ?? "", entry);
+  if (entry.format === "json") return reinsertInlineJsonHook(currentText ?? "", entry, otherStashedForFile);
+  return reinsertInlineTomlHook(currentText ?? "", entry, otherStashedForFile);
 }
 
 // One positional edit step in a settings file, retained so inverse/reapply rollback can re-check live Grok lines.
@@ -5416,7 +5647,7 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[], u
 function scanInstalledHooks(homes: Homes, home: string, records: FoundCommands): FoundCommands;
 function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | FoundCommands, unopened?: DiscoverOptions["unopened"], reject?: AntigravityRejectionReader): HookRecord[] | FoundCommands {
   const seenIds = new Map<string, number>();
-  const reservedIds = new Set(loadStashedHooks(home).map((item) => item.id));
+  const reservedIds = Array.isArray(records) ? stashedReservedIds(loadStashedHooks(home)) : new Set<string>();
   const resolved = resolveHarnessHomes(homes);
   const { state, error: stateError } = Array.isArray(records) ? readState(home) : { state: { version: 1, files: {}, takeovers: [] } as StateFile, error: undefined };
   const grokDisabledFile = path.join(homes.grok, "disabled-hooks");

@@ -964,6 +964,7 @@ export interface TomlHookGroup {
   groupIndex: number;
   matcher: string;
   header: string;
+  blockStart: number;
   contentEnd: number;
   hooksArraySpan?: { start: number; end: number };
   children?: Array<{ start: number; end: number }>;
@@ -1466,6 +1467,7 @@ export function parseTomlHookLayout(text: string, userHome?: string): TomlHookLa
         groupIndex,
         matcher,
         header: "",
+        blockStart: groupStart,
         contentEnd: groupEnd,
         ...(hooksArrRaw ? { hooksArraySpan: { start: hooksArrStart, end: hooksArrEnd } } : {}),
       });
@@ -1675,6 +1677,7 @@ export function parseTomlHookLayout(text: string, userHome?: string): TomlHookLa
         groupIndex,
         matcher,
         header: groupHeader,
+        blockStart: block.start,
         contentEnd,
         ...(hooksSpan ? { hooksArraySpan: hooksSpan } : {}),
         ...(!Array.isArray(fields.hooks) && !isDirect ? { children: [] } : {}),
@@ -2018,14 +2021,7 @@ export function parseTomlHooks(text: string): ParsedTomlHook[] {
 
 // Include this table's leading comments, not comments introducing the next table.
 function sliceTomlSpan(text: string, span: HookDeclarationSpan): string {
-  let leadStart = span.start;
-  while (leadStart > 0) {
-    const prevEnd = text[leadStart - 1] === "\n" ? leadStart - 1 : leadStart;
-    const prevLineStart = text.lastIndexOf("\n", prevEnd - 1) + 1;
-    const prevLine = text.slice(prevLineStart, prevEnd).replace(/\r$/, "");
-    if (!/^[ \t]*#/.test(prevLine)) break;
-    leadStart = prevLineStart;
-  }
+  const leadStart = leadingCommentStart(text, span.start);
   const { inline } = span;
   if (!inline) return text.slice(leadStart, span.end).trimEnd();
   return (text.slice(leadStart, inline.start) + `[${inline.item}]` + text.slice(inline.end, span.end)).trimEnd();
@@ -2476,21 +2472,36 @@ function spliceOutRange(text: string, start: number, end: number): string {
   return joined.endsWith("\n") ? joined : joined + lineEnding(text);
 }
 
+function leadingCommentStart(text: string, start: number): number {
+  let lead = start;
+  while (lead > 0) {
+    const prevEnd = text[lead - 1] === "\n" ? lead - 1 : lead;
+    const prevLineStart = text.lastIndexOf("\n", prevEnd - 1) + 1;
+    const prevLine = text.slice(prevLineStart, prevEnd).replace(/\r$/, "");
+    if (!/^[ \t]*#/.test(prevLine)) break;
+    lead = prevLineStart;
+  }
+  return lead;
+}
+
 function appendTomlText(currentText: string, blockText: string): string {
   const nl = lineEnding(currentText || blockText);
   const block = blockText.trimEnd();
   if (!currentText.trim()) return `${block}${nl}`;
   const trimmed = currentText.replace(/(?:\r?\n)+$/, "");
-  return `${trimmed}${nl}${nl}${block}${nl}`;
+  return `${trimmed}${nl}${nl}${block.replace(/^\uFEFF/, "")}${nl}`;
 }
 
 function insertTomlBlockAt(text: string, pos: number, blockText: string, nl: string): string {
-  const block = blockText.trimEnd();
-  const before = text.slice(0, pos).replace(/[ \t]+$/, "");
-  const after = text.slice(pos).replace(/^(?:\r?\n)+/, "");
+  const bom = text.startsWith("\uFEFF") && pos <= 1 ? "\uFEFF" : "";
+  const body = bom ? text.slice(1) : text;
+  const at = bom ? 0 : pos;
+  const block = blockText.replace(/^\uFEFF/, "").trimEnd();
+  const before = body.slice(0, at).replace(/[ \t]+$/, "");
+  const after = body.slice(at).replace(/^(?:\r?\n)+/, "");
   const head = before.length === 0 ? "" : `${before.replace(/(?:\r?\n)+$/, "")}${nl}${nl}`;
   const tail = after.length === 0 ? nl : `${nl}${nl}${after}`;
-  return `${head}${block}${tail}`;
+  return `${bom}${head}${block}${tail}`;
 }
 
 export interface TomlHookMutation {
@@ -2635,9 +2646,60 @@ export interface StashedTomlHookReinsert {
   removedGroup?: boolean;
 }
 
+export interface TomlHookOrderBounds {
+  // Indices into parseTomlHookLayout(currentText).hooks of the nearest competing live peers:
+  // the restored hook must land strictly after prevHookIndex and strictly before nextHookIndex.
+  prevHookIndex?: number;
+  nextHookIndex?: number;
+}
+
 export interface ReinsertedTomlHook {
   text: string;
   mutation: TomlHookMutation;
+}
+
+function pickClosestTomlGroup(candidates: readonly TomlHookGroup[], preferred: number | undefined): TomlHookGroup | undefined {
+  if (candidates.length === 0) return undefined;
+  if (preferred === undefined) return candidates[0];
+  let best = candidates[0];
+  let bestDist = Math.abs(best.groupIndex - preferred);
+  for (let i = 1; i < candidates.length; i += 1) {
+    const dist = Math.abs(candidates[i].groupIndex - preferred);
+    if (dist < bestDist) {
+      best = candidates[i];
+      bestDist = dist;
+    }
+  }
+  return best;
+}
+
+function insertTomlGroupBlock(
+  currentText: string,
+  eventGroups: readonly TomlHookGroup[],
+  groupBlock: string,
+  targetGi: number | undefined,
+  event: string,
+  nl: string,
+): ReinsertedTomlHook {
+  if (targetGi !== undefined && targetGi < eventGroups.length) {
+    return {
+      text: insertTomlBlockAt(currentText, leadingCommentStart(currentText, eventGroups[targetGi].blockStart), groupBlock, nl),
+      mutation: { event, groupIndex: targetGi, hookIndex: 0, groupChanged: true },
+    };
+  }
+  return {
+    text: appendTomlText(currentText, groupBlock),
+    mutation: { event, groupIndex: eventGroups.length, hookIndex: 0, groupChanged: true },
+  };
+}
+
+function tomlEventGroupBounds(eventGroups: readonly TomlHookGroup[], prevPeer?: ParsedTomlHook, nextPeer?: ParsedTomlHook) {
+  const minExistGi = prevPeer ? prevPeer.groupIndex : 0;
+  const maxExistGi = nextPeer ? nextPeer.groupIndex : eventGroups.length - 1;
+  const minNewGi = prevPeer ? prevPeer.groupIndex + 1 : 0;
+  const maxNewGi = nextPeer ? nextPeer.groupIndex : eventGroups.length;
+  const mustStayInSameGroup = Boolean(prevPeer && nextPeer && prevPeer.groupIndex === nextPeer.groupIndex);
+  return { minExistGi, maxExistGi, minNewGi, maxNewGi, mustStayInSameGroup };
 }
 
 function insertIntoTableArrayForm(
@@ -2646,22 +2708,41 @@ function insertIntoTableArrayForm(
   entry: StashedTomlHookReinsert,
   itemPos: number | undefined,
   nl: string,
+  prevPeer?: ParsedTomlHook,
+  nextPeer?: ParsedTomlHook,
 ): ReinsertedTomlHook {
   const inlineItem = entry.tomlInlineItem!;
-  const candidates = layout.groups.filter((g) => g.kind === "table-array" && g.event === entry.event && g.hooksArraySpan);
-  const matchingGroup =
-    candidates.find((g) => g.groupIndex === entry.groupIndex && g.matcher === entry.matcher) ??
-    candidates.find((g) => g.matcher === entry.matcher);
-  if (matchingGroup?.hooksArraySpan) {
-    const { text, insertedAt } = insertTomlArrayElement(currentText, matchingGroup.hooksArraySpan.start, matchingGroup.hooksArraySpan.end, inlineItem, itemPos ?? Number.MAX_SAFE_INTEGER);
-    return { text, mutation: { event: entry.event, groupIndex: matchingGroup.groupIndex, hookIndex: insertedAt, groupChanged: false } };
+  const eventGroups = layout.groups.filter((g) => g.event === entry.event);
+  const { minExistGi, maxExistGi, minNewGi, maxNewGi, mustStayInSameGroup } = tomlEventGroupBounds(eventGroups, prevPeer, nextPeer);
+  if (!entry.removedGroup || mustStayInSameGroup) {
+    const candidates = layout.groups.filter(
+      (g) => g.kind === "table-array" && g.event === entry.event && g.hooksArraySpan && g.groupIndex >= minExistGi && g.groupIndex <= maxExistGi,
+    );
+    const matchingGroup =
+      candidates.find((g) => g.groupIndex === entry.groupIndex && g.matcher === entry.matcher) ??
+      pickClosestTomlGroup(candidates.filter((g) => g.matcher === entry.matcher), entry.groupIndex) ??
+      (mustStayInSameGroup ? candidates.find((g) => g.groupIndex === prevPeer!.groupIndex) : undefined);
+    if (matchingGroup?.hooksArraySpan) {
+      const itemsCount = tomlArrayElementSpans(currentText.slice(matchingGroup.hooksArraySpan.start, matchingGroup.hooksArraySpan.end)).length;
+      const minIdx = prevPeer && prevPeer.groupIndex === matchingGroup.groupIndex ? (prevPeer.rawHookIndex ?? prevPeer.hookIndex) + 1 : 0;
+      const maxIdx = nextPeer && nextPeer.groupIndex === matchingGroup.groupIndex ? (nextPeer.rawHookIndex ?? nextPeer.hookIndex) : itemsCount;
+      const idx = Math.max(minIdx, Math.min(itemPos ?? itemsCount, maxIdx));
+      const { text, insertedAt } = insertTomlArrayElement(currentText, matchingGroup.hooksArraySpan.start, matchingGroup.hooksArraySpan.end, inlineItem, idx);
+      return { text, mutation: { event: entry.event, groupIndex: matchingGroup.groupIndex, hookIndex: insertedAt, groupChanged: false } };
+    }
+  }
+  if (mustStayInSameGroup) {
+    throw new Error(`cannot restore hooks.${entry.event} between two hooks in the same group without changing hook IDs; edit the file by hand`);
   }
   const groupLiteral = entry.tomlSplice === "table-array" && entry.removedGroup && entry.tomlBlock
     ? entry.tomlBlock
     : `{ ${entry.matcher ? `matcher = ${quoteToml(entry.matcher, false)}, ` : ""}hooks = [${inlineItem}] }`;
   const eventArr = layout.eventArrays.find((ea) => ea.event === entry.event);
   if (eventArr) {
-    const { text, insertedAt } = insertTomlArrayElement(currentText, eventArr.arrStart, eventArr.arrEnd, groupLiteral, entry.groupIndex ?? Number.MAX_SAFE_INTEGER);
+    const minArrGi = prevPeer?.splice?.kind === "table-array" ? prevPeer.splice.groupIndexInEvent + 1 : minNewGi;
+    const maxArrGi = nextPeer?.splice?.kind === "table-array" ? nextPeer.splice.groupIndexInEvent : maxNewGi;
+    const targetGi = Math.max(minArrGi, Math.min(entry.groupIndex ?? Number.MAX_SAFE_INTEGER, maxArrGi));
+    const { text, insertedAt } = insertTomlArrayElement(currentText, eventArr.arrStart, eventArr.arrEnd, groupLiteral, targetGi);
     return { text, mutation: { event: entry.event, groupIndex: insertedAt, hookIndex: 0, groupChanged: true } };
   }
   const hooksTable = findTable(currentText, "[hooks]");
@@ -2697,42 +2778,58 @@ function insertIntoInlineArrayTableForm(
   entry: StashedTomlHookReinsert,
   itemPos: number | undefined,
   nl: string,
+  prevPeer?: ParsedTomlHook,
+  nextPeer?: ParsedTomlHook,
 ): ReinsertedTomlHook {
   const inlineItem = entry.tomlInlineItem!;
   const headerMatches = (g: TomlHookGroup) =>
     g.matcher === entry.matcher && (!entry.tomlGroupHeader || g.header.trim() === entry.tomlGroupHeader.trim());
-  const candidates = layout.groups.filter((g) => g.kind === "inline-array" && !g.parted && g.event === entry.event && g.hooksArraySpan);
-  const target =
-    candidates.find((g) => g.groupIndex === entry.groupIndex && headerMatches(g)) ??
-    candidates.find(headerMatches);
-  if (target?.hooksArraySpan) {
-    const { text, insertedAt } = insertTomlArrayElement(currentText, target.hooksArraySpan.start, target.hooksArraySpan.end, inlineItem, itemPos ?? Number.MAX_SAFE_INTEGER);
-    return { text, mutation: { event: entry.event, groupIndex: target.groupIndex, hookIndex: insertedAt, groupChanged: false } };
+  const eventGroups = layout.groups.filter((g) => g.event === entry.event);
+  const { minExistGi, maxExistGi, minNewGi, maxNewGi, mustStayInSameGroup } = tomlEventGroupBounds(eventGroups, prevPeer, nextPeer);
+  if (!entry.removedGroup || mustStayInSameGroup) {
+    const candidates = layout.groups.filter(
+      (g) => g.kind === "inline-array" && !g.parted && g.event === entry.event && g.hooksArraySpan && g.groupIndex >= minExistGi && g.groupIndex <= maxExistGi,
+    );
+    const target =
+      candidates.find((g) => g.groupIndex === entry.groupIndex && headerMatches(g)) ??
+      pickClosestTomlGroup(candidates.filter(headerMatches), entry.groupIndex) ??
+      (mustStayInSameGroup ? candidates.find((g) => g.groupIndex === prevPeer!.groupIndex) : undefined);
+    if (target?.hooksArraySpan) {
+      const itemsCount = tomlArrayElementSpans(currentText.slice(target.hooksArraySpan.start, target.hooksArraySpan.end)).length;
+      const minIdx = prevPeer && prevPeer.groupIndex === target.groupIndex ? (prevPeer.rawHookIndex ?? prevPeer.hookIndex) + 1 : 0;
+      const maxIdx = nextPeer && nextPeer.groupIndex === target.groupIndex ? (nextPeer.rawHookIndex ?? nextPeer.hookIndex) : itemsCount;
+      const idx = Math.max(minIdx, Math.min(itemPos ?? itemsCount, maxIdx));
+      const { text, insertedAt } = insertTomlArrayElement(currentText, target.hooksArraySpan.start, target.hooksArraySpan.end, inlineItem, idx);
+      return { text, mutation: { event: entry.event, groupIndex: target.groupIndex, hookIndex: insertedAt, groupChanged: false } };
+    }
   }
-  const existingGroups = layout.groups.filter((g) => g.event === entry.event).length;
-  if (entry.tomlSplice === "inline-array" && entry.tomlBlock && entry.removedGroup) {
-    return {
-      text: appendTomlText(currentText, entry.tomlBlock),
-      mutation: { event: entry.event, groupIndex: existingGroups, hookIndex: 0, groupChanged: true },
-    };
+  if (mustStayInSameGroup) {
+    throw new Error(`cannot restore [[hooks.${entry.event}]] between two hooks in the same group without changing hook IDs; edit the file by hand`);
   }
   const header =
     entry.tomlGroupHeader ??
     `[[hooks.${formatTomlKey(entry.event)}]]${entry.matcher ? `${nl}matcher = ${quoteToml(entry.matcher, false)}` : ""}`;
-  return {
-    text: appendTomlText(currentText, `${header}${nl}hooks = [${inlineItem}]`),
-    mutation: { event: entry.event, groupIndex: existingGroups, hookIndex: 0, groupChanged: true },
-  };
+  const groupBlock = entry.tomlSplice === "inline-array" && entry.tomlBlock && entry.removedGroup
+    ? entry.tomlBlock
+    : `${header}${nl}hooks = [${inlineItem}]`;
+  const targetGi = nextPeer ? Math.max(minNewGi, Math.min(entry.groupIndex ?? eventGroups.length, maxNewGi)) : undefined;
+  return insertTomlGroupBlock(currentText, eventGroups, groupBlock, targetGi, entry.event, nl);
 }
 
-export function reinsertStashedTomlHook(currentText: string, entry: StashedTomlHookReinsert): ReinsertedTomlHook {
+export function reinsertStashedTomlHook(
+  currentText: string,
+  entry: StashedTomlHookReinsert,
+  orderBounds?: TomlHookOrderBounds,
+): ReinsertedTomlHook {
   const nl = lineEnding(currentText || entry.tomlBlock || entry.tomlGroupHeader || "\n");
   const mode = entry.tomlSplice ?? "block";
   const itemPos = entry.tomlItemIndex ?? entry.hookIndex;
   const layout = parseTomlHookLayout(currentText);
+  const prevPeer = orderBounds?.prevHookIndex !== undefined && orderBounds.prevHookIndex >= 0 ? layout.hooks[orderBounds.prevHookIndex] : undefined;
+  const nextPeer = orderBounds?.nextHookIndex !== undefined && orderBounds.nextHookIndex >= 0 ? layout.hooks[orderBounds.nextHookIndex] : undefined;
   const hasTableArrayForEvent = layout.eventArrays.some((ea) => ea.event === entry.event);
   const hasEventTableForEvent = layout.groups.some((g) => g.kind !== "table-array" && g.event === entry.event);
-  const existingGroups = layout.groups.filter((g) => g.event === entry.event).length;
+  const eventGroups = layout.groups.filter((g) => g.event === entry.event);
   const headerMatches = (g: TomlHookGroup) =>
     g.matcher === entry.matcher && (!entry.tomlGroupHeader || g.header.trim() === entry.tomlGroupHeader.trim());
 
@@ -2740,27 +2837,36 @@ export function reinsertStashedTomlHook(currentText: string, entry: StashedTomlH
   if (mode === "inline-array" && entry.tomlInlineItem) {
     // Follow the file's current form when a hand edit switched this event to [hooks] / hooks.<event> = [...].
     result = hasTableArrayForEvent
-      ? insertIntoTableArrayForm(currentText, layout, entry, itemPos, nl)
-      : insertIntoInlineArrayTableForm(currentText, layout, entry, itemPos, nl);
+      ? insertIntoTableArrayForm(currentText, layout, entry, itemPos, nl, prevPeer, nextPeer)
+      : insertIntoInlineArrayTableForm(currentText, layout, entry, itemPos, nl, prevPeer, nextPeer);
   } else if (mode === "table-array" && entry.tomlInlineItem) {
     // Follow the file's current form when a hand edit switched this event to [[hooks.<event>]].
     result = hasEventTableForEvent
-      ? insertIntoInlineArrayTableForm(currentText, layout, entry, itemPos, nl)
-      : insertIntoTableArrayForm(currentText, layout, entry, itemPos, nl);
+      ? insertIntoInlineArrayTableForm(currentText, layout, entry, itemPos, nl, prevPeer, nextPeer)
+      : insertIntoTableArrayForm(currentText, layout, entry, itemPos, nl, prevPeer, nextPeer);
   } else if (mode === "nested-table" && entry.tomlBlock) {
     if (hasTableArrayForEvent) {
       throw new Error(`cannot restore [[hooks.${entry.event}.hooks]] because ${entry.event} is now declared as an inline array under [hooks]; edit the file by hand`);
     }
-    const candidates = layout.groups.filter((g) => g.kind === "nested-table" && !g.parted && g.event === entry.event);
-    const target =
-      candidates.find((g) => g.groupIndex === entry.groupIndex && headerMatches(g)) ??
-      candidates.find(headerMatches);
+    const { minExistGi, maxExistGi, minNewGi, maxNewGi, mustStayInSameGroup } = tomlEventGroupBounds(eventGroups, prevPeer, nextPeer);
+    let target: TomlHookGroup | undefined;
+    if (!entry.removedGroup || mustStayInSameGroup) {
+      const candidates = layout.groups.filter(
+        (g) => g.kind === "nested-table" && !g.parted && g.event === entry.event && g.groupIndex >= minExistGi && g.groupIndex <= maxExistGi,
+      );
+      target =
+        candidates.find((g) => g.groupIndex === entry.groupIndex && headerMatches(g)) ??
+        pickClosestTomlGroup(candidates.filter(headerMatches), entry.groupIndex) ??
+        (mustStayInSameGroup ? candidates.find((g) => g.groupIndex === prevPeer!.groupIndex) : undefined);
+    }
     if (target) {
       const children = target.children ?? [];
-      const idx = itemPos ?? children.length;
+      const minIdx = prevPeer && prevPeer.groupIndex === target.groupIndex ? (prevPeer.rawHookIndex ?? prevPeer.hookIndex) + 1 : 0;
+      const maxIdx = nextPeer && nextPeer.groupIndex === target.groupIndex ? (nextPeer.rawHookIndex ?? nextPeer.hookIndex) : children.length;
+      const idx = Math.max(minIdx, Math.min(itemPos ?? children.length, maxIdx));
       if (idx >= 0 && idx < children.length) {
         result = {
-          text: insertTomlBlockAt(currentText, children[idx].start, entry.tomlBlock, nl),
+          text: insertTomlBlockAt(currentText, leadingCommentStart(currentText, children[idx].start), entry.tomlBlock, nl),
           mutation: { event: entry.event, groupIndex: target.groupIndex, hookIndex: idx, groupChanged: false },
         };
       } else {
@@ -2771,25 +2877,48 @@ export function reinsertStashedTomlHook(currentText: string, entry: StashedTomlH
         };
       }
     } else {
+      if (mustStayInSameGroup) {
+        throw new Error(`cannot restore [[hooks.${entry.event}.hooks]] between two hooks in the same group without changing hook IDs; edit the file by hand`);
+      }
       const header =
         entry.tomlGroupHeader ??
         `[[hooks.${formatTomlKey(entry.event)}]]${entry.matcher ? `${nl}matcher = ${quoteToml(entry.matcher, false)}` : ""}`;
-      result = {
-        text: appendTomlText(currentText, `${header}${nl}${nl}${entry.tomlBlock.trimEnd()}`),
-        mutation: { event: entry.event, groupIndex: existingGroups, hookIndex: 0, groupChanged: true },
-      };
+      const groupBlock = `${header}${nl}${nl}${entry.tomlBlock.trimEnd()}`;
+      const targetGi = nextPeer ? Math.max(minNewGi, Math.min(entry.groupIndex ?? eventGroups.length, maxNewGi)) : undefined;
+      result = insertTomlGroupBlock(currentText, eventGroups, groupBlock, targetGi, entry.event, nl);
     }
   } else {
     if (!entry.tomlBlock) {
       throw new Error(`stashed TOML hook is missing its saved TOML block`);
     }
-    if (hasTableArrayForEvent) {
+    const isKimiBlock = parseTomlHooks(entry.tomlBlock)[0]?.style === "kimi-array-table";
+    if (!isKimiBlock && hasTableArrayForEvent) {
       throw new Error(`cannot restore [[hooks.${entry.event}]] because ${entry.event} is now declared as an inline array under [hooks]; edit the file by hand`);
     }
-    result = {
-      text: appendTomlText(currentText, entry.tomlBlock),
-      mutation: { event: entry.event, groupIndex: existingGroups, hookIndex: 0, groupChanged: true },
-    };
+    if (isKimiBlock) {
+      const kimiHooks = layout.hooks.filter((h) => h.style === "kimi-array-table");
+      const minKi = prevPeer ? prevPeer.groupIndex + 1 : 0;
+      const maxKi = nextPeer ? nextPeer.groupIndex : kimiHooks.length;
+      const targetKi = nextPeer ? Math.max(minKi, Math.min(entry.groupIndex ?? kimiHooks.length, maxKi)) : kimiHooks.length;
+      if (targetKi < kimiHooks.length) {
+        result = {
+          text: insertTomlBlockAt(currentText, leadingCommentStart(currentText, kimiHooks[targetKi].blockStart), entry.tomlBlock, nl),
+          mutation: { event: entry.event, groupIndex: targetKi, hookIndex: 0, groupChanged: true },
+        };
+      } else {
+        result = {
+          text: appendTomlText(currentText, entry.tomlBlock),
+          mutation: { event: entry.event, groupIndex: kimiHooks.length, hookIndex: 0, groupChanged: true },
+        };
+      }
+    } else {
+      const { minNewGi, maxNewGi, mustStayInSameGroup } = tomlEventGroupBounds(eventGroups, prevPeer, nextPeer);
+      if (mustStayInSameGroup) {
+        throw new Error(`cannot restore [[hooks.${entry.event}]] between two hooks in the same group without changing hook IDs; edit the file by hand`);
+      }
+      const targetGi = nextPeer ? Math.max(minNewGi, Math.min(entry.groupIndex ?? eventGroups.length, maxNewGi)) : undefined;
+      result = insertTomlGroupBlock(currentText, eventGroups, entry.tomlBlock, targetGi, entry.event, nl);
+    }
   }
 
   return { text: validateTomlResult(result.text, entry.event), mutation: result.mutation };

@@ -1,7 +1,5 @@
 // Rule: Switching any hook off or on in Packdeck leaves every other hook's saved guardrails listed under that hook
 // (and keeps the switched hook's own saved guardrails under it), and never shows one hook's guardrails under another.
-// Unchecked: switching two identical hooks off and back on in non-reverse order, or around a hand edit of the settings
-// file, where restore order itself can still swap identical hooks' IDs.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
@@ -390,8 +388,8 @@ function buildLayouts(): LayoutSpec[] {
 
 // Formal Rule (bounded check): across all 16 JSON/TOML layouts (2 or 3 hooks across groups, inside one group, flat+grouped,
 // distinct and identical) and both freshly saved v2 keys and pre-existing v1 positional keys, every 1- and 2-switch off
-// sequence, saving while a sibling is off, and switching back on (all restore orders for distinct hooks, reverse order for
-// identical hooks) keeps every hook's exact saved guardrails under that hook and never shows one hook's guardrails under another.
+// sequence, saving while a sibling is off, and switching back on in both reverse and same-order restores keeps every
+// hook's exact saved guardrails under that hook and never shows one hook's guardrails under another.
 test("bounded check: switching hooks off or on keeps every hook's saved guardrails intact and disjoint across 16 JSON/TOML layouts", (t) => {
   const layouts = buildLayouts();
   const failures: string[] = [];
@@ -471,22 +469,11 @@ test("bounded check: switching hooks off or on keeps every hook's saved guardrai
       }
 
       for (const offSeq of offSeqs) {
-        // Distinct hooks test BOTH reverse and same-order restores; identical hooks test reverse order
-        // (non-reverse restore into a file still holding another identical hook swaps IDs due to restore order)
-        // plus, for 2-hook identical layouts where switching both off empties the file, switching only the first
-        // hook back on (second still stashed), where IDs remain distinct and neither hook may steal the other's guardrail.
         const restoreOrders: Array<{ name: string; order: number[]; partial?: boolean }> = offSeq.length === 2
-          ? layout.identical
-            ? initial.length === 2
-              ? [
-                  { name: "reverse", order: [...offSeq].reverse() },
-                  { name: "first-back-on", order: [offSeq[0]], partial: true },
-                ]
-              : [{ name: "reverse", order: [...offSeq].reverse() }]
-            : [
-                { name: "reverse", order: [...offSeq].reverse() },
-                { name: "same-order", order: [...offSeq] },
-              ]
+          ? [
+              { name: "reverse", order: [...offSeq].reverse() },
+              { name: "same-order", order: [...offSeq] },
+            ]
           : [{ name: "reverse", order: [...offSeq].reverse() }];
 
         for (const restore of restoreOrders) {
@@ -531,8 +518,7 @@ test("bounded check: switching hooks off or on keeps every hook's saved guardrai
       const expectedMany = new Map(initial.map((h) => [h.timeout!, [`case-${h.timeout}`]]));
       env.engine.toggleHooksMany(initial.map((h) => ({ id: h.id, enabled: false })));
       assertExpected("toggleHooksMany-off", expectedMany);
-      const restoreMany = layout.identical ? [...initial].reverse() : initial;
-      env.engine.toggleHooksMany(restoreMany.map((h) => ({ id: h.id, enabled: true })));
+      env.engine.toggleHooksMany(initial.map((h) => ({ id: h.id, enabled: true })));
       assertExpected("toggleHooksMany-on", expectedMany);
     }
   }
@@ -720,7 +706,8 @@ test("standalone script quarantine, Antigravity named groups, shell variants, an
     assert.deepEqual(engine.hookGuardrails(zshShell.id), []);
   }
 
-  // 3b. Editing the shared script while the earlier of two identical hooks is stashed never leaks the stashed hook's guardrails onto the live sibling.
+  // 3b. Editing the shared script while the earlier of two identical hooks is stashed reserves the stashed hook's slot
+  // under the live script hash so both hooks keep their own guardrails and stay writable without leaking across copies.
   {
     const { homes, engine } = openEnv(t);
     const script = path.join(homes.claude, "hooks", "dup.mjs");
@@ -740,9 +727,11 @@ test("standalone script quarantine, Antigravity named groups, shell variants, an
     engine.toggleHook(hook0.id, false);
     write(script, "process.exit(0);\n// edited while hook0 is stashed\n");
     const liveAfterEdit = engine.hooks({ harness: "claude" }).find((h) => !h.stashed)!;
+    assert.ok(liveAfterEdit.id.endsWith(":1"), `live sibling keeps slot 1: ${liveAfterEdit.id}`);
     assert.deepEqual(engine.hookGuardrails(hook0.id).map((c) => c.name), ["dup-zero"]);
-    assert.deepEqual(engine.hookGuardrails(liveAfterEdit.id), []);
-    assert.throws(() => engine.saveHookGuardrail(liveAfterEdit.id, { name: "new", expect: "allow" }), /More than one hook shares this declaration key/);
+    assert.deepEqual(engine.hookGuardrails(liveAfterEdit.id).map((c) => c.name), ["dup-one"]);
+    engine.saveHookGuardrail(liveAfterEdit.id, { name: "dup-one-extra", expect: "allow" });
+    assert.deepEqual(engine.hookGuardrails(liveAfterEdit.id).map((c) => c.name).sort(), ["dup-one", "dup-one-extra"]);
   }
 
   // 3c. Editing the shared script while the later of two identical hooks is stashed keeps both hooks' occurrence slots distinct and writable.
