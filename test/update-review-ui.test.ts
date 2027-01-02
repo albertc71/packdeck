@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
-import { MOD_WARNING } from "../src/mods.ts";
+import { MOD_WARNING } from "../src/mod-words.ts";
 import { itemPanel, openItem, openPart, setup, skillRow, waitForDom } from "./panel-setup.ts";
 
 // The goal: "Before a pack update replaces anything, a person sees what changed ... with Update and Not now", "by pointer

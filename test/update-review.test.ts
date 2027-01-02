@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { openEngine } from "../src/engine.ts";
-import { MOD_WARNING } from "../src/mods.ts";
+import { MOD_WARNING } from "../src/mod-words.ts";
 import { defaultHomes, packDir } from "../src/paths.ts";
 import { commandHome } from "./command-home.ts";
 import { scratchFolder } from "./scratch-folder.ts";
