@@ -7,10 +7,11 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { frontMatterText, SKILL_MD_BYTES } from "./front-matter.ts";
+import { absentAgents } from "./harnesses.ts";
 import { agentName } from "./harness-registry.ts";
-import { isPluginSlug, pluginSlug } from "./paths.ts";
+import { isPluginSlug, pluginSlug, resolveHarnessHomes } from "./paths.ts";
 import { holdsSkill, skillNamesIn } from "./skill-folder.ts";
-import type { Profile, SavedCopy } from "./types.ts";
+import type { Homes, Profile, SavedCopy } from "./types.ts";
 
 const record = (value: unknown): Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -41,7 +42,7 @@ function folders(dir: string): string[] {
 
 // The skill folders a plugin holds for Claude Code: the app reads the folders the manifest lists, not the ones Packdeck
 // keeps beside them for another agent.
-function pluginSkills(root: string): { skills: string[]; names: Record<string, string> } {
+function pluginSkills(root: string, readNames = false): { skills: string[]; names: Record<string, string> } {
   const listed = json(path.join(root, ".claude-plugin", "plugin.json")).skills;
   const entries = typeof listed === "string" ? [listed] : Array.isArray(listed) ? listed : ["skills"];
   const names: Record<string, string> = {};
@@ -54,13 +55,18 @@ function pluginSkills(root: string): { skills: string[]; names: Record<string, s
       const skillDir = path.join(dir, folder);
       if (!hasSkillFile(skillDir)) continue;
       found.push(folder);
-      if (!(folder in names)) {
+      if (readNames && !(folder in names)) {
         const declared = declaredSkillName(skillDir);
         if (declared && declared !== folder) names[folder] = declared;
       }
     }
   }
   return { skills: [...new Set(found)].sort(), names };
+}
+
+export function desktopSavedCopies(home: string, homes: Homes, profiles: Pick<Profile, "name">[]): SavedCopy[] {
+  return absentAgents(homes).has("cursor") || homes.inactiveAgents?.includes("cursor")
+    ? [] : savedProfileCopies(resolveHarnessHomes(homes).userHome, home, profiles);
 }
 
 export function savedCopySkillNames(copy: Pick<SavedCopy, "names">, folders: string[], known: string[]): string[] {
@@ -80,12 +86,19 @@ export function renewSavedCopyEffects(copy: SavedCopy, names: string[]): string[
 
 // Reports only skills newly behind or newly enabled in a saved copy after apply(), so already-stale profiles are not
 // repeated on unrelated switches.
-export function newlyBehindSavedCopyEffects(before: readonly SavedCopy[], after: readonly SavedCopy[], known: string[]): string[] {
+export function newlyBehindSavedCopyEffects(
+  before: readonly SavedCopy[],
+  after: readonly SavedCopy[],
+  known: string[],
+  onReported?: (profile: string, folders: string[]) => void,
+): string[] {
   const previous = new Map(before.map((copy) => [copy.profile, new Set(copy.behind.map((folder) => folder.toLowerCase()))]));
   return after.flatMap((copy) => {
     const seen = previous.get(copy.profile);
     const added = copy.behind.filter((folder) => !seen?.has(folder.toLowerCase()));
-    return renewSavedCopyEffects(copy, savedCopySkillNames(copy, added, known));
+    const lines = renewSavedCopyEffects(copy, savedCopySkillNames(copy, added, known));
+    if (lines.length) onReported?.(copy.profile, added);
+    return lines;
   });
 }
 
@@ -101,9 +114,9 @@ export function savedProfileCopies(userHome: string, library: string, profiles: 
     const entries = Array.isArray(installed[id]) ? installed[id] as unknown[] : [];
     const root = entries.map(record).find((entry) => entry.scope === "user")?.installPath;
     if (typeof root !== "string" || !path.isAbsolute(root)) return [];
-    const { skills, names } = pluginSkills(root);
+    const { skills, names } = pluginSkills(root, true);
     const generated = path.join(library, "generated", "marketplace", "plugins", slug);
-    const current = pluginSkills(generated).skills;
+    const current = pluginSkills(generated, false).skills;
     const behind = skills.filter((skill) => !holdsSkill(current, skill));
     // A profile that is gone has no plugin to install again.
     const commands = [`claude plugin uninstall ${id} --scope user --keep-data`, ...(fs.existsSync(generated) ? [`claude plugin install ${id} --scope user`] : [])];

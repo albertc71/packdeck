@@ -13,7 +13,7 @@ import { clashEffect, type ClashNeed } from "./home-model"
 import { MEDIUM, Refusal, SMALL } from "./home-parts"
 import { HookInspector } from "./hook-inspector"
 import { movesSharedFolder, omissionLabel, omissionReason } from "./hub-shared"
-import { keptOn, skillEntry } from "./library-model"
+import { keptOn, savedOnlyDetail, skillEntry } from "./library-model"
 import { isMarkdown, Markdown } from "./markdown"
 import { McpInspector } from "./mcp-inspector"
 import { ModInspector } from "./mod-inspector"
@@ -89,17 +89,18 @@ function SkillReader({ r }: { r: SkillReaderTarget }) {
   const renaming = failed && failed.studioKey === r.studioKey && failed.pack === r.pack && failed.skill === r.skill && failed.relativePath === path ? failed : null
   const details = state.skillDetails
   if (item?.savedOnly) {
+    const stale = Boolean(item.saved?.refresh.length)
     return (
       <PanelShell name={item.name}>
         <StateBox
           tone="warn"
           title={`Still on in ${agentName("cursor")}`}
-          detail={`On ${item.saved?.through ?? "from Claude Code's saved copy"}. Packdeck no longer holds this skill.`}
+          detail={savedOnlyDetail(item.saved)}
           testId="skill-state"
         />
-        {item.saved?.refresh.length ? (
+        {stale ? (
           <div className="mt-4 grid gap-3 text-[13px] text-muted-foreground">
-            {item.saved.refresh.map((copy) => <SavedRefresh key={copy.profile} skill={item.name} {...copy} />)}
+            {item.saved!.refresh.map((copy) => <SavedRefresh key={copy.profile} skill={item.name} {...copy} />)}
           </div>
         ) : null}
         <SkillAgents r={r} item={item} />

@@ -134,6 +134,15 @@ export function hookLine(hook: Pick<HookRecord, "event" | "matcher">): string {
 export const serverLine = (mcp: Pick<McpServerRecord, "url" | "host" | "command">) =>
   mcp.url ? `Connects to ${mcp.host || mcp.url}` : mcp.command ? "Starts a program on this computer" : "Set up in your agent's own settings"
 
+export function savedOnlyDetail(saved: CatalogSkill["saved"]): string {
+  const line = saved ? `On ${saved.through}` : "On in Grok Build desktop"
+  if (saved?.refresh.length) return `${line}. Packdeck no longer holds this skill.`
+  const plural = saved?.through.endsWith(" profiles") ?? false
+  return plural
+    ? `${line}. Those profiles still give this skill. Take it out of them, or turn them off and on, to see the commands that renew Claude Code's saved copies.`
+    : `${line}. That profile still gives this skill. Take it out of the profile, or turn the profile off and on, to see the commands that renew Claude Code's saved copy.`
+}
+
 export function skillEntry(item: CatalogSkill, duplicate: DuplicateStatus | undefined): LibraryEntry {
   if (item.savedOnly) {
     const stale = Boolean(item.saved?.refresh.length)
@@ -141,7 +150,7 @@ export function skillEntry(item: CatalogSkill, duplicate: DuplicateStatus | unde
     return {
       kind: "skills", record: item, key: item.key, name: item.name, packId: item.packId, line,
       agents: item.harnesses, on: true,
-      control: { type: "fixed", text: stale ? "Still on" : "Saved copy", warn: stale, why: `${line}. Packdeck no longer holds this skill.` },
+      control: { type: "fixed", text: stale ? "Still on" : "Saved copy", warn: stale, why: savedOnlyDetail(item.saved) },
       waits: false, trouble: null, duplicate,
       tags: item.tags, tagKey: item.key, source: item.sourceKind, event: "", transport: "",
       search: item.searchText,

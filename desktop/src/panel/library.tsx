@@ -177,7 +177,7 @@ export function Library() {
             </div>
             {kind && ready && !matrix ? (
               <div className="ml-auto flex items-center gap-1.5 text-[13px] text-muted-foreground">
-                <span role="status" className={narrowed ? "tabular-nums" : "sr-only"}>{narrowed ? `${shown.length} of ${entries.length}` : [`${pickable.length} ${typeLabel(kind).toLowerCase()}`, ...listed].join(", ")}</span>
+                <span role="status" className={narrowed ? "tabular-nums" : "sr-only"}>{narrowed ? `${shown.length} of ${entries.length}` : [`${entries.filter((entry) => entry.kind !== "mods").length} ${typeLabel(kind).toLowerCase()}`, ...listed].join(", ")}</span>
                 {narrowed && shown.length ? <ClearFilters onClear={clear} /> : null}
               </div>
             ) : null}

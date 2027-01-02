@@ -282,3 +282,91 @@ test("turning an edited profile back on, rebuilding after a gone skill, and remo
   fs.rmSync(path.join(root, ".cursor"), { recursive: true, force: true });
   assert.ok(!engine.on("Daily").effects.some((effect) => effect.includes("Grok Build desktop")), "absent ~/.cursor emits no renew notice");
 });
+
+test("setting Grok dedupe mode or single skill switch rolls back settings.json when profiles.json is unreadable", (t) => {
+  const { root, homes, engine, install } = library(t);
+  const pack = engine.add(matt);
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", pack.id, "tdd");
+  engine.on("Daily");
+  install();
+
+  const settingsFile = path.join(homes.packdeck, "settings.json");
+  const readSettings = () => fs.existsSync(settingsFile) ? JSON.parse(fs.readFileSync(settingsFile, "utf8")) as Record<string, unknown> : {};
+  const profilesFile = path.join(homes.packdeck, "profiles.json");
+  const savedProfiles = fs.readFileSync(profilesFile, "utf8");
+  fs.writeFileSync(profilesFile, "{");
+
+  assert.throws(() => engine.setGrokDedupeMode("disable-compat"), /profiles\.json|JSON/i);
+  assert.notEqual(readSettings().grokDedupeMode, "disable-compat", "grokDedupeMode must be rolled back on unreadable profiles.json");
+
+  assert.throws(() => engine.setSingleSkillSwitch(true), /profiles\.json|JSON/i);
+  assert.notEqual(readSettings().singleSkillSwitch, "on", "singleSkillSwitch must be rolled back on unreadable profiles.json");
+
+  fs.writeFileSync(profilesFile, savedProfiles);
+  const goneA = path.join(root, ".codex", "skills", "gone-a");
+  fs.mkdirSync(goneA, { recursive: true });
+  fs.writeFileSync(path.join(goneA, "SKILL.md"), "---\nname: team:gone-a\ndescription: Gone A.\n---\nGone A.\n");
+  engine.scan();
+  engine.addToProfile("Daily", "installed:codex", "team:gone-a");
+  install();
+  fs.rmSync(goneA, { recursive: true, force: true });
+  engine.scan();
+  const modeEffects = engine.setGrokDedupeMode("disable-compat").effects;
+  assert.ok(modeEffects.some((effect) => effect.startsWith("Grok Build desktop still loads team:gone-a from Claude Code's saved copy of Daily.")), modeEffects.join("\n"));
+
+  const goneB = path.join(root, ".codex", "skills", "gone-b");
+  fs.mkdirSync(goneB, { recursive: true });
+  fs.writeFileSync(path.join(goneB, "SKILL.md"), "---\nname: team:gone-b\ndescription: Gone B.\n---\nGone B.\n");
+  engine.scan();
+  engine.addToProfile("Daily", "installed:codex", "team:gone-b");
+  install();
+  fs.rmSync(goneB, { recursive: true, force: true });
+  engine.scan();
+  const switchEffects = engine.setSingleSkillSwitch(true).effects;
+  assert.ok(switchEffects.some((effect) => effect.startsWith("Grok Build desktop still loads team:gone-b from Claude Code's saved copy of Daily.")), switchEffects.join("\n"));
+});
+
+test("rebuilds through skillSwitch and applyAfterMove report newly behind saved copies without duplicates", (t) => {
+  const { root, engine, install } = library(t);
+  const source = path.join(root, "kit");
+  for (const [folder, name] of [["plain", "plain"], ["extra", "extra"]]) {
+    fs.mkdirSync(path.join(source, "skills", folder), { recursive: true });
+    fs.writeFileSync(path.join(source, "skills", folder, "SKILL.md"), `---\nname: ${name}\ndescription: ${name}.\n---\nNotes.\n`);
+  }
+  const auditDir = path.join(root, ".codex", "skills", "audit");
+  fs.mkdirSync(auditDir, { recursive: true });
+  fs.writeFileSync(path.join(auditDir, "SKILL.md"), "---\nname: team:audit\ndescription: Audit.\n---\nAudit.\n");
+  const movedDir = path.join(root, ".codex", "skills", "moved");
+  fs.mkdirSync(movedDir, { recursive: true });
+  fs.writeFileSync(path.join(movedDir, "SKILL.md"), "---\nname: team:moved\ndescription: Moved.\n---\nMoved.\n");
+  const otherDir = path.join(root, ".claude", "skills", "other-skill");
+  fs.mkdirSync(otherDir, { recursive: true });
+  fs.writeFileSync(path.join(otherDir, "SKILL.md"), "---\nname: other-skill\ndescription: Other.\n---\nOther.\n");
+
+  const pack = engine.add(source);
+  engine.scan();
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", pack.id, "plain");
+  engine.addToProfile("Daily", pack.id, "extra");
+  engine.addToProfile("Daily", "installed:codex", "team:audit");
+  engine.addToProfile("Daily", "installed:codex", "team:moved");
+  engine.on("Daily");
+  install();
+
+  // applySwitches rebuild drops both the switched-off skill and the gone installed skill, naming each once.
+  fs.rmSync(auditDir, { recursive: true, force: true });
+  engine.scan();
+  const switched = engine.skillSwitch("plain", false, pack.id).effects;
+  const renewLines = switched.filter((effect) => effect.startsWith("Grok Build desktop still loads") && effect.includes("saved copy of Daily"));
+  assert.equal(renewLines.length, 1, switched.join("\n"));
+  assert.ok(renewLines[0].startsWith("Grok Build desktop still loads plain, team:audit from Claude Code's saved copy of Daily."), renewLines[0]);
+
+  // applyAfterMove rebuild triggered by moving an unrelated installed skill folder drops team:moved and reports renew commands.
+  fs.rmSync(movedDir, { recursive: true, force: true });
+  engine.scan();
+  const afterMove = engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: "other-skill", harness: "claude", enabled: false }).effects;
+  const movedLines = afterMove.filter((effect) => effect.startsWith("Grok Build desktop still loads") && effect.includes("saved copy of Daily"));
+  assert.equal(movedLines.length, 1, afterMove.join("\n"));
+  assert.ok(movedLines[0].startsWith("Grok Build desktop still loads team:moved from Claude Code's saved copy of Daily."), movedLines[0]);
+});

@@ -209,14 +209,15 @@ test("removed skills held only in a saved copy stay visible with renew commands 
   const origKey = `${packId}:skills/notes`;
   await waitForDom(doc, "original team:notes row", () => skillRow(doc, origKey));
   const skillsTabCount = () => Number(doc.querySelector('[data-focus-key="hub-tab:skills"]')!.textContent!.replace(/\D+/g, ""));
+  const statusText = () => doc.querySelector('span[role="status"]')!.textContent!;
   const countBefore = skillsTabCount();
+  assert.equal(statusText(), `${countBefore} skills`);
   await openItem(doc, skillRow(doc, origKey));
 
   engineRef.removeFromProfile("Daily", packId, "team:notes");
   engineRef.removePack(packId);
   fs.rmSync(codexDir, { recursive: true, force: true });
   engineRef.scan();
-  engineRef.removeFromProfile("Daily", "installed:codex", "codex-audit");
 
   await refresh();
   await waitForDom(doc, "open panel transitions to saved-copy renew view", () => doc.querySelector('[data-testid="saved-refresh"]'));
@@ -228,6 +229,21 @@ test("removed skills held only in a saved copy stay visible with renew commands 
   const auditKey = "saved-copy:codex-audit";
   await waitForDom(doc, "saved-copy rows", () => skillRow(doc, savedKey) && skillRow(doc, auditKey));
   assert.equal(skillsTabCount(), countBefore, "Skills tab count still includes the two removed skills held by the saved copy");
+  assert.equal(statusText(), `${countBefore} skills`, "screen-reader status count includes saved-copy-only rows");
+
+  // While Daily still lists the deleted installed skill and has not rebuilt, the generated plugin still holds it,
+  // so the panel explains that truthfully and gives the next step to bring up renew commands.
+  const auditBeforeRebuild = await openItem(doc, skillRow(doc, auditKey));
+  const beforeDetail = auditBeforeRebuild.querySelector('[data-testid="skill-state"]')!.textContent!;
+  assert.match(beforeDetail, /That profile still gives this skill\./);
+  assert.match(beforeDetail, /Take it out of the profile, or turn the profile off and on, to see the commands that renew Claude Code's saved copy\./);
+  assert.doesNotMatch(beforeDetail, /Packdeck no longer holds this skill/);
+  assert.equal(auditBeforeRebuild.querySelector('[data-testid="saved-refresh"]'), null);
+  await closePanel(doc);
+
+  engineRef.removeFromProfile("Daily", "installed:codex", "codex-audit");
+  await refresh();
+  await waitForDom(doc, "saved-copy rows after rebuild", () => skillRow(doc, savedKey) && skillRow(doc, auditKey));
   assert.ok(!skillRow(doc, savedKey)!.querySelector('[data-focus-key^="skill-terminal:"]'), "no Test button for removed skill");
   assert.ok(!skillRow(doc, savedKey)!.querySelector('[data-focus-key^="skill-select:"]'), "saved-copy-only row is not pickable");
 
@@ -235,17 +251,19 @@ test("removed skills held only in a saved copy stay visible with renew commands 
   const panel = await openItem(doc, skillRow(doc, savedKey));
   assert.equal(readCalls.length, 0, `expected no packdeck.read for saved-copy row, got ${JSON.stringify(readCalls)}`);
   assert.match(panel.querySelector('[data-testid="saved-refresh"]')!.textContent!, /claude plugin uninstall pd-daily@packdeck --scope user --keep-data\nclaude plugin install pd-daily@packdeck --scope user/);
+  await closePanel(doc);
+  const auditPanel = await openItem(doc, skillRow(doc, auditKey));
+  assert.match(auditPanel.querySelector('[data-testid="saved-refresh"]')!.textContent!, /saved copy of Daily still holds codex-audit\./);
 
   install();
   await refresh();
   await waitForDom(doc, "rows gone after renew", () => !skillRow(doc, savedKey) && !skillRow(doc, auditKey));
   assert.equal(skillsTabCount(), countBefore - 2, "Skills tab count drops by 2 after renewing the saved copy");
+  assert.equal(statusText(), `${countBefore - 2} skills`, "screen-reader status count drops after renewing the saved copy");
   assert.match(doc.querySelector('[data-testid="skill-state"]')!.textContent!, /^No longer loaded/);
 });
 
 test("turning a profile back on after removing a skill while off shows the renew notice in the panel", async (t) => {
-  let packId = "";
-  let engineRef!: ReturnType<typeof openEngine>;
   const { doc, refresh } = await setup(t, undefined, (dir) => {
     const home = path.join(dir, "home");
     const homes = { ...defaultHomes(home), packdeck: path.join(dir, "packdeck") };
@@ -256,9 +274,7 @@ test("turning a profile back on after removing a skill while off shows the renew
       fs.writeFileSync(path.join(kit, "skills", folder, "SKILL.md"), `---\nname: ${name}\ndescription: ${name}.\n---\nNotes.\n`);
     }
     const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [dir], registerWithCli: false });
-    engineRef = engine;
     const added = engine.add(kit);
-    packId = added.id;
     engine.createProfile("Daily");
     engine.addToProfile("Daily", added.id, "team:notes");
     engine.addToProfile("Daily", added.id, "plain");
@@ -281,6 +297,5 @@ test("turning a profile back on after removing a skill while off shows the renew
     if (confirm && !confirm.disabled) confirm.click();
     return doc.body.textContent!.includes("Grok Build desktop still loads team:notes from Claude Code's saved copy of Daily.");
   });
-  assert.ok(packId && engineRef);
   assert.match(doc.body.textContent!, /claude plugin uninstall pd-daily@packdeck --scope user --keep-data/);
 });
