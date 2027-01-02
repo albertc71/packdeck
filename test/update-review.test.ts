@@ -229,6 +229,10 @@ test("packdeck update prints the review and replaces the pack only for the revie
   assert.match(late.stderr, /nothing was replaced/);
   assert.equal(library(), skill("Read the diff.\n"));
 
+  // Under --json an error leaves stdout empty and says what kind it was.
+  const coded = await packdeck("update", "guard-kit", "--json", "--apply", applyWord(first.stdout));
+  assert.deepEqual([coded.status, coded.stdout, JSON.parse(coded.stderr).error.code], [5, "", "CONFLICT"]);
+
   const applied = await packdeck("update", "guard-kit", "--apply", applyWord(late.stdout));
   assert.equal(applied.status, 0, applied.stderr);
   assert.equal(library(), skill("Read the diff. Run the tests.\n"));
