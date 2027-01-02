@@ -24,6 +24,7 @@ import { Spinner } from "@/components/ui/spinner"
 import { Textarea } from "@/components/ui/textarea"
 
 import { hookFailPolicyLabel } from "../../../src/hook-blocking"
+import { movesToRecordWhenOff } from "../../../src/hook-record-rule"
 import {
   CLAUDE_TOOL_EVENTS,
   evaluateClaudeHookTrigger,
@@ -348,6 +349,8 @@ function HookCheckTriggerSection({ hook }: { hook: HookRecord }) {
 }
 
 function HookTestRunTab({ hook }: { hook: HookRecord }) {
+  const { state } = usePanel()
+  const unread = movesToRecordWhenOff(hook) ? state.data?.stashedHooksError : undefined
   const [dialect, setDialect] = React.useState<HookDialect | undefined>(undefined)
   const [event, setEvent] = React.useState<string | undefined>(undefined)
   // null means use the active dialect/event preset returned by preview; non-null tracks user edits without feedback loops.
@@ -668,7 +671,7 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
       </section>
 
       {hook.kind === "command" && !hook.prompt ? (
-        <HookGuardrails hookId={hook.id} hookVersion={`${hook.sha256}:${hook.approvalHash ?? ""}`} input={{ dialect: activeDialect, event: activeEvent, stdinJson: displayedStdin }}
+        <HookGuardrails key={unread} hookId={hook.id} unread={unread} hookVersion={`${hook.sha256}:${hook.approvalHash ?? ""}`} input={{ dialect: activeDialect, event: activeEvent, stdinJson: displayedStdin }}
           canSave={Boolean(preview?.runnable && preview.scriptPath && preview.scriptSha256 && !preview.useShell && displayedStdin && !previewLoading && !previewError)}
           unsupported={Boolean(preview && (!preview.runnable || !preview.scriptPath || !preview.scriptSha256 || preview.useShell))}
           testRunning={running} />
