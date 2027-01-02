@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { ApplyOptions } from "./apply.ts";
 import { programKind, setsStartupEnv } from "./checks.ts";
-import { couldNotOpen, emptiedAgentFolders, insideClosed, refuseLeftOut } from "./closed-folders.ts";
+import { couldNotOpen, emptiedAgentFolders, insideClosed, outermostClosed, refuseLeftOut } from "./closed-folders.ts";
 import { HARNESSES, reloadLine } from "./harness-registry.ts";
 import { geminiCliFound, isFolder } from "./harnesses.ts";
 import { assertUnambiguousMcpJson, insertMcpJson, loadStashedMcp, mcpArgsHideValues, mcpReaders, redactMcpUrl, removeMcpJson, resolveSafeMcpFile } from "./mcp.ts";
@@ -284,10 +284,10 @@ function plan(bytes: Buffer, options: Options) {
   const emptied = emptiedAgentFolders(options.home, options.homes);
   for (const target of found) {
     const { harness } = target;
-    if (target.key === "opencode-jsonc" && !exists(target.file)) continue;
-    if (target.key === "opencode-json" && exists(found.find((item) => item.key === "opencode-jsonc")!.file)) continue;
-    const empty = emptied.find((folder) => insideClosed([folder], target.folder));
-    let reason = empty ? couldNotOpen(empty) : !detected(target, options.homes) ? "not detected" : options.homes.inactiveAgents?.includes(harness) ? "paused in Packdeck" : null;
+    const unavailable = outermostClosed(target.folder) ?? outermostClosed(path.dirname(target.file)) ?? emptied.find((folder) => insideClosed([folder], target.folder));
+    if (target.key === "opencode-jsonc" && (unavailable || !exists(target.file))) continue;
+    if (target.key === "opencode-json" && !unavailable && exists(found.find((item) => item.key === "opencode-jsonc")!.file)) continue;
+    let reason = unavailable ? couldNotOpen(unavailable) : !detected(target, options.homes) ? "not detected" : options.homes.inactiveAgents?.includes(harness) ? "paused in Packdeck" : null;
     const entry = nativeEntry(target, spec, program?.path ?? null);
     if (!entry) reason ??= "no documented environment reference for this entry";
     if (stashed.some((item) => item.serverKey === spec.name && (item.harnesses ?? [item.harness]).includes(harness))) reason ??= "a same-name server is stashed";

@@ -6,6 +6,8 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { linearSpec, linearUrl, translationSettings } from "./mcp-translate-fixture.ts";
+import { closed, passesThrough } from "./agent-folders.ts";
+import { denyEntry, denyRead, readsEverything } from "./deny-read.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 import { runInTerminal, terminalSkipReason } from "./terminal-pty.ts";
 
@@ -121,4 +123,64 @@ test("a package runner is written by its own name, and only when its link leads 
   const fetch = preview("fetch", "uvx", ["mcp-server-fetch==2025.4.7"]);
   assert.equal(fetch.status, 1, fetch.stdout);
   assert.ok(fetch.stderr.includes(`which is ${fs.realpathSync.native("/usr/bin/env")}, not the package runner uvx`), fetch.stderr);
+});
+
+// Intent: when OpenCode's settings folder (or ~/.config) cannot be opened, packdeck mcp translate names that folder in
+// plain words, skips OpenCode once, still offers and writes the other five agents, and Restore puts them back.
+test("CLI preview, JSON output, terminal apply, stale-hash refusal, and Restore beside a closed OpenCode folder", {
+  skip: readsEverything || passesThrough,
+}, async (t) => {
+  const { files, current, env, spec, run } = setup(t);
+  const opencodeDir = path.dirname(files.opencode);
+  const configDir = path.dirname(opencodeDir);
+  const openHarnesses = ["antigravity", "claude", "codex", "gemini-cli", "grok"];
+
+  for (const [folder, deny] of [[opencodeDir, denyRead], [opencodeDir, denyEntry], [configDir, denyRead]] as const) {
+    closed([folder], () => {
+      const text = run(...translate, spec);
+      assert.equal(text.status, 0, text.stderr);
+      assert.equal(text.stderr, "");
+      const skippedLine = `opencode: not written (Packdeck could not open ${folder} (EACCES))`;
+      assert.equal(text.stdout.split("\n").filter((line) => line === skippedLine).length, 1, text.stdout);
+      assert.doesNotMatch(text.stdout, /\bl?stat\b/);
+      for (const harness of openHarnesses) assert.ok(text.stdout.includes(`${harness}: `), `${harness} missing in:\n${text.stdout}`);
+
+      const json = run(...translate, spec, "--json");
+      assert.equal(json.status, 0, json.stderr);
+      const parsed = JSON.parse(json.stdout) as { writes: { harness: string }[]; skipped: { harness: string; reason: string }[]; sha256: string };
+      assert.deepEqual(parsed.writes.map((w) => w.harness).sort(), openHarnesses);
+      assert.deepEqual(parsed.skipped, [{ harness: "opencode", reason: `Packdeck could not open ${folder} (EACCES)` }]);
+      assert.match(parsed.sha256, /^[0-9a-f]{64}$/);
+    }, deny);
+  }
+
+  if (terminalSkipReason) return;
+
+  let closedSha = "";
+  const reopen = denyRead(opencodeDir);
+  try {
+    const shown = run(...translate, spec, "--json");
+    assert.equal(shown.status, 0, shown.stderr);
+    closedSha = JSON.parse(shown.stdout).sha256;
+    const yes = await terminal([...translate, spec, "--apply", "--hash", closedSha], env, "yes");
+    assert.equal(yes.status, 0, yes.text);
+    assert.ok(yes.text.includes(`opencode: not written (Packdeck could not open ${opencodeDir} (EACCES))`), yes.text);
+    assert.match(yes.text, /Wrote 5 MCP entries/);
+    for (const harness of openHarnesses as Array<keyof typeof files>) {
+      assert.ok(fs.readFileSync(files[harness], "utf8").includes(linearUrl), harness);
+    }
+  } finally {
+    reopen();
+  }
+
+  assert.equal(fs.readFileSync(files.opencode, "utf8"), current.opencode);
+  const restored = run("restore");
+  assert.equal(restored.status, 0, restored.stderr);
+  assert.deepEqual(Object.values(files).map((file) => fs.readFileSync(file, "utf8")), Object.values(current));
+
+  // Changing OpenCode's availability after preview must invalidate the preview hash before any write happens.
+  const stale = await terminal([...translate, spec, "--apply", "--hash", closedSha], env, "yes");
+  assert.equal(stale.status, 1, stale.text);
+  assert.match(stale.text, /changed; preview it again/);
+  assert.deepEqual(Object.values(files).map((file) => fs.readFileSync(file, "utf8")), Object.values(current));
 });
