@@ -277,7 +277,7 @@ function SavedRefresh({ skill, profile, commands }: { skill: string; profile: st
   return (
     <div className="grid justify-items-start gap-2" data-testid="saved-refresh">
       <p>Claude Code's saved copy of {profile} still holds {skill}. To take it out, run {commands.length === 1 ? "this" : "these"} in a terminal, then start a new session in {agentName("cursor")}.</p>
-      <div className="w-full"><Code>{commands.join("\n")}</Code></div>
+      <div className="w-full min-w-0"><CodeView text={commands.join("\n")} lang="bash" checkAs={null} label="Terminal commands" height="max-h-72" /></div>
       <CopyButton key={commands.join("\n")} text={commands.join("\n")} label={commands.length === 1 ? "Copy command" : "Copy commands"} />
     </div>
   )
