@@ -72,8 +72,10 @@ test("every command that lists a plugin names its mod, warns what a mod can do, 
   // Codex runs no mods, so the module and its helper are not hooks in a copy it holds either.
   const codexCopy = path.join(homes.codex, "plugins", "cache", "local-mods", "session-note", "0.0.1");
   writeTree(codexCopy, { ...plugin("session-note", { modules: ["./register.js"] }, marker), "hooks/helper.js": "export {};\n" });
-  // A skill with a plugin manifest and no mod keeps the row its settings entry gave it before Packdeck read mods.
+  // A skill with a plugin manifest and no mod is recognized as a skills-dir plugin without reporting a mod.
   writeTree(path.join(homes.claude, "skills", "plain-skill"), { ".claude-plugin/plugin.json": JSON.stringify({ name: "plain-skill" }), "SKILL.md": "---\nname: plain-skill\ndescription: Plain\n---\n\nPlain.\n" });
+  // An ordinary standalone skill without a plugin manifest is not listed as a plugin.
+  writeTree(path.join(homes.claude, "skills", "standalone-skill"), { "SKILL.md": "---\nname: standalone-skill\ndescription: Standalone\n---\n\nStandalone.\n" });
   writeTree(homes.claude, {
     "plugins/installed_plugins.json": JSON.stringify({ version: 2, plugins: { "session-note@local-mods": [{ scope: "user", installPath: installed, version: "0.0.1", installedAt: "2026-12-27T22:18:06.093Z", lastUpdated: "2026-12-27T22:18:06.093Z" }] } }),
     "settings.json": JSON.stringify({ enabledPlugins: { "session-note@local-mods": true, "plain-skill@skills-dir": true } }),
@@ -127,7 +129,8 @@ test("every command that lists a plugin names its mod, warns what a mod can do, 
   assert.deepEqual(watch.parts.other, [{ kind: "mod", count: 1 }]);
   assert.equal(report.plugins.find((item) => item.id === "codex:session-note@local-mods")!.parts.hooks.count, 0);
   const plain = report.plugins.find((item) => item.pluginId === "plain-skill@skills-dir")!;
-  assert.deepEqual([plain.source, plain.state], ["settings.json", "on"]);
+  assert.deepEqual([plain.source, plain.state, plain.mods, plain.parts.skills, plain.warnings], ["skills-dir", "on", undefined, ["plain-skill"], []]);
+  assert.equal(report.plugins.some((item) => item.pluginId === "standalone-skill@skills-dir"), false);
 
   await run("profile", "create", "demo");
   // One skill of the pack brings its mod no more than the whole pack does.
