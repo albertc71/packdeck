@@ -690,9 +690,9 @@ test("whole held linked skills root, Kimi-only root, relocated root, closed pare
       engine.createProfile("Tools");
       engine.addToProfile("Tools", added.id);
       const serverPart = engine.parts().find(
-        (part): part is Extract<typeof part, { id: string; hash: string }> => "hash" in part && part.packId === added.id && part.label === "tool server demo",
+        (part): part is Extract<typeof part, { id: string; hash: string }> => "hash" in part && part.packId === added.id && part.label === "MCP server demo",
       );
-      assert.ok(serverPart, "tool server demo part discovered");
+      assert.ok(serverPart, "MCP server demo part discovered");
       engine.allowPart(serverPart.id, serverPart.hash);
       engine.on("Tools");
 
