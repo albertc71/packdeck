@@ -433,3 +433,25 @@ test("withdrawing a package-runner part or hook still removes it from the genera
     }
   }
 });
+
+// One switch then covers the library's skill and the agents' own folders.
+test("switching off a name that is also in an agent's folder, or every skill, names a library skill an older copy still holds", (t) => {
+  const { root, engine, install } = library(t);
+  const source = path.join(root, "kit");
+  const write = (folder: string, name: string) => {
+    fs.mkdirSync(folder, { recursive: true });
+    fs.writeFileSync(path.join(folder, "SKILL.md"), `---\nname: ${name}\ndescription: ${name}.\n---\nNotes.\n`);
+  };
+  for (const name of ["plain", "extra"]) write(path.join(source, "skills", name), name);
+  write(path.join(root, ".codex", "skills", "plain"), "plain");
+  const pack = engine.add(source);
+  engine.scan();
+  engine.createProfile("Daily");
+  for (const name of ["plain", "extra"]) engine.addToProfile("Daily", pack.id, name);
+  engine.on("Daily");
+  install();
+  const named = (effects: string[]) => effects.flatMap((effect) => /^Grok Build desktop still loads (.+) from Claude Code's saved copy of Daily\./.exec(effect)?.[1].split(", ") ?? []).sort();
+  assert.deepEqual(named(engine.skillSwitch("plain", false, pack.id).effects), ["plain"]);
+  assert.deepEqual(named(engine.skillSwitch("plain", false).effects), ["plain"]);
+  assert.deepEqual(named(engine.allPacksOff().effects), ["extra", "plain"]);
+});

@@ -295,3 +295,17 @@ test("switching a command no saved profile holds, alone or in a batch, writes no
   assert.equal(fs.existsSync(own.deploy), false);
   assert.notEqual(fs.readFileSync(settings, "utf8"), mine);
 });
+
+test("a switch whose record cannot be saved leaves alone and names a new file where the command was", (t) => {
+  const { homes, engine, own, ids } = setup(t), { renameSync } = fs, records = path.join(homes.packdeck, "disabled", "entities.json");
+  const mock = t.mock.method(fs, "renameSync", ((from: fs.PathLike, to: fs.PathLike) => {
+    if (to !== records) return renameSync(from, to);
+    mock.mock.restore();
+    write(own.deploy, "Ask support first.\n");
+    throw new Error("no space left");
+  }) as never);
+  let said = "";
+  assert.throws(() => engine.toggleCommand(ids.deploy, false), (error: Error) => (said = error.message).includes(`${own.deploy} already exists, so Packdeck could not move`));
+  assert.equal(fs.readFileSync(own.deploy, "utf8"), "Ask support first.\n");
+  assert.equal(fs.readFileSync(/deploy stays switched off at (.+?) without/.exec(said)![1], "utf8"), body("deploy"));
+});
