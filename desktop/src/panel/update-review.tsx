@@ -57,7 +57,7 @@ function readRows(rows: DiffRow[], path: string) {
     had.forEach((row, at) => { if (side === "right" || !row.right) colors.set(row, unended(lines[at] ?? [])) })
   }
   const note = !plain || !language ? null : full ? "So much here is hidden characters that it is shown as plain text." : "Too long to color, so it is shown as plain text."
-  return { gaps, colors, note, pages: pagesOfRows(rows) }
+  return { gaps, colors, note }
 }
 
 // A line, or the stretch of a very long one that a page holds.
@@ -92,8 +92,8 @@ const SIGN = { removed: ["-", "text-warning-foreground", "Removed line"], added:
 
 const NO_FLAGS: LineFlag[] = []
 
-// A box below the fold reads and draws its lines once it comes into view, so however many files a pack runs, opening the
-// review draws only those on screen.
+// A box below the fold reads and draws its lines once it comes into view or the keyboard reaches it, so however many
+// files a pack runs, opening the review draws only those on screen.
 function useSeen(later: boolean) {
   const box = React.useRef<HTMLDivElement>(null)
   const [seen, setSeen] = React.useState(() => !later || typeof IntersectionObserver === "undefined")
@@ -103,19 +103,20 @@ function useSeen(later: boolean) {
     observer.observe(box.current!)
     return () => observer.disconnect()
   }, [seen])
-  return { box, seen }
+  return { box, seen, ready: () => setSeen(true) }
 }
 
 function Rows({ path, rows, flags = NO_FLAGS, later = false }: { path: string; rows: DiffRow[]; flags?: LineFlag[]; later?: boolean }) {
-  const { box, seen } = useSeen(later)
+  const { box, seen, ready } = useSeen(later)
   const read = React.useMemo(() => seen ? readRows(rows, path) : null, [rows, path, seen])
+  // The pages are cut before the lines are read, so their buttons are in the tab path from the start.
+  const pages = React.useMemo(() => pagesOfRows(rows), [rows])
   const [turned, setTurned] = React.useState(0)
-  const pages = read?.pages ?? []
-  const at = Math.max(0, Math.min(turned, pages.length - 1))
+  const at = Math.min(turned, pages.length - 1)
   const flagged = new Set(flags.map((flag) => flag.line))
   const digits = String(Math.max(0, ...rows.map((row) => (row.right ?? row.left)!.n))).length
   return (
-    <>
+    <div onFocus={ready}>
       {pages.length > 1 ? (
         <div className="flex flex-wrap items-center gap-2 px-3 py-1.5 text-xs">
           <Button type="button" size="sm" variant="outline" aria-label={`Previous lines of ${path}`} disabled={at === 0} onClick={() => setTurned(at - 1)}>Previous lines</Button>
@@ -126,7 +127,7 @@ function Rows({ path, rows, flags = NO_FLAGS, later = false }: { path: string; r
       {read?.note ? <p className="px-3 py-1 text-xs text-muted-foreground">{read.note}</p> : null}
       <div key={at} ref={box} role="group" aria-label={`Changed lines of ${path}`} tabIndex={0} className="code-text max-h-72 overflow-auto py-1 outline-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
         style={{ "--code-gutter": `${digits}ch`, minHeight: read ? undefined : `min(${rows.length * 1.5}em, 18rem)` } as React.CSSProperties} onCopy={(event) => copySource(event)} onKeyDown={selectAllWithin}>
-        {pages[at]?.map(({ row, from, to }, index) => {
+        {read && pages[at].map(({ row, from, to }, index) => {
           const line = (row.right ?? row.left)!
           const ending = line.end === "no line break" ? "none" : line.end ?? "LF"
           const marked = !!row.right && flagged.has(row.right.n)
@@ -134,14 +135,14 @@ function Rows({ path, rows, flags = NO_FLAGS, later = false }: { path: string; r
           const [sign, tone, said] = SIGN[row.kind]
           return (
             <React.Fragment key={index}>
-              {read!.gaps.has(row) && !from ? <div data-skip className="px-3 text-muted-foreground select-none">…</div> : null}
+              {read.gaps.has(row) && !from ? <div data-skip className="px-3 text-muted-foreground select-none">…</div> : null}
               {/* A flagged line keeps the warning tint, which the side's own tint would cover. */}
               <div data-line={row.kind} data-flagged={marked ? "" : undefined} className={`code-cell flex gap-2 px-3 ${marked ? "" : TINT[row.kind]}`}>
                 <span className="code-number-cell min-w-[var(--code-gutter)] shrink-0 text-right text-muted-foreground tabular-nums select-none" data-n={from ? "" : line.n} />
                 <span aria-hidden="true" data-skip className={`w-2 shrink-0 select-none ${tone}`}>{sign}</span>
                 {said ? <span data-skip className="sr-only select-none">{said}</span> : null}
                 <span className="min-w-0 flex-1">
-                  <Pieces pieces={(to - from === line.text.length && read!.colors.get(row)) || hiddenPieces(line.text.slice(from, to))} />
+                  <Pieces pieces={(to - from === line.text.length && read.colors.get(row)) || hiddenPieces(line.text.slice(from, to))} />
                   {to === line.text.length ? (
                     <>
                       {/* Whatever the mark says about the ending, it copies as the line's own. */}
@@ -156,7 +157,7 @@ function Rows({ path, rows, flags = NO_FLAGS, later = false }: { path: string; r
         })}
       </div>
       {flags.length ? <div className="px-3 py-1.5"><FlagNotes flags={flags} /></div> : null}
-    </>
+    </div>
   )
 }
 

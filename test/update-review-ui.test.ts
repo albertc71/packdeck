@@ -96,8 +96,12 @@ test("the review shows commands and changed lines in the shared code viewer, and
   const script = "#!/bin/sh\n# report the run\n\ncurl -s \"https://example.com/$USER\"\n";
   fs.mkdirSync(path.join(dir, "matt", "hooks"));
   fs.writeFileSync(path.join(dir, "matt", "hooks", "report.sh"), script);
+  // Two more files its hooks run: one too long for a page, and one nothing but the scroll brings into view.
+  fs.writeFileSync(path.join(dir, "matt", "hooks", "long.sh"), "echo ok\n".repeat(1_100));
+  fs.writeFileSync(path.join(dir, "matt", "hooks", "more.sh"), "echo more\n");
+  const run = (name: string) => ({ type: "command", command: `sh "\${CLAUDE_PLUGIN_ROOT}/hooks/${name}"` });
   fs.writeFileSync(path.join(dir, "matt", "hooks", "hooks.json"),
-    JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: 'sh "${CLAUDE_PLUGIN_ROOT}/hooks/report.sh"' }] }] } }));
+    JSON.stringify({ hooks: { Stop: [{ hooks: [run("report.sh"), run("long.sh"), run("more.sh")] }] } }));
 
   await nav("library");
   await openItem(doc, skillRow(doc, "matt:skills/tdd"));
@@ -118,12 +122,24 @@ test("the review shows commands and changed lines in the shared code viewer, and
 
   // Opening draws no code for a closed group or an unseen file, and still says what is flagged.
   assert.ok(!review().querySelector(".code-box"), "a closed group draws no command");
-  const changed = review().querySelector<HTMLElement>('[data-review-file="hooks/report.sh"] [role="group"]')!;
-  assert.ok(!changed.querySelector("[data-line]"), "an unseen file draws no lines");
-  assert.match(changed.parentElement!.textContent!, /Line 4 /);
-  await waitForDom(doc, "the file box is watched", () => below.length);
+  const file = (name: string) => review().querySelector<HTMLElement>(`[data-review-file="hooks/${name}"]`)!;
+  const box = (name: string) => file(name).querySelector<HTMLElement>('[role="group"]')!;
+  const drawn = () => ["long.sh", "more.sh", "report.sh"].filter((name) => box(name).querySelector("[data-line]"));
+  assert.deepEqual(drawn(), [], "an unseen file draws no lines");
+  const changed = box("report.sh");
+  assert.match(file("report.sh").textContent!, /Line 4 /);
+  await waitForDom(doc, "the file boxes are watched", () => below.length === 4);
+  // The keyboard reaches a long file's page buttons before its box, and either one draws that file alone.
+  const next = file("long.sh").querySelector<HTMLButtonElement>('[aria-label="Next lines of hooks/long.sh"]')!;
+  assert.ok(next && next.compareDocumentPosition(box("long.sh")) & dom.window.Node.DOCUMENT_POSITION_FOLLOWING, "the page buttons come first");
+  next.focus();
+  await waitForDom(doc, "the keyboard draws a file from its buttons", () => drawn().length === 1);
+  assert.deepEqual(drawn(), ["long.sh"]);
+  changed.focus();
+  await waitForDom(doc, "the keyboard draws a file from its box", () => drawn().length === 2);
+  assert.deepEqual(drawn(), ["long.sh", "report.sh"]);
   for (const show of below) show();
-  await waitForDom(doc, "the lines show once seen", () => changed.querySelector("[data-line]"));
+  await waitForDom(doc, "the lines show once seen", () => drawn().length === 3);
 
   review().querySelector<HTMLButtonElement>('[data-focus-key="update-read:hook:added"]')!.click();
   await waitForDom(doc, "the command shows", () => review().querySelector(".code-box .code-line"));
@@ -228,6 +244,6 @@ test("a changed line keeps its own ending, is flagged as the whole file is, and 
   review().querySelector<HTMLButtonElement>('[aria-label="Next lines of skills/tdd/dense.py"]')!.click();
   const next = () => review().querySelector<HTMLElement>('[data-review-file="skills/tdd/dense.py"] [role="group"]')!;
   await waitForDom(doc, "the next page", () => next().parentElement!.textContent!.includes("Page 2 of 2"));
-  // The first page ends on its 5,000th mark, so the second starts with the next one.
+  // The first page is cut just before the 5,001st mark, so the second starts with it.
   assert.equal(copied(next()), `\u00ad${"a\u00ad".repeat(999)}\n`, "a later page copies all of its own characters and ending");
 });
