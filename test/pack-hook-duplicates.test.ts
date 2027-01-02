@@ -2968,7 +2968,7 @@ test("bounded check: an unusable PreToolUse spelling does not displace the appro
 // spelling in either order, while documented aliases stay accepted and unknown events remain untouched.
 test("bounded check: wrong-case spellings of all documented Claude Code and Grok Build events never displace accepted hooks, while documented aliases and unknown events stay intact", async (t) => {
   // Independent event tables from https://code.claude.com/docs/en/hooks (35 events) and
-  // xai-org/grok-build xai-grok-hooks/src/event.rs (16 PascalCase names including SubagentEnd + 9 Cursor aliases).
+  // xai-org/grok-build xai-grok-hooks/src/event.rs (16 PascalCase names including SubagentEnd).
   const claudeDocumented = new Set([
     "SessionStart", "Setup", "UserPromptSubmit", "UserPromptExpansion", "PreSkillShellCommand",
     "PreToolUse", "PermissionRequest", "PermissionDenied", "PostToolUse", "PostToolUseFailure",
@@ -2983,17 +2983,6 @@ test("bounded check: wrong-case spellings of all documented Claude Code and Grok
     "PermissionDenied", "Stop", "StopFailure", "StopCancelled", "Notification",
     "SubagentStart", "SubagentStop", "SubagentEnd", "PreCompact", "PostCompact", "SessionEnd",
   ]);
-  const grokCursorAliases: ReadonlyArray<readonly [pascal: string, camel: string, canonical: string]> = [
-    ["BeforeSubmitPrompt", "beforeSubmitPrompt", "UserPromptSubmit"],
-    ["BeforeShellExecution", "beforeShellExecution", "PreToolUse"],
-    ["BeforeMCPExecution", "beforeMCPExecution", "PreToolUse"],
-    ["BeforeReadFile", "beforeReadFile", "PreToolUse"],
-    ["AfterShellExecution", "afterShellExecution", "PostToolUse"],
-    ["AfterMCPExecution", "afterMCPExecution", "PostToolUse"],
-    ["AfterFileEdit", "afterFileEdit", "PostToolUse"],
-    ["AfterAgentResponse", "afterAgentResponse", "PostToolUse"],
-    ["AfterAgentThought", "afterAgentThought", "PostToolUse"],
-  ];
   const allDocumented = [...new Set([...claudeDocumented, ...grokDocumented])];
   const wrongCaseOf = (event: string) =>
     /[A-Z]/.test(event.slice(1)) ? event[0] + event.slice(1).toLowerCase() : event.toUpperCase();
@@ -3067,10 +3056,27 @@ test("bounded check: wrong-case spellings of all documented Claude Code and Grok
         assert.equal(effects.some((line) => line.includes(`hook on ${event}`) && line.includes("case-sensitive")), false, `no case notice for ${event}`);
       }
 
-      // Control genuine duplicate on PostToolUse matching Read is still omitted once in Claude and Grok.
-      for (const harness of ["claude", "grok"] as const) {
-        assert.ok(omissions.some((item) => item.harness === harness && item.name.startsWith("posttooluse:Read:")), `control duplicate omitted in ${harness}`);
-      }
+      // Control genuine duplicate on PostToolUse matching Read is omitted once in Claude and Grok, while no documented
+      // event's wrong-case spelling produces a false omission in either declaration order.
+      const partEvent = new Map(library.map((row) => [row.id, `${row.rawEvent}:${row.matcher}`]));
+      const expectedClaudeOmissions = [
+        "PostToolUse:Read",
+        ...allDocumented.filter((event) => !claudeDocumented.has(event)).map((event) => `${order === "wrong-first" ? event : wrongCaseOf(event)}:`),
+      ].sort();
+      const expectedGrokOmissions = [
+        "PostToolUse:Read",
+        ...allDocumented.filter((event) => !grokDocumented.has(event)).map((event) => `${order === "wrong-first" ? event : wrongCaseOf(event)}:`),
+      ].sort();
+      assert.deepEqual(
+        omissions.filter((item) => item.harness === "claude").map((item) => partEvent.get(item.partId!)).sort(),
+        expectedClaudeOmissions,
+        "exact Claude omissions (no false documented-event omissions)",
+      );
+      assert.deepEqual(
+        omissions.filter((item) => item.harness === "grok").map((item) => partEvent.get(item.partId!)).sort(),
+        expectedGrokOmissions,
+        "exact Grok omissions (no false documented-event omissions)",
+      );
 
       // Loadout agrees with the per-agent documented event rules.
       const loadout = computeLoadout(homes, homes.packdeck);
@@ -3087,22 +3093,18 @@ test("bounded check: wrong-case spellings of all documented Claude Code and Grok
     });
   }
 
-  await t.test("Grok Cursor aliases, settings alias preservation, approval refusals, and skill front-matter hooks", (t) => {
+  await t.test("Grok settings alias preservation, approval refusals, and skill front-matter hooks", (t) => {
     const { homes, panel, plugin, add, list } = open(t);
     const grokSettings: Record<string, unknown[]> = {
       post_tool_use: [{ matcher: "Edit", hooks: [{ type: "command", command: "echo settings-post" }] }],
       subagent_end: [{ hooks: [{ type: "command", command: "echo settings-subend" }] }],
       stop_cancelled: [{ hooks: [{ type: "command", command: "echo settings-stopcancel" }] }],
     };
-    for (const [, camel] of grokCursorAliases) {
-      grokSettings[camel] = [{ hooks: [{ type: "command", command: `echo alias-${camel}` }] }];
-    }
     write(path.join(homes.grok, "hooks", "own.json"), JSON.stringify({ hooks: grokSettings }, null, 2));
     write(path.join(homes.claude, "settings.json"), declared([{ event: "PostToolUse", matcher: "Bash", command: "echo skill-post" }]));
 
     const refusedEvents = ["post_tool_use", "postToolUse", "stop_cancelled", "subagent_end", "subagentEnd", "beforeSubmitPrompt", "afterShellExecution"];
     add("guard", [
-      ...grokCursorAliases.map(([pascal, camel]) => ({ event: pascal, command: `echo alias-${camel}` })),
       { event: "PostToolUse", matcher: "Edit", command: "echo settings-post" },
       { event: "SubagentEnd", command: "echo settings-subend" },
       { event: "StopCancelled", command: "echo settings-stopcancel" },
@@ -3139,15 +3141,11 @@ test("bounded check: wrong-case spellings of all documented Claude Code and Grok
     const { effects } = panel["packdeck.profile.switch"]({ name: "Work", enabled: true });
 
     const claudeWritten = JSON.parse(fs.readFileSync(path.join(plugin, "hooks", "hooks.json"), "utf8")).hooks as Record<string, unknown[]>;
+    assert.deepEqual(Object.keys(claudeWritten).sort(), ["PostToolUse", "StopCancelled", "SubagentEnd"]);
     const grokHooksPath = path.join(homes.grok, "plugins", "pd-work", "hooks", "hooks.json");
-    assert.equal(fs.existsSync(grokHooksPath), false, "Grok plugin omits hooks.json when every hook is either ignored or covered by settings aliases");
+    assert.equal(fs.existsSync(grokHooksPath), false, "Grok plugin omits hooks.json when every hook is covered by settings aliases");
 
     const library = list("library");
-    for (const [pascal, , canonical] of grokCursorAliases) {
-      assert.ok(Object.hasOwn(claudeWritten, pascal), `Claude leaves unknown ${pascal} alone`);
-      assert.ok(effects.includes(`Grok Build terminal: left out the hook on ${pascal} from guard; Grok Build ignores ${pascal}; use ${canonical}`), `Grok notice for ${pascal}`);
-      assert.deepEqual(library.find((row) => row.rawEvent === pascal)!.duplicateStatus, { status: "unique" }, `${pascal} not marked duplicate in Grok`);
-    }
     for (const event of ["PostToolUse", "SubagentEnd", "StopCancelled"]) {
       const row = library.find((item) => item.rawEvent === event && !item.sourceFile.endsWith("SKILL.md"))!;
       assert.equal(row.duplicateStatus.status, "inactive-duplicate", `${event} omitted by preserved Grok settings alias`);

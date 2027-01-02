@@ -5,6 +5,7 @@ import path from "node:path";
 import { checkOptInRunner, commandLine, hookWords, launchOf, LIMITS, OPT_IN_RUNNERS, programKind, setsRunnerEnv, setsStartupEnv } from "./checks.ts";
 import { PackdeckError } from "./errors.ts";
 import { frontMatterText, readFrontMatter } from "./front-matter.ts";
+import { documentedEvent } from "./hook-blocking.ts";
 import { shellHome } from "./hook-home.ts";
 import { HOOK_MATCHER_MAX } from "./hook-trigger-preview.ts";
 import { missingPlainly, reachedThroughLink, routeLeaf, safeReadPlainBytes } from "./paths.ts";
@@ -1686,40 +1687,6 @@ function readPackParts(filesRoot: string, pack: PackRecord, allowPackageRunners:
 export type Target = "claude" | "codex" | "antigravity";
 export type HookTarget = Target | "grok";
 
-// Events Claude Code documents for hooks (https://code.claude.com/docs/en/hooks); event names are case-sensitive.
-export const CLAUDE_EVENTS: ReadonlySet<string> = new Set([
-  "SessionStart", "Setup", "UserPromptSubmit", "UserPromptExpansion", "PreSkillShellCommand",
-  "PreToolUse", "PermissionRequest", "PermissionDenied", "PostToolUse", "PostToolUseFailure",
-  "PostToolBatch", "Notification", "MessageDisplay", "SubagentStart", "SubagentStop",
-  "TaskCreated", "TaskCompleted", "Stop", "StopFailure", "Interrupt", "TeammateIdle",
-  "InstructionsLoaded", "ConfigChange", "CwdChanged", "DirectoryAdded", "FileChanged",
-  "WorktreeCreate", "WorktreeRemove", "PreCompact", "PostCompact", "PreModelSwitch",
-  "PostModelSwitch", "Elicitation", "ElicitationResult", "SessionEnd",
-]);
-// PascalCase hook events and documented alias (SubagentEnd) that Grok Build terminal accepts
-// (xai-org/grok-build xai-grok-hooks/src/event.rs). Its snake_case and camelCase aliases start with lowercase letters
-// and stay refused by EVENT_NAME for pack hooks.
-export const GROK_EVENTS: ReadonlySet<string> = new Set([
-  "SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure",
-  "PermissionDenied", "Stop", "StopFailure", "StopCancelled", "Notification",
-  "SubagentStart", "SubagentStop", "SubagentEnd", "PreCompact", "PostCompact", "SessionEnd",
-]);
-const CLAUDE_EVENT_BY_LOWER = new Map([...CLAUDE_EVENTS].map((event) => [event.toLowerCase(), event]));
-// Maps lowercased documented Grok Build event names and Cursor-compat aliases to the PascalCase pack event name Grok
-// Build accepts (Grok Build accepts Cursor aliases only in exact camelCase, which EVENT_NAME refuses for pack hooks).
-const GROK_EVENT_BY_LOWER = new Map<string, string>([
-  ...[...GROK_EVENTS].map((event): [string, string] => [event.toLowerCase(), event]),
-  ["beforesubmitprompt", "UserPromptSubmit"],
-  ["beforeshellexecution", "PreToolUse"],
-  ["beforemcpexecution", "PreToolUse"],
-  ["beforereadfile", "PreToolUse"],
-  ["aftershellexecution", "PostToolUse"],
-  ["aftermcpexecution", "PostToolUse"],
-  ["afterfileedit", "PostToolUse"],
-  ["afteragentresponse", "PostToolUse"],
-  ["afteragentthought", "PostToolUse"],
-]);
-
 // Antigravity's names for the Claude Code tools a hook matcher names, as agy plugin validate 1.5 gives them. A matcher
 // that names anything else is not written for Antigravity, since it would match something else or nothing.
 const ANTIGRAVITY_TOOLS: Record<string, string[]> = {
@@ -1799,21 +1766,14 @@ export function withoutQuestion(command: string): string {
 
 export type Written = { entry: Record<string, unknown>; matcher?: string } | { reason: string };
 
-// Returns why Claude Code or Grok Build terminal ignores a pack hook's event spelling when it is a wrong-case spelling
-// of an event (or documented alias) that agent documents, or null for accepted spellings and unknown events.
+// Returns why Claude Code or Grok Build terminal ignores a pack hook's event spelling when it differs only in letter
+// case from an event that agent documents (src/hook-blocking.ts), or null for accepted spellings and unknown events.
 export function packHookEventRejection(part: ExecPart, target: "claude" | "grok"): string | null {
   if (part.kind !== "hook" || !part.event) return null;
-  const event = part.event;
-  if (target === "claude") {
-    const expected = CLAUDE_EVENT_BY_LOWER.get(event.toLowerCase());
-    return expected && expected !== event ? `event names are case-sensitive; use ${expected}` : null;
-  }
-  if (GROK_EVENTS.has(event)) return null;
-  const expected = GROK_EVENT_BY_LOWER.get(event.toLowerCase());
-  if (!expected) return null;
-  return expected.toLowerCase() === event.toLowerCase()
+  const expected = documentedEvent(target, part.event);
+  return expected !== part.event && expected.toLowerCase() === part.event.toLowerCase()
     ? `event names are case-sensitive; use ${expected}`
-    : `Grok Build ignores ${event}; use ${expected}`;
+    : null;
 }
 
 // The entry Packdeck writes for one agent, built from the words it checked rather than copied from the pack, with only

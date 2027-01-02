@@ -2955,23 +2955,14 @@ export function buildProfileItems(
           if ((hook.inText && !(skillHooks && isWhole)) || !approvedNow([...approvals], hook)) continue;
           seenHooks.add(hook.id);
           const claudeResult = targetEntry(hook, "claude");
-          const grokResult = hook.inText ? null : targetEntry(hook, "grok");
-          const agyResult = hook.inText ? null : targetEntry(hook, "antigravity");
-          const claudeOk = !("reason" in claudeResult);
-          const grokOk = grokResult !== null && !("reason" in grokResult);
-          const codexOk = !hook.inText && codexRuns(hook.event ?? "");
-          const agyOk = agyResult !== null && !("reason" in agyResult);
+          const grokResult = targetEntry(hook, "grok");
+          const agyResult = targetEntry(hook, "antigravity");
+          const claudeEntry = "reason" in claudeResult ? null : claudeResult;
+          const grokEntry = "reason" in grokResult ? null : grokResult;
+          const agyEntry = "reason" in agyResult ? null : agyResult;
           // A wrong-case spelling that an agent ignores cannot cover the accepted event for that agent.
-          const sharedTargets: HarnessId[] = hook.inText
-            ? (claudeOk ? ["claude"] : [])
-            : COPY_HARNESSES.filter((harness) =>
-                harness === "claude" ? claudeOk
-                : harness === "grok" ? grokOk
-                : harness === "codex" ? codexOk
-                : false,
-              );
-          const sharedEntry = claudeOk ? claudeResult : grokOk ? grokResult : null;
-          if ((sharedTargets.length === 0 || !sharedEntry) && !agyOk) continue;
+          const sharedEntry = claudeEntry ?? grokEntry;
+          if (!sharedEntry && !agyEntry) continue;
           // Direct executables sit in entryPoints at launch[0]; interpreter-launched pack scripts leave
           // entryPoints empty in src/plugin-parts.ts and place the script in named/support at launch[1].
           let scriptBytes: Buffer | null = null;
@@ -3051,7 +3042,11 @@ export function buildProfileItems(
               } : {}),
             });
           };
-          if (sharedTargets.length > 0 && sharedEntry) {
+          if (sharedEntry) {
+            const sharedTargets: HarnessId[] = [];
+            if (claudeEntry) sharedTargets.push("claude");
+            if (!hook.inText && codexRuns(hook.event ?? "")) sharedTargets.push("codex");
+            if (grokEntry) sharedTargets.push("grok");
             addHookItem(
               `profile:${slug}:hook:${hook.id}`,
               sharedEntry,
@@ -3062,11 +3057,11 @@ export function buildProfileItems(
           }
           // Antigravity's hooks.json holds only what targetEntry writes there, with Antigravity's tool names and no
           // matcher outside grouped tool events, so hooks Packdeck leaves out for Antigravity never produce omissions.
-          if (agyOk) {
+          if (agyEntry) {
             addHookItem(
               `profile:${slug}:hook:antigravity:${hook.id}`,
-              agyResult,
-              agyResult.matcher ?? "",
+              agyEntry,
+              agyEntry.matcher ?? "",
               ["antigravity"],
             );
           }
