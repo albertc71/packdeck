@@ -1,6 +1,6 @@
 # Agent commands and Codex plugins
 
-The README's [Homes](../README.md#homes) section names the folders Packdeck uses and the time limit on the commands it runs. This page says when Packdeck runs those commands, how it holds and stops them, and when it counts a Codex plugin as its own.
+[Homes](homes.md) names the folders Packdeck uses and the time limit on the commands it runs. This page says when Packdeck runs those commands, how it holds and stops them, and when it counts a Codex plugin as its own.
 
 ## When Packdeck runs an agent command
 
