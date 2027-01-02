@@ -28,8 +28,9 @@ export function lateReader(t: TestContext, reads: (place: string) => boolean): (
     if (!file) return fs.closeSync(held!);
     const look = () => fs.lstatSync(file, { bigint: true });
     const before = look();
-    // Windows stamps files from a clock that moves only every 16 ms, so a close within that time would show no change.
-    if (HOST === "win32") Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+    // Windows stamps files from a clock that moves only every 16 ms, and Linux before 6.13 from one that moves every 1 to 10 ms, so a
+    // change within that time would show no new time.
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
     fs.closeSync(held!);
     if (HOST !== "win32") fs.chmodSync(file, Number(before.mode) & 0o777);
     assert.notEqual(look().ctimeNs, before.ctimeNs, "closing a removed link moves the change time");
