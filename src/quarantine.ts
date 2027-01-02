@@ -789,6 +789,8 @@ function copyToOtherDisk(home: string, from: string, to: string, { name, returns
       movable = confirmMade(copy, own).mode;
     }
     inside(beside, () => {
+      // Linux moves whatever has that name by then, so nothing comes between this look and the step.
+      confirmClosed();
       try {
         if (windows) giveName(copy, whichOf(made!), to);
         else if (info.isDirectory()) fs.renameSync(hidden, inFolder(to));

@@ -984,6 +984,34 @@ if (process.platform === "linux") for (const name of ["planner", "reviewer"]) fo
   assert.ok(round > (folder ? 2 : 5), `${round} steps`);
 });
 
+// Intent: the same, when somebody opens the closed folder once the copy is finished and puts something of their own in its place,
+// right before Packdeck would give it its own. By then only the reports tell, and Linux moves whatever has the name of the copy.
+if (process.platform === "linux") for (const on of [false, true]) for (const name of ["planner", "reviewer"]) moveTest(`what somebody puts in place of the finished copy of ${name === "planner" ? "a subagent" : "a subagent in a single file"} switched ${on ? "back on" : "off"} stays there when they open the closed folder for it, and a later try works`, (t) => {
+  const { live, file, planner, turn, entries } = single(t), folder = name === "planner", switchTo = folder ? planner : turn, at = folder ? live : file;
+  switchTo(false);
+  const [{ quarantinePath: parked }] = entries();
+  if (!on) switchTo(true);
+  const [from, to] = on ? [parked, at] : [at, parked], original = stand(from), before = entries(), closed = path.join(path.dirname(to), HIDDEN);
+  let theirs = "", put: unknown;
+  afterLastLook(t, to, () => {
+    if (theirs) return;
+    fs.chmodSync(closed, 0o700);
+    theirs = path.join(closed, fs.readdirSync(closed).find((entry) => entry !== STAMP)!);
+    moveAway(theirs);
+    if (folder) fs.mkdirSync(theirs); else fs.writeFileSync(theirs, "Kept by hand");
+    put = exactly(theirs);
+  });
+  assert.throws(() => switchTo(on), (error: Error) => {
+    assert.equal(reason(error.message), `Cannot switch ${name}: ${closed} was moved, changed or replaced, or could not be checked. Packdeck could not clean up its copy of ${name}. Check ${closed}.`);
+    return true;
+  });
+  assert.deepEqual([exactly(theirs), fs.existsSync(to), stand(from), entries()], [put, false, original, before]);
+  refusesChanged(() => switchTo(on), name, closed);
+  clearBeside(to);
+  switchTo(on);
+  assert.deepEqual([stand(to), fs.existsSync(from)], [original, false]);
+});
+
 // Intent: the same ruling, when somebody puts another folder in place of the one that Packdeck watches, just before it makes its
 // closed folder there, with a look-alike of that one. The system reports the making of the closed folder all the same.
 if (process.platform === "linux") for (const on of [false, true]) moveTest(`a copy of a subagent switched ${on ? "back on" : "off"} that somebody put in another folder at the same place is not taken for the one Packdeck made`, (t) => {
