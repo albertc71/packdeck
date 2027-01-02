@@ -415,7 +415,7 @@ for (const { name, field, damaged, readable } of both) {
     // A switch that does not need the file is made, and still says what the lists around it lack. A profile's plugins follow
     // an agent's own hook, so that switch also says they were not written.
     const goes: [string[], string[]][] = ledger
-      ? [[["hooks", "off", remind], [error, `The switch went through, but Packdeck could not write the saved profiles again: ${error}`]], [["mcp", "off", server], [error]]]
+      ? [[["hooks", "off", remind], [`The switch went through, but Packdeck could not write the saved profiles again: ${error}`, error]], [["mcp", "off", server], [error]]]
       : [[["hooks", "off", part("Stop").id], [error]]];
     for (const [command, said] of goes) assert.deepEqual(await run(...command), { code: 0, json: "object", said }, command.join(" "));
   });
