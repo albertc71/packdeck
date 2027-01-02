@@ -209,7 +209,7 @@ test("Undo after a confirmed shared switch puts each subagent back for every age
   await agentSwitches(REVIEWER);
   press(forClaude);
   await said("Switch subagent off for all 2 agents?");
-  assert.equal(doc.querySelector('[data-testid="undo-message"]'), null, "nothing to undo before the answer");
+  assert.ok(!doc.querySelector('[data-testid="undo-message"]'), "nothing to undo before the answer");
   await answer("Switch");
   assert.deepEqual(present(), { ...ALL_ON, reviewer: false });
   await undo("Switched off reviewer");

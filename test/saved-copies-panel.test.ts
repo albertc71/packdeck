@@ -238,7 +238,7 @@ test("removed skills held only in a saved copy stay visible with renew commands 
   assert.match(beforeDetail, /That profile still gives this skill\./);
   assert.match(beforeDetail, /Take it out of the profile, or turn the profile off and on, to see the commands that renew Claude Code's saved copy\./);
   assert.doesNotMatch(beforeDetail, /Packdeck no longer holds this skill/);
-  assert.equal(auditBeforeRebuild.querySelector('[data-testid="saved-refresh"]'), null);
+  assert.ok(!auditBeforeRebuild.querySelector('[data-testid="saved-refresh"]'));
   await closePanel(doc);
 
   engineRef.removeFromProfile("Daily", "installed:codex", "codex-audit");

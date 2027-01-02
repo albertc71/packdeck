@@ -89,7 +89,7 @@ test("every switch of a skill that links to another warns before it moves the fo
   const lockOf = (name: string) => rowSwitch(name).parentElement!;
   assert.ok(lockOf("suite").querySelector("svg") && lockOf("suite").getAttribute("title") === reason, "suite shows as locked");
   assert.ok(lockOf("bundle").querySelector("svg") && /contains nested skills/i.test(lockOf("bundle").getAttribute("title") ?? ""), "bundle shows as locked");
-  assert.equal(lockOf("lint").querySelector("svg"), null, "lint is not locked");
+  assert.ok(!lockOf("lint").querySelector("svg"), "lint is not locked");
   assert.equal(rowSwitch("suite").disabled, false, "a skill that only links to another can still be pressed");
   assert.equal(rowSwitch("bundle").disabled, true, "a skill that holds another cannot be switched off");
 
