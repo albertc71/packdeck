@@ -1296,7 +1296,7 @@ function captureLiveCoveringLinesForMissing(
     const created = fs.lstatSync(place, { throwIfNoEntry: false }) ? undefined : new Set([place]);
     const resolved = lookupGrokGuardTarget(grokGuard.homes, sourceFile, compatNow, created);
     if (!resolved.target) return covered;
-    const dis = readGrokDisabledHooksState(grokGuard.homes.grok, grokGuard.homes.userHome);
+    const dis = readGrokDisabledForRun(grokGuard.homes);
     if (dis.unreadable || dis.names.size === 0) return covered;
     const readers = resolved.target.kind === "json" ? [resolved.target.reader] : resolved.target.readers;
     const built = buildFinalPositionedOwners(format, steps, enabled);
@@ -1840,8 +1840,16 @@ function toGrokCompatHooks(
   return { claude: grokCompat.claude.hooks, cursor: grokCompat.cursor.hooks };
 }
 
+function leftOutDisabledReason(folder: ClosedFolder): string {
+  return folder.emptied || folder.missing || folder.record
+    ? couldNotOpen(folder)
+    : folder.error.code ?? couldNotOpen(folder);
+}
+
 function readGrokDisabledForRun(homes: Homes, run?: RestoreRun): { names: Set<string>; unreadable?: string } {
   const disabledFile = path.join(homes.grok, "disabled-hooks");
+  const leftOut = leftOutAt(disabledFile);
+  if (leftOut) return { names: new Set(), unreadable: leftOutDisabledReason(leftOut) };
   const disabledHeld = run?.dry ? run.held(disabledFile) : undefined;
   return disabledHeld === undefined
     ? readGrokDisabledHooksState(homes.grok, homes.userHome)
@@ -3187,7 +3195,7 @@ function confirmGrokGuardUnchanged(
     plannedStatesNow = discoverGrokReaderStates(snapshot.homes, compatNow);
   }
   let disabledStateNow: { names: Set<string>; unreadable?: string } | undefined;
-  const getDisabledNow = () => (disabledStateNow ??= readGrokDisabledHooksState(snapshot.homes.grok, snapshot.homes.userHome));
+  const getDisabledNow = () => (disabledStateNow ??= readGrokDisabledForRun(snapshot.homes));
   for (const { guard, expectedTarget, previousTarget } of checks) {
     const resolvedNow = lookupGrokGuardTarget(guard.homes, guard.sourceFile, compatNow, createdPlaces, plannedStatesNow);
     if (resolvedNow.readerErrors.length > 0 || resolvedNow.configError) {
@@ -6355,7 +6363,7 @@ export function switchNamedHooks(
         const compatHooks = readGrokCompatHooksState(options.homes);
         const beforeStates = discoverGrokReaderStates(options.homes, compatHooks);
         const plannedStates = discoverGrokReaderStates(options.homes, compatHooks, batchCreatedPlaces);
-        const disabledNames = readGrokDisabledHooksState(options.homes.grok, options.homes.userHome).names;
+        const disabledNames = readGrokDisabledForRun(options.homes).names;
         const preflightOffOccurrences = capturePreflightOffOccurrences(beforeStates, disabledNames);
         return { compatHooks, createdPlaces: batchCreatedPlaces, beforeStates, plannedStates, disabledNames, preflightOffOccurrences };
       })()
@@ -6416,7 +6424,7 @@ export function switchNamedHooks(
     );
     if (hasMissingParentDir) {
       const disabledFile = path.join(options.homes.grok, "disabled-hooks");
-      const disabledState = readGrokDisabledHooksState(options.homes.grok, options.homes.userHome);
+      const disabledState = readGrokDisabledForRun(options.homes);
       const remaining = [...stash];
       const ordered: StashSwitch[] = [];
       const stepCreated = new Set<string>();

@@ -90,7 +90,7 @@ const LAYOUTS: Record<string, Layout> = {
     },
     grokEmptied: true,
     readers: { ...GROK_TOO, "cursor extra": "cursor and grok" },
-    cases: { refused: 24, switched: 40, notListed: 44 },
+    cases: { refused: 16, switched: 40, notListed: 40 },
   },
   "Grok Build is set to read only its own": {
     files: { ".grok/config.toml": "[compat.claude]\nhooks = false\n\n[compat.cursor]\nhooks = false\n" },
@@ -272,13 +272,30 @@ for (const [title, layout] of Object.entries(LAYOUTS)) {
           }
         }
       }
-      // Without --harness each still goes off for every agent that reads it. A link is left leading nowhere, so switching
+      // Without --harness each still goes off for every agent that reads it, except Grok Build compatibility JSON files
+      // while ~/.grok is emptied (where ~/.grok/disabled-hooks cannot be read). A link is left leading nowhere, so switching
       // its target on again brings the hook to the link's agent too.
+      const grokCompatFiles = new Set([at(".claude/settings.json"), at(".claude/settings.local.json"), at(".cursor/hooks.json")]);
+      const refusedCompat = new Set<string>();
       while (action === "off") {
-        const on = (await hooks()).find((hook) => hook.states[0].status === "on" && !fs.lstatSync(hook.sourceFile).isSymbolicLink());
+        const on = (await hooks()).find((hook) => hook.states[0].status === "on" && !refusedCompat.has(hook.id) && !fs.lstatSync(hook.sourceFile).isSymbolicLink());
         if (!on) break;
+        if (layout.grokEmptied && grokCompatFiles.has(on.sourceFile)) {
+          const before = seen();
+          const { status, stdout, stderr } = await packdeck("hooks", "off", on.id);
+          assert.equal(status, 1, `${on.id}: ${stderr}`);
+          assert.equal(stdout, "");
+          assert.equal(
+            stderr,
+            `${at(".grok/disabled-hooks")} could not be read (Packdeck found ${at(".grok")} empty), so Packdeck cannot check whether editing ${on.sourceFile} would shift a disabled hook`,
+          );
+          assert.deepEqual(seen(), before);
+          refusedCompat.add(on.id);
+          continue;
+        }
         await ok("off", on.id);
       }
+      if (layout.grokEmptied && action === "off") assert.equal(refusedCompat.size, 4);
     }
     if (layout.grokEmptied) assert.deepEqual(fs.readdirSync(at(".grok")), []);
     assert.deepEqual(counts, layout.cases);
@@ -315,17 +332,30 @@ test("hooks switched off before ~/.grok is emptied still refuse --harness on for
 });
 
 test("system allow_managed_hooks_only still applies beside emptied ~/.grok, while a left-out stand-in ~/.grok cannot hide Grok Build", async (t) => {
-  const { home, at, write, hooks, ok, emptyGrok, seen } = setup(t, {
+  const { home, at, write, packdeck, hooks, ok, emptyGrok, seen } = setup(t, {
     files: { ".grok/agents/helper.md": subagent("helper"), ".cursor/hooks/extra.json": bash("extra") },
   });
   process.env.PACKDECK_GROK_SYSTEM_DIR = at("etc-grok");
   write("etc-grok/requirements.toml", "allow_managed_hooks_only = true\n");
   await emptyGrok();
   const start = seen();
+  const grokCompatFiles = new Set([at(".claude/settings.json"), at(".claude/settings.local.json"), at(".cursor/hooks.json")]);
   const targets = (await hooks()).filter((item) => item.id.startsWith("claude:") || item.id.startsWith("cursor:"));
   assert.equal(targets.length, 6);
   for (const hook of targets) {
     const owner = hook.id.startsWith("claude:") ? "claude" : "cursor";
+    if (grokCompatFiles.has(hook.sourceFile)) {
+      // System allow_managed_hooks_only clears the --harness shared-reader refusal, and the compat disabled-hooks guard still stops edits while ~/.grok is emptied.
+      const { status, stdout, stderr } = await packdeck("hooks", "off", hook.id, "--harness", owner);
+      assert.equal(status, 1, `${hook.id}: ${stderr}`);
+      assert.equal(stdout, "");
+      assert.equal(
+        stderr,
+        `${at(".grok/disabled-hooks")} could not be read (Packdeck found ${at(".grok")} empty), so Packdeck cannot check whether editing ${hook.sourceFile} would shift a disabled hook`,
+      );
+      assert.deepEqual(seen(), start);
+      continue;
+    }
     await ok("off", hook.id, "--harness", owner);
     assert.notDeepEqual(seen()[owner], start[owner]);
     await ok("on", hook.id, "--harness", owner);

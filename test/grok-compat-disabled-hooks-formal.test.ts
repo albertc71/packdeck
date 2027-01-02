@@ -8,6 +8,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
+import { leavingOut } from "../src/closed-folders.ts";
 import { openEngine } from "../src/engine.ts";
 import { loadStashedHooks } from "../src/hooks.ts";
 import { homesFromEnv } from "../src/paths.ts";
@@ -4366,5 +4367,292 @@ test("spec check replay: recovery orders from written finite-state spec against 
       () => engine.toggleHook(noisyId, true),
       /global\/settings:pre_tool_use\[0\]\.hooks\[1\].*global\/settings:pre_tool_use\[0\]\.hooks\[0\] where Grok Build would run it/,
     );
+  }
+});
+
+test("bounded check: left-out ~/.grok (emptied, linked-emptied, linked-missing, linked-parent-missing, waiting-record; and plain-missing on Restore) stops compat hook switches and Restore across all three compat files while unrelated hooks still work and recovery honors real disabled-hooks", (t) => {
+  const junction = (target: string, place: string) =>
+    fs.symlinkSync(target, place, process.platform === "win32" ? "junction" : "dir");
+  const subagent = "---\nname: helper\ndescription: Helper subagent.\n---\nHelp.\n";
+  const codexOriginal = makeGroupJson(COMPAT_FILES[2], ["echo codex-only"]);
+
+  type LeftOutMode =
+    | "emptied"
+    | "linked-emptied"
+    | "linked-missing"
+    | "linked-parent-missing"
+    | "plain-missing"
+    | "waiting-record";
+  const MODES: readonly LeftOutMode[] = [
+    "emptied",
+    "linked-emptied",
+    "linked-missing",
+    "linked-parent-missing",
+    "plain-missing",
+    "waiting-record",
+  ];
+
+  const setupCase = (
+    spec: (typeof COMPAT_FILES)[number],
+    mode: LeftOutMode,
+    commands: readonly string[],
+    disabledLine?: string,
+  ) => {
+    const ctx = commandHome(t, `packdeck-compat-leftout-${mode}-${spec.stem}-`);
+    process.env.PACKDECK_GROK_SYSTEM_DIR = path.join(ctx.home, "etc-grok");
+    const base = homesFromEnv(process.env, ctx.home);
+    const media = path.join(ctx.home, "media");
+    const disk = path.join(media, "disk");
+    const away = path.join(ctx.home, "drive-away");
+    let grokHome = base.grok;
+    let expectedLeftOutPath = grokHome;
+    if (mode === "linked-emptied" || mode === "linked-missing") {
+      fs.rmSync(grokHome, { recursive: true, force: true });
+      fs.mkdirSync(path.join(disk, "grok"), { recursive: true });
+      fs.writeFileSync(path.join(media, "readme.txt"), "mount root\n");
+      junction(path.join(disk, "grok"), grokHome);
+      expectedLeftOutPath = grokHome;
+    } else if (mode === "linked-parent-missing") {
+      fs.rmSync(grokHome, { recursive: true, force: true });
+      const dotfiles = path.join(ctx.home, "dotfiles");
+      fs.mkdirSync(path.join(disk, "dotfiles", "grok"), { recursive: true });
+      fs.writeFileSync(path.join(media, "readme.txt"), "mount root\n");
+      junction(path.join(disk, "dotfiles"), dotfiles);
+      grokHome = path.join(dotfiles, "grok");
+      expectedLeftOutPath = dotfiles;
+    } else {
+      fs.mkdirSync(grokHome, { recursive: true });
+    }
+    const homes = grokHome === base.grok
+      ? base
+      : {
+          ...base,
+          grok: grokHome,
+          skillRoots: base.skillRoots.map((root) => (root.id === "grok" ? { ...root, path: path.join(grokHome, "skills") } : root)),
+        };
+    for (const dir of [homes.claude, homes.cursor!, homes.codex]) fs.mkdirSync(dir, { recursive: true });
+    fs.mkdirSync(path.join(grokHome, "agents"), { recursive: true });
+    fs.writeFileSync(path.join(grokHome, "agents", "helper.md"), subagent);
+    if (disabledLine) fs.writeFileSync(path.join(grokHome, "disabled-hooks"), `${disabledLine}\n`);
+    const compatPath = path.join(ctx.home, spec.rel);
+    const codexPath = path.join(ctx.home, ".codex", "hooks.json");
+    const compatOriginal = makeGroupJson(spec, commands);
+    ctx.write(spec.rel, compatOriginal);
+    ctx.write(".codex/hooks.json", codexOriginal);
+
+    const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [ctx.home], registerWithCli: false });
+    // Record a real Grok Build write in state.json so emptied/missing ~/.grok is left out instead of treated as never used.
+    const helper = engine.agents({ harness: "grok" }).find((a) => a.name === "helper")!;
+    engine.toggleAgent(helper.id, false, "grok");
+
+    const disabledFile = path.join(grokHome, "disabled-hooks");
+    const expectedReason =
+      mode === "emptied" || mode === "linked-emptied"
+        ? `Packdeck found ${expectedLeftOutPath} empty`
+        : mode === "linked-missing" || mode === "linked-parent-missing" || mode === "plain-missing"
+          ? `Packdeck found ${expectedLeftOutPath} missing`
+          : `Packdeck still has to put back what a stopped change wrote in ${grokHome}, and that folder is gone or is another one now`;
+    const expectedMessage = `${disabledFile} could not be read (${expectedReason}), so Packdeck cannot check whether editing ${compatPath} would shift a disabled hook`;
+
+    const leaveOut = <T,>(fn: () => T): T => {
+      if (mode === "waiting-record") {
+        fs.renameSync(grokHome, away);
+        fs.mkdirSync(grokHome);
+        try {
+          return leavingOut(
+            [{ path: grokHome, error: Object.assign(new Error("replaced"), { code: "ENOENT" }), record: path.join(homes.packdeck, ".plugin-waiting.json") }],
+            fn,
+          );
+        } finally {
+          assert.deepEqual(fs.readdirSync(grokHome), [], `${mode} ${spec.rel} wrote into replaced grok`);
+          fs.rmdirSync(grokHome);
+          fs.renameSync(away, grokHome);
+        }
+      }
+      if (mode === "emptied") {
+        fs.renameSync(grokHome, away);
+        fs.mkdirSync(grokHome);
+        try {
+          return fn();
+        } finally {
+          assert.deepEqual(fs.readdirSync(grokHome), [], `${mode} ${spec.rel} wrote into emptied grok`);
+          fs.rmdirSync(grokHome);
+          fs.renameSync(away, grokHome);
+        }
+      }
+      if (mode === "plain-missing") {
+        fs.renameSync(grokHome, away);
+        try {
+          return fn();
+        } finally {
+          assert.equal(fs.lstatSync(grokHome, { throwIfNoEntry: false }), undefined, `${mode} ${spec.rel} recreated grok`);
+          fs.renameSync(away, grokHome);
+        }
+      }
+      fs.renameSync(disk, away);
+      if (mode === "linked-emptied") fs.mkdirSync(disk);
+      try {
+        return fn();
+      } finally {
+        if (mode === "linked-emptied") {
+          assert.deepEqual(fs.readdirSync(disk), [], `${mode} ${spec.rel} wrote into emptied drive`);
+          fs.rmdirSync(disk);
+        } else {
+          assert.equal(fs.lstatSync(disk, { throwIfNoEntry: false }), undefined, `${mode} ${spec.rel} recreated drive`);
+        }
+        fs.renameSync(away, disk);
+      }
+    };
+
+    return { home: ctx.home, homes, engine, grokHome, compatPath, codexPath, compatOriginal, disabledFile, expectedMessage, leaveOut };
+  };
+
+  for (const spec of COMPAT_FILES) {
+    const disLine = `global/${spec.stem}:pre_tool_use[0].hooks[1]`;
+    for (const mode of MODES) {
+      // foldersToLeaveOut leaves out a plainly missing ~/.grok only for Restore (not switches), so switches are checked
+      // for the five modes that leave ~/.grok out during switches, while Restore and restorePlan are checked for all six.
+      const switchesLeaveOut = mode !== "plain-missing";
+
+      // 1. Switch-off + single/batch/app refusal while ~/.grok is left out (with a real disabled-hooks entry waiting on the drive),
+      //    unrelated Codex hook still switches, and recovery still enforces the real disabled-hooks entry.
+      if (switchesLeaveOut) {
+        const { homes, engine, compatPath, codexPath, compatOriginal, expectedMessage, leaveOut } = setupCase(spec, mode, ["echo h0", "echo h1"], disLine);
+        const h0 = engine.hooks().find((h) => h.sourceFile === compatPath && h.command === "echo h0")!;
+        const codexHook = engine.hooks().find((h) => h.sourceFile === codexPath && h.command === "echo codex-only")!;
+
+        leaveOut(() => {
+          assert.throws(() => engine.toggleHook(h0.id, false), { message: expectedMessage }, `off ${mode} ${spec.rel}`);
+          assert.throws(() => engine.toggleHooksMany([{ id: h0.id, enabled: false }]), { message: expectedMessage }, `many off ${mode} ${spec.rel}`);
+          assert.throws(
+            () => engine.switchNamedHooks([codexHook.id, h0.id], false),
+            { message: `${h0.id} cannot be switched: ${expectedMessage}; nothing was switched` },
+            `batch off ${mode} ${spec.rel}`,
+          );
+          assert.equal(fs.readFileSync(compatPath, "utf8"), compatOriginal);
+          assert.equal(fs.readFileSync(codexPath, "utf8"), codexOriginal);
+          assert.deepEqual(loadStashedHooks(homes.packdeck), []);
+
+          // Unrelated Codex hook switches off and back on cleanly while ~/.grok is left out.
+          assert.equal(engine.toggleHook(codexHook.id, false).changed, true, `codex off ${mode} ${spec.rel}`);
+          assert.equal(engine.toggleHook(codexHook.id, true).changed, true, `codex on ${mode} ${spec.rel}`);
+          assert.equal(fs.readFileSync(codexPath, "utf8"), codexOriginal);
+        });
+
+        // Once ~/.grok returns, its real disabled-hooks entry still stops shifting echo h1.
+        assert.throws(() => engine.toggleHook(h0.id, false), new RegExp(`${disLine.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}.*shift`), `post-return shift ${mode} ${spec.rel}`);
+        assert.equal(fs.readFileSync(compatPath, "utf8"), compatOriginal);
+      }
+
+      // 2. Pre-stashed compat + Codex hooks: switch-on (when switches leave ~/.grok out), restorePlan() (--dry-run),
+      //    and restore(true) keep compat hook stashed with the exact disabled-hooks refusal while restoring Codex,
+      //    then recover cleanly once ~/.grok returns.
+      {
+        const { homes, engine, grokHome, compatPath, codexPath, compatOriginal, expectedMessage, leaveOut } = setupCase(spec, mode, ["echo h0", "echo h1"]);
+        const h0 = engine.hooks().find((h) => h.sourceFile === compatPath && h.command === "echo h0")!;
+        const codexHook = engine.hooks().find((h) => h.sourceFile === codexPath && h.command === "echo codex-only")!;
+        engine.toggleHook(h0.id, false);
+        engine.toggleHook(codexHook.id, false);
+        const stashedCompat = fs.readFileSync(compatPath, "utf8");
+        const stashedCodex = fs.readFileSync(codexPath, "utf8");
+        // Write a real disabled-hooks line on the drive before it goes away: if Restore had wrongly restored h0 while
+        // away, it would have shifted or unmasked hooks once the drive returned.
+        fs.writeFileSync(path.join(grokHome, "disabled-hooks"), `${disLine}\n`);
+
+        leaveOut(() => {
+          if (switchesLeaveOut) {
+            assert.throws(() => engine.toggleHook(h0.id, true), { message: expectedMessage }, `on ${mode} ${spec.rel}`);
+            assert.throws(() => engine.toggleHooksMany([{ id: h0.id, enabled: true }]), { message: expectedMessage }, `many on ${mode} ${spec.rel}`);
+            assert.throws(
+              () => engine.switchNamedHooks([codexHook.id, h0.id], true),
+              { message: `${h0.id} cannot be switched: ${expectedMessage}; nothing was switched` },
+              `batch on ${mode} ${spec.rel}`,
+            );
+            assert.equal(fs.readFileSync(compatPath, "utf8"), stashedCompat);
+            assert.equal(fs.readFileSync(codexPath, "utf8"), stashedCodex);
+          }
+
+          const plan = engine.restorePlan();
+          const keptCompat = plan.changes.find((c) => c.group === "kept" && c.file === compatPath);
+          assert.ok(keptCompat && keptCompat.reason?.includes("disabled-hooks could not be read"), `plan kept ${mode} ${spec.rel}: ${JSON.stringify(plan.changes)}`);
+          assert.equal(fs.readFileSync(compatPath, "utf8"), stashedCompat);
+          assert.equal(fs.readFileSync(codexPath, "utf8"), stashedCodex);
+
+          let done: ReturnType<typeof engine.restorePlan> | undefined;
+          const notices = engine.restore(true, { expect: plan.sha256, done: (told) => { done = told; } });
+          assert.deepEqual(done?.changes, plan.changes, `plan vs restore ${mode} ${spec.rel}`);
+          assert.ok(notices.some((line) => line.includes(compatPath) && line.includes(expectedMessage)), `restore notice ${mode} ${spec.rel}: ${notices.join(" | ")}`);
+          assert.equal(fs.readFileSync(codexPath, "utf8"), codexOriginal, `codex restored ${mode} ${spec.rel}`);
+          assert.equal(fs.readFileSync(compatPath, "utf8"), stashedCompat, `compat stayed stashed ${mode} ${spec.rel}`);
+          assert.deepEqual(loadStashedHooks(homes.packdeck).map((e) => e.id), [h0.id], `stash kept ${mode} ${spec.rel}`);
+        });
+
+        // Once ~/.grok returns with disLine (pre_tool_use[0].hooks[1]), restoring h0 (at index 0, shifting h1 onto index 1)
+        // is STILL blocked by the real disabled-hooks entry, proving no shift occurred while away.
+        assert.throws(() => engine.toggleHook(h0.id, true), new RegExp(`${disLine.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}.*shift`), `post-return restore shift ${mode} ${spec.rel}`);
+        // Once disabled-hooks is clear, Restore recovers the compat file byte-for-byte and empties the stash.
+        fs.rmSync(path.join(grokHome, "disabled-hooks"));
+        const recovered = engine.restore(true);
+        assert.equal(recovered.some((line) => line.includes("disabled-hooks could not be read")), false, recovered.join(" | "));
+        assert.equal(fs.readFileSync(compatPath, "utf8"), compatOriginal);
+        assert.deepEqual(loadStashedHooks(homes.packdeck), []);
+      }
+    }
+
+    // 3. Create-on-restore (stashed file removed on disk inside a non-empty folder so createdPlaces is non-empty): batch and single Restore still stop.
+    {
+      const { homes, engine, compatPath, codexPath, compatOriginal, expectedMessage, leaveOut } = setupCase(spec, "emptied", ["echo only"]);
+      fs.writeFileSync(path.join(path.dirname(compatPath), "keep.txt"), "keep\n");
+      fs.writeFileSync(path.join(path.dirname(codexPath), "keep.txt"), "keep\n");
+      const only = engine.hooks().find((h) => h.sourceFile === compatPath && h.command === "echo only")!;
+      const codexHook = engine.hooks().find((h) => h.sourceFile === codexPath && h.command === "echo codex-only")!;
+      engine.toggleHook(only.id, false);
+      engine.toggleHook(codexHook.id, false);
+      fs.rmSync(compatPath);
+      fs.rmSync(codexPath);
+
+      leaveOut(() => {
+        assert.throws(() => engine.toggleHook(only.id, true), { message: expectedMessage }, `create on ${spec.rel}`);
+        assert.throws(
+          () => engine.switchNamedHooks([codexHook.id, only.id], true),
+          { message: `${only.id} cannot be switched: ${expectedMessage}; nothing was switched` },
+          `create batch ${spec.rel}`,
+        );
+        assert.equal(fs.existsSync(compatPath), false);
+        assert.equal(fs.existsSync(codexPath), false);
+
+        const plan = engine.restorePlan();
+        assert.ok(plan.changes.some((c) => c.group === "kept" && c.file === compatPath && c.reason?.includes("disabled-hooks could not be read")), spec.rel);
+        const notices = engine.restore(true, { expect: plan.sha256 });
+        assert.ok(notices.some((line) => line.includes(compatPath) && line.includes(expectedMessage)), notices.join(" | "));
+        assert.deepEqual(JSON.parse(fs.readFileSync(codexPath, "utf8")).hooks, JSON.parse(codexOriginal).hooks);
+        assert.equal(fs.existsSync(compatPath), false);
+        assert.deepEqual(loadStashedHooks(homes.packdeck).map((e) => e.id), [only.id]);
+      });
+
+      const recovered = engine.restore(true);
+      assert.equal(recovered.some((line) => line.includes("disabled-hooks could not be read")), false, recovered.join(" | "));
+      assert.equal(fs.existsSync(compatPath), true);
+      assert.deepEqual(JSON.parse(fs.readFileSync(compatPath, "utf8")).hooks, JSON.parse(compatOriginal).hooks);
+      assert.deepEqual(loadStashedHooks(homes.packdeck), []);
+    }
+
+    // 4. Negative controls: an empty or missing ~/.grok with NOTHING on record in Packdeck is not left out, so compat hooks switch and restore cleanly.
+    for (const unrecorded of ["empty", "missing"] as const) {
+      const { home, homes, write, engine } = openFixture(t, `packdeck-compat-unrecorded-${unrecorded}-${spec.stem}-`);
+      if (unrecorded === "missing") fs.rmSync(homes.grok, { recursive: true, force: true });
+      const compatPath = path.join(home, spec.rel);
+      const compatOriginal = makeGroupJson(spec, ["echo h0", "echo h1"]);
+      write(spec.rel, compatOriginal);
+      const h0 = engine.hooks().find((h) => h.sourceFile === compatPath && h.command === "echo h0")!;
+      assert.equal(engine.toggleHook(h0.id, false).changed, true, `${unrecorded} off ${spec.rel}`);
+      assert.equal(engine.toggleHook(h0.id, true).changed, true, `${unrecorded} on ${spec.rel}`);
+      assert.equal(fs.readFileSync(compatPath, "utf8"), compatOriginal);
+      engine.toggleHook(h0.id, false);
+      const notices = engine.restore(true);
+      assert.equal(notices.some((line) => line.includes("disabled-hooks could not be read")), false, notices.join(" | "));
+      assert.equal(fs.readFileSync(compatPath, "utf8"), compatOriginal);
+      assert.deepEqual(loadStashedHooks(homes.packdeck), []);
+    }
   }
 });
