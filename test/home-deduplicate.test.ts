@@ -10,6 +10,7 @@ import { defaultHomes } from "../src/paths.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { loadState, saveState } from "../src/store.ts";
 import { agents, readJson } from "./agent-commands.ts";
+import { seedAntigravityHookCopy } from "./antigravity-hook-copy.ts";
 import { closed, passesThrough } from "./agent-folders.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
 import { canLinkFiles, contents } from "./link-swap.ts";
@@ -32,6 +33,12 @@ function hookPack(dir: string, name = "guard", command = 'node "${CLAUDE_PLUGIN_
     hooks: { PreToolUse: [{ hooks: [{ type: "command", command }] }] },
   }));
   return pack;
+}
+
+function seedAntigravityGuard(engine: ReturnType<typeof openEngine>, profile: string, folder: string, script: string) {
+  const hook = engine.parts(profile).find((part) => part.kind === "hook");
+  assert.ok(hook);
+  seedAntigravityHookCopy(folder, script, hook);
 }
 
 function pluginAndSkillPack(dir: string, withSkillHook = true) {
@@ -113,7 +120,7 @@ async function openDetails(doc: Document, refresh: () => void, waitFor?: RegExp)
 }
 
 test("Home hides Deduplicate for former Antigravity copies, personal overlaps, two-profile clashes, shadows, and report-only warnings", async (t) => {
-  const { doc, dir, requests, refresh } = await setup(t);
+  const { doc, dir, service, requests, refresh } = await setup(t);
   const own = path.join(dir, "guard.mjs");
   write(own, "process.exit(0);\n");
   const pack = hookPack(dir, "guard");
@@ -126,7 +133,7 @@ test("Home hides Deduplicate for former Antigravity copies, personal overlaps, t
   requests["packdeck.profile.switch"]({ name: "Work", enabled: true });
 
   const copy = path.join(dir, "gemini", "plugins", "pd-work");
-  fs.cpSync(path.join(dir, "packdeck", "generated", "marketplace", "plugins", "pd-work"), copy, { recursive: true });
+  seedAntigravityGuard(service, "Work", copy, own);
   requests["packdeck.profile.switch"]({ name: "Work", enabled: false });
   requests["packdeck.profile.rename"]({ name: "Work", nextName: "Daily" });
   requests["packdeck.profile.switch"]({ name: "Daily", enabled: true });
@@ -178,7 +185,7 @@ test("Home marks owned switched-off Antigravity copies fixable, names the qualif
   engine.on("Alpha");
 
   const copy = path.join(homes.gemini, "plugins", "pd-alpha");
-  fs.cpSync(path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-alpha"), copy, { recursive: true });
+  seedAntigravityGuard(engine, "Alpha", copy, own);
   const personal = JSON.stringify({ hooks: { PreToolUse: [{ hooks: [{ type: "command", command: `node ${JSON.stringify(own)}` }] }] } });
   write(path.join(homes.gemini, "hooks.json"), personal);
 
@@ -473,12 +480,13 @@ test("bounded check: Home offers Deduplicate exactly when running it changes a l
         box.engine.createProfile("Work");
         box.engine.addToProfile("Work", pack.id);
         box.engine.on("Work");
-        fs.cpSync(path.join(box.homes.packdeck, "generated", "marketplace", "plugins", "pd-work"), path.join(box.homes.gemini, "plugins", "pd-work"), { recursive: true });
+        const own = path.join(box.root, "guard.mjs");
+        write(own, "process.exit(0);\n");
+        seedAntigravityGuard(box.engine, "Work", path.join(box.homes.gemini, "plugins", "pd-work"), own);
         box.engine.off("Work");
         box.engine.renameProfile("Work", "Daily");
         box.engine.on("Daily");
-        write(path.join(box.homes.gemini, "hooks.json"), JSON.stringify({ hooks: { PreToolUse: [{ hooks: [{ type: "command", command: 'node "' + path.join(box.root, "guard.mjs") + '"' }] }] } }));
-        write(path.join(box.root, "guard.mjs"), "process.exit(0);\n");
+        write(path.join(box.homes.gemini, "hooks.json"), JSON.stringify({ hooks: { PreToolUse: [{ hooks: [{ type: "command", command: 'node "' + own + '"' }] }] } }));
       },
     },
     {
