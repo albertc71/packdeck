@@ -1103,6 +1103,7 @@ test("packdeck hooks with --harness refuses a change Grok Build may also read wh
     const { home, engine } = profilesOff(t);
     engine.on("Daily");
     const at = path.join(home, ".grok");
+    fs.writeFileSync(path.join(home, ".cursor/hooks.json"), JSON.stringify({ version: 1, hooks: { preToolUse: [{ command: "npm run format" }] } }));
     fs.mkdirSync(path.join(home, ".cursor/hooks"));
     fs.writeFileSync(path.join(home, ".cursor/hooks/audit.sh"), "#!/bin/sh\ngit diff --check\n");
     const hooks = JSON.parse(packdeck(home, "hooks", "list", "--json").stdout) as Array<{ id: string; command?: string; sourceFile: string }>;

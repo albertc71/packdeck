@@ -193,7 +193,7 @@ function leavesOutAgents(t: TestContext, empty: boolean): void {
       const sharedReaders = ["claude", "codex", "antigravity", "grok", "cursor", "copilot", "kimi", "opencode"];
       assert.ok(app.hooks.every(({ rootId }) => rootId !== "agents"), `shared hooks are not listed, ${label}`);
       for (const [records, name, folder, readers] of [
-        [app.hooks, "npm run lint", ".claude", ["claude", "grok"]], [app.hooks, "npm run format", ".cursor", ["cursor", "grok"]],
+        [app.hooks, "npm run lint", ".claude", ["claude", "grok"]], [app.hooks, "npm run format", ".cursor", ["cursor"]],
         [app.subagents, "reviewer", ".claude", ["claude", "grok"]], [app.subagents, "planner", ".cursor", ["cursor", "grok"]],
         [app.subagents, "researcher", ".agents", sharedReaders],
       ] as const) {

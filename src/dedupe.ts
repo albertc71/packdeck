@@ -7,6 +7,14 @@ import path from "node:path";
 import { agentPluginHooksSchema } from "./agent-plugin-format.ts";
 import { approvedNow, loadApprovals, type Approval } from "./approvals.ts";
 import { codexAcceptsHooksJsonText } from "./codex-hooks.ts";
+import {
+  grokCursorFlatFileAccepted,
+  grokRunsCursorFlatEntry,
+  isCursorShadowedByEarlierGrokJson,
+  readGrokAllowManagedHooksOnly,
+  readGrokCursorHookEntries,
+  stripUtf8Bom,
+} from "./grok-cursor-hooks.ts";
 import { COPY_HARNESSES, givenHarnesses } from "./copy-switches.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { HARNESSES, agentName, harnessSpec, loadsSkillAt } from "./harness-registry.ts";
@@ -1503,7 +1511,7 @@ function readJsonSafe(
   harness?: HarnessId,
   within?: string,
   planned?: PlannedSkills,
-  opts?: { strictUtf8?: boolean; accept?: (text: string, parsed: Record<string, unknown>) => boolean },
+  opts?: { strictUtf8?: boolean; stripBom?: boolean; accept?: (text: string, parsed: Record<string, unknown>) => boolean; onBytes?: (bytes: Buffer) => void },
 ): Record<string, unknown> | null {
   const lstat = planned ? undefined : within !== undefined ? lstatIf(filePath) : fs.lstatSync(filePath, { throwIfNoEntry: false });
   if (!planned && !lstat) return null;
@@ -1516,6 +1524,7 @@ function readJsonSafe(
         pushWarningOnce(warnings, { code: "unreadable-path", harness, path: filePath, message: `${filePath} is not valid UTF-8` });
         return null;
       }
+      opts.onBytes?.(bytes);
       text = bytes.toString("utf8");
     } else {
       text = typeof source === "string" ? readRegularText(source) : source.toString("utf8");
@@ -1525,6 +1534,7 @@ function readJsonSafe(
     if (lstat) pushLinkWarning(warnings, filePath, error, harness, lstat.isSymbolicLink());
     return null;
   }
+  if (opts?.stripBom) text = stripUtf8Bom(text);
   try {
     const raw = JSON.parse(text);
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
@@ -1548,11 +1558,12 @@ function extractHooksFromObject(
   fromPlugin = pluginRoot !== undefined,
   anyLauncher = false,
   readScript?: ScriptReader,
+  onItem?: (item: DedupeItem, info: { event: string; flatEntry: boolean; entry: Record<string, unknown> }) => void,
 ): void {
   const hooksVal = obj.hooks;
   if (!hooksVal || typeof hooksVal !== "object" || Array.isArray(hooksVal)) return;
   let index = 0;
-  const pushHook = (event: string, matcher: string, record: Record<string, unknown>, group?: Record<string, unknown>): void => {
+  const pushHook = (event: string, matcher: string, record: Record<string, unknown>, flatEntry: boolean, group?: Record<string, unknown>): void => {
     const hookType = typeof record.type === "string" ? record.type : typeof record.url === "string" ? "http" : "command";
     const command = typeof record.command === "string" ? record.command : undefined;
     const explicitArgs = Array.isArray(record.args)
@@ -1583,7 +1594,7 @@ function extractHooksFromObject(
     const everywhere = reading?.everywhere, claude = rootId === "claude" ? reading?.claude : null;
     const identity = identityWith(everywhere);
     const name = `${normalizeHookEvent(event)}:${matcher || "*"}:${rawTarget.trim()}`;
-    items.push({
+    const item: DedupeItem = {
       id: `root:${rootId}:hook:${index++}:${identity.sha256.slice(0, 12)}`,
       kind: "hook",
       name,
@@ -1594,7 +1605,9 @@ function extractHooksFromObject(
       ...(claude && claude !== everywhere ? { claudeIdentity: identityWith(claude) } : {}),
       ...(rawTarget !== written ? { asksFirst: true } : {}),
       hookMeta: { event: normalizeHookEvent(event), matcher: matcher.trim(), hookType, target: rawTarget.trim() },
-    });
+    };
+    onItem?.(item, { event, flatEntry, entry: flatEntry ? record : (group ?? record) });
+    items.push(item);
   };
   for (const [event, value] of Object.entries(hooksVal as Record<string, unknown>)) {
     const groups = Array.isArray(value) ? value : [];
@@ -1604,10 +1617,10 @@ function extractHooksFromObject(
       const matcher = typeof rec.matcher === "string" ? rec.matcher : "";
       if (Array.isArray(rec.hooks)) {
         for (const inner of rec.hooks) {
-          if (inner && typeof inner === "object") pushHook(event, matcher, inner as Record<string, unknown>, rec);
+          if (inner && typeof inner === "object") pushHook(event, matcher, inner as Record<string, unknown>, false, rec);
         }
       } else if (typeof rec.command === "string" || typeof rec.url === "string") {
-        pushHook(event, matcher, rec);
+        pushHook(event, matcher, rec, true);
       }
     }
   }
@@ -2776,8 +2789,42 @@ function readRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, rea
     if (parsed) extractHooksFromObject(parsed, "claude", file, items, homes.claude, hookHome);
   }
   const cursorHooks = path.join(resolvedHomes.cursor, "hooks.json");
-  const cursorParsed = readJsonSafe(cursorHooks, warnings, "cursor", homeScope);
-  if (cursorParsed) extractHooksFromObject(cursorParsed, "cursor", cursorHooks, items, path.dirname(cursorHooks), hookHome);
+  let cursorBytes: Buffer | undefined;
+  const cursorParsed = readJsonSafe(cursorHooks, warnings, "cursor", homeScope, undefined, {
+    strictUtf8: true,
+    stripBom: true,
+    onBytes: (bytes) => { cursorBytes = bytes; },
+  });
+  if (cursorParsed) {
+    const grokAllowManagedOnly = readGrokAllowManagedHooksOnly(homes, { readSettings });
+    const grokCursorFlatFeature = grokCompat.cursor.hooks && grokAllowManagedOnly === false
+      ? readGrokCursorHookEntries(homes, { readSettings })
+      : false;
+    const cursorShadowed = grokCompat.cursor.hooks && grokAllowManagedOnly === false
+      && isCursorShadowedByEarlierGrokJson(homes, cursorHooks, grokCompat.claude.hooks);
+    const cursorFlatFileAccepted = grokCursorFlatFeature === true && !cursorShadowed
+      && cursorBytes !== undefined && grokCursorFlatFileAccepted(cursorBytes, cursorHooks);
+    extractHooksFromObject(
+      cursorParsed,
+      "cursor",
+      cursorHooks,
+      items,
+      path.dirname(cursorHooks),
+      hookHome,
+      undefined,
+      false,
+      false,
+      undefined,
+      (item, { event, flatEntry, entry }) => {
+        const grokRuns = grokCompat.cursor.hooks && grokAllowManagedOnly === false && (
+          flatEntry
+            ? grokCursorFlatFeature === true && grokRunsCursorFlatEntry(event, entry, cursorFlatFileAccepted)
+            : grokEventSpec(event) !== null
+        );
+        if (!grokRuns) item.disabledIn = [...(item.disabledIn ?? []), "grok"];
+      },
+    );
+  }
 
   const codexHooks = path.join(homes.codex, "hooks.json");
   const codexParsed = readJsonSafe(codexHooks, warnings, "codex", homeScope, undefined, { strictUtf8: true, accept: codexAcceptsHooksJsonText });

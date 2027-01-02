@@ -54,7 +54,12 @@ async function setupHookPanel(t: import("node:test").TestContext, opts: { withSy
   );
   fs.writeFileSync(at(".agents/hooks.json"), bash("shared"), "utf8");
   if (opts.withCursorHook) {
-    fs.writeFileSync(at(".cursor/hooks.json"), `${JSON.stringify({ version: 1, hooks: { beforeShellExecution: [{ command: "echo cursor" }] } }, null, 2)}\n`, "utf8");
+    fs.writeFileSync(
+      at(".grok/config.toml"),
+      '[features]\ncursor_hook_entries = true\n\n[skills]\ndisabled = []\n\n[[hooks.pre_tool_use]]\nname = "grok-check"\nmatcher = "Bash"\ncommand = "echo grok-ok"\n',
+      "utf8",
+    );
+    fs.writeFileSync(at(".cursor/hooks.json"), `${JSON.stringify({ version: 1, hooks: { preToolUse: [{ command: "echo cursor" }] } }, null, 2)}\n`, "utf8");
   }
   fs.writeFileSync(at(".pi/agent/settings.json"), '{\n  "extensions": []\n}\n', "utf8");
   fs.writeFileSync(at(".config/opencode/plugins/notify.ts"), "export default function () {}\n", "utf8");

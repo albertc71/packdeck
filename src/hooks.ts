@@ -20,6 +20,19 @@ import {
 } from "./apply.ts";
 import { programKind } from "./checks.ts";
 import { codexAcceptsHooksJson } from "./codex-hooks.ts";
+import {
+  cursorHooksPathIsSymlink,
+  GROK_CURSOR_FLAT_EVENTS,
+  grokCursorFlatEntryFieldsValid,
+  grokCursorFlatFileAccepted,
+  grokRunsCursorFlatEntry,
+  grokSupportsCursorMatcher,
+  isCursorShadowedByEarlierGrokJson,
+  isStrictUtf8JsonObject,
+  readGrokAllowManagedHooksOnly,
+  readGrokCursorHookEntries,
+  stripUtf8Bom,
+} from "./grok-cursor-hooks.ts";
 import { publicHookRecord } from "./hook-env.ts";
 import { closedBy, closedFolderCliCode, couldNotOpen, folderEntries, isLeftOut, isShowing, leftOutAt, leftOutItem, leftOutSwitch, outermostClosed, refuseLeftOut, reportClosedEntry, type ClosedFolder } from "./closed-folders.ts";
 import { parseHookBackground, parseHookOnFailure } from "./hook-blocking.ts";
@@ -34,6 +47,7 @@ import {
   comparableMatcher,
   enabledAntigravityGroup,
   firstLineGives,
+  grokEventSpec,
   grokJsonHookNames,
   grokPolicyFiles,
   grokTomlHookNames,
@@ -243,26 +257,7 @@ function readPiExtensionExclusions(piHome: string): string[] {
 }
 
 function readAllowManagedHooksOnly(homes: Homes, { skipLeftOut = false } = {}): boolean | null {
-  let unknown = false;
-  for (const file of grokPolicyFiles(homes)) {
-    if (skipLeftOut && isLeftOut(file)) continue;
-    const text = safeReadText(file, true);
-    if (text && settingsRead(file, () => managedHooksOnly(text), () => false)) return true;
-    if (unreadInLibrary(file)) unknown = true;
-  }
-  return unknown ? null : false;
-}
-
-function managedHooksOnly(text: string): boolean {
-  for (const stmt of tomlStatements(text)) {
-    if ("header" in stmt || !stmt.keys || stmt.keys.length === 0) continue;
-    const lastKey = stmt.keys[stmt.keys.length - 1];
-    if (lastKey !== "allow_managed_hooks_only" && lastKey !== "allowManagedHooksOnly") continue;
-    const lineEnd = text.indexOf("\n", stmt.valueStart);
-    const rawLine = text.slice(stmt.valueStart, lineEnd < 0 ? text.length : lineEnd);
-    if (rawLine.replace(/#.*$/, "").trim() === "true") return true;
-  }
-  return false;
+  return readGrokAllowManagedHooksOnly(homes, { skipLeftOut });
 }
 
 function isSignedUserRequirements(grokHome: string, reqFile: string, text: string): boolean | null {
@@ -3455,7 +3450,7 @@ export function restoreAllStashedHooks(
   try {
     const stashed = readStashedHooksStrict(home);
     const readBy = scopedAgent !== null && stashed.length ? hookReaders(homes, home) : [];
-    entries = stashed.filter((entry) => scopedAgent === null || exclusiveOwner(entry, hookReadersAt(readBy, entry.sourceFile)) === scopedAgent);
+    entries = stashed.filter((entry) => scopedAgent === null || exclusiveOwner(entry, hookReadersAt(readBy, entry.sourceFile, stashedHookReaderEntry(entry))) === scopedAgent);
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
     run?.note("kept", "stashed hooks", path.join(home, STASH_FILE), msg);
@@ -3503,6 +3498,8 @@ function scanStandardJsonHookFile(
     rootId: string;
     packId: string;
     harnesses: HarnessId[];
+    entryHarnesses?: (entry: { rawEvent: string; flatEntry: boolean; group: Record<string, unknown> }) => HarnessId[];
+    noteFileReaders?: (records: HookRecord[] | FoundCommands) => void;
     mayReadGrok?: ClosedFolder;
     storage: "inline-json" | "standalone-file";
     grokStem?: string;
@@ -3521,7 +3518,8 @@ function scanStandardJsonHookFile(
     parsed?: NonNullable<ReturnType<typeof parseJsonOrJsonc>>;
   },
 ): void {
-  noteReaders(opts.records, filePath, opts.harnesses, false, opts.mayReadGrok);
+  if (opts.noteFileReaders) opts.noteFileReaders(opts.records);
+  else noteReaders(opts.records, filePath, opts.harnesses, false, opts.mayReadGrok);
   const settings = opts.rootId === "claude" && opts.storage === "inline-json";
   const text = opts.parsed ? null : safeReadText(filePath, settings);
   const parsed = opts.parsed ?? (text ? parseJsonOrJsonc(text) : null);
@@ -3573,7 +3571,8 @@ function scanStandardJsonHookFile(
         const grokHookName = !flatEntry && grokNames ? grokNames.get(`${rawEvent}\0${groupIndex}\0${hookIndex}`) : undefined;
         const id = makeStableInlineId(opts.rootId, relPath, rawEvent, identity.idHash.slice(0, 8), opts.seenIds, opts.reservedIds);
         const name = `${normEvent}:${matcher || "*"}:${(details.command ?? details.url ?? "").trim()}`;
-        const states: HarnessEntityState[] = opts.harnesses.map((harness) => {
+        const entryHarnesses = opts.entryHarnesses ? opts.entryHarnesses({ rawEvent, flatEntry, group }) : opts.harnesses;
+        const states: HarnessEntityState[] = entryHarnesses.map((harness) => {
           if (harness === "grok" && opts.grokStem) {
             if (opts.allowManagedOnly === null) return unknownPolicy();
             if (opts.allowManagedOnly) {
@@ -3670,7 +3669,7 @@ function scanStandardJsonHookFile(
           ...(flatEntry ? { flatEntry: true } : {}),
           sourceFile: filePath,
           relativePath: relPath,
-          harnesses: opts.harnesses,
+          harnesses: entryHarnesses,
           states,
           ...(unsupportedConditions.length > 0 ? { unsupportedConditions } : {}),
           sha256: identity.sha256,
@@ -5257,6 +5256,33 @@ class FoundCommands {
   }
 }
 
+export interface HookReaderEntry {
+  id?: string;
+  rawEvent?: string;
+  event?: string;
+  matcher?: string;
+  flatEntry?: boolean;
+  kind?: HookKind;
+  command?: string;
+  groupIndex?: number;
+  stashed?: boolean;
+  entryJson?: Record<string, unknown>;
+}
+
+export function stashedHookReaderEntry(entry: StashedHookEntry): HookReaderEntry {
+  return {
+    id: entry.id,
+    rawEvent: entry.event,
+    event: entry.event,
+    matcher: entry.matcher,
+    flatEntry: entry.flatEntry,
+    kind: entry.hookSnapshot.kind,
+    command: entry.hookSnapshot.command,
+    stashed: true,
+    entryJson: entry.entryJson,
+  };
+}
+
 // The agents that read one settings or extension file, or a folder whose entries are hooks, now, whether or not it is there.
 // places: what they go through to open the file, or the folder and each link in it. folder: where the folder really is,
 // since a hook that is switched off is no longer an entry in it.
@@ -5265,15 +5291,24 @@ interface HookReaders {
   places: string[];
   folder?: string;
   mayReadGrok?: ClosedFolder;
+  includesEntry?: (entry: HookReaderEntry) => boolean;
 }
 
-function noteReaders(records: HookRecord[] | FoundCommands, at: string, agents: HarnessId[], folder = false, mayReadGrok?: ClosedFolder): void {
+function noteReaders(
+  records: HookRecord[] | FoundCommands,
+  at: string,
+  agents: HarnessId[],
+  folder = false,
+  mayReadGrok?: ClosedFolder,
+  includesEntry?: (entry: HookReaderEntry) => boolean,
+): void {
   if (Array.isArray(records) || !records.readBy) return;
   const places = linkPlaces(at);
   const entry: HookReaders = folder
     ? { agents, places: [...places, ...linksIn(at).flatMap(linkPlaces)], folder: places.at(-1) }
     : { agents, places };
   if (mayReadGrok) entry.mayReadGrok = mayReadGrok;
+  if (includesEntry) entry.includesEntry = includesEntry;
   records.readBy.push(entry);
 }
 
@@ -5283,16 +5318,17 @@ export function hookReaders(homes: Homes, home: string): HookReaders[] {
   return readBy;
 }
 
-function hookFileEntries(readBy: HookReaders[], file: string): HookReaders[] {
+function hookFileEntries(readBy: HookReaders[], file: string, entry?: HookReaderEntry): HookReaders[] {
   const hookFolder = sameSpelling(linkPlaces(path.dirname(file)).at(-1)!);
   const place = path.join(hookFolder, sameSpelling(path.basename(file)));
-  return readBy.filter(({ places, folder }) => {
-    return (folder !== undefined && sameSpelling(folder) === hookFolder) || places.some((at) => insideRoot(sameSpelling(at), [place]));
+  return readBy.filter(({ places, folder, includesEntry }) => {
+    const matchesFile = (folder !== undefined && sameSpelling(folder) === hookFolder) || places.some((at) => insideRoot(sameSpelling(at), [place]));
+    return matchesFile && (!entry || !includesEntry || includesEntry(entry));
   });
 }
 
-export function hookReadersAt(readBy: HookReaders[], file: string): Set<HarnessId> {
-  return new Set(hookFileEntries(readBy, file).flatMap(({ agents }) => agents));
+export function hookReadersAt(readBy: HookReaders[], file: string, entry?: HookReaderEntry): Set<HarnessId> {
+  return new Set(hookFileEntries(readBy, file, entry).flatMap(({ agents }) => agents));
 }
 
 const hookAgentList = new Intl.ListFormat("en-GB");
@@ -5336,7 +5372,7 @@ function hookFileReaders(readBy: HookReaders[], hook: HookRecord, enabled: boole
   const state = hook.states.find((item) => item.harness === harness);
   if (!state || (state.mode !== "stash" && state.mode !== "quarantine")) return null;
   if (enabled !== Boolean(hook.stashed || hook.quarantined)) return null;
-  return hookFileEntries(readBy, hook.sourceFile);
+  return hookFileEntries(readBy, hook.sourceFile, hook);
 }
 
 // Which agents the app must name before it switches this hook for harness, or null when no other agent reads it.
@@ -5417,7 +5453,9 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[], u
 function scanInstalledHooks(homes: Homes, home: string, records: FoundCommands): FoundCommands;
 function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | FoundCommands, unopened?: DiscoverOptions["unopened"], reject?: AntigravityRejectionReader): HookRecord[] | FoundCommands {
   const seenIds = new Map<string, number>();
-  const reservedIds = new Set(loadStashedHooks(home).map((item) => item.id));
+  const stashedEntries = loadStashedHooks(home);
+  const reservedIds = new Set(stashedEntries.map((item) => item.id));
+  const stashedById = new Map(stashedEntries.map((item) => [item.id, item]));
   const resolved = resolveHarnessHomes(homes);
   const { state, error: stateError } = Array.isArray(records) ? readState(home) : { state: { version: 1, files: {}, takeovers: [] } as StateFile, error: undefined };
   const grokDisabledFile = path.join(homes.grok, "disabled-hooks");
@@ -5669,21 +5707,79 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
   }
   if (wantsReaders) scanOpenCodePlugins(resolved.opencode, records, unopened);
 
-  const cursorHarnesses: HarnessId[] = grokExists && grokCompat.cursor.hooks && allowManagedOnly === false
-    ? ["cursor", "grok"]
-    : ["cursor"];
-  const cursorMayReadGrok = grokLeftOut && cursorHarnesses.includes("grok") ? grokLeftOut : undefined;
-  scanStandardJsonHookFile(path.join(resolved.cursor, "hooks.json"), {
+  const grokCanReadCursor = grokExists && grokCompat.cursor.hooks && allowManagedOnly === false;
+  const cursorHarnesses: HarnessId[] = grokCanReadCursor ? ["cursor", "grok"] : ["cursor"];
+  const cursorMayReadGrok = grokLeftOut && grokCanReadCursor ? grokLeftOut : undefined;
+  const cursorHooksFile = path.join(resolved.cursor, "hooks.json");
+  const cursorHooksBytes = safeReadBytes(cursorHooksFile);
+  const cursorParsed = cursorHooksBytes
+    ? parseJsonOrJsonc(stripUtf8Bom(cursorHooksBytes.toString("utf8")))
+    : null;
+  const cursorStrictJson = cursorHooksBytes !== null && isStrictUtf8JsonObject(cursorHooksBytes);
+  const grokCursorFlatFeature = !grokCanReadCursor
+    ? false
+    : grokLeftOut
+      ? true
+      : cursorHooksBytes !== null || forReaders
+        ? readGrokCursorHookEntries(homes, { skipLeftOut: forReaders })
+        : false;
+  const cursorShadowed = grokCanReadCursor && !grokLeftOut && cursorHooksBytes !== null
+    && isCursorShadowedByEarlierGrokJson(homes, cursorHooksFile, grokCompat.claude.hooks);
+  const cursorFlatFileAccepted = grokCanReadCursor && grokCursorFlatFeature === true && !cursorShadowed
+    && cursorHooksBytes !== null && grokCursorFlatFileAccepted(cursorHooksBytes, cursorHooksFile);
+  const cursorHooksMap = cursorParsed && isRecord(cursorParsed.value) && isRecord(cursorParsed.value.hooks)
+    ? cursorParsed.value.hooks
+    : null;
+  const grokReadsCursorEntry = (rawEvent: string, flatEntry: boolean, group: Record<string, unknown>): boolean => {
+    if (!grokCanReadCursor) return false;
+    if (!flatEntry) return cursorStrictJson && grokEventSpec(rawEvent) !== null;
+    return grokCursorFlatFeature === true && grokRunsCursorFlatEntry(rawEvent, group, cursorFlatFileAccepted);
+  };
+  const grokReadsCursorReaderEntry = (entry: HookReaderEntry): boolean => {
+    const rawEvent = entry.rawEvent ?? entry.event ?? "";
+    if (!entry.flatEntry) {
+      return grokEventSpec(rawEvent) !== null && (Boolean(entry.stashed) || cursorStrictJson);
+    }
+    if (grokCursorFlatFeature !== true) return false;
+    if (entry.stashed) {
+      if (cursorShadowed) return false;
+      if (!GROK_CURSOR_FLAT_EVENTS.has(rawEvent)) return false;
+      if (entry.kind !== "command" || !(entry.command ?? "").trim()) return false;
+      if (cursorHooksPathIsSymlink(cursorHooksFile) !== false) return false;
+      if (cursorHooksBytes !== null && !cursorFlatFileAccepted) return false;
+      const stashedJson = entry.entryJson ?? (entry.id ? stashedById.get(entry.id)?.entryJson : undefined);
+      if (stashedJson) {
+        if (!grokRunsCursorFlatEntry(rawEvent, stashedJson, true)) return false;
+        if (!grokCursorFlatEntryFieldsValid(stashedJson, true)) return false;
+      } else if (entry.matcher !== undefined && !grokSupportsCursorMatcher(entry.matcher)) {
+        return false;
+      }
+      return true;
+    }
+    const groups = cursorHooksMap && Array.isArray(cursorHooksMap[rawEvent]) ? cursorHooksMap[rawEvent] : null;
+    const rawGroup = groups && entry.groupIndex !== undefined && isRecord(groups[entry.groupIndex]) ? groups[entry.groupIndex] as Record<string, unknown> : null;
+    if (rawGroup) return grokRunsCursorFlatEntry(rawEvent, rawGroup, cursorFlatFileAccepted);
+    return cursorFlatFileAccepted && GROK_CURSOR_FLAT_EVENTS.has(rawEvent) && entry.kind === "command" && Boolean((entry.command ?? "").trim());
+  };
+  scanStandardJsonHookFile(cursorHooksFile, {
     rootId: "cursor",
     packId: "installed:cursor",
-    harnesses: cursorHarnesses,
-    mayReadGrok: cursorMayReadGrok,
+    harnesses: ["cursor"],
+    entryHarnesses: ({ rawEvent, flatEntry, group }) =>
+      grokReadsCursorEntry(rawEvent, flatEntry, group) ? ["cursor", "grok"] : ["cursor"],
+    noteFileReaders: (target) => {
+      noteReaders(target, cursorHooksFile, ["cursor"]);
+      if (grokCanReadCursor) {
+        noteReaders(target, cursorHooksFile, ["grok"], false, cursorMayReadGrok, grokReadsCursorReaderEntry);
+      }
+    },
     storage: "inline-json",
     state,
     relativeBase: resolved.cursor,
     seenIds,
     reservedIds,
     records,
+    ...(cursorParsed ? { parsed: cursorParsed } : {}),
   });
   scanStandaloneHookDirectory(path.join(resolved.cursor, "hooks"), {
     rootId: "cursor",
