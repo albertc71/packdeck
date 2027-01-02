@@ -25,6 +25,7 @@ import { closedBy, couldNotOpen, folderEntries, isLeftOut, isShowing, leftOutAt,
 import { parseHookBackground, parseHookOnFailure } from "./hook-blocking.ts";
 import { COPY_HARNESSES } from "./copy-switches.ts";
 import {
+  antigravityGroupRejection,
   antigravityRuns,
   cannotCheckPlugins,
   canonicalHookIdentity,
@@ -3677,52 +3678,6 @@ export function* antigravityGroupHooks(groupVal: Record<string, unknown>) {
       }
     }
   }
-}
-
-function antigravityField(record: unknown, field: string): unknown {
-  if (!isRecord(record)) return undefined;
-  // Go decodes these scalar fields case-insensitively and leaves the previous value alone on null.
-  return Object.entries(record).findLast(([key, value]) => key.toLowerCase() === field && value !== null)?.[1];
-}
-
-function antigravityCommandRejection(handler: unknown, at: string, flat = false): string | undefined {
-  const type = antigravityField(handler, "type");
-  if (type === "http") return `${at}: HTTP hooks are not supported`;
-  if (type != null && type !== "" && type !== "command") return undefined;
-  const command = antigravityField(handler, "command");
-  if (typeof command === "string" && command !== "") return undefined;
-  if (command !== undefined && typeof command !== "string") return `${at}: command must be a string`;
-  return flat ? `${at}: put a command directly in the entry, not inside a hooks list` : `${at}: a command is required`;
-}
-
-// In agy 1.6.5 a malformed supported handler rejects the whole file, even inside a disabled group.
-// This detects confirmed rejections, not every setting the agent might validate or every hook that can run.
-function antigravityGroupRejection(doc: Record<string, unknown>): string | undefined {
-  for (const [name, group] of Object.entries(doc)) {
-    const at = JSON.stringify(name);
-    if (Array.isArray(group)) return `${at}: put the event inside a named hook group`;
-    if (!isRecord(group)) continue;
-    const enabled = antigravityField(group, "enabled");
-    if (enabled != null && typeof enabled !== "boolean") return `${at}: enabled must be true or false`;
-    for (const [event, entries] of Object.entries(group)) {
-      if (!antigravityRuns(event) || !Array.isArray(entries)) continue;
-      const grouped = antigravityHookGrouped(displayHookEvent(event));
-      for (const [i, entry] of entries.entries()) {
-        const slot = `${at} ${event}[${i}]`;
-        const handlers = antigravityField(entry, "hooks");
-        if (grouped && Array.isArray(handlers)) {
-          for (const [j, handler] of handlers.entries()) {
-            const reason = antigravityCommandRejection(handler, `${slot}.hooks[${j}]`);
-            if (reason) return reason;
-          }
-        } else if (!grouped) {
-          const reason = antigravityCommandRejection(entry, slot, Array.isArray(handlers));
-          if (reason) return reason;
-        }
-      }
-    }
-  }
-  return undefined;
 }
 
 type AntigravityRejectionReader = (rejection: AntigravityHookFileRejection) => void;
