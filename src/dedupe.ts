@@ -2955,8 +2955,23 @@ export function buildProfileItems(
           if ((hook.inText && !(skillHooks && isWhole)) || !approvedNow([...approvals], hook)) continue;
           seenHooks.add(hook.id);
           const claudeResult = targetEntry(hook, "claude");
-          // A misspelling of PreToolUse that neither Claude Code nor Grok Build reads cannot cover the real event.
-          if ("reason" in claudeResult) continue;
+          const grokResult = hook.inText ? null : targetEntry(hook, "grok");
+          const agyResult = hook.inText ? null : targetEntry(hook, "antigravity");
+          const claudeOk = !("reason" in claudeResult);
+          const grokOk = grokResult !== null && !("reason" in grokResult);
+          const codexOk = !hook.inText && codexRuns(hook.event ?? "");
+          const agyOk = agyResult !== null && !("reason" in agyResult);
+          // A wrong-case spelling that an agent ignores cannot cover the accepted event for that agent.
+          const sharedTargets: HarnessId[] = hook.inText
+            ? (claudeOk ? ["claude"] : [])
+            : COPY_HARNESSES.filter((harness) =>
+                harness === "claude" ? claudeOk
+                : harness === "grok" ? grokOk
+                : harness === "codex" ? codexOk
+                : false,
+              );
+          const sharedEntry = claudeOk ? claudeResult : grokOk ? grokResult : null;
+          if ((sharedTargets.length === 0 || !sharedEntry) && !agyOk) continue;
           // Direct executables sit in entryPoints at launch[0]; interpreter-launched pack scripts leave
           // entryPoints empty in src/plugin-parts.ts and place the script in named/support at launch[1].
           let scriptBytes: Buffer | null = null;
@@ -3027,23 +3042,27 @@ export function buildProfileItems(
                 asks: {
                   program,
                   startedDirectly,
-                  plain: { claude: target, grok: target, ...(codexCommand ? { codex: codexCommand } : {}) },
+                  plain: {
+                    ...(targetHarnesses.includes("claude") ? { claude: target } : {}),
+                    ...(targetHarnesses.includes("grok") ? { grok: target } : {}),
+                    ...(targetHarnesses.includes("codex") && codexCommand ? { codex: codexCommand } : {}),
+                  },
                 },
               } : {}),
             });
           };
-          addHookItem(
-            `profile:${slug}:hook:${hook.id}`,
-            claudeResult,
-            claudeResult.matcher ?? "",
-            // Codex requires an exact event name even when the other agents can write the hook.
-            hook.inText ? ["claude"] : COPY_HARNESSES.filter((harness) => harness !== "antigravity" && (harness !== "codex" || codexRuns(hook.event ?? ""))),
-            !hook.inText,
-          );
+          if (sharedTargets.length > 0 && sharedEntry) {
+            addHookItem(
+              `profile:${slug}:hook:${hook.id}`,
+              sharedEntry,
+              sharedEntry.matcher ?? "",
+              sharedTargets,
+              !hook.inText,
+            );
+          }
           // Antigravity's hooks.json holds only what targetEntry writes there, with Antigravity's tool names and no
           // matcher outside grouped tool events, so hooks Packdeck leaves out for Antigravity never produce omissions.
-          const agyResult = targetEntry(hook, "antigravity");
-          if (!("reason" in agyResult)) {
+          if (agyOk) {
             addHookItem(
               `profile:${slug}:hook:antigravity:${hook.id}`,
               agyResult,

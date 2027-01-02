@@ -1684,6 +1684,41 @@ function readPackParts(filesRoot: string, pack: PackRecord, allowPackageRunners:
 }
 
 export type Target = "claude" | "codex" | "antigravity";
+export type HookTarget = Target | "grok";
+
+// Events Claude Code documents for hooks (https://code.claude.com/docs/en/hooks); event names are case-sensitive.
+export const CLAUDE_EVENTS: ReadonlySet<string> = new Set([
+  "SessionStart", "Setup", "UserPromptSubmit", "UserPromptExpansion", "PreSkillShellCommand",
+  "PreToolUse", "PermissionRequest", "PermissionDenied", "PostToolUse", "PostToolUseFailure",
+  "PostToolBatch", "Notification", "MessageDisplay", "SubagentStart", "SubagentStop",
+  "TaskCreated", "TaskCompleted", "Stop", "StopFailure", "Interrupt", "TeammateIdle",
+  "InstructionsLoaded", "ConfigChange", "CwdChanged", "DirectoryAdded", "FileChanged",
+  "WorktreeCreate", "WorktreeRemove", "PreCompact", "PostCompact", "PreModelSwitch",
+  "PostModelSwitch", "Elicitation", "ElicitationResult", "SessionEnd",
+]);
+// PascalCase hook events and documented alias (SubagentEnd) that Grok Build terminal accepts
+// (xai-org/grok-build xai-grok-hooks/src/event.rs). Its snake_case and camelCase aliases start with lowercase letters
+// and stay refused by EVENT_NAME for pack hooks.
+export const GROK_EVENTS: ReadonlySet<string> = new Set([
+  "SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure",
+  "PermissionDenied", "Stop", "StopFailure", "StopCancelled", "Notification",
+  "SubagentStart", "SubagentStop", "SubagentEnd", "PreCompact", "PostCompact", "SessionEnd",
+]);
+const CLAUDE_EVENT_BY_LOWER = new Map([...CLAUDE_EVENTS].map((event) => [event.toLowerCase(), event]));
+// Maps lowercased documented Grok Build event names and Cursor-compat aliases to the PascalCase pack event name Grok
+// Build accepts (Grok Build accepts Cursor aliases only in exact camelCase, which EVENT_NAME refuses for pack hooks).
+const GROK_EVENT_BY_LOWER = new Map<string, string>([
+  ...[...GROK_EVENTS].map((event): [string, string] => [event.toLowerCase(), event]),
+  ["beforesubmitprompt", "UserPromptSubmit"],
+  ["beforeshellexecution", "PreToolUse"],
+  ["beforemcpexecution", "PreToolUse"],
+  ["beforereadfile", "PreToolUse"],
+  ["aftershellexecution", "PostToolUse"],
+  ["aftermcpexecution", "PostToolUse"],
+  ["afterfileedit", "PostToolUse"],
+  ["afteragentresponse", "PostToolUse"],
+  ["afteragentthought", "PostToolUse"],
+]);
 
 // Antigravity's names for the Claude Code tools a hook matcher names, as agy plugin validate 1.5 gives them. A matcher
 // that names anything else is not written for Antigravity, since it would match something else or nothing.
@@ -1764,9 +1799,22 @@ export function withoutQuestion(command: string): string {
 
 export type Written = { entry: Record<string, unknown>; matcher?: string } | { reason: string };
 
-// Grok Build's aliases for PreToolUse begin with lowercase letters and cannot pass the pack event gate.
-export function packPreToolUseHasWrongCase(part: ExecPart): boolean {
-  return part.kind === "hook" && !part.inText && part.event?.toLowerCase() === "pretooluse" && part.event !== "PreToolUse";
+// Returns why Claude Code or Grok Build terminal ignores a pack hook's event spelling when it is a wrong-case spelling
+// of an event (or documented alias) that agent documents, or null for accepted spellings and unknown events.
+export function packHookEventRejection(part: ExecPart, target: "claude" | "grok"): string | null {
+  if (part.kind !== "hook" || !part.event) return null;
+  if (part.inText && target === "grok") return "Grok Build terminal reads no hooks or tool servers from a command's, subagent's or skill's front matter";
+  const event = part.event;
+  if (target === "claude") {
+    const expected = CLAUDE_EVENT_BY_LOWER.get(event.toLowerCase());
+    return expected && expected !== event ? `event names are case-sensitive; use ${expected}` : null;
+  }
+  if (GROK_EVENTS.has(event)) return null;
+  const expected = GROK_EVENT_BY_LOWER.get(event.toLowerCase());
+  if (!expected) return null;
+  return expected.toLowerCase() === event.toLowerCase()
+    ? `event names are case-sensitive; use ${expected}`
+    : `Grok Build ignores ${event}; use ${expected}`;
 }
 
 // The entry Packdeck writes for one agent, built from the words it checked rather than copied from the pack, with only
@@ -1777,16 +1825,19 @@ export function packPreToolUseHasWrongCase(part: ExecPart): boolean {
 // plugin folder and gives servers ${PLUGIN_ROOT}. Codex and Antigravity reach an address only as streamable HTTP
 // (checked with codex exec 0.174 and agy plugin validate 1.5), so an SSE server is written for Claude Code alone; Codex
 // reads headers as http_headers. asks writes a hook that has an askedProgram so that it asks for the program first.
-export function targetEntry(part: ExecPart, target: Target, asks = false, platform: NodeJS.Platform = process.platform): Written {
+export function targetEntry(part: ExecPart, target: HookTarget, asks = false, platform: NodeJS.Platform = process.platform): Written {
   const place = `parts/${part.alias}`;
-  if (part.inText && target !== "claude") return { reason: `${target === "codex" ? "Codex" : "Antigravity"} reads no hooks or tool servers from a command's, subagent's or skill's front matter` };
-  if (target === "claude" && packPreToolUseHasWrongCase(part)) return { reason: "event names are case-sensitive; use PreToolUse" };
+  if (part.inText && target !== "claude") return { reason: `${target === "codex" ? "Codex" : target === "grok" ? "Grok Build terminal" : "Antigravity"} reads no hooks or tool servers from a command's, subagent's or skill's front matter` };
+  if (target === "claude" || target === "grok") {
+    const rejected = packHookEventRejection(part, target);
+    if (rejected) return { reason: rejected };
+  }
   const name = target === "codex" ? "Codex" : "Antigravity";
   if (part.launch === null) {
     const field = URL_FIELDS.find((item) => part.entry[item] !== undefined)!;
     const url = part.entry[field];
     const headers = part.entry.headers ?? part.entry.http_headers;
-    if (target === "claude") return { entry: { type: part.entry.type ?? "http", url, ...(headers !== undefined ? { headers } : {}) } };
+    if (target === "claude" || target === "grok") return { entry: { type: part.entry.type ?? "http", url, ...(headers !== undefined ? { headers } : {}) } };
     if (part.entry.type === "sse") return { reason: `${name} reaches an address only as streamable HTTP, and this server uses SSE` };
     return { entry: { url, ...(headers !== undefined ? { [target === "codex" ? "http_headers" : "headers"]: headers } : {}) } };
   }
@@ -1802,7 +1853,7 @@ export function targetEntry(part: ExecPart, target: Target, asks = false, platfo
       const placed = words.map((word) => word.replaceAll(ROOT_WORD, `./${place}`));
       return { entry: { command: placed[0], args: placed.slice(1), ...env, ...(inPack ? { cwd: "." } : {}) } };
     }
-    const placed = words.map((word) => word.replaceAll(ROOT_WORD, `${target === "claude" ? ROOT_WORD : "${PLUGIN_ROOT}"}/${place}`));
+    const placed = words.map((word) => word.replaceAll(ROOT_WORD, `${target === "claude" || target === "grok" ? ROOT_WORD : "${PLUGIN_ROOT}"}/${place}`));
     return { entry: { command: placed[0], args: placed.slice(1), ...env } };
   }
   const timeout = part.entry.timeout !== undefined ? { timeout: part.entry.timeout } : {};
@@ -1823,7 +1874,7 @@ export function targetEntry(part: ExecPart, target: Target, asks = false, platfo
     (program ? askingFor(program) : "") + spelled
       .map((word) => (word === "" ? "''" : word.split(ROOT_WORD).map((piece, at) => (at > 0 ? `/${place}${piece}` : piece)).map((piece) => (piece === "" ? "" : shellWord(piece))).join(root)))
       .join(" ");
-  if (target === "claude") return { entry: { type: "command", command: posixCommand(`"${ROOT_WORD}"`), ...timeout }, ...matcher };
+  if (target === "claude" || target === "grok") return { entry: { type: "command", command: posixCommand(`"${ROOT_WORD}"`), ...timeout }, ...matcher };
   if (!CODEX_EVENTS.has(part.event!)) return { reason: `Codex has no ${part.event} event` };
   // Codex runs a hook's command through a POSIX shell, and its commandWindows through PowerShell on Windows. Both read
   // the plugin root from the environment Codex gives the hook rather than from Codex's own text substitution, so the

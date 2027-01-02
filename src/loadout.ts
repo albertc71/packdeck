@@ -1898,15 +1898,14 @@ function harnessSupportsProfiles(harnessId: HarnessId): boolean {
 }
 
 function partTargetsHarness(part: ExecPart, harness: HarnessId): boolean {
-  if (part.inText) return harness === "claude";
+  if (part.inText) return harness === "claude" && !("reason" in targetEntry(part, "claude"));
   if (part.kind === "server") {
     if (harness !== "claude" && harness !== "codex") return false;
     return !("reason" in targetEntry(part, harness as Target));
   }
   if (part.kind === "hook") {
-    if (harness === "grok") return !("reason" in targetEntry(part, "claude"));
-    if (harness !== "claude" && harness !== "codex" && harness !== "antigravity") return false;
-    return !("reason" in targetEntry(part, harness as Target));
+    if (harness !== "claude" && harness !== "codex" && harness !== "antigravity" && harness !== "grok") return false;
+    return !("reason" in targetEntry(part, harness));
   }
   return false;
 }
