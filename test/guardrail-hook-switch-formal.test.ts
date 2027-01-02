@@ -472,15 +472,17 @@ test("bounded check: switching hooks off or on keeps every hook's saved guardrai
 
       for (const offSeq of offSeqs) {
         // Distinct hooks test BOTH reverse and same-order restores; identical hooks test reverse order
-        // (full non-reverse restore of identical hooks swaps IDs due to restore order) plus, for 2-hook
-        // off sequences, switching only the first hook back on (second still stashed), where IDs remain
-        // distinct and neither hook may pick up the other's guardrail.
+        // (non-reverse restore into a file still holding another identical hook swaps IDs due to restore order)
+        // plus, for 2-hook identical layouts where switching both off empties the file, switching only the first
+        // hook back on (second still stashed), where IDs remain distinct and neither hook may steal the other's guardrail.
         const restoreOrders: Array<{ name: string; order: number[]; partial?: boolean }> = offSeq.length === 2
           ? layout.identical
-            ? [
-                { name: "reverse", order: [...offSeq].reverse() },
-                { name: "first-back-on", order: [offSeq[0]], partial: true },
-              ]
+            ? initial.length === 2
+              ? [
+                  { name: "reverse", order: [...offSeq].reverse() },
+                  { name: "first-back-on", order: [offSeq[0]], partial: true },
+                ]
+              : [{ name: "reverse", order: [...offSeq].reverse() }]
             : [
                 { name: "reverse", order: [...offSeq].reverse() },
                 { name: "same-order", order: [...offSeq] },
