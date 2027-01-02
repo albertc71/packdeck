@@ -6,11 +6,13 @@ import { ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, FileIcon, GlobeIcon
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
 
+import type { LineFlag } from "../../../src/checks.ts"
 import { INVISIBLE, type DiffRow } from "../../../src/line-diff.ts"
 import type { ReviewAccess, ReviewFile, ReviewPart } from "../../../src/update-review.ts"
 import { accessLine, CUT_WARNINGS, filesLine, partGroups, versionLine, warningPlace, warningsLine } from "../../../src/update-words.ts"
-import { codeLines, languageOf, unended, type Piece } from "./code/text"
-import { CodeView, copySource, FlagNotes, Pieces, selectAllWithin, useFlags } from "./code/view"
+import { HIDDEN as HIDDEN_IN_CODE } from "./code/hidden"
+import { codeLines, colorable, COLOR_MS, crowded, hiddenPieces, languageOf, PAGE_CHARS, PAGE_LINES, PAGE_MARKS, pagesOf, unended, type Piece } from "./code/text"
+import { CodeView, copySource, FlagNotes, Pieces, selectAllWithin } from "./code/view"
 import { EndingMark } from "./diff-view"
 import { COLUMN, MEDIUM, QUIET } from "./home-parts"
 import { holdsText } from "./item-panel"
@@ -31,7 +33,7 @@ const jumps = (row: DiffRow, last: { left: number; right: number }) =>
 
 // The shown rows as the shared code viewer reads them. Each stretch between two gaps is colored on its own, so a string
 // left open before a gap cannot color what follows it; a removed line is read among the old file's lines, every other
-// among the new one's. The checks read the new lines, whose numbers in the file are kept beside them.
+// among the new one's. The whole file has the viewer's one share of time and size, and past it its lines stay plain.
 function readRows(rows: DiffRow[], path: string) {
   const gaps = new Set<DiffRow>()
   const stretches: DiffRow[][] = []
@@ -43,52 +45,100 @@ function readRows(rows: DiffRow[], path: string) {
     if (row.left) last.left = row.left.n
     if (row.right) last.right = row.right.n
   }
-  const added = rows.flatMap((row) => row.right ? [row.right] : [])
-  const text = added.map((line) => line.text).join("\n")
-  const language = languageOf(path, text || rows.map((row) => row.left?.text).join("\n"))
+  const all = rows.map((row) => (row.right ?? row.left)!.text).join("\n")
+  const language = languageOf(path, rows.flatMap((row) => row.right ? [row.right.text] : []).join("\n") || all)
+  const full = crowded(all)
+  const plain = full || !colorable(all, language)
   const colors = new Map<DiffRow, Piece[]>()
-  for (const stretch of stretches) for (const side of ["left", "right"] as const) {
+  const until = performance.now() + COLOR_MS
+  if (!plain) for (const stretch of stretches) for (const side of ["left", "right"] as const) {
     const had = stretch.filter((row) => row[side])
-    const lines = codeLines(had.map((row) => row[side]!.text).join("\n"), language)
+    const lines = codeLines(had.map((row) => row[side]!.text).join("\n"), language, false, false, until)
     had.forEach((row, at) => { if (side === "right" || !row.right) colors.set(row, unended(lines[at] ?? [])) })
   }
-  return { gaps, colors, text, numbers: added.map((line) => line.n) }
+  const note = !plain || !language ? null : full ? "So much here is hidden characters that it is shown as plain text." : "Too long to color, so it is shown as plain text."
+  return { gaps, colors, note, pages: pagesOfRows(rows) }
+}
+
+// A line, or the stretch of a very long one that a page holds.
+type Part = { row: DiffRow; from: number; to: number }
+
+// A page draws at most what the code viewer does: so many lines, characters and named hidden characters.
+function pagesOfRows(rows: DiffRow[]): Part[][] {
+  const pages: Part[][] = [[]]
+  let chars = 0
+  let marks = 0
+  for (const row of rows) {
+    const { text } = (row.right ?? row.left)!
+    for (const { from, to } of text ? pagesOf(text) : [{ from: 0, to: 0 }]) {
+      const found = text.slice(from, to).match(HIDDEN_IN_CODE)?.length ?? 0
+      const page = pages.at(-1)!
+      if (page.length && (page.length >= PAGE_LINES || chars + to - from > PAGE_CHARS || marks + found > PAGE_MARKS)) {
+        pages.push([])
+        chars = 0
+        marks = 0
+      }
+      pages.at(-1)!.push({ row, from, to })
+      chars += to - from
+      marks += found
+    }
+  }
+  return pages
 }
 
 // The tint alone: the text keeps its syntax colors.
 const TINT = { removed: "bg-warning-soft", added: "bg-success-soft", same: "text-muted-foreground" } as const
 const SIGN = { removed: ["-", "text-warning-foreground", "Removed line"], added: ["+", "text-success-foreground", "Added line"], same: ["", "", ""] } as const
 
-function Rows({ path, rows }: { path: string; rows: DiffRow[] }) {
-  const { gaps, colors, text, numbers } = React.useMemo(() => readRows(rows, path), [rows, path])
-  const asked = useFlags(path, text)
-  const flags = React.useMemo(() => asked.flags.map((flag) => ({ ...flag, line: numbers[flag.line - 1] })), [asked.flags, numbers])
+const NO_FLAGS: LineFlag[] = []
+
+function Rows({ path, rows, flags = NO_FLAGS }: { path: string; rows: DiffRow[]; flags?: LineFlag[] }) {
+  const { gaps, colors, note, pages } = React.useMemo(() => readRows(rows, path), [rows, path])
+  const [turned, setTurned] = React.useState(0)
+  const at = Math.min(turned, pages.length - 1)
   const flagged = new Set(flags.map((flag) => flag.line))
   const digits = String(Math.max(0, ...rows.map((row) => (row.right ?? row.left)!.n))).length
   return (
     <>
-      <div role="group" aria-label={`Changed lines of ${path}`} tabIndex={0} className="code-text max-h-72 overflow-auto py-1 outline-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
+      {pages.length > 1 ? (
+        <div className="flex flex-wrap items-center gap-2 px-3 py-1.5 text-xs">
+          <Button type="button" size="sm" variant="outline" aria-label={`Previous lines of ${path}`} disabled={at === 0} onClick={() => setTurned(at - 1)}>Previous lines</Button>
+          <Button type="button" size="sm" variant="outline" aria-label={`Next lines of ${path}`} disabled={at === pages.length - 1} onClick={() => setTurned(at + 1)}>Next lines</Button>
+          <span aria-live="polite">{`Page ${at + 1} of ${pages.length}`}</span>
+        </div>
+      ) : null}
+      {note ? <p className="px-3 py-1 text-xs text-muted-foreground">{note}</p> : null}
+      <div key={at} role="group" aria-label={`Changed lines of ${path}`} tabIndex={0} className="code-text max-h-72 overflow-auto py-1 outline-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
         style={{ "--code-gutter": `${digits}ch` } as React.CSSProperties} onCopy={(event) => copySource(event)} onKeyDown={selectAllWithin}>
-        {rows.map((row, index) => {
+        {pages[at].map(({ row, from, to }, index) => {
           const line = (row.right ?? row.left)!
           const marked = !!row.right && flagged.has(row.right.n)
           const endings = row.kind === "same" && row.left?.end !== row.right?.end ? `${row.left?.end ?? "LF"} now ${row.right?.end ?? "LF"}` : row.kind !== "same" ? line.end : undefined
           const [sign, tone, said] = SIGN[row.kind]
           return (
             <React.Fragment key={index}>
-              {gaps.has(row) ? <div data-skip className="px-3 text-muted-foreground select-none">…</div> : null}
+              {gaps.has(row) && !from ? <div data-skip className="px-3 text-muted-foreground select-none">…</div> : null}
               {/* A flagged line keeps the warning tint, which the side's own tint would cover. */}
               <div data-line={row.kind} data-flagged={marked ? "" : undefined} className={`code-cell flex gap-2 px-3 ${marked ? "" : TINT[row.kind]}`}>
-                <span className="code-number-cell min-w-[var(--code-gutter)] shrink-0 text-right text-muted-foreground tabular-nums select-none" data-n={line.n} />
+                <span className="code-number-cell min-w-[var(--code-gutter)] shrink-0 text-right text-muted-foreground tabular-nums select-none" data-n={from ? "" : line.n} />
                 <span aria-hidden="true" data-skip className={`w-2 shrink-0 select-none ${tone}`}>{sign}</span>
                 {said ? <span data-skip className="sr-only select-none">{said}</span> : null}
-                <span className="min-w-0 flex-1"><Pieces pieces={colors.get(row) ?? []} />{endings ? <EndingMark end={endings} /> : null}{"\n"}</span>
+                <span className="min-w-0 flex-1">
+                  <Pieces pieces={(to - from === line.text.length && colors.get(row)) || hiddenPieces(line.text.slice(from, to))} />
+                  {to === line.text.length ? (
+                    <>
+                      {/* What is said about an ending is not copied; the line's own ending is. */}
+                      {endings ? <span data-skip><EndingMark end={endings} /></span> : null}
+                      <span data-ending={line.end === "no line break" ? "none" : line.end ?? "LF"}>{"\n"}</span>
+                    </>
+                  ) : null}
+                </span>
               </div>
             </React.Fragment>
           )
         })}
       </div>
-      {asked.failed || flags.length ? <div className="px-3 py-1.5"><FlagNotes flags={flags} failed={asked.failed} /></div> : null}
+      {flags.length ? <div className="px-3 py-1.5"><FlagNotes flags={flags} /></div> : null}
     </>
   )
 }
@@ -99,7 +149,7 @@ function Lines({ file, bare = false }: { file: ReviewFile; bare?: boolean }) {
     <div className={bare ? undefined : "overflow-hidden rounded-xl border"} data-review-file={file.path}>
       {bare ? null : <div className="border-b bg-muted/60 px-3 py-1.5 font-mono text-xs text-muted-foreground [overflow-wrap:anywhere]"><Shown text={file.path} /></div>}
       {file.note ? <p className="px-3 py-2 text-[13px] text-muted-foreground">{file.note}</p> : null}
-      {file.rows?.length ? <Rows path={file.path} rows={file.rows} /> : null}
+      {file.rows?.length ? <Rows path={file.path} rows={file.rows} flags={file.flags} /> : null}
       {file.hidden ? <p className={`${bare ? "" : "border-t "}px-3 py-2 text-[13px] text-muted-foreground`}>{`${file.hidden} more changed lines are not shown.`}</p> : null}
     </div>
   )
@@ -123,7 +173,7 @@ function Row({ icon: Icon, tone = WARM, title, note, action, children }: { icon:
   )
 }
 
-// What a hook or tool server runs; an address is not colored or read as a command.
+// What a hook or tool server runs; an address is not parsed or checked as a shell command.
 function Command({ text }: { text: string }) {
   const address = /^[a-z][a-z0-9+.-]*:\/\//i.test(text)
   return <CodeView text={text} lang={address ? null : "bash"} checkAs={address ? null : "command.sh"} showReturns tall />

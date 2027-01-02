@@ -16,6 +16,18 @@ export const INVISIBLE = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u061c\u
 // final line break ends the last line; it does not start another.
 export const splitLines = (text: string): string[] => text.match(/[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+$/g) ?? [];
 
+// The checks end a line at a line feed, and a comparison at a lone carriage return too: each mark goes to every
+// comparison line of the line it was found on.
+export function comparisonFlags<Flag extends { line: number }>(text: string, flags: Flag[]): Flag[] {
+  if (!flags.length) return flags;
+  const rows: number[][] = [[]];
+  splitLines(text).forEach((line, at) => {
+    rows[rows.length - 1].push(at + 1);
+    if (line.endsWith("\n")) rows.push([]);
+  });
+  return flags.flatMap((flag) => (rows[flag.line - 1] ?? []).map((line) => ({ ...flag, line })));
+}
+
 function lines(text: string): Array<Omit<DiffLine, "n">> {
   return splitLines(text).map((raw) => {
     const end = raw.endsWith("\r\n") ? "CRLF" : raw.endsWith("\r") ? "CR" : raw.endsWith("\n") ? undefined : "no line break";

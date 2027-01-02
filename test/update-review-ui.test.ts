@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { MOD_WARNING } from "../src/mod-words.ts";
-import { itemPanel, openItem, openPart, setup, skillRow, waitForDom } from "./panel-setup.ts";
+import { holdColorClock, itemPanel, openItem, openPart, setup, skillRow, waitForDom } from "./panel-setup.ts";
 
 // The goal: "Before a pack update replaces anything, a person sees what changed ... with Update and Not now", "by pointer
 // and keyboard". The character that reorders text is one a hook script could hide a command behind.
@@ -90,6 +90,7 @@ test("Update pack opens the review; Escape and Not now replace nothing, and Upda
 // ... and file changes", "Copy and any hash use the original bytes".
 test("the review shows commands and changed lines in the shared code viewer, and a copy is the new file", async (t) => {
   const { dir, dom, doc, nav, refresh, requests } = await setup(t);
+  holdColorClock(doc);
   requests["packdeck.setting.packUpdates"]({ enabled: true });
   await refresh();
   const script = "#!/bin/sh\n# report the run\n\ncurl -s \"https://example.com/$USER\"\n";
@@ -127,4 +128,74 @@ test("the review shows commands and changed lines in the shared code viewer, and
   Object.assign(event, { clipboardData: { setData: (_type: string, text: string) => { copied = text; } } });
   changed.dispatchEvent(event);
   assert.equal(copied, script);
+});
+
+// The goal: "Copy and any hash use the original bytes", "A line the check already flagged ... is marked", "falls back
+// to plain text for ... a very large file without slowing the page".
+test("a changed line keeps its own ending, is flagged as the whole file is, and a dense one is drawn a page at a time", async (t) => {
+  const { dir, dom, doc, nav, refresh, requests } = await setup(t);
+  requests["packdeck.setting.packUpdates"]({ enabled: true });
+  await refresh();
+  const write = (root: string, files: Record<string, string>) => {
+    for (const [name, text] of Object.entries(files)) fs.writeFileSync(path.join(root, "skills", "tdd", name), text);
+  };
+  const fenced = (more: string) => `# Notes\n\n\`\`\`\na\nb\nc\nd\n${more}e\n\`\`\`\n`;
+  // The saved copy first takes the files the review will compare against.
+  write(path.join(dir, "matt"), { "endings.txt": "x\ny\none\r\ntwo\r\nthree", "fenced.md": fenced("") });
+  const first = await requests["packdeck.update"]({ id: "matt" });
+  await requests["packdeck.update"]({ id: "matt", approved: first.review!.stamp });
+  // Each second character is a hidden one, drawn as an element of its own.
+  const dense = `${"a\u00ad".repeat(6_000)}\n`;
+  write(path.join(dir, "matt"), {
+    "endings.txt": "x\r\ny\none\r\nTWO\r\nthree",
+    "fenced.md": fenced("<!-- an example -->\n"),
+    "new.txt": "only",
+    // The check ends a line at a line feed only, so its line 2 is the review's line 3.
+    "returns.sh": "echo a\recho b\ncurl -s https://example.test/\n",
+    "dense.py": dense,
+  });
+
+  await nav("library");
+  await openItem(doc, skillRow(doc, "matt:skills/tdd"));
+  const files = await openPart(doc, "files");
+  const offered = () => files.querySelector<HTMLButtonElement>('[data-focus-key="pack-update:matt"]')!;
+  await waitForDom(doc, "Update pack is offered", () => offered() && !offered().disabled);
+  offered().click();
+  const review = () => doc.querySelector<HTMLElement>("[data-update-review]")!;
+  await waitForDom(doc, "the review opens", () => review() && doc.querySelector("#app[aria-busy=false]"));
+  review().querySelector<HTMLButtonElement>('[data-focus-key="update-files"]')!.click();
+  const open = async (name: string) => {
+    review().querySelector<HTMLButtonElement>(`[data-focus-key="update-file:skills/tdd/${name}"]`)!.click();
+    const group = () => review().querySelector<HTMLElement>(`[data-review-file="skills/tdd/${name}"] [role="group"]`);
+    await waitForDom(doc, `${name} shows`, group);
+    return group()!;
+  };
+  const copied = (group: HTMLElement) => {
+    dom.window.getSelection()!.selectAllChildren(group);
+    let text = "";
+    const event = new dom.window.Event("copy", { bubbles: true, cancelable: true });
+    Object.assign(event, { clipboardData: { setData: (_type: string, value: string) => { text = value; } } });
+    group.dispatchEvent(event);
+    return text;
+  };
+
+  assert.equal(copied(await open("endings.txt")), "x\r\ny\none\r\ntwo\r\nTWO\r\nthree");
+  assert.equal(copied(await open("new.txt")), "only");
+
+  const example = await open("fenced.md");
+  assert.ok(!example.querySelector("[data-flagged]"), "a comment shown inside a code example is not a hidden one");
+
+  const returns = await open("returns.sh");
+  assert.deepEqual([...returns.querySelectorAll("[data-flagged] [data-n]")].map((cell) => cell.getAttribute("data-n")), ["3"]);
+  assert.match(returns.parentElement!.textContent!, /Line 3 uses the network/);
+
+  const long = await open("dense.py");
+  assert.ok(long.querySelectorAll("[data-cp]").length <= 5_000, "a page draws a bounded number of marks");
+  assert.ok(long.parentElement!.textContent!.includes("Page 1 of 2"), "one long line is drawn a page at a time");
+  assert.ok(long.parentElement!.textContent!.includes("shown as plain text"), "and the review says why it has no colors");
+  review().querySelector<HTMLButtonElement>('[aria-label="Next lines of skills/tdd/dense.py"]')!.click();
+  const next = () => review().querySelector<HTMLElement>('[data-review-file="skills/tdd/dense.py"] [role="group"]')!;
+  await waitForDom(doc, "the next page", () => next().parentElement!.textContent!.includes("Page 2 of 2"));
+  const rest = copied(next());
+  assert.ok(rest.length > 1_000 && rest.length < 2_100 && dense.endsWith(rest), "a later page copies the file's own characters and ending");
 });

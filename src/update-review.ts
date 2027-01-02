@@ -2,9 +2,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { LIMITS, REACH_KINDS, scanTree, type EmbeddedDeclaration, type Finding, type ReachKind, type ScanResult } from "./checks.ts";
+import { flagLines, LIMITS, REACH_KINDS, scanTree, type EmbeddedDeclaration, type Finding, type LineFlag, type ReachKind, type ScanResult } from "./checks.ts";
 import { embeddedDeclaration, findManifests } from "./import-draft.ts";
-import { lineDiff, type DiffRow } from "./line-diff.ts";
+import { comparisonFlags, lineDiff, type DiffRow } from "./line-diff.ts";
 import { MOD_WARNING } from "./mod-words.ts";
 import { modWords, treeMods, type PackMod } from "./mods.ts";
 import { folderSpelling } from "./paths.ts";
@@ -16,6 +16,8 @@ export interface ReviewFile {
   change: "added" | "removed" | "changed";
   // The changed lines with a few unchanged ones around each; line numbers show where lines were left out.
   rows?: DiffRow[];
+  // What the checks mark on the shown lines of the new file, read from the whole file; line is the row's own number.
+  flags?: LineFlag[];
   // Changed lines beyond what one review carries.
   hidden?: number;
   note?: string;
@@ -152,6 +154,11 @@ export function diffFiles(before: Map<string, TreeFile>, after: Map<string, Tree
         file.rows = shown;
         const hidden = near.slice(shown.length).filter((row) => !unchanged(row)).length;
         if (hidden > 0) file.hidden = hidden;
+        if (typeof right === "string" && shown.length > 0) {
+          const numbers = new Set(shown.map((row) => row.right?.n));
+          const flags = comparisonFlags(right, flagLines(name, right)).filter((flag) => numbers.has(flag.line));
+          if (flags.length > 0) file.flags = flags;
+        }
       } else {
         notes.push(typeof left !== "string" ? left.note : typeof right !== "string" ? right.note : "Too many lines to compare.");
       }

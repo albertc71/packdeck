@@ -304,10 +304,11 @@ function marked(pieces: Piece[], text: string, showReturns?: boolean): Piece[] {
 export const hiddenPieces = (text: string): Piece[] => marked(text ? [{ text }] : [], text)
 
 // Each line's pieces, its ending included, so the lines read back as the text. plain leaves even an address uncolored.
-export function codeLines(text: string, lang: Lang | null, showReturns?: boolean, plain?: boolean): Piece[][] {
+// until lets a view that colors one file in several stretches give them one share of time.
+export function codeLines(text: string, lang: Lang | null, showReturns?: boolean, plain?: boolean, until?: number): Piece[][] {
   const lines: Piece[][] = []
   let line: Piece[] = []
-  const pieces = plain ? (text ? [{ text }] : []) : linked(colored(text, lang))
+  const pieces = plain ? (text ? [{ text }] : []) : linked(colored(text, lang, until))
   for (const piece of marked(pieces, text, showReturns)) {
     if (piece.hidden !== undefined || !piece.text.includes("\n")) {
       line.push(piece)

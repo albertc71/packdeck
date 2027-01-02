@@ -4,7 +4,7 @@ import * as React from "react"
 
 import { Button } from "@/components/ui/button"
 
-import { splitLines, type DiffRow } from "../../../src/line-diff.ts"
+import { comparisonFlags, splitLines, type DiffRow } from "../../../src/line-diff.ts"
 import { codeLines, crowded, HIDDEN_OR_RETURN, hiddenPieces, languageOf, pagesOf, unended, type Piece } from "./code/text"
 import { copySource, FlagNotes, Pieces, selectAllWithin, useFlags } from "./code/view"
 
@@ -30,19 +30,10 @@ const ENDINGS = { LF: "\n", CRLF: "\r\n", CR: "\r", "no line break": "" }
 // A comparison ends a line at a lone carriage return too, and boxes every return.
 const wholePages = (text: string) => pagesOf(text, { lines: PAGE, lineEnds: /\r\n|\r|\n/g, marks: HIDDEN_OR_RETURN })
 
-// The checks end a line at a line feed, and a comparison at a lone carriage return too. A side is asked about as it is,
-// and each mark goes to every comparison line of the line it was found on.
+// A side is asked about as it is, and its marks moved to the comparison's lines.
 function useComparisonFlags(file: string | null | undefined, text: string) {
   const asked = useFlags(file, text)
-  const flags = React.useMemo(() => {
-    if (!asked.flags.length) return asked.flags
-    const rows: number[][] = [[]]
-    splitLines(text).forEach((line, at) => {
-      rows[rows.length - 1].push(at + 1)
-      if (line.endsWith("\n")) rows.push([])
-    })
-    return asked.flags.flatMap((flag) => (rows[flag.line - 1] ?? []).map((line) => ({ ...flag, line })))
-  }, [asked.flags, text])
+  const flags = React.useMemo(() => comparisonFlags(text, asked.flags), [asked.flags, text])
   return { flags, failed: asked.failed }
 }
 
