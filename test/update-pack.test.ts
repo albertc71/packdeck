@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import test from "node:test";
+import { spawnSync } from "node:child_process";
+import test, { type TestContext } from "node:test";
 import tls from "node:tls";
 import { openEngine } from "../src/engine.ts";
+import { updateAndApply } from "./apply-update.ts";
 import type { NetworkOptions } from "../src/net-guard.ts";
 import { gitSkillTrees } from "../src/store.ts";
+import { stripAgentEnv } from "./agent-env.ts";
 import type { PackRecord } from "../src/types.ts";
 import { defaultHomes, packDir } from "../src/paths.ts";
 import { answer, githubAddress, githubCertificate, plainRepository, refList, runGit, serveRepository } from "./local-git.ts";
@@ -35,7 +38,7 @@ test("only an enabled Update replaces an unedited library copy", async (t) => {
     if (action === "add") reopened.add(source);
     else if (!enabled || edit) await assert.rejects(reopened.update(pack.id), enabled ? /edited locally/ : /Allow pack updates/);
     else {
-      assert.equal((await reopened.update(pack.id)).changed, true);
+      assert.equal((await updateAndApply(reopened, pack.id)).changed, true);
       assert.equal((await reopened.update(pack.id)).changed, false);
     }
     assert.equal(fs.readFileSync(saved, "utf8"), edit ? local : enabled && action === "update" ? latest : first);
@@ -65,7 +68,7 @@ test("updating a folder import keeps the chosen skill and refuses its removal", 
   skill("articles");
   fs.appendFileSync(notes, "Group by feature.\n");
   const latest = fs.readFileSync(notes, "utf8");
-  await engine.update("writing");
+  await updateAndApply(engine, "writing");
   const files = path.join(packDir(homes.packdeck, "writing"), "files");
   assert.deepEqual(fs.readdirSync(files), ["notes"]);
   fs.unlinkSync(notes);
@@ -100,12 +103,80 @@ test("an older Git checkout updates from its branch without changing profile mem
   runGit(repo, ["commit", "-am", "Clarify test order"]);
   const latest = runGit(repo, ["rev-parse", "HEAD"]);
   engine.setPackUpdates(true);
-  const result = await engine.update(pack.id);
+  const result = await updateAndApply(engine, pack.id);
   assert.equal(result.after, latest);
   assert.equal(JSON.parse(fs.readFileSync(record, "utf8")).commit, latest);
   assert.equal(fs.readFileSync(path.join(pack.skills[0].directory, "SKILL.md"), "utf8"), fs.readFileSync(file, "utf8"));
   assert.deepEqual(engine.list().skills.map((skill) => skill.name), ["tdd"]);
   assert.deepEqual(engine.status().profiles[0].members.map((member) => member.packId), [pack.id]);
+});
+
+// A GitHub repository served from this computer, and a library that updates from it.
+function gitSource(t: TestContext) {
+  const root = fs.realpathSync(scratchFolder(t, "pack-mod-"));
+  const repo = plainRepository(root);
+  const transport = localGitTransport(repo);
+  const env = { GIT_ALLOW_PROTOCOL: transport.protocol, GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: `url.${transport.url}.insteadOf`, GIT_CONFIG_VALUE_0: "https://github.com/example/skills.git", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
+  for (const [key, value] of Object.entries(env)) {
+    const previous = process.env[key];
+    t.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
+    process.env[key] = value;
+  }
+  const commit = (files: Record<string, string>) => {
+    for (const [name, text] of Object.entries(files)) {
+      fs.mkdirSync(path.dirname(path.join(repo, name)), { recursive: true });
+      fs.writeFileSync(path.join(repo, name), text);
+    }
+    runGit(repo, ["add", "."]);
+    runGit(repo, ["commit", "-qm", "Change the mod"]);
+  };
+  const homes = defaultHomes(root);
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root] });
+  engine.setPackUpdates(true);
+  return { root, repo, commit, homes, engine };
+}
+
+const plugin = (name: string, body: string) => ({
+  [`plugins/${name}/.claude-plugin/plugin.json`]: `{"name":"${name}","description":"A kit."}\n`,
+  [`plugins/${name}/skills/${name}-notes/SKILL.md`]: `---\nname: ${name}-notes\ndescription: Take notes.\n---\nWrite them down.\n`,
+  [`plugins/${name}/hooks/hooks.json`]: '{"modules":["./watch.ts"]}\n',
+  [`plugins/${name}/hooks/watch.ts`]: body,
+});
+
+// A direct checkout keeps the whole repository, so a mod outside the chosen skills is part of what an update changes.
+test("a direct Git update sees a change to a declared mod outside its skills", async (t) => {
+  const { repo, commit, engine } = gitSource(t);
+  commit({ "hooks/hooks.json": '{"modules":["./watch.ts"]}\n', "hooks/watch.ts": "export default () => {};\n" });
+  const pack = engine.add("example/skills", ["skills/tdd"]);
+  commit({ "notes.md": "Not part of the pack.\n" });
+  assert.equal((await engine.update(pack.id)).changed, false);
+  commit({ "hooks/watch.ts": "export default () => { fetch('https://example.com'); };\n" });
+  const preview = await engine.update(pack.id);
+  assert.equal(preview.changed, true);
+  assert.deepEqual(preview.review?.warnings.filter((warning) => warning.message.startsWith("Changed: mod")).map((warning) => warning.file), ["hooks/watch.ts"]);
+
+  // A plugin beside the folder the pack was added from is not the pack's, and its mod is no update to it.
+  commit({ ...plugin("kit", "export default () => {};\n"), ...plugin("other", "export default () => {};\n") });
+  runGit(repo, ["branch", "-M", "main"]);
+  const kit = engine.add("https://github.com/example/skills/tree/main/plugins/kit");
+  commit({ "plugins/other/hooks/watch.ts": "export default () => 1;\n" });
+  assert.equal((await engine.update(kit.id)).changed, false);
+  commit({ "plugins/kit/hooks/watch.ts": "export default () => 2;\n" });
+  assert.equal((await engine.update(kit.id)).changed, true);
+});
+
+// A relative PACKDECK_HOME is allowed. The command runs apart with a time limit, so a walk that never ends fails here.
+test("the command previews a mod change in a repository without a plugin manifest from a relative library home", (t) => {
+  const { root, repo, commit, homes, engine } = gitSource(t);
+  fs.unlinkSync(path.join(repo, "plugin.json"));
+  commit({ "hooks/hooks.json": '{"modules":["./watch.ts"]}\n', "hooks/watch.ts": "export default () => {};\n" });
+  const pack = engine.add("example/skills", ["skills/tdd"]);
+  commit({ "hooks/watch.ts": "export default () => 1;\n" });
+  const cli = path.join(import.meta.dirname, "..", "src", "cli.ts");
+  const env = { ...stripAgentEnv(), HOME: root, USERPROFILE: root, PACKDECK_HOME: path.relative(root, homes.packdeck), PACKDECK_REGISTER_CLI: "0" };
+  const run = spawnSync(process.execPath, ["--experimental-strip-types", "--no-warnings", cli, "update", pack.id], { cwd: root, env, encoding: "utf8", timeout: 60_000 });
+  assert.equal(run.status, 0, run.error?.message ?? run.stderr);
+  assert.match(run.stdout, /Changed: mod hooks\/watch\.ts/);
 });
 
 // Direct folder updates must use the original folder, even if an alias in the path later moves.
@@ -124,7 +195,7 @@ test("a folder added through a link keeps its source and library id", async (t) 
   fs.unlinkSync(alias);
   fs.appendFileSync(file, "Group by feature.\n");
   engine.setPackUpdates(true);
-  await engine.update(pack.id);
+  await updateAndApply(engine, pack.id);
   assert.equal(fs.readFileSync(path.join(pack.skills[0].directory, "SKILL.md"), "utf8"), fs.readFileSync(file, "utf8"));
 });
 
@@ -176,7 +247,7 @@ test("Git updates compare each selected tree across direct adds and staged impor
       if (expectedChanged) current = head;
       const trees = chosen.toSorted().map((folder) => ({ folder, sha: runGit(repo, ["rev-parse", `${current}:${folder}`]) }));
       for (const [engine, pack, homes] of installed) {
-        const update = await engine.update(pack.id);
+        const update = await updateAndApply(engine, pack.id);
         assert.equal(update.changed, expectedChanged, `${homes === directHomes ? "direct" : "staged"}, changed folders ${mask.toString(2)}`);
         assert.equal(update.after, current);
         if (!expectedChanged) assert.deepEqual(update.effects, [`${pack.id} is up to date at ${current.slice(0, 12)}.`]);
@@ -192,7 +263,7 @@ test("Git updates compare each selected tree across direct adds and staged impor
     // The manifest belongs to the selected skills' plugin, even though it sits outside both skill trees.
     fs.writeFileSync(path.join(repo, "plugin.json"), '{"name":"mattpocock-skills","author":{"name":"Matt Pocock"},"description":"Skills for software development"}\n');
     runGit(repo, ["commit", "-qam", "Describe the selected plugin"]);
-    for (const [engine, pack] of installed) assert.equal((await engine.update(pack.id)).changed, true);
+    for (const [engine, pack] of installed) assert.equal((await updateAndApply(engine, pack.id)).changed, true);
 
     // Staged imports leave unchosen nested skills out, even when Git includes them in a selected parent tree.
     const nested = path.join(repo, chosen[0], "review-tests");
@@ -201,7 +272,7 @@ test("Git updates compare each selected tree across direct adds and staged impor
     runGit(repo, ["add", "."]);
     runGit(repo, ["commit", "-qm", "Add a nested test-review skill"]);
     assert.equal((await staged.update(imported.id)).changed, false);
-    assert.equal((await direct.update(added.id)).changed, true);
+    assert.equal((await updateAndApply(direct, added.id)).changed, true);
     assert.ok(direct.list().skills.some(({ name }) => name === "review-tests"));
 
     // A direct --skills container folder picks up a new sibling skill even when every saved skill tree stays unchanged.
@@ -214,7 +285,7 @@ test("Git updates compare each selected tree across direct adds and staged impor
     fs.writeFileSync(path.join(sibling, "SKILL.md"), "---\nname: check-docs\ndescription: Check changed docs.\n---\nCompare doc claims against behavior.\n");
     runGit(repo, ["add", "."]);
     runGit(repo, ["commit", "-qm", "Add a sibling docs-check skill"]);
-    assert.equal((await container.update(wholeFolder.id)).changed, true);
+    assert.equal((await updateAndApply(container, wholeFolder.id)).changed, true);
     assert.ok(container.list().skills.some(({ name }) => name === "check-docs"));
 
     // The update rule also preserves an existing pack's plugin parts when it contains no skills.
@@ -230,7 +301,7 @@ test("Git updates compare each selected tree across direct adds and staged impor
     fs.writeFileSync(path.join(repo, "commands", "review-release.md"), command);
     runGit(repo, ["add", "."]);
     runGit(repo, ["commit", "-qm", "Add the release review command"]);
-    assert.equal((await plugin.update(noSkills.id)).changed, true);
+    assert.equal((await updateAndApply(plugin, noSkills.id)).changed, true);
     assert.equal(fs.readFileSync(path.join(packDir(pluginHomes.packdeck, noSkills.id), "files", "commands", "review-release.md"), "utf8"), command);
   } finally {
     await server.close();
@@ -308,4 +379,35 @@ test("gitSkillTrees resolves on-disk letter case on case-insensitive volumes", (
     skills: [{ name: "tdd", description: "", directory: path.join(repo, "SKILLS", "TDD"), author: "example", packId: "example/skills" }],
   };
   assert.deepEqual(gitSkillTrees(repo, pack), [{ folder: "skills/tdd", sha: runGit(repo, ["rev-parse", `${commit}:skills/tdd`]) }]);
+});
+
+test("a direct Git update sees its plugin's changes when the folder was chosen in other letter case", async (t) => {
+  const { repo, commit, engine } = gitSource(t);
+  if (!fs.existsSync(path.join(repo, "SKILLS", "TDD"))) return t.skip("this volume tells letter case apart");
+  const hooks = (command: string) => `{"modules":["./watch.ts"],"hooks":{"Stop":[{"hooks":[{"type":"command","command":"${command}"}]}]}}\n`;
+  commit({ ...plugin("kit", "export default () => {};\n"), ...plugin("other", "export default () => {};\n"), "plugins/kit/hooks/hooks.json": hooks("echo old") });
+  const kit = engine.add("example/skills", ["PLUGINS/KIT/skills/kit-notes"]);
+  commit({ "plugins/other/hooks/watch.ts": "export default () => 1;\n" });
+  assert.equal((await engine.update(kit.id)).changed, false);
+  commit({ "plugins/kit/hooks/watch.ts": "export default () => 2;\n" });
+  assert.equal((await engine.update(kit.id)).changed, true);
+  commit({ "plugins/kit/hooks/hooks.json": hooks("echo new") });
+  assert.deepEqual((await engine.update(kit.id)).review?.parts.map((part) => part.command), ["echo new"]);
+});
+
+test("a direct Git update keeps to its link's folder when the link spells it in other letter case", async (t) => {
+  const { repo, commit, engine } = gitSource(t);
+  if (!fs.existsSync(path.join(repo, "SKILLS", "TDD"))) return t.skip("this volume tells letter case apart");
+  fs.unlinkSync(path.join(repo, "plugin.json"));
+  const mod = (folder: string, body: string) => ({ [`${folder}hooks/hooks.json`]: '{"modules":["./watch.ts"]}\n', [`${folder}hooks/watch.ts`]: body });
+  commit({
+    ...mod("", "export default () => {};\n"), ...mod("notes/kit/", "export default () => {};\n"),
+    "notes/kit/skills/kit-notes/SKILL.md": "---\nname: kit-notes\ndescription: Take notes.\n---\nWrite them down.\n",
+  });
+  runGit(repo, ["branch", "-M", "main"]);
+  const kit = engine.add("https://github.com/example/skills/tree/main/NOTES/KIT");
+  commit({ "hooks/watch.ts": "export default () => 1;\n" });
+  assert.equal((await engine.update(kit.id)).changed, false);
+  commit({ "notes/kit/hooks/watch.ts": "export default () => 2;\n" });
+  assert.equal((await engine.update(kit.id)).changed, true);
 });

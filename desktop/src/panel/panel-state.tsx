@@ -6,6 +6,8 @@ import type { PermissionAsk } from "../../../src/types.ts"
 import type { AgentSwitch, SharedAgentSwitch } from "../../../src/agents.ts"
 import { HARNESSES } from "../../../src/harness-registry"
 import { createSnapshotHolder } from "../../../src/snapshot-parts"
+import type { UpdateResult } from "../../../src/update-pack"
+import type { UpdateReview } from "../../../src/update-review"
 import { joinNotices } from "./notice-rule"
 import { flushSync } from "react-dom"
 
@@ -96,6 +98,9 @@ export type Undo = {
     | { entities: EntityUndoItem[] }
     | { skillsBatch: SkillBatchUndoTarget }
 }
+// An update waiting for the person: what it would change, and where the keyboard was when they asked for it.
+export type PendingUpdate = { id: string; title: string; review: UpdateReview; stale: boolean; from: { node: Element | null; key: string | null } }
+
 export type State = {
   data: Snapshot | null
   // data is the library from the last launch, whose files this one has not checked yet.
@@ -141,6 +146,7 @@ export type State = {
   notice: string
   reload: Reload[]
   busy: boolean
+  updateReview: PendingUpdate | null
   activity: string
   readerRefreshing: boolean
   confirmPack: string
@@ -269,7 +275,7 @@ const initial: State = {
   create: false,
   name: "", error: "", notice: "", reload: [], busy: true, activity: "", readerRefreshing: false, confirmPack: "", confirmOff: null, sharedSwitch: null, profileImpact: null, focusConnections: false, focusAgents: false, focusStaged: false, staged: null, stagedError: "",
   profileOpen: "", packReview: "", undo: null, skipped: [], firstDone: null, restoreOpen: false, health: { report: null, error: "" }, refusalsShown: [],
-  fingerprints: null, reader: null, readerError: "", refusedChange: null, files: [], file: "", text: null, skillDetails: null, hookRead: null, openHook: null, agentRead: null, mcpRead: null, commandRead: null,
+  fingerprints: null, reader: null, readerError: "", refusedChange: null, files: [], file: "", text: null, skillDetails: null, hookRead: null, openHook: null, agentRead: null, mcpRead: null, commandRead: null, updateReview: null,
   terminalTarget: null, lastTerminalCwd: "",
   routes: null, routesError: "", sending: {}, sent: {}, signIn: null, copyFailed: null, organizer: null, organizerSelections: {},
   ask: { current: null, list: [], text: "", library: true, attachment: "", shown: null, pasted: "", refused: "" }, routeHistory: null,
@@ -381,7 +387,9 @@ function usePanelState() {
   // form can be followed at once by one inside it, and a new list replaces the description queue before a read that
   // is already answering picks its next skill. set is never called while React renders or runs effects.
   const set = React.useCallback((patch: Patch) => flushSync(() => setState((s) => {
-    const next = typeof patch === "function" ? patch(s) : patch
+    let next = typeof patch === "function" ? patch(s) : patch
+    // Going to a view or opening an item leaves a review not yet taken, as Not now does.
+    if (s.updateReview && !("updateReview" in next) && ("view" in next || next.reader)) next = { ...next, updateReview: null }
     if ("reader" in next && next.reader === null && s.reader !== null) {
       readSeq.current++
       refreshSeq.current++
@@ -710,9 +718,11 @@ function usePanelState() {
     if (state.busy || !focus.current) return
     const { node, key, orHeading } = focus.current
     focus.current = null
-    if (document.activeElement && document.activeElement !== document.body) return
+    // A screen drawn anew focuses its own heading, sometimes before the request ends; with orHeading that is only the
+    // second choice.
+    if (document.activeElement && document.activeElement !== document.body && !(orHeading && document.activeElement.matches("#content h1[tabindex]"))) return
     const target = node?.isConnected ? node : (key && [...document.querySelectorAll("[data-focus-key]")].find((n) => n.getAttribute("data-focus-key") === key))
-      || (orHeading ? document.querySelector("#content h1[tabindex]") : null)
+      || (orHeading ? document.querySelector("#content h1[tabindex]") ?? document.querySelector("#top h1[tabindex]") : null)
     if (target instanceof HTMLElement && !target.matches(":disabled")) target.focus({ preventScroll: true })
   })
   const scheduleWatchRefreshRef = React.useRef<() => void>(() => undefined)
@@ -1274,6 +1284,38 @@ function usePanelState() {
     },
     // The panel holds one item of the type on screen, so it closes with it.
     setHubTab: (hubTab: HubTab) => set((s) => ({ ...openType(s, hubTab), confirmPack: "", sharedSwitch: null, ...(hubTab === s.hubTab ? {} : { reader: null }) })),
+    // A pack whose files would differ is shown for review first, and nothing is replaced until applyUpdate.
+    updatePack: (id: string, title: string) => {
+      const active = document.activeElement
+      const from = { node: active, key: active?.getAttribute("data-focus-key") ?? null }
+      void run(async () => {
+        const result = await request("packdeck.update", { id }) as UpdateResult
+        if (!result.review) return result
+        set({ updateReview: { id, title, review: result.review, stale: false, from } })
+        return null
+      }, `Updating ${title}`)
+    },
+    applyUpdate: () => {
+      const pending = state.updateReview
+      if (!pending) return
+      void run(async () => {
+        const result = await request("packdeck.update", { id: pending.id, approved: pending.review.stamp }) as UpdateResult
+        if (result.review) {
+          set({ updateReview: { ...pending, review: result.review, stale: true } })
+          return null
+        }
+        focus.current = { ...pending.from, orHeading: true }
+        // What the screens under the review read before the update is read again.
+        forgetDescriptions()
+        set({ updateReview: null })
+        return result
+      }, `Updating ${pending.title}`)
+    },
+    closeUpdate: () => {
+      if (!state.updateReview) return
+      focus.current = { ...state.updateReview.from, orHeading: true }
+      set({ updateReview: null })
+    },
     // Opens the Library at one pack's heading. Whatever narrows the list could hide that pack, so it is cleared.
     showPack: (pack: string, also: Partial<State> = {}) => {
       librarySearch.set("")
