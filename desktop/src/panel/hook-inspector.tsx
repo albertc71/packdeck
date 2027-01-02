@@ -68,7 +68,7 @@ import {
 } from "./model"
 import { AgentsPart, Approval, Code, CopyButton, DuplicateBox, Facts, holdsMember, Missing, PanelShell, Part, Path, ProfilesPart, ReadText, RunsExactly, Said, SourcePart, StateBox, TagsPart } from "./panel-parts"
 import { usePanel } from "./panel-state"
-import { PanelSwitch } from "./parts"
+import { Cap, PanelSwitch } from "./parts"
 import { CapabilityReach, reachNote } from "./reach-card"
 
 function verdictStyle({ kind, blocksAction }: HookTestResult["verdict"]): {
@@ -350,6 +350,7 @@ function HookCheckTriggerSection({ hook }: { hook: HookRecord }) {
 
 function HookTestRunTab({ hook }: { hook: HookRecord }) {
   const { state } = usePanel()
+  // Until disabled-hooks.json reads, the ID of a hook that moves there when it is off may be that of an identical hook that is off.
   const unread = movesToRecordWhenOff(hook) ? state.data?.stashedHooksError : undefined
   const [dialect, setDialect] = React.useState<HookDialect | undefined>(undefined)
   const [event, setEvent] = React.useState<string | undefined>(undefined)
@@ -670,12 +671,17 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
         />
       </section>
 
-      {hook.kind === "command" && !hook.prompt ? (
-        <HookGuardrails key={unread} hookId={hook.id} unread={unread} hookVersion={`${hook.sha256}:${hook.approvalHash ?? ""}`} input={{ dialect: activeDialect, event: activeEvent, stdinJson: displayedStdin }}
+      {hook.kind !== "command" || hook.prompt ? null : unread ? (
+        <section aria-label="Saved guardrails" className="flex flex-col gap-2 rounded-lg bg-background p-3 text-xs [overflow-wrap:anywhere]">
+          <Cap>Saved guardrails</Cap>
+          <p role="alert" className="text-destructive-foreground">{unread}</p>
+        </section>
+      ) : (
+        <HookGuardrails hookId={hook.id} hookVersion={`${hook.sha256}:${hook.approvalHash ?? ""}`} input={{ dialect: activeDialect, event: activeEvent, stdinJson: displayedStdin }}
           canSave={Boolean(preview?.runnable && preview.scriptPath && preview.scriptSha256 && !preview.useShell && displayedStdin && !previewLoading && !previewError)}
           unsupported={Boolean(preview && (!preview.runnable || !preview.scriptPath || !preview.scriptSha256 || preview.useShell))}
           testRunning={running} />
-      ) : null}
+      )}
 
       <section className="flex flex-col gap-2">
         <h4 className="text-[13px] font-medium text-foreground">Working folder</h4>

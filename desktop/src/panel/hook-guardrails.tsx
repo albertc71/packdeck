@@ -9,13 +9,10 @@ import { formatTimeoutLabel } from "./hub-shared"
 import { request } from "./model"
 import { Cap } from "./parts"
 
-// unread is why disabled-hooks.json cannot be read, for a hook that moves there when it is off: the ID this hook has until then
-// may be that of an identical hook that is off. Key the component by it, so that nothing it read before a change stays.
-export function HookGuardrails({ hookId, hookVersion, unread, input, canSave: canSaveInput, unsupported, testRunning }: {
-  hookId: string; hookVersion: string; unread: string | undefined; input: Omit<HookGuardrailInput, "name" | "expect">; canSave: boolean; unsupported: boolean; testRunning: boolean
+export function HookGuardrails({ hookId, hookVersion, input, canSave, unsupported, testRunning }: {
+  hookId: string; hookVersion: string; input: Omit<HookGuardrailInput, "name" | "expect">; canSave: boolean; unsupported: boolean; testRunning: boolean
 }) {
   const [fixtures, setFixtures] = React.useState<HookGuardrail[] | null>(null)
-  const canSave = canSaveInput && !unread
   const [name, setName] = React.useState("")
   const [expect, setExpect] = React.useState<HookExpectation>("deny")
   const [review, setReview] = React.useState<{ baseVersion: string; previewVersion: string; value: HookGuardrailReview } | null>(null)
@@ -48,8 +45,6 @@ export function HookGuardrails({ hookId, hookVersion, unread, input, canSave: ca
   }, [])
 
   React.useEffect(() => {
-    // Packdeck may read the file again before the window hears of it, and then answers for the other hook.
-    if (unread) return
     let stale = false
     void request("packdeck.hook.guardrails", { id: hookId }).then(
       (cases: HookGuardrail[]) => {
@@ -57,14 +52,10 @@ export function HookGuardrails({ hookId, hookVersion, unread, input, canSave: ca
         setFixtures(cases)
         setLoadError("")
       },
-      (err: Error) => {
-        if (!mounted.current || stale) return
-        setFixtures(null)
-        setLoadError(err.message)
-      },
+      (err: Error) => { if (mounted.current && !stale) setLoadError(err.message) },
     )
     return () => { stale = true }
-  }, [hookId, unread])
+  }, [hookId])
 
   const work = async (action: () => Promise<void>) => {
     setBusy(true)
@@ -145,7 +136,7 @@ export function HookGuardrails({ hookId, hookVersion, unread, input, canSave: ca
         <Button size="sm" variant="outline" disabled={disabled || unsupported || !fixtures?.length} onClick={() => void preview()}>Preview saved cases</Button>
         {running ? <Button size="sm" variant="outline" onClick={() => { if (active.current) void request("packdeck.hook.cancel", { runId: active.current }).catch((err: Error) => { if (mounted.current) setError(err.message) }) }}>Stop verification</Button> : null}
       </div>
-      {error || loadError || unread ? <p role="alert" className="text-destructive-foreground">{error || loadError || unread}</p> : null}
+      {error || loadError ? <p role="alert" className="text-destructive-foreground">{error || loadError}</p> : null}
       {current ? (
         <section aria-label="Guardrail preview" className="flex flex-col gap-2 rounded-lg bg-muted p-2.5">
           <p>Review what will run. Each case uses a fresh scratch folder. A scratch folder does not prevent a script from reaching other files or the network.</p>
