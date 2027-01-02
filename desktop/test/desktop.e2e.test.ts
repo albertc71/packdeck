@@ -5545,7 +5545,7 @@ journey("a set your coding agent stages shows on Home and waits on the change ca
 
   // A set that touches the locked core is refused at staging, and no card appears for it.
   const locked = stage("locked-set.json", { title: "Switch the library off", operations: [{ op: "switch", id: "route:grok", enabled: false }, { op: "switch", id: "core:library", enabled: false }] });
-  assert.equal(locked.status, 1);
+  assert.equal(locked.status, 4);
   assert.match(locked.stderr, /the set is refused, so nothing was staged: operation 2: core:library is locked and is never changed by a set/);
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
   await idle(page);
