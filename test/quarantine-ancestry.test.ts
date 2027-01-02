@@ -259,7 +259,7 @@ const moves: Record<string, { enabled: boolean; around?: boolean; undone?: boole
 for (const [what, arrive] of Object.entries(arrivals)) for (const [way, { enabled, around, undone }] of Object.entries(moves)) {
   test(`a skill switched ${way} between disks keeps and names the folder that ${what} once copied`, (t) => {
     const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-copied-")));
-    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+    t.after(() => { openAll(base); fs.rmSync(base, { recursive: true, force: true }); });
     const homes = defaultHomes(base);
     const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [base], registerWithCli: false });
     const own = path.join(homes.skillRoots.find((r) => r.id === "cursor")!.path, "triage"), disabled = path.join(homes.packdeck, "disabled");
@@ -301,12 +301,14 @@ for (const [what, arrive] of Object.entries(arrivals)) for (const [way, { enable
     };
     let said = "", code: string | undefined;
     assert.throws(move, (error: Error) => (code = cliCodeOf(error), /triage.* changed /.test(said = error.message)));
-    if (way === "off") assert.equal(code, "CONFLICT");
-    // Off: the copy goes again. On: the skill is back, so only Packdeck's own folder is left over.
+    // Intent: as above, off leaves the copy that reached its place there and names it, which ends the command with 1.
+    // Off again: the copy goes again. On: the skill is back, so only Packdeck's own folder is left over.
+    const left = way === "off";
+    if (left) assert.ok(code === undefined && said.includes(`left its copy of triage at ${to}`), said);
     assert.equal(read(from), text("triage", "support"));
     assert.equal(fs.existsSync(path.join(from, "notes.md")), what === "is edited");
-    assert.equal(fs.existsSync(to), enabled);
-    if (enabled) assert.equal(read(own), text("triage", "support"));
+    assert.equal(fs.existsSync(to), enabled || left);
+    if (enabled || left) assert.equal(read(to), text("triage", "support"));
     // The skill inside does not go into a folder that somebody else put there, so it stays in the one that kept it, by name.
     const stays = fs.readdirSync(path.dirname(own)).filter((name) => name.startsWith(".")).map((name) => path.join(path.dirname(own), name));
     assert.equal(stays.length, undone && what === "is replaced by one that reads the same" ? 1 : 0);
@@ -319,7 +321,7 @@ for (const [what, arrive] of Object.entries(arrivals)) for (const [way, { enable
 // Node refuses to read a file of more than 2 GiB at once, which a skill's own Git history can hold.
 test("a skill with a Git pack too large to read at once goes off and back on between disks", (t) => {
   const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-large-")));
-  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  t.after(() => { openAll(base); fs.rmSync(base, { recursive: true, force: true }); });
   const homes = defaultHomes(base), disabled = path.join(homes.packdeck, "disabled") + path.sep;
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [base], registerWithCli: false });
   const own = path.join(homes.skillRoots.find((r) => r.id === "cursor")!.path, "triage"), pack = path.join(own, ".git", "objects", "pack", "pack-1.pack");
