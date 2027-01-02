@@ -168,7 +168,7 @@ const RAW_SPECS: readonly RawFormSpec[] = [
   { names: "agents, agents list", takes: "--harness= --source= --kind=", category: "Switching", summary: "List subagents and personas across agents and library packs.", readOnly: true },
   { names: "agents on, agents off", takes: "<agent-id>... --harness=", category: "Switching", summary: "Switch one or more subagents or personas on or off." },
   { names: "agents read", takes: "<agent-id>", category: "Switching", summary: "Read a subagent or persona definition.", readOnly: true },
-  { names: "mcp, mcp list", takes: "--harness= --source= --transport=", category: "Switching", summary: "List MCP tool servers across agents and library packs.", readOnly: true },
+  { names: "mcp, mcp list", takes: "--harness= --source= --transport=", category: "Switching", summary: "List MCP servers across agents and library packs.", readOnly: true },
   { names: "mcp on, mcp off", takes: "<mcp-id> --harness=", category: "Switching", summary: "Switch an installed MCP server on or off." },
   { names: "mcp read", takes: "<mcp-id>", category: "Switching", summary: "Read an MCP server configuration.", readOnly: true },
   { names: "mcp translate", takes: "<spec.json> --apply --hash=", category: "Switching", summary: "Preview or apply a credential-free MCP server translation across agents." },
