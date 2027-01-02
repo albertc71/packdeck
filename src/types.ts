@@ -92,6 +92,7 @@ export interface PackRecord {
     entry?: string;
     // A staged copy can omit nested skills even though Git includes them in the parent's tree.
     gitTrees?: { folder: string; sha: string; filtered?: true }[];
+    gitRemote?: string;
   };
   source: string;
   author: string;

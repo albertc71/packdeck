@@ -146,6 +146,13 @@ test("doctor writes nothing, including no Packdeck folder, and --check exits 2 o
   assert.equal(cli(home, ["--check"]).status, 2);
   assert.equal(cli(home, []).status, 0);
   assert.equal(cli(home, ["--check", "--json"]).status, 2);
+  const sarif = cli(home, ["--check", "--format", "sarif"]);
+  assert.equal(sarif.status, 2, sarif.stderr);
+  const report = JSON.parse(sarif.stdout);
+  assert.equal(report.version, "2.1.0");
+  const secret = report.runs[0].results.find((result: { ruleId: string }) => result.ruleId === "secret");
+  assert.equal(secret.level, "error");
+  assert.equal(secret.locations[0].physicalLocation.artifactLocation.uriBaseId, "HOME");
   assert.equal(digest(home), dirty);
   assert.equal(fs.existsSync(path.join(home, ".packdeck")), false);
 });

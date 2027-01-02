@@ -504,24 +504,24 @@ export function shareFiles(root: string, relatives: string[], verified?: { bound
     const file = path.join(root, ...relative.split("/"));
     if (verified && !verified.owner.owns(file, false)) continue;
     const seen = verified?.observed.get(file);
-    let stat: fs.Stats | fs.BigIntStats;
-    try { stat = seen ?? fs.lstatSync(file); } catch { leave("missing"); continue; }
+    let stat: fs.BigIntStats;
+    try { stat = seen ?? fs.lstatSync(file, { bigint: true }); } catch { leave("missing"); continue; }
     if (!stat.isFile()) { leave("not a regular file"); continue; }
     if (stat.size > SHARE_LIMITS.fileBytes) { leave(`over ${SHARE_LIMITS.fileBytes} bytes`); continue; }
     if (verified && (!seen || total + Number(seen.size) > SHARE_LIMITS.totalBytes)) { leave("over the copy size limit or not inventoried"); break; }
     let text: string;
     try {
-      const bytes = verified && seen ? readPlain(file, verified.boundary, seen, (fd) => {
-        const bytes = Buffer.alloc(Number(seen.size) + 1);
+      const bytes = readPlain(file, verified?.boundary ?? root, stat, (fd) => {
+        const bytes = Buffer.alloc(Number(stat.size) + 1);
         let offset = 0;
         while (offset < bytes.length) {
           const n = fs.readSync(fd, bytes, offset, bytes.length - offset, null);
           if (!n) break;
           offset += n;
         }
-        if (offset !== Number(seen.size)) throw new Error("file size changed");
+        if (offset !== Number(stat.size)) throw new Error("file size changed");
         return bytes.subarray(0, offset);
-      }) : fs.readFileSync(file);
+      });
       text = decoder.decode(bytes);
     } catch { leave(verified ? "unreadable or not UTF-8 text" : "not UTF-8 text"); continue; }
     if (relative === "SKILL.md") verified?.owner.entryPoint(text);
@@ -1433,6 +1433,7 @@ export function finishRequest(
   omitted: Omitted[],
   reply: string,
   folders: string[] = [],
+  copies = pluginEffects(home).prompts,
 ): DraftRequest {
   const strings = (value: unknown): string[] => typeof value === "string" ? [value]
     : Array.isArray(value) ? value.flatMap(strings)
@@ -1451,7 +1452,7 @@ export function finishRequest(
   // fence is broken without changing the files a fix reply hands back.
   const json = (value: string) => JSON.stringify(leaves(JSON.parse(value)), null, 2).replace(/\b(BEGIN|END) DATA\b/g, "$1\\u0020DATA");
   const placed = Object.fromEntries(Object.entries(values).map(([key, value]) => [key, JSON_VALUES.has(key) ? json(value) : local(value)]));
-  const rendered = renderPrompt(promptId, placed, pluginEffects(home).prompts);
+  const rendered = renderPrompt(promptId, placed, copies);
   const clean = (value: string) => safePathLabel(home, value, folders);
   const text = visible(rendered.text);
   // The parts are screened one by one; this holds the whole finished text to the same rule, so a credential that

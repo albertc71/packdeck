@@ -431,6 +431,16 @@ export function Settings() {
           </Card>
         </section>
         <PackUpdates />
+        <section className="flex flex-col gap-1">
+          <h3 className="text-sm font-semibold">Pack safety</h3>
+          <div className="flex items-center gap-3 px-0.5 py-1.5">
+            <div className="min-w-0 flex-1">
+              <p className="font-medium">Automatic AI safety check</p>
+              <p className="text-xs text-muted-foreground">Logs and sends screened skill files to connected Codex or Grok when importing or reviewing an update. Never approves code.</p>
+            </div>
+            <PanelSwitch label="Automatic AI safety check" checked={state.data?.automaticSafety === "on"} disabled={busy || !state.data} onChange={() => void run(() => request("packdeck.setting.automaticSafety", { enabled: state.data?.automaticSafety !== "on" }), "Saving setting")} />
+          </div>
+        </section>
         <section className="flex flex-col gap-2">
           <Cap>Custom skill folders</Cap>
           <Card size="sm" className="gap-0 py-0">

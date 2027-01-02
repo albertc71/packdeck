@@ -825,6 +825,7 @@ export interface CustomSkillRoot {
 export interface PackdeckSettings {
   singleSkillSwitch: "off" | "on";
   packUpdates?: "off" | "on";
+  automaticSafety?: "off" | "on";
   batchLibrarySwitch?: "off" | "on";
   customSkillRoots?: CustomSkillRoot[];
   // How a person saves a build draft an agent made: "app", the default, only by Save in the desktop app; "typed-name"
@@ -858,6 +859,7 @@ export function loadSettings(home: string): PackdeckSettings {
   return {
     singleSkillSwitch: saved?.singleSkillSwitch === "on" ? "on" : "off",
     ...(saved?.packUpdates === "on" ? { packUpdates: "on" as const } : {}),
+    ...(saved?.automaticSafety === "on" ? { automaticSafety: "on" as const } : {}),
     batchLibrarySwitch: saved?.batchLibrarySwitch === "off" ? "off" : "on",
     ...(customSkillRoots?.length ? { customSkillRoots } : {}),
     agentDraftSave: saved?.agentDraftSave === "typed-name" ? "typed-name" : "app",
@@ -878,6 +880,7 @@ export function saveSettings(home: string, settings: PackdeckSettings): void {
   const next: PackdeckSettings = {
     singleSkillSwitch: settings.singleSkillSwitch === "on" ? "on" : "off",
     ...(settings.packUpdates === "on" ? { packUpdates: "on" as const } : {}),
+    ...(settings.automaticSafety === "on" ? { automaticSafety: "on" as const } : {}),
     ...(settings.batchLibrarySwitch === "off" ? { batchLibrarySwitch: "off" } : {}),
     ...(settings.customSkillRoots?.length ? { customSkillRoots: settings.customSkillRoots } : {}),
     ...(settings.agentDraftSave === "typed-name" ? { agentDraftSave: "typed-name" } : {}),

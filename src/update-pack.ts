@@ -6,6 +6,7 @@ import { BUILTIN_SOURCE } from "./builtin-packs.ts";
 import { confirmImport, stageFolder, stageImport, validateImport } from "./import-draft.ts";
 import { matchesRecordedSource } from "./link-source.ts";
 import { treeMods } from "./mods.ts";
+import type { AutomaticSafety } from "./automatic-safety.ts";
 import type { NetworkOptions } from "./net-guard.ts";
 import { insideSource, packDir, pathsOverlap, packFilesRoot } from "./paths.ts";
 import { packParts, pluginRootOf } from "./plugin-parts.ts";
@@ -159,7 +160,7 @@ export interface UpdateResult {
 
 // Files that differ are replaced only when approved names the review of exactly this saved copy and these fetched
 // files; otherwise the review is returned and the library is left as it was.
-export async function updatePack(home: string, id: string, locked: <T>(run: () => T) => T, roots: () => Iterable<string>, check: CheckSource, network?: NetworkOptions, folderRoots?: () => WholeFolderRoots, approved?: string): Promise<UpdateResult> {
+export async function updatePack(home: string, id: string, locked: <T>(run: () => T) => T, roots: () => Iterable<string>, check: CheckSource, network?: NetworkOptions, folderRoots?: () => WholeFolderRoots, approved?: string, safety?: (root: string, pack: PackRecord, review: UpdateReview) => Promise<AutomaticSafety | undefined>): Promise<UpdateResult> {
   const old = locked(() => {
     const state = current(home, id, roots, check);
     const { whole: expected, below: [digest] } = treeDigests(state.target, [["files"]]);
@@ -203,6 +204,10 @@ export async function updatePack(home: string, id: string, locked: <T>(run: () =
           review = reviewUpdate(examine(path.join(target, "files"), pack, runners), examine(path.join(from, "files"), next, runners), stamp, { from: pack.commit, to: next.commit });
         }
       }
+    }
+    if (review && safety) {
+      const checked = await safety(path.join(from, "files"), next, review);
+      if (checked) review.automaticSafety = checked;
     }
     return locked(() => {
       current(home, id, roots, check);

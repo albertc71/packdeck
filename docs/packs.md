@@ -21,6 +21,8 @@ When you add or update a pack, Packdeck skips a `plugin.json` that is a link or 
 
 ## Updating a pack
 
+Press **Check updates** in Library, or run `packdeck update --check`, to check all library packs for a different upstream Git revision. Checking reads public Git refs only: it does not fetch pack files, change active profiles, take back approvals, or require Allow pack updates. Local and other non-Git sources have no upstream commit to compare. An available revision can still leave the files you chose unchanged. Review an available revision through the pack's usual update flow.
+
 Updates are off by default. To update a pack, turn on **Settings → Pack updates → Allow pack updates**, then press **Update** there or **Update pack** on the pack. From the terminal, run `packdeck setting pack-updates on` and then `packdeck update <pack-id>`. Turning updates on, adding a pack again and switching profiles never check for updates.
 
 You see what changes before anything is replaced. When the files differ, Packdeck shows the hooks and tool servers that are new, changed or gone, access the pack did not have, such as the network, new warnings, including new or changed [Claude Code mods](hooks.md#claude-code-mods) (it says when there are more than it lists), and each added, removed and changed file with its changed lines. The same checks read the saved copy and the new one, also for a pack you added directly. **Update** replaces the files; **Not now** leaves the library as it is. The command prints the same review and replaces nothing until you run it again with the value it gives, `packdeck update <pack-id> --apply <review-sha256>`. If the source or the saved copy changed in between, nothing is replaced and you get the new review.

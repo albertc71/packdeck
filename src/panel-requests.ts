@@ -210,6 +210,7 @@ function importSessions(engine: Engine, counted: Counted) {
   const running = new Map<string, Promise<unknown>>();
   // An import through a source parser runs the parser before it has a draft id, so a quit stops it here.
   const choosing = new Map<AbortController, Promise<unknown>>();
+  const reviewing = new Map<string, AbortController>();
   return {
     start(source: string, entry?: string, parser?: { parser: string; destination: string }): Promise<unknown> {
       return new Promise((resolve, reject) => {
@@ -218,13 +219,18 @@ function importSessions(engine: Engine, counted: Counted) {
         let id: string | null = null;
         let settled: Promise<unknown> | undefined;
         // The engine names the draft before its first wait, so this can run before stageImport has returned.
-        const done = counted(() => engine.stageImport(source, (started) => {
-          id = started;
-          if (settled) running.set(started, settled);
-          resolve({ id: started });
-          engine.threads.create(started, "import", entry ? `${source} (${entry})` : source);
-          engine.threads.add(started, { role: "event", text: parser ? `Staging started with ${parser.parser}` : "Staging started" });
-        }, entry, code));
+        const done = counted(async () => {
+          const draft = await engine.stageImport(source, (started) => {
+            id = started;
+            if (settled) running.set(started, settled);
+            resolve({ id: started });
+            engine.threads.create(started, "import", entry ? `${source} (${entry})` : source);
+            engine.threads.add(started, { role: "event", text: parser ? `Staging started with ${parser.parser}` : "Staging started" });
+          }, entry, code);
+          if (draft.kind !== "import") return draft;
+          reviewing.set(draft.id, controller);
+          return engine.reviewImported(draft, controller.signal);
+        });
         settled = done.catch(() => undefined);
         if (parser) choosing.set(controller, settled);
         void settled.finally(() => choosing.delete(controller));
@@ -232,21 +238,31 @@ function importSessions(engine: Engine, counted: Counted) {
         done.then((draft) => {
           // A marketplace link lists its entries instead of staging; nothing was started.
           if (id === null) return resolve(draft);
-          engine.threads.add(id, { role: "event", text: "Staged; ready to review" });
+          const thread = engine.threads.get(id);
+          if (thread && !thread.closed) engine.threads.add(id, { role: "event", text: "Staged; ready to review" });
         }, (error) => {
           if (id === null) return reject(error);
           engine.threads.close(id, /cancelled/.test(failure(error)) ? "cancelled" : "failed", failure(error));
-        }).finally(() => { if (id !== null) running.delete(id); });
+        }).finally(() => {
+          if (id !== null) {
+            reviewing.delete(id);
+            running.delete(id);
+          }
+        });
       });
     },
     async wait(id: string): Promise<unknown> {
       await running.get(id);
       return engine.inspectDraft(id);
     },
+    stopReview: (id: string) => reviewing.get(id)?.abort(),
     running: () => running.size > 0 || choosing.size > 0,
     stopAll(): Promise<unknown> {
-      for (const id of running.keys()) try { engine.cancelDraft(id); } catch { /* already gone */ }
+      for (const id of running.keys()) {
+        if (!reviewing.has(id)) try { engine.cancelDraft(id); } catch { /* already gone */ }
+      }
       for (const controller of choosing.keys()) controller.abort();
+      for (const controller of reviewing.values()) controller.abort();
       return Promise.allSettled([...running.values(), ...choosing.values()]);
     },
   };
@@ -590,7 +606,11 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     "packdeck.plugins.staged.decide": ({ id, decision, digest }: { id: string; decision: "apply" | "discard"; digest?: string }) => engine.stagedSets.decide({ id, decision, digest, person: true }),
     "packdeck.plugins.staged.undo": ({ id }: { id: string }) => engine.stagedSets.undo({ id }),
     "packdeck.plugins.staged.close": ({ id }: { id: string }) => engine.stagedSets.close({ id }),
-    "packdeck.add": ({ source, folders }: { source: string; folders: string[] }) => engine.add(source, folders),
+    "packdeck.add": ({ source, folders }: { source: string; folders: string[] }) => tracked("packdeck.add", {}, async (signal) => {
+      const pack = engine.add(source, folders);
+      const automaticSafety = await engine.reviewAdded(pack, signal);
+      return { ...pack, ...(automaticSafety ? { automaticSafety } : {}) };
+    }),
     // Refresh and Scan read every skill file again, whatever its times say.
     "packdeck.scan": () => {
       reads.forget();
@@ -859,7 +879,9 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       engine.skillSwitchMany(items, true),
     "packdeck.setting": ({ enabled }: { enabled: boolean }) => engine.setSingleSkillSwitch(enabled),
     "packdeck.setting.packUpdates": ({ enabled }: { enabled: boolean }) => engine.setPackUpdates(enabled),
-    "packdeck.update": ({ id, approved }: { id: string; approved?: string }) => engine.update(id, approved),
+    "packdeck.setting.automaticSafety": ({ enabled }: { enabled: boolean }) => engine.setAutomaticSafety(enabled),
+    "packdeck.update.check": () => tracked("packdeck.update.check", {}, (signal) => engine.checkUpdates(signal)),
+    "packdeck.update": ({ id, approved }: { id: string; approved?: string }) => tracked("packdeck.update", {}, (signal) => engine.update(id, approved, signal)),
     "packdeck.setting.batchLibrary": ({ enabled }: { enabled: boolean }) => engine.setBatchLibrarySwitch(enabled),
     "packdeck.setting.withdrawBeforeRemoval": ({ enabled }: { enabled: boolean }) => engine.setWithdrawBeforeRemoval(enabled),
     "packdeck.setting.packageRunners": ({ enabled }: { enabled: boolean }) => engine.setPackageRunners(enabled === true),
@@ -1002,12 +1024,12 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     "packdeck.route.choose": ({ id, route, text, fix, review }: { id: string; route: string; text?: string; fix?: boolean; review?: "security" | "compatibility" }) =>
       tracked("packdeck.route.choose", {}, (signal) => engine.routeChoice(id, { route, text, fix, review, signal })),
     "packdeck.draft.wait": ({ id }: { id: string }) => imports.wait(id),
-    "packdeck.draft.folder": ({ path }: { path: string }) => {
+    "packdeck.draft.folder": ({ path }: { path: string }) => tracked("packdeck.draft.folder", {}, async (signal) => {
       // A path typed into the app reaches no shell, so ~ is expanded here as a shell would.
       const draft = engine.stageFolder(/^~[\\/]/.test(path) ? os.homedir() + path.slice(1) : path);
       engine.threads.create(draft.id, "import", path);
-      return draft;
-    },
+      return engine.reviewImported(draft, signal);
+    }),
     "packdeck.draft.mix": ({ name, profiles }: { name: string; profiles: string[] }) => {
       const draft = engine.stageMix(name, profiles ?? []);
       engine.threads.create(draft.id, "mix", `Mix: ${name}`);
@@ -1043,6 +1065,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       return saved;
     },
     "packdeck.draft.cancel": ({ id }: { id: string }) => {
+      imports.stopReview(id);
       const cancelled = engine.cancelDraft(id);
       engine.threads.close(id, "cancelled", "Cancelled");
       return cancelled;
@@ -1050,6 +1073,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     "packdeck.thread.get": ({ id }: { id: string }) => engine.threads.get(id),
     // Deleting a thread also cancels its draft, so nothing of it stays behind.
     "packdeck.thread.delete": ({ id }: { id: string }) => {
+      imports.stopReview(id);
       try { engine.cancelDraft(id); } catch { /* the draft is already gone */ }
       engine.threads.remove(id);
       return { deleted: true };

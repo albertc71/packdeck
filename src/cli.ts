@@ -8,6 +8,8 @@ import { unreadableDetail, type DiscoverOptions } from "./skills.ts";
 import { ignoredLinkPartNotice } from "./ignored-link-part.ts";
 import { LinkedSkillKept, PackdeckError, loadProfiles, loadSettings, loadTags, readProfiles, readState, readSwitches } from "./store.ts";
 import { listBindingViews, resolveBindingReadOnly } from "./bindings.ts";
+import { checkPackUpdates } from "./update-check.ts";
+import { checkSarif, doctorSarif } from "./sarif.ts";
 import { formatDoctorText, runDoctor } from "./doctor.ts";
 import { atomicWrite } from "./transaction.ts";
 import type { ProfileImportPreview } from "./profile-sync.ts";
@@ -289,13 +291,27 @@ async function main(): Promise<void> {
       return;
     }
   }
+  if (command === "update" && rest.includes("--check")) {
+    if (rest.length !== 1) throw new PackdeckError("usage: packdeck update --check", "INVALID_USAGE");
+    const packs = await checkPackUpdates(homesFromEnv(process.env).packdeck);
+    if (asJson) emit({ readOnly: true, packs });
+    else if (packs.length === 0) console.log("No library packs to check.");
+    else for (const pack of packs) console.log(visible(`${pack.id}: ${pack.status === "available" ? `Update available (${pack.saved.slice(0, 12)} to ${pack.upstream.slice(0, 12)})` : pack.status === "current" ? "Up to date" : pack.reason}`));
+    return;
+  }
   // Read-only, so it runs before the engine opens: opening the engine creates the Packdeck folder.
   if (command === "doctor") {
     let threshold: number | undefined;
+    let sarif = false;
     for (let index = 0; index < rest.length; index += 1) {
       const word = rest[index];
       if (word === "--check") continue;
-      if (word !== "--threshold") throw new PackdeckError(`doctor does not take ${word}; use --check, --json or --threshold <0 to 1>`, "INVALID_USAGE");
+      if (word === "--format") {
+        if (sarif || asJson || rest[++index] !== "sarif") throw new PackdeckError("--format takes sarif once, without --json", "INVALID_USAGE");
+        sarif = true;
+        continue;
+      }
+      if (word !== "--threshold") throw new PackdeckError(`doctor does not take ${word}; use --check, --json, --format sarif or --threshold <0 to 1>`, "INVALID_USAGE");
       if (threshold !== undefined) throw new PackdeckError("--threshold is given more than once", "INVALID_USAGE");
       threshold = Number(rest[index + 1] ?? Number.NaN);
       if (!(Number.isFinite(threshold) && threshold > 0 && threshold <= 1)) throw new PackdeckError(`--threshold needs a number above 0 and at most 1${notThis(rest[index + 1])}`, "INVALID_USAGE");
@@ -312,7 +328,8 @@ async function main(): Promise<void> {
     }
     const report = runDoctor(homes, { ...(threshold === undefined ? {} : { threshold }), unreadable });
     if (rest.includes("--check") && report.summary.error + report.summary.warning > 0) process.exitCode = 2;
-    if (asJson) emit(report);
+    if (sarif) emit(doctorSarif(report, base.userHome));
+    else if (asJson) emit(report);
     else console.log(visible(formatDoctorText(report)));
     return;
   }
@@ -371,6 +388,13 @@ function printUpdateReview(id: string, review: UpdateReview): void {
   }
   if (review.warnings.length > 0) line(`\n${warningsLine(review.warnings)}`);
   for (const warning of review.warnings) line(`  [${warning.severity}] ${warningPlace(warning) ? `${warningPlace(warning)}: ` : ""}${warning.message}`);
+  if (review.automaticSafety) {
+    line(`\n${review.automaticSafety.message}`);
+    for (const finding of review.automaticSafety.findings) {
+      const place = [finding.file, finding.line].filter(Boolean).join(":");
+      line(`  [AI review] ${place ? `${place}: ` : ""}${finding.message}`);
+    }
+  }
   if (review.modWarning) line(review.modWarning);
   if (review.warningsCut) line(CUT_WARNINGS);
   line(`\n${filesLine(review)}`);
@@ -467,7 +491,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     const given = options(rest, "stage import");
     if (!given.has("--source")) {
       const draft = await engine.stageImport(link, running, given.get("--entry"));
-      emit(draft);
+      emit(draft.kind === "import" ? await engine.reviewImported(draft) : draft);
       if (draft.kind === "import" && draft.ignoredLinkPart !== undefined) console.error(visible(ignoredLinkPartNotice(draft.ignoredLinkPart, draft)));
       return;
     }
@@ -482,11 +506,12 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     }
     const controller = new AbortController();
     process.once("SIGINT", () => controller.abort());
-    emit(await engine.stageImport(link, running, given.get("--entry"), { parser, destination, signal: controller.signal }));
+    const draft = await engine.stageImport(link, running, given.get("--entry"), { parser, destination, signal: controller.signal });
+    emit(draft.kind === "import" ? await engine.reviewImported(draft, controller.signal) : draft);
     return;
   }
   if (command === "stage" && rest[0] === "folder") {
-    emit(engine.stageFolder(required(rest[1], "folder import needs a folder"), (id) => emitStderrNotice(`draft ${id} is running`)));
+    emit(await engine.reviewImported(engine.stageFolder(required(rest[1], "folder import needs a folder"), (id) => emitStderrNotice(`draft ${id} is running`))));
     return;
   }
   if (command === "stage" && rest[0] === "build") {
@@ -567,7 +592,10 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     if (Boolean(kind) !== Boolean(reply)) throw new PackdeckError("--review and --reply go together", "INVALID_USAGE");
     let review: { kind: "security" | "compatibility"; reply: unknown } | undefined;
     if (kind && reply) review = { kind, reply: readReplyFile(reply, REVIEW_REPLY_LIMITS.replyBytes) };
-    emit(engine.check(id, review));
+    const format = flag(rest, "--format");
+    if (format !== undefined && (format !== "sarif" || asJson)) throw new PackdeckError("--format takes sarif without --json", "INVALID_USAGE");
+    const report = engine.check(id, review);
+    emit(format === "sarif" ? checkSarif(report) : report);
     return;
   }
   if (command === "prompts") {
@@ -681,7 +709,9 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
   if (command === "add") {
     const pack = engine.add(required(rest[0], "add needs a GitHub link or a folder"), flags(rest, "--skills"));
     const { mods } = engine.mods({ packId: pack.id });
+    const automaticSafety = await engine.reviewAdded(pack);
     emit({
+      ...(automaticSafety ? { automaticSafety } : {}),
       id: pack.id,
       author: pack.author,
       skills: pack.skills.map(brief),

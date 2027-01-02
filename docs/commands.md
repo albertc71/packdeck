@@ -30,6 +30,7 @@ packdeck add <github-link-or-folder> [--skills <folder>]
 packdeck add builtin:packdeck-tools
 packdeck setting pack-updates on|off
 packdeck update <pack-id> [--apply <review-sha256>]
+packdeck update --check
 packdeck remove <pack>
 packdeck list
 packdeck profile create <name>
@@ -82,7 +83,7 @@ packdeck setting grok-dedupe smart-omission|disable-compat
 packdeck dedupe [--check|--fix] [--verify-grok]
 packdeck loadout [--workspace <dir>] [--agent <id>]
 packdeck blind-spots [--workspace <dir>] [--context-window <tokens>] [--json]
-packdeck doctor [--check] [--threshold <0 to 1>]
+packdeck doctor [--check] [--threshold <0 to 1>] [--format sarif]
 packdeck trigger test "<request>" [--expect <skill>] [--agent <agent>]
 packdeck plugins [list] [--kind <kind>]
 packdeck plugins on|off <id>
@@ -119,7 +120,7 @@ packdeck stage folder <folder>
 packdeck stage mix --name <name> --profile <profile> [--profile <profile> ...]
 packdeck stage build --text <request> [--for <agent,agent>] [--kind skill|plugin]
 packdeck inspect <draft-id>
-packdeck check <draft-id> [--review security|compatibility --reply <json-file>]
+packdeck check <draft-id> [--review security|compatibility --reply <json-file>] [--format sarif]
 packdeck prompts [<prompt-id>]
 packdeck request <draft-id> [--text <request> | --fix | --review security|compatibility] [--route code:<name>]
 packdeck send <draft-id> --agent codex|grok|claude|antigravity --request <sha256> [--text <request> | --fix | --review security|compatibility] [--model <model>]

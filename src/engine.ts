@@ -1,3 +1,5 @@
+import { automaticSafety } from "./automatic-safety.ts";
+import { checkPackUpdates } from "./update-check.ts";
 import { updatePack } from "./update-pack.ts";
 import { codeViews, viewsAllowed, withdrawViews, type CodeRun } from "./code-views.ts";
 import { answersAs, binding, chooseRoute, chooseSource, packagedWorker, purposeOf, type Invoke } from "./code-contracts.ts";
@@ -35,7 +37,7 @@ import { computeTriggerTest } from "./trigger-test.ts";
 import { computeBlindSpots, type BlindSpotOptions } from "./blind-spots.ts";
 import { closedAgentFolders, closedFolderCliCode, closedSkillFolders, closedWhileShowing, couldNotOpen, emptiedAgentFolders, foldersToLeaveOut, insideClosed, isLeftOut, isShowing, leavingOut, leftOutAt, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { computeLoadout, type LoadoutReport } from "./loadout.ts";
-import { configHarnessesForRoot, defaultHomes, entityAllowRoots, envValue, harnessRootForInstalledPack, harnessesForRoot, homesFromEnv, libraryRoot, linkPlaces, packDir, packFilesRoot, pathsOverlap, pluginSlug, readPlain, resolveHarnessHomes, resolveInstalledAgentFile, resolveInstalledCommandFile, routeLeaf, sameEntry, skillLinkName, skillNameKey, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
+import { configHarnessesForRoot, defaultHomes, entityAllowRoots, envValue, harnessRootForInstalledPack, harnessesForRoot, homesFromEnv, libraryRoot, linkPlaces, packDir, packFilesRoot, pathsOverlap, pluginSlug, readPlain, reachedThroughLink, resolveHarnessHomes, resolveInstalledAgentFile, resolveInstalledCommandFile, routeLeaf, sameEntry, skillLinkName, skillNameKey, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
 import { antigravityExcludes, buildInstalledInventory, normalizePath, type InstalledSkillView } from "./harness-state.ts";
 import { agentRegistry, prepareLogos } from "./agent-plugins.ts";
 import { HARNESSES, agentName, reloadLine } from "./harness-registry.ts";
@@ -155,13 +157,13 @@ import {
 import type { AgentId, AgentKind, AgentRecord, AntigravityHookFileRejection, ApplyReport, AskPerson, Clash, GrokDedupeMode, OnText, HarnessId, HarnessSkillState, Homes, HookRecord, KeptByPlugin, McpServerRecord, PackRecord, Profile, ProfileMember, ProfileMemberKind, EntityQuarantineEntry, QuarantineEntry, SavedCopy, SkillRecord, SkillRoot, SkillSwitch, SlashCommandRecord, UnreadPackFile } from "./types.ts";
 import { atomicWrite, LOCK_WARNING, withWriteLock, withWriteLockYielding } from "./transaction.ts";
 import { assertMixCurrent, cancelMix, checkMix, confirmMix, inspectMix, stageMix, validateMix } from "./mix-draft.ts";
-import { cancelImport, checkImport, confirmImport, inspectImport, listTree, previewImport, reviewFilesOfImport, stageFolder, stageImport, validateImport } from "./import-draft.ts";
+import { cancelImport, checkImport, confirmImport, inspectImport, keepImportSafety, listTree, previewImport, reviewFilesOfImport, skillFileOf, stageFolder, stageImport, validateImport, type ImportDraft } from "./import-draft.ts";
 import { buildRequest, cancelBuild, checkBuild, confirmBuild, fixRequest, improveDiff, inspectBuild, reviewFilesOfBuild, reviseRequest, stageBuild, stageImprove, validateBuild, type DraftMaker, type PersonConfirmation } from "./build-draft.ts";
 import { AskRequestChanged, CONVERSATION_LIMITS, conversationRouteUses, converseRequest, decideSuggestion, deleteConversation, forgetConversation, keepExchange, listConversations, parseConverseReply, readConversation, requireConversationSpace, type ConverseInput, type ConverseTarget } from "./conversation.ts";
 import { discoverOrganizerSkills, inventoryPause, keepOrganizerReply, libraryListing, ORGANIZER_LIMITS, organizerRequest, organizerRouteUses, parseOrganizerReply, recheckOrganizerBatch, retainedOrganizerReply, type OrganizerReply, type OrganizerRequest, type OrganizerSkill } from "./organizer.ts";
 import { addBuiltinPack, builtinPackStatus, isBuiltinSource, PACKDECK_TOOLS_ID } from "./builtin-packs.ts";
 import { changePlanRequest, decidePlan, keepPlanExchange, parseChangePlanReply, readPlan, undoPlan, type ChangePlanAnswer, type ChangePlanInput } from "./change-plan.ts";
-import { agentLabels, assertNoCredential, filesText, findingsText, finishRequest, type DraftRequest } from "./draft-requests.ts";
+import { agentLabels, assertNoCredential, filesText, findingsText, finishRequest, shareFiles, type DraftRequest } from "./draft-requests.ts";
 import { compatibilityFor } from "./compatibility.ts";
 import { getPrompt, listPrompts, renderPrompt } from "./prompts.ts";
 import { accountsHomeFromEnv, isRoute, openAccounts, type AccountStore } from "./accounts.ts";
@@ -1768,6 +1770,42 @@ export function openEngine(options: EngineOptions) {
       },
     };
   };
+  const reviewAutomatically = (operation: "import" | "update", request: () => DraftRequest, signal?: AbortSignal) => automaticSafety({
+    operation,
+    enabled: () => loadSettings(options.home).automaticSafety === "on",
+    routeOn: (route) => loadPlugins(options.home).plugins.some((plugin) => plugin.id === `route:${route}` && plugin.enabled),
+    backend: (route) => runner().backend(route),
+    audit: () => accountStore().privateFiles("safety-requests"),
+    dispatch: (start) => locked(() => ({ started: start() })).started,
+    request,
+    signal,
+  });
+  const reviewPackFiles = (pack: PackRecord, root: string, operation: "import" | "update", paths?: string[], signal?: AbortSignal) =>
+    reviewAutomatically(operation, () => {
+      // Only paths belonging to a selected skill can leave, as in the manual safety review. Never send source configs.
+      const relative = (file: string) => path.relative(root, file).split(path.sep).join("/");
+      const selected = pack.skills.map(({ directory }) => relative(directory));
+      const files = listTree(root);
+      const owners = files.filter((file) => path.posix.basename(file) === "SKILL.md").map((file) => {
+        const folder = path.posix.dirname(file);
+        return { folder: folder === "." ? "" : folder, code: folder === "." ? "" : folder };
+      });
+      const parts = new Set<string>();
+      const named = new Set<string>();
+      for (const group of packParts(root, pack, undefined, { allowPackageRunners: false })) {
+        for (const config of group.declarations) parts.add(relative(path.join(group.root, config)));
+        for (const part of [...group.hooks, ...group.servers]) {
+          for (const file of [...part.support.keys(), ...part.named]) named.add(relative(path.join(group.root, file)));
+        }
+      }
+      const wanted = (paths ?? files).filter((file) => {
+        if (!skillFileOf(owners, file, selected, parts, false, pack.sourceSubpath)) return false;
+        for (let at = file; at !== "."; at = path.posix.dirname(at)) if (named.has(at)) return false;
+        return !reachedThroughLink(path.join(root, file), root);
+      });
+      const found = shareFiles(root, wanted);
+      return finishRequest(options.home, pack.id, "security", "security-review", { findings: "[]", files: filesText(found.shared) }, found.shared, found.omitted, "", [root, pack.source].filter(path.isAbsolute), {});
+    }, signal);
   const engine = {
     codePlugins: () => code.list(),
     agentToolsStatus: (packs?: PackRecord[]) => builtinPackStatus(options.home, PACKDECK_TOOLS_ID, packs),
@@ -1806,6 +1844,21 @@ export function openEngine(options: EngineOptions) {
     stageFolder(source: string, started?: (id: string) => void) {
       assertOn("link-source:folder", "Local folders");
       return shownDraft(stageFolder(options.home, source, started));
+    },
+    async reviewImported(draft: ImportDraft, signal?: AbortSignal) {
+      const home = options.home;
+      const review = await reviewAutomatically("import", () => {
+        const found = reviewFilesOfImport(home, draft.id);
+        if (found.draft.hash !== draft.hash || JSON.stringify(found.draft.selection) !== JSON.stringify(draft.selection)) throw new PackdeckError("The import changed");
+        return finishRequest(home, draft.id, "security", "security-review", { findings: findingsText(found.draft.checks, found.shared.map(({ path }) => path)), files: filesText(found.shared) }, found.shared, found.omitted, "", found.draft.publicSource ? [] : [found.draft.source], {});
+      }, signal);
+      if (!review || signal?.aborted) return draft;
+      try { return shownDraft(keepImportSafety(home, draft.id, draft, review)); }
+      catch { return draft; }
+    },
+    reviewAdded(pack: PackRecord, signal?: AbortSignal) {
+      if (isBuiltinSource(pack.source) || pack.manifestHome || pack.builtWithAi) return undefined;
+      return reviewPackFiles(pack, packFilesRoot(options.home, pack.id), "import", undefined, signal);
     },
     stageBuild(text: string, agents: string[], kind: string, made: DraftMaker = {}) {
       const off = pluginEffects(options.home).off;
@@ -3613,6 +3666,7 @@ export function openEngine(options: EngineOptions) {
         tags: loadTags(options.home),
         singleSkillSwitch: settings.singleSkillSwitch,
         ...(settings.packUpdates ? { packUpdates: settings.packUpdates } : {}),
+        automaticSafety: settings.automaticSafety ?? "off",
         batchLibrarySwitch: settings.batchLibrarySwitch ?? "on",
         customSkillRoots: settings.customSkillRoots ?? [],
         agentDraftSave: settings.agentDraftSave ?? "app",
@@ -3732,12 +3786,21 @@ export function openEngine(options: EngineOptions) {
         return { packUpdates };
       });
     },
+    setAutomaticSafety(enabled: boolean) {
+      return locked(() => {
+        const automaticSafety = enabled === true ? "on" : "off";
+        saveSettings(options.home, { ...loadSettings(options.home), automaticSafety });
+        return { automaticSafety };
+      });
+    },
+    checkUpdates: (signal?: AbortSignal) => checkPackUpdates(options.home, options.network, signal),
     // Without approved, a pack whose files would differ is left alone and its review is returned.
-    update(id: string, approved?: string) {
+    update(id: string, approved?: string, signal?: AbortSignal) {
       return updatePack(options.home, id, locked, reservedRoots, (source, kind) => {
         if (kind === "link") assertLinkSourceOn(source);
         else assertOn(`link-source:${kind}`, "Links from this kind of source");
-      }, options.network, () => options.homes, approved);
+      }, options.network, () => options.homes, approved, (root, pack, review) =>
+        reviewPackFiles(pack, root, "update", review.files.filter((file) => file.change !== "removed").map((file) => file.path), signal));
     },
     setBatchLibrarySwitch(enabled: boolean): { batchLibrarySwitch: "on" | "off" } {
       const before = loadSettings(options.home);

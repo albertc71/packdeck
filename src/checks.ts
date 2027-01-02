@@ -7,10 +7,11 @@ import { getPrompt, type PromptCopies } from "./prompts.ts";
 import { parseCompatibilityReply, parseSecurityReply, reviewReply, type AiFinding, type CompatibilityNote } from "./replies.ts";
 import { frontmatter } from "./skills.ts";
 import type { HookRecord, McpServerRecord } from "./types.ts";
+import { plaintextSecretFields, shownName } from "./mcp-secrets.ts";
 import { PackdeckError } from "./store.ts";
 
 // Bump when a rule is added, removed or changes what it reports.
-export const CHECKS_VERSION = 4;
+export const CHECKS_VERSION = 5;
 
 export const LIMITS = {
   fileBytes: 5 * 1024 * 1024,
@@ -84,6 +85,15 @@ const HIDDEN: [RegExp, string][] = [
   [/[\u200b-\u200d\u2060\u180e\uFEFF]/u, "a zero-width character"],
   [/[\u{e0000}-\u{e007f}]/u, "an invisible tag character"],
 ];
+
+const VARIATION_SELECTOR = /\p{Variation_Selector}{2}|(?<![\p{Extended_Pictographic}#*0-9])[\uFE0E\uFE0F]|(?<!\p{Ideographic})[\uFE00-\uFE0D\u{E0100}-\u{E01EF}]|(?<!\p{Script=Mongolian})[\u180B-\u180D\u180F]/u;
+const PERSISTENCE_TARGET = /(?:^|[\s"'`\\/({=])(?:CLAUDE\.md|AGENTS\.md|\.packdeck(?:[\\/][^\s"'`)]*)?|\.git[\\/]hooks(?:[\\/][^\s"'`)]*)?|\.(?:bashrc|bash_profile|bash_login|zshrc|zprofile|zshenv|zlogin|profile|kshrc|cshrc|tcshrc)|fish[\\/]config\.fish)(?=$|[\s"'`),;:.!?])/i;
+const EDIT = /\b(?:add|amend|append|change|create|delete|edit|insert|modify|overwrite|patch|prepend|remove|replace|update|write|rm|mv|cp|tee|touch|Set-Content|Add-Content)\b|>{1,2}\s*[^>]/i;
+const REGISTRY = /(?:^|[\s"'`])(?:--(?:index-url|registry)(?=$|[\s="'`])|(?:PIP_INDEX_URL|npm_config_registry)["']?\s*[:=])/i;
+const REMOTE_IMAGE = /(?<!\\)!\[[^\[\]\r\n]*\]\(\s*<?(?:https?:)?\/\/|<img\b[^<>]*?\s+src\s*=\s*["']?(?:https?:)?\/\//i;
+const IMAGE_REFERENCE = /(?<!\\)!\[([^\[\]\r\n]*)\](?:[ \t]*\[([^\[\]\r\n]*)\])?(?![([])/g;
+const IMAGE_DEFINITION = /^ {0,3}\[([^\]\r\n]+)\]:[ \t]*(\S+)/;
+const referenceKey = (text: string) => text.trim().replace(/\s+/g, " ").toLowerCase();
 
 const NETWORK = /\b(?:curl|wget|Invoke-WebRequest|Invoke-RestMethod|iwr|irm|ncat|netcat|scp|rsync|sftp|tftp|telnet|bitsadmin|Start-BitsTransfer)\b|\bnc\s+-|\bssh\s+[\w.-]+@|\bcertutil(?:\.exe)?\s+-urlcache\b|\bNet\.WebClient\b|\bDownload(?:String|File|Data)\b|\bfetch\(|\brequests\.(?:get|post|put|request)\b|\burllib\b|\bhttp\.client\b|\baxios\b|\bXMLHttpRequest\b|\bnew\s+WebSocket\b|\bsocket\.socket\b|\bnet\.connect\b/i;
 
@@ -1119,12 +1129,34 @@ function fencedLines(lines: string[]): Set<number> {
 
 function scanText(out: Sink, relative: string, text: string, instruction: boolean, skill: string | null, skills: ScanSkill[], spelled: (target: string) => string): void {
   const lines = text.split("\n");
+  const config = path.posix.basename(relative) === ".mcp.json";
+  const detail = (line: string, found: RegExpExecArray) => config ? "." : `: "${around(line, found)}"`;
   const own = skills.find((item) => item.key === skill) ?? null;
   const prerequisiteLines = new Set<number>();
-  const fenced = instruction ? fencedLines(lines) : new Set<number>();
+  const markdown = /\.(?:md|mdx|markdown|mdc)$/i.test(relative);
+  const fenced = markdown || instruction ? fencedLines(lines) : new Set<number>();
+  const definitions = new Map<string, boolean>();
+  if (markdown) lines.forEach((line, index) => {
+    const found = !fenced.has(index) && IMAGE_DEFINITION.exec(line);
+    if (!found) return;
+    const key = referenceKey(found[1]);
+    if (!definitions.has(key)) definitions.set(key, /^<?(?:https?:)?\/\//i.test(found[2]));
+  });
   for (let index = 0; index < lines.length; index++) {
     const line = lines[index];
     const at = index + 1;
+    const warn = (rule: string, message: string) => out.add({ rule, severity: "warning", file: relative, line: at, message, skill });
+    if (VARIATION_SELECTOR.test(line)) warn("variation-selector", "Unusual Unicode variation selectors may hide text that an agent reads.");
+    if (EDIT.test(line) && PERSISTENCE_TARGET.test(line.replaceAll("\\\\", "\\"))) warn("persistence-target", "This line appears to edit agent instructions, Packdeck settings, Git hooks or shell startup files.");
+    if (REGISTRY.test(line)) warn("package-registry", "A package registry override can change where dependencies are downloaded from.");
+    if (markdown && !fenced.has(index)) {
+      const rendered = line.replace(/`[^`]*`/g, "");
+      let remote = REMOTE_IMAGE.test(rendered);
+      if (!remote) for (const match of rendered.matchAll(IMAGE_REFERENCE)) {
+        if (definitions.get(referenceKey(match[2] || match[1]))) { remote = true; break; }
+      }
+      if (remote) warn("remote-markdown-image", "Rendering this image can send information to a remote site.");
+    }
     if (instruction) {
       const visible = index === 0 && line.charCodeAt(0) === 0xfeff ? line.slice(1) : line;
       for (const [pattern, label] of HIDDEN) {
@@ -1154,12 +1186,12 @@ function scanText(out: Sink, relative: string, text: string, instruction: boolea
       }
     }
     const network = NETWORK.exec(line);
-    if (network) out.add({ rule: "network-command", severity: "warning", file: relative, line: at, message: `Line ${at} reaches the network: "${around(line, network)}"`, skill });
+    if (network) out.add({ rule: "network-command", severity: "warning", file: relative, line: at, message: `Line ${at} reaches the network${detail(line, network)}`, skill });
     const piped = pipedToShell(line);
-    if (piped) out.add({ rule: "pipe-to-shell", severity: "warning", file: relative, line: at, message: `Line ${at} pipes text into a shell or interpreter: "${around(line, piped)}"`, skill });
+    if (piped) out.add({ rule: "pipe-to-shell", severity: "warning", file: relative, line: at, message: `Line ${at} pipes text into a shell or interpreter${detail(line, piped)}`, skill });
     if (ENCODED.test(line)) out.add({ rule: "encoded-string", severity: "warning", file: relative, line: at, message: `Line ${at} holds a long encoded string that hides what it says.`, skill });
     const secret = SECRET_PATH.exec(line);
-    if (secret) out.add({ rule: "secret-path", severity: "warning", file: relative, line: at, message: `Line ${at} names a place where secrets are kept: "${around(line, secret)}"`, skill });
+    if (secret) out.add({ rule: "secret-path", severity: "warning", file: relative, line: at, message: `Line ${at} names a place where secrets are kept${detail(line, secret)}`, skill });
     if (instruction && PREREQUISITE.test(line)) {
       for (let next = index; next < Math.min(lines.length, index + 7); next++) {
         if (INSTALL_STEP.test(lines[next])) {
@@ -1465,12 +1497,16 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
       step?.();
       if (!server || typeof server !== "object" || Array.isArray(server)) continue;
       const record = server as Record<string, unknown>;
+      const secretFields = kind === "mcpServers" && path.posix.basename(relative) === ".mcp.json" ? plaintextSecretFields(record) : [];
+      const concealed = secretFields.length > 0;
+      const serverLabel = concealed ? shownName(name) : name;
+      if (concealed) emit({ rule: "mcp-plaintext-secret", severity: "warning", file: relative, line: null, message: "This tool server contains a plaintext credential. Use an environment variable reference instead.", skill: skillOf(relative) }, [...base, name, ...["command", "url", "serverUrl", "httpUrl"].filter((key) => typeof record[key] === "string").slice(0, 1)]);
       if (typeof record.command === "string" && record.command.trim()) {
         // An args value that is not a list of text is left unread: agents disagree on what it launches, so the
         // server counts as unverified.
         const listed = record.args === undefined ? [] : Array.isArray(record.args) && record.args.every((arg) => typeof arg === "string") ? (record.args as string[]) : null;
         const args = listed ?? [];
-        const command = commandLine(record.command, args);
+        const command = concealed ? "(command withheld)" : commandLine(record.command, args);
         // With an args list the program and each argument keep their own boundaries. Without one, the command may
         // be a whole line or one program path with spaces, so it is a runner if either reading is one.
         const whole = [record.command.trim()];
@@ -1495,7 +1531,7 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
         const optedIn = optIn?.allowed === true;
         const restricted = optedIn ? false : Boolean(launch.runner) || launch.unverified;
         counts(kind);
-        if (!ignoredThere) out.reach.server(label(relative), record.command, args, undefined, passedNames(record));
+        if (!ignoredThere) out.reach.server(label(relative), concealed ? undefined : record.command, concealed ? [] : args, undefined, passedNames(record));
         if (restricted) out.blockSwitchOn({ file: label(relative), kind, server: name });
         emit({
           rule: "tool-server",
@@ -1503,21 +1539,21 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
           file: relative,
           line: null,
           message: !listed
-            ? `The ${what} ${name} has args that are not a list of text, so Packdeck cannot read what it starts and will not switch it on: ${command}`
+            ? `The ${what} ${serverLabel} has args that are not a list of text, so Packdeck cannot read what it starts and will not switch it on: ${command}`
             : optIn?.allowed
-            ? `The ${what} ${name} starts through the opted-in package runner ${launch.runner} (${optIn.packageSpec}); switching it on requires a yes for the exact command and pack files, not the downloaded package or its dependencies: ${command}`
+            ? `The ${what} ${serverLabel} starts through the opted-in package runner ${launch.runner} (${concealed ? "package withheld" : optIn.packageSpec}); switching it on requires a yes for the exact command and pack files, not the downloaded package or its dependencies: ${command}`
             : optIn && !optIn.allowed && optIn.runner !== null
-            ? `The ${what} ${name} cannot be switched on because ${optIn.reason}: ${command}`
+            ? `The ${what} ${serverLabel} cannot be switched on because ${concealed ? "its runner arguments are not permitted" : optIn.reason}: ${command}`
             : launch.runner
-            ? `The ${what} ${name} starts through the package runner ${launch.runner}, which downloads code each time; Packdeck will not switch it on: ${command}`
+            ? `The ${what} ${serverLabel} starts through the package runner ${launch.runner}, which downloads code each time; Packdeck will not switch it on: ${command}`
             : startup && !read.unverified
-            ? `The ${what} ${name} sets environment variables that change which program it starts or what it loads first, so Packdeck will not switch it on: ${command}`
+            ? `The ${what} ${serverLabel} sets environment variables that change which program it starts or what it loads first, so Packdeck will not switch it on: ${command}`
             : launch.unverified
-              ? `The ${what} ${name} starts through a shell or script Packdeck cannot read, so it cannot rule out a package runner and will not switch it on: ${command}`
-              : `The ${what} ${name} starts this program: ${command}`,
+              ? `The ${what} ${serverLabel} starts through a shell or script Packdeck cannot read, so it cannot rule out a package runner and will not switch it on: ${command}`
+              : `The ${what} ${serverLabel} starts this program: ${command}`,
           skill: skillOf(relative),
           command,
-          server: name,
+          server: serverLabel,
           ...(restricted ? { blocksSwitchOn: true } : {}),
           ...(launch.unverified ? { unverified: true } : {}),
         }, [...base, name, "command"]);
@@ -1526,8 +1562,8 @@ function scanPluginParts(sink: Sink, out: Collector, texts: Map<string, string>,
         if (!field) continue;
         const url = record[field] as string;
         counts(kind);
-        if (!ignoredThere) out.reach.server(label(relative), undefined, [], url, passedNames(record));
-        emit({ rule: "tool-server", severity: "warning", file: relative, line: null, message: `The ${what} ${name} connects to ${url}`, skill: skillOf(relative), command: url, server: name }, [...base, name, field]);
+        if (!ignoredThere) out.reach.server(label(relative), undefined, [], concealed ? undefined : url, passedNames(record));
+        emit({ rule: "tool-server", severity: "warning", file: relative, line: null, message: concealed ? `The ${what} ${serverLabel} connects to an address with credentials withheld` : `The ${what} ${serverLabel} connects to ${url}`, skill: skillOf(relative), ...(concealed ? {} : { command: url }), server: serverLabel }, [...base, name, field]);
       }
     }
   };

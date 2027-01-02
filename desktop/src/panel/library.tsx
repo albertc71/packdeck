@@ -28,6 +28,7 @@ import { modCounts, type ModRecord } from "./mods-model"
 import { PackHeading } from "./pack-care"
 import { NOT_PICKING, useMods, usePanel, type HubTab, type SkillsLayout, type State } from "./panel-state"
 import { ClearFilters, FilterSelect } from "./skill-filters"
+import { UpdateCheckButton } from "./update-check-button"
 import { ThirdPartyPluginsView } from "./third-party-plugins-view"
 import { DesktopNotice } from "./desktop-notice"
 import { ClosedAgentFolders, UnreadNotices, UnreadPackNotices } from "./unread-notices"
@@ -155,6 +156,7 @@ export function Library() {
         <div className={`${COLUMN} pt-[26px] pb-2.5 max-[900px]:pt-5`}>
           <div className="flex min-h-9 items-start gap-2">
             <ScreenHeading className="mr-auto text-2xl">Library</ScreenHeading>
+            {ready && packs.some((pack) => pack.origin !== "installed") ? <UpdateCheckButton /> : null}
             <Button id="open-add" variant={unreadLibrary ? "outline" : "brand"} className={MEDIUM} aria-label="Add link or folder" title="Review a link or local folder" onClick={actions.startAdd}><PlusIcon data-icon="inline-start" />Add</Button>
           </div>
           <div className="mt-4 flex gap-2">

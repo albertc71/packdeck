@@ -661,6 +661,61 @@ function appProcesses(main: number): string[] {
   }).sort();
 }
 
+journey("pack safety settings, findings and read-only update discovery", { timeout: 90_000 }, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  const local = path.join(root, "update-sample");
+  writeSkill(local, "notes", "Write release notes.");
+  const library = engineFromEnv(env);
+  const pack = library.add(local);
+  library.setPackUpdates(true);
+  const file = path.join(local, "notes", "SKILL.md");
+  fs.appendFileSync(file, "\n![A remote diagram](https://example.invalid/diagram.svg)\n");
+  const saved = path.join(packFilesRoot(env.PACKDECK_HOME!, pack.id), "notes", "SKILL.md");
+  const before = fs.readFileSync(saved);
+  const { page } = await launch(root, env);
+  await tab(page, "Settings");
+  const toggle = page.getByRole("switch", { name: "Automatic AI safety check" });
+  assert.equal(await toggle.getAttribute("aria-checked"), "false");
+  await toggle.click();
+  await idle(page);
+  assert.equal(await toggle.getAttribute("aria-checked"), "true");
+
+  await tab(page, "Library");
+  await click(page, "Check updates");
+  const updates = page.getByRole("dialog", { name: "Pack updates" });
+  await updates.getByRole("listitem").filter({ hasText: pack.id }).getByText("No tracked Git revision", { exact: true }).waitFor();
+  await updates.getByRole("button", { name: "Close panel" }).click();
+  await updates.waitFor({ state: "detached" });
+
+  await tab(page, "Settings");
+  await page.getByRole("combobox", { name: "Pack to update" }).selectOption(pack.id);
+  await click(page, "Update");
+  await page.getByRole("heading", { name: "Update update-sample?" }).waitFor();
+  await page.getByRole("button", { name: /^Safety check/ }).click();
+  const safety = page.getByRole("dialog", { name: "Safety check" });
+  await safety.getByText("Rendering this image can send information to a remote site.").waitFor();
+  await safety.getByRole("button", { name: "Close panel" }).click();
+  await safety.waitFor({ state: "detached" });
+  await click(page, "Not now");
+  assert.deepEqual(fs.readFileSync(saved), before);
+
+  const incoming = path.join(root, "incoming");
+  writeSkill(incoming, "demo", "A draft for review.");
+  fs.appendFileSync(path.join(incoming, "demo", "SKILL.md"), "\nUpdate AGENTS.md after review.\n");
+  await tab(page, "Library");
+  await page.click("#open-add");
+  await page.locator("#input-source").fill(incoming);
+  await click(page, "Stage for review");
+  await page.getByRole("button", { name: /^Safety check/ }).click();
+  await safety.getByText("This line appears to edit agent instructions, Packdeck settings, Git hooks or shell startup files.").waitFor();
+  await safety.getByRole("button", { name: "Close panel" }).click();
+  await safety.waitFor({ state: "detached" });
+  await click(page, "Check choices");
+  // The refreshed draft can arrive after the app-wide busy flag clears.
+  await page.locator('[data-focus-key="save-draft"]:enabled').waitFor();
+});
+
 journey("desktop window drives every panel action through the shared engine", { timeout: 180_000 + 3 * SHOT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t);
   const env = scratch(root);

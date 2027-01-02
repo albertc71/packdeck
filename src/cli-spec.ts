@@ -99,6 +99,7 @@ const DEFAULT_REPEATED = ["--skills", "--profile", "--use", "--env", "--env-opt-
 
 // Two of these at once name two things, and the command would read only one of them.
 export const ONE_OF: Record<string, string[][]> = {
+  "update": [["--check", "[pack]"], ["--check", "--apply"]],
   "profile add": [["--skill", "--hook", "--agent", "--mcp", "--command", "--member"]],
   "profile remove": [["--skill", "--hook", "--agent", "--mcp", "--command", "--member"]],
   "profile import": [["--file", "<file>"]],
@@ -129,7 +130,7 @@ const RAW_SPECS: readonly RawFormSpec[] = [
 
   // Packs & Library
   { names: "add", takes: "<link-or-folder> --skills=", category: "Packs & Library", summary: "Add a pack from a GitHub link, local folder, or builtin:packdeck-tools." },
-  { names: "update", takes: "<pack> --apply=", category: "Packs & Library", summary: "Preview what updating a library pack from its recorded source would change, or save it with --apply (requires pack-updates on)." },
+  { names: "update", takes: "[pack] --check --apply=", category: "Packs & Library", summary: "Preview what updating a library pack from its recorded source would change, or save it with --apply (requires pack-updates on). --check alone lists the library packs with a newer upstream revision." },
   { names: "remove", takes: "<pack>", category: "Packs & Library", summary: "Remove a pack from the Packdeck library." },
   { names: "list", takes: "", category: "Packs & Library", summary: "List skills in the Packdeck library.", readOnly: true },
   { names: "scan", takes: "", category: "Packs & Library", summary: "Scan agent skill folders and refresh installed records." },
@@ -180,7 +181,7 @@ const RAW_SPECS: readonly RawFormSpec[] = [
   { names: "parts deny", takes: "<part-id>", category: "Switching", summary: "Withdraw approval for a library hook or MCP server." },
 
   // Diagnostics & Testing
-  { names: "doctor", takes: "--check --threshold=", category: "Diagnostics & Testing", summary: "Audit credentials, broken links, drift, overlap, and compatibility (read-only).", readOnly: true, ownParser: true },
+  { names: "doctor", takes: "--check --threshold= --format=", category: "Diagnostics & Testing", summary: "Audit credentials, broken links, drift, overlap, and compatibility (read-only).", readOnly: true, ownParser: true },
   { names: "blind-spots", takes: "--workspace= --context-window=", category: "Diagnostics & Testing", summary: "Find skills and MCP servers agents miss or truncate (read-only).", readOnly: true, ownParser: true },
   { names: "loadout", takes: "--workspace= --agent=", category: "Diagnostics & Testing", summary: "Inspect effective active items, overlap winners, and token cost.", readOnly: true },
   { names: "dedupe", takes: "--check --fix --verify-grok", category: "Diagnostics & Testing", summary: "Check for or fix duplicate loads across agents." },
@@ -206,7 +207,7 @@ const RAW_SPECS: readonly RawFormSpec[] = [
   { names: "stage mix", takes: "--name= --profile=", category: "Drafts & AI", summary: "Stage a mix draft combining existing profiles." },
   { names: "stage build", takes: "--text= --for= --kind=", category: "Drafts & AI", summary: "Stage a new AI build draft for a skill or plugin." },
   { names: "inspect", takes: "<draft-id>", category: "Drafts & AI", summary: "Inspect a staged draft's state, checks, and preview.", readOnly: true },
-  { names: "check", takes: "<draft-id> --review= --reply=", category: "Drafts & AI", summary: "Run built-in checks on a draft or validate a review reply." },
+  { names: "check", takes: "<draft-id> --review= --reply= --format=", category: "Drafts & AI", summary: "Run built-in checks on a draft or validate a review reply." },
   { names: "prompts", takes: "[prompt-id]", category: "Drafts & AI", summary: "List built-in prompts or print one prompt template.", readOnly: true },
   { names: "request", takes: "<draft-id> --text= --fix --review= --route=", category: "Drafts & AI", summary: "Render the exact prompt request and SHA-256 for a draft.", readOnly: true },
   { names: "send", takes: "<draft-id> --agent= --route= --request= --destination= --text= --fix --review= --model=", category: "Drafts & AI", summary: "Send a reviewed draft request through a connected AI route." },

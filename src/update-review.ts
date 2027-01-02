@@ -9,6 +9,7 @@ import { MOD_WARNING } from "./mod-words.ts";
 import { modWords, treeMods, type PackMod } from "./mods.ts";
 import { folderSpelling } from "./paths.ts";
 import { MANIFESTS, PackReader, packParts, type ExecPart } from "./plugin-parts.ts";
+import type { AutomaticSafety } from "./automatic-safety.ts";
 import type { PackRecord } from "./types.ts";
 
 export interface ReviewFile {
@@ -41,6 +42,7 @@ export interface ReviewAccess {
 }
 
 export interface ReviewWarning {
+  mod?: true;
   severity: Finding["severity"];
   message: string;
   file: string | null;
@@ -62,6 +64,7 @@ export interface UpdateReview {
   modWarning?: string;
   // A check reached its limit on findings, so the warnings listed here may not be all of the new ones.
   warningsCut: boolean;
+  automaticSafety?: AutomaticSafety;
 }
 
 export interface TreeFile {
@@ -315,7 +318,7 @@ export function diffMods(before: Examined, after: Examined): { warnings: ReviewW
     const count = (counts.get(place) ?? 0) + 1;
     counts.set(place, count);
     if (count > LIMITS.perRuleAndFile || warnings.length >= LIMITS.findings) cut = true;
-    else warnings.push({ severity: "warning", message: `${change}: ${modWords(mod)}.`, file, line: null, skill: null });
+    else warnings.push({ mod: true, severity: "warning", message: `${change}: ${modWords(mod)}.`, file, line: null, skill: null });
   }
   return { warnings, cut };
 }

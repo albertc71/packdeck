@@ -7,6 +7,7 @@ import { StringDecoder } from "node:string_decoder";
 import { missingPlainly, readPlain, routeLeaf, sameEntry, insideSource, packDir, skillLinkName } from "./paths.ts";
 import { assertRestoredSkills, bindLostCopySlot, checkRecoveryCandidate, commitRecoveredPack, existingGitRemote, findMatchingLocalCopyPack, type RecoverySource } from "./pack-recovery.ts";
 import { assertProfilesCompatibleWithPack, checkImportSlot, checkPackSlot, describePack, ensureHome, loadPacks, packageRunnersAllowed, PackdeckError, type WholeFolderRoots } from "./store.ts";
+import type { AutomaticSafety } from "./automatic-safety.ts";
 import type { GitRefKind } from "./types.ts";
 import { pluginWriteActive, replacePluginPath, writeDigest } from "./plugin-writes.ts";
 import { atomicWrite, withWriteLock } from "./transaction.ts";
@@ -72,6 +73,7 @@ export interface ImportDraft {
   filesFolder?: string;
   // One record per Send whose review reply this import took, kept in the same write as the reply.
   sends?: unknown[];
+  automaticSafety?: AutomaticSafety;
 }
 
 // What Save keeps of a draft's plugin parts: the commands, subagents, hook and tool server configs, and the files
@@ -1303,6 +1305,14 @@ export function previewImport(home: string, id: string): { pack: ReturnType<type
   }
 }
 
+export function keepImportSafety(home: string, id: string, stamp: ImportDraft, safety: AutomaticSafety): ImportDraft {
+  const draft = read(home, id);
+  if (draft.hash !== stamp.hash || JSON.stringify(draft.selection) !== JSON.stringify(stamp.selection)) return draft;
+  const next = { ...draft, automaticSafety: safety };
+  save(home, next);
+  return next;
+}
+
 export function checkImport(home: string, id: string, review?: { kind: "security" | "compatibility"; reply: unknown }, send?: unknown) {
   const dir = directory(home, id);
   if (fs.existsSync(path.join(dir, "running"))) {
@@ -1581,6 +1591,7 @@ export function confirmImport(home: string, id: string, roots: () => Iterable<st
     }] : []);
     pack.refresh = {
       kind: valid.parserSource ? "parser" : "import", digest: writeDigest(output), entry: valid.catalogEntry,
+      ...(valid.gitRemote ? { gitRemote: valid.gitRemote } : {}),
       ...(gitTrees.length > 0 ? { gitTrees } : {}),
     };
     atomicWrite(path.join(temporary, "pack.json"), JSON.stringify(pack, null, 2) + "\n");

@@ -143,6 +143,7 @@ export type Snapshot = {
   allClashes?: Clash[]
   singleSkillSwitch?: "on" | "off"
   packUpdates?: "on" | "off"
+  automaticSafety?: "on" | "off"
   batchLibrarySwitch?: "on" | "off"
   agentDraftSave?: "app" | "typed-name"
   withdrawBeforeRemoval?: "on" | "off"
