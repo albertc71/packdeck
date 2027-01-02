@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import os from "node:os";
 import { markAgentPluginDuplicates, type AgentSwitch } from "./agents.ts";
 import { startsProgram } from "./ai-programs.ts";
+import { packShortName } from "./draft-title.ts";
 import { engineFromEnv, type SendStage } from "./engine.ts";
 import { liveText } from "./live-text.ts";
 import { AskRequestChanged } from "./conversation.ts";
@@ -224,7 +225,7 @@ function importSessions(engine: Engine, counted: Counted) {
           id = started;
           if (settled) running.set(started, settled);
           resolve({ id: started });
-          engine.threads.create(started, "import", entry ? `${source} (${entry})` : source);
+          engine.threads.create(started, "import", packShortName(entry, source));
           engine.threads.add(started, { role: "event", text: parser ? `Staging started with ${parser.parser}` : "Staging started" });
         }, entry, code));
         settled = done.catch(() => undefined);
@@ -234,6 +235,10 @@ function importSessions(engine: Engine, counted: Counted) {
         done.then((draft) => {
           // A marketplace link lists its entries instead of staging; nothing was started.
           if (id === null) return resolve(draft);
+          const packId = draft && typeof draft === "object" && "packId" in draft && typeof (draft as { packId?: unknown }).packId === "string"
+            ? (draft as { packId: string }).packId
+            : null;
+          engine.threads.rename(id, packShortName(packId, entry || source));
           engine.threads.add(id, { role: "event", text: "Staged; ready to review" });
         }, (error) => {
           if (id === null) return reject(error);
@@ -1033,7 +1038,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     "packdeck.draft.folder": ({ path }: { path: string }) => {
       // A path typed into the app reaches no shell, so ~ is expanded here as a shell would.
       const draft = engine.stageFolder(/^~[\\/]/.test(path) ? os.homedir() + path.slice(1) : path);
-      engine.threads.create(draft.id, "import", path);
+      engine.threads.create(draft.id, "import", packShortName(draft.packId, path));
       return draft;
     },
     "packdeck.draft.mix": ({ name, profiles }: { name: string; profiles: string[] }) => {

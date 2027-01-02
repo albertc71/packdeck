@@ -15,6 +15,7 @@ import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Spinner } from "@/components/ui/spinner"
 import { Textarea } from "@/components/ui/textarea"
 
+import { formatMixSentence, packShortName } from "../../../src/draft-title"
 import { HARNESSES } from "../../../src/harness-registry"
 import { ignoredLinkPartNotice } from "../../../src/ignored-link-part"
 import type { DraftMod } from "../../../src/import-draft"
@@ -36,7 +37,7 @@ import {
   type LineRouteJob,
   type SharedRequestKind,
 } from "./create-rules"
-import { CreateSkillPage, type DraftChecks } from "./create-skill-page"
+import { CreateSkillPage, type DraftChecks, type DraftFinding } from "./create-skill-page"
 import { MEDIUM, MENU, MENU_ITEM, ScreenHeading, SMALL } from "./home-parts"
 import { DiffCard } from "./improve-diff"
 import { count, isWholePackMember, OPEN_DRAFT, request, timeLeft, type DraftSummary, type InstalledSkill, type Pack } from "./model"
@@ -194,6 +195,15 @@ function ReplySafetyNotices({
       Read it
     </Button>
   ) : null
+  const findingLocation = (finding: DraftFinding) =>
+    finding.file ? `${finding.file}${finding.line ? `, line ${finding.line}` : ""}` : undefined
+  const warningDetail = warningFindings.length > 0
+    ? (() => {
+        const where = findingLocation(warningFindings[0])
+        const more = warningFindings.length > 1 ? `And ${count(warningFindings.length - 1, "more warning")}.` : undefined
+        return where && more ? `${where}. ${more}` : (where ?? more)
+      })()
+    : undefined
   return (
     <>
       {checks.blocked && blockerFinding ? (
@@ -201,7 +211,7 @@ function ReplySafetyNotices({
           tone="bad"
           testId="reply-blocker"
           title={blockerFinding.message}
-          detail={blockerFinding.file ? `${blockerFinding.file}${blockerFinding.line ? `, line ${blockerFinding.line}` : ""}` : "Fix this before saving."}
+          detail={findingLocation(blockerFinding) ?? "Fix this before saving."}
         />
       ) : null}
 
@@ -239,7 +249,7 @@ function ReplySafetyNotices({
           tone="warn"
           testId="reply-warning"
           title={warningFindings[0].message}
-          detail={warningFindings.length > 1 ? `And ${count(warningFindings.length - 1, "more warning")}.` : undefined}
+          detail={warningDetail}
         >
           {readButton}
         </StateBox>
@@ -466,7 +476,9 @@ function DraftsCorner({ inThread = false }: { inThread?: boolean }) {
             </>
           ) : null}
           {state.drafts.map((d) => {
-            const label = d.title || KIND_LABEL[d.kind]
+            const label = d.kind === "import"
+              ? (packShortName(undefined, d.title) || KIND_LABEL[d.kind])
+              : (d.title || KIND_LABEL[d.kind])
             const status = state.sending[d.id] ? "Writing" : STATUS_LABEL[d.status]
             return (
               <DropdownMenuItem
@@ -1969,15 +1981,20 @@ function CreateThreadView({ id }: { id: string }) {
   const warningFindings = allFindings.filter((f) => f.severity === "warning" && !codeFindings.includes(f))
   const skippedAgents = (checks?.compatibility?.agents ?? []).filter((a) => a.works === "no")
   const stopped = !sending && (Boolean(lastReply?.partial) || (sent?.checked === false && /cancelled/i.test(sent.text)))
-  const promptText = draft?.request || summary.title || KIND_LABEL[summary.kind]
+  const importShortName = summary.kind === "import" ? packShortName(draft?.packId, summary.title) : ""
   const replyTitle = summary.kind === "mix"
     ? (draft?.name || summary.title.replace(/^Mix:\s*/i, "") || "New profile")
-    : (preview?.name || summary.title || KIND_LABEL[summary.kind])
+    : summary.kind === "import"
+      ? (importShortName || KIND_LABEL.import)
+      : (preview?.name || summary.title || KIND_LABEL[summary.kind])
+  const promptText = draft?.request
+    || (summary.kind === "import" ? (importShortName ? `Check ${importShortName}` : KIND_LABEL.import) : summary.title)
+    || KIND_LABEL[summary.kind]
   const replySentence = summary.kind === "build"
     ? (preview?.description || "")
     : summary.kind === "import"
       ? `${count(listRows.length, "skill")} from ${draft?.source ?? "source"}.`
-      : `${count(listRows.length, "skill")} from ${Array.isArray(draft?.profiles) && draft.profiles.length ? draft.profiles.join(" and ") : "your profiles"}.`
+      : formatMixSentence(draft?.choices ?? [], draft?.profiles)
 
   const followActiveRoute = followUpRequest
     ? pickEligibleRoute(followUpRequest.sendable ?? [], state.routes, state.createAi, recentRoutes)
@@ -3126,11 +3143,12 @@ function AddPackThread({ id }: { id: string }) {
     }
   }, "Preparing request")
 
+  const heading = packShortName(draft?.packId, summary.title) || "Review"
   return (
     <div className="flex flex-col gap-3.5">
       <div className="flex flex-wrap items-start gap-2">
         <div className="min-w-0 flex-1">
-          <h2 className="text-base font-semibold [overflow-wrap:anywhere]">{summary.title || "Review"}</h2>
+          <h2 className="text-base font-semibold [overflow-wrap:anywhere]">{heading}</h2>
           <div className="text-xs text-muted-foreground">{statusLine(summary)}</div>
         </div>
         {open && summary.status !== "staging" && summary.status !== "cancelling" ? (
@@ -3172,7 +3190,7 @@ function AddPackThread({ id }: { id: string }) {
             <Badge variant={checks.blockers ? "warning" : "success"} className="text-xs">{count(checks.blockers, "blocker")}</Badge>
             <Badge variant="secondary" className="text-xs">{count(checks.warnings, "warning")}</Badge>
             <div className="ml-auto flex items-center gap-1.5">
-              <Button variant="outline" size="sm" onClick={() => actions.openDraftFiles(id, summary.title || "Review")}>
+              <Button variant="outline" size="sm" onClick={() => actions.openDraftFiles(id, heading)}>
                 <FileIcon data-icon="inline-start" />Open files
               </Button>
               <DropdownMenu>

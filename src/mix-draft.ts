@@ -16,6 +16,7 @@ interface MixDraft {
   kind: "mix";
   id: string;
   name: string;
+  profiles?: string[];
   expires: number;
   revision: string;
   choices: { code: string; member: ProfileMember }[];
@@ -220,7 +221,7 @@ export function previewMixRequest(home: string, roots: Roots, name: string, sour
 export function stageMix(home: string, roots: Roots, name: string, sources: string[]) {
   cleanExpiredDrafts(home);
   const choices = resolveMixChoices(home, roots, name, sources);
-  const draft: MixDraft = { kind: "mix", id: randomUUID(), name, expires: Date.now() + DRAFT_LIFETIME_MS, revision: revision(home, roots, choices), choices, selection: null, prompts: promptVersions(["mix"], pluginEffects(home).prompts), checks: null };
+  const draft: MixDraft = { kind: "mix", id: randomUUID(), name, profiles: [...new Set(sources)], expires: Date.now() + DRAFT_LIFETIME_MS, revision: revision(home, roots, choices), choices, selection: null, prompts: promptVersions(["mix"], pluginEffects(home).prompts), checks: null };
   draft.checks = runChecks(home, roots, draft);
   save(home, draft);
   return draft;

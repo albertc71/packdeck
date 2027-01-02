@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { openAccounts } from "../src/accounts.ts";
+import { formatMixSentence, packShortName } from "../src/draft-title.ts";
 import type { EngineOptions } from "../src/engine.ts";
 import { getPrompt } from "../src/prompts.ts";
 import { setup, waitForDom } from "./panel-setup.ts";
@@ -963,4 +964,169 @@ test("Create: pressing Enter on Create's example link and polite link/folder req
   assert.equal(stagedFolders[0], folder);
   assert.match(doc.querySelector('[data-testid="create-reply"] section[aria-label="Mods"]')!.textContent!, /polite-mod/);
   assert.match(doc.querySelector('[data-testid="create-reply"] section[aria-label="Mods"]')!.textContent!, /hooks\/register\.js/);
+});
+
+test("SelectableList: Select all shows a dash when partly chosen and a tick when all are chosen", async (t) => {
+  const { dir, doc, nav, type, until } = await setup(
+    t,
+    undefined,
+    (d) => ({ accountsHome: path.join(d, "accounts"), agy: () => null }),
+  );
+  const packDir = path.join(dir, "three-skill-pack");
+  for (const name of ["alpha", "beta", "gamma"]) {
+    const skillDir = path.join(packDir, "skills", name);
+    fs.mkdirSync(skillDir, { recursive: true });
+    fs.writeFileSync(path.join(skillDir, "SKILL.md"), `---\nname: ${name}\ndescription: Skill ${name}.\n---\n\nDo ${name}.\n`);
+  }
+
+  nav("studio");
+  await until("Create input renders", () => doc.querySelector('[data-testid="create-input"]'));
+  type(doc.querySelector<HTMLTextAreaElement>('[data-testid="create-input"]')!, packDir);
+  await until("folder line shows", () => doc.querySelector('[data-testid="create-line"]')?.textContent?.includes("Enter checks this folder without AI"));
+  pressEnter(doc.querySelector<HTMLTextAreaElement>('[data-testid="create-input"]')!);
+  await until("Select all renders checked", () =>
+    doc.querySelector('[role="group"][aria-label="Skills in this pack"] [role="checkbox"][aria-label="Select all"]')?.getAttribute("aria-checked") === "true",
+  );
+
+  const selectAll = () => doc.querySelector('[role="group"][aria-label="Skills in this pack"] [role="checkbox"][aria-label="Select all"]')!;
+  // All 3 chosen -> shows tick (lucide-check), no dash (lucide-minus).
+  assert.ok(selectAll().querySelector("svg.lucide-check"), "all-chosen Select all draws the tick icon");
+  assert.equal(selectAll().querySelector("svg.lucide-minus"), null, "all-chosen Select all draws no dash");
+
+  // Untick one skill -> partly chosen -> shows dash (lucide-minus), no tick (lucide-check)!
+  doc.querySelector<HTMLButtonElement>('[role="group"][aria-label="Skills in this pack"] [role="checkbox"][aria-label="alpha"]')!.click();
+  await until("Select all becomes mixed", () => selectAll().getAttribute("aria-checked") === "mixed");
+  assert.ok(selectAll().querySelector("svg.lucide-minus"), "partly-chosen Select all draws the dash icon");
+  assert.equal(selectAll().querySelector("svg.lucide-check"), null, "partly-chosen Select all draws no tick");
+
+  // Click Select all -> all 3 chosen again -> shows tick, no dash.
+  (selectAll() as HTMLButtonElement).click();
+  await until("Select all returns to checked", () => selectAll().getAttribute("aria-checked") === "true");
+  assert.ok(selectAll().querySelector("svg.lucide-check"), "re-selected Select all draws the tick icon");
+  assert.equal(selectAll().querySelector("svg.lucide-minus"), null, "re-selected Select all draws no dash");
+});
+
+test("Create and Add pack: checked GitHub links, local folders, warnings and two-profile mixes show short names, profile names and file locations", async (t) => {
+  const { dir, doc, requests, nav, type, until, refresh } = await setup(
+    t,
+    undefined,
+    (d) => ({ accountsHome: path.join(d, "accounts"), agy: () => null }),
+  );
+
+  // 1. Local folder with 2 skills and a script warning -> headed by pack short name, warning names file, Drafts & Add pack use short name.
+  const folder = path.join(dir, "release-notes-kit");
+  fs.mkdirSync(path.join(folder, ".claude-plugin"), { recursive: true });
+  fs.writeFileSync(path.join(folder, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "release-notes-kit", version: "1.0.0" }));
+  for (const name of ["draft-notes", "group-changes"]) {
+    const skillDir = path.join(folder, "skills", name);
+    fs.mkdirSync(skillDir, { recursive: true });
+    fs.writeFileSync(path.join(skillDir, "SKILL.md"), `---\nname: ${name}\ndescription: Helps with ${name}.\n---\n\nRun ${name}.\n`);
+  }
+  fs.mkdirSync(path.join(folder, "hooks"), { recursive: true });
+  fs.writeFileSync(path.join(folder, "hooks", "hooks.json"), JSON.stringify({ modules: ["./register.js"] }));
+  fs.writeFileSync(path.join(folder, "hooks", "register.js"), "export function register() {}\n");
+
+  nav("studio");
+  await until("Create input renders", () => doc.querySelector('[data-testid="create-input"]'));
+  type(doc.querySelector<HTMLTextAreaElement>('[data-testid="create-input"]')!, folder);
+  await until("folder line shows", () => doc.querySelector('[data-testid="create-line"]')?.textContent?.includes("Enter checks this folder without AI"));
+  pressEnter(doc.querySelector<HTMLTextAreaElement>('[data-testid="create-input"]')!);
+  await until("local folder review renders", () => doc.querySelector('[data-testid="create-reply"] [data-testid="reply-warning"]'));
+
+  assert.equal(doc.querySelector('[data-testid="open-skill-page"]')?.textContent?.trim(), "release-notes-kit");
+  assert.ok(doc.querySelector('[data-testid="create-reply"]')!.textContent!.includes(`2 skills from ${folder}.`), "full folder source stays in the one sentence below the name");
+  const warningText = doc.querySelector('[data-testid="reply-warning"]')!.textContent ?? "";
+  assert.match(warningText, /The file is a script an agent could run\./);
+  assert.match(warningText, /hooks\/register\.js/, "single warning names the file");
+
+  // 2. GitHub link draft (packId "example-labs/review-kit", source "https://github.com/example-labs/review-kit") ->
+  // Drafts row, Create reply heading, and Add pack heading all use "review-kit" while keeping the full link in source.
+  const ghFolder = path.join(dir, "review-kit");
+  fs.cpSync(path.join(dir, "matt"), ghFolder, { recursive: true });
+  const ghDraft = requests["packdeck.draft.folder"]({ path: ghFolder });
+  const ghDraftFile = path.join(dir, "packdeck", "drafts", ghDraft.id, "draft.json");
+  const ghJson = JSON.parse(fs.readFileSync(ghDraftFile, "utf8"));
+  ghJson.packId = "example-labs/review-kit";
+  ghJson.source = "https://github.com/example-labs/review-kit";
+  fs.writeFileSync(ghDraftFile, JSON.stringify(ghJson));
+  // Simulate a thread saved with the full GitHub URL before renaming so DraftsCorner & draft.list both prove short naming.
+  const ghThreadFile = path.join(dir, "packdeck", "threads", `${ghDraft.id}.json`);
+  const ghThread = JSON.parse(fs.readFileSync(ghThreadFile, "utf8"));
+  ghThread.title = "https://github.com/example-labs/review-kit";
+  // Also verify CLI-staged draftSummary (no thread file) names a GitHub pack by its short packId segment.
+  fs.unlinkSync(ghThreadFile);
+  assert.equal(requests["packdeck.draft.list"]().find((d: { id: string }) => d.id === ghDraft.id)?.title, "review-kit");
+  // Restore a legacy thread saved with the full GitHub URL so DraftsCorner & Create both prove short naming on legacy rows too.
+  fs.writeFileSync(ghThreadFile, JSON.stringify(ghThread));
+  await refresh();
+
+  // Open Drafts menu -> both local folder and GitHub link show short names (not /tmp/... or https://github.com/...).
+  doc.querySelector<HTMLButtonElement>('[data-testid="drafts-button"]')!.click();
+  await until("Drafts menu lists both imports", () => doc.querySelectorAll('[role="menuitem"]').length >= 3);
+  const draftMenuLabels = [...doc.querySelectorAll('[role="menuitem"]')].map((m) => m.querySelector("span")?.textContent?.trim() ?? m.textContent?.trim());
+  assert.ok(draftMenuLabels.includes("release-notes-kit"), `Drafts menu names local folder as release-notes-kit: ${JSON.stringify(draftMenuLabels)}`);
+  assert.ok(draftMenuLabels.includes("review-kit"), `Drafts menu names GitHub link as review-kit: ${JSON.stringify(draftMenuLabels)}`);
+  assert.ok(draftMenuLabels.every((l) => !l?.startsWith("/tmp/") && !l?.startsWith("https://github.com/")), `Drafts menu never prefixes with raw paths/URLs: ${JSON.stringify(draftMenuLabels)}`);
+
+  // Click the GitHub link entry -> Create reply is headed "review-kit" with full GitHub URL in the sentence.
+  const ghItem = [...doc.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((m) => m.textContent?.includes("review-kit"))!;
+  ghItem.click();
+  await until("GitHub review reply opens with short heading", () =>
+    doc.querySelector('[data-testid="open-skill-page"]')?.textContent?.trim() === "review-kit"
+    && doc.querySelector('[data-testid="create-reply"]')?.textContent?.includes("https://github.com/example-labs/review-kit"),
+  );
+
+  // Open Add pack dialog for the local folder -> heading is "release-notes-kit" while Source row keeps full folder path.
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="open-palette"]')!.click();
+  await until("palette opens", () => doc.querySelector('.command-palette [aria-label="Command palette search"]'));
+  type(doc.querySelector<HTMLInputElement>('[aria-label="Command palette search"]')!, "Add link or folder");
+  await until("Add link or folder option shows", () =>
+    doc.querySelector('.command-palette [role="listbox"][aria-busy="false"]')
+    && [...doc.querySelectorAll('.command-palette [role="option"] button')].some((b) => b.textContent?.includes("Add link or folder")),
+  );
+  [...doc.querySelectorAll<HTMLButtonElement>('.command-palette [role="option"] button')].find((b) => b.textContent?.includes("Add link or folder"))!.click();
+  await until("Add pack input shows", () => doc.querySelector('[role="dialog"] #input-source'));
+  type(doc.querySelector<HTMLInputElement>('[role="dialog"] #input-source')!, folder);
+  doc.querySelector<HTMLButtonElement>('[role="dialog"] [data-focus-key="start-thread"]')!.click();
+  await until("Add pack review opens", () => doc.querySelector('[role="dialog"] [aria-label="Review"]'));
+  assert.deepEqual(
+    [...doc.querySelectorAll('[role="dialog"] h2')].map((h) => h.textContent?.trim()),
+    ["Add pack", "release-notes-kit"],
+  );
+  assert.ok(doc.querySelector('[role="dialog"] dl')?.textContent?.includes(folder), "Add pack Source row keeps full folder path");
+  doc.querySelector<HTMLButtonElement>('[role="dialog"] [data-slot="dialog-close"]')!.click();
+  await until("Add pack closes", () => !doc.querySelector('[role="dialog"]'));
+
+  // 3. Two-profile mix ("Daily" and "Review") -> names Daily and Review and counts whole packs as packs!
+  const packOne = path.join(dir, "alpha-mix");
+  const packTwo = path.join(dir, "beta-mix");
+  for (const [root, skills] of [[packOne, ["s1", "s2"]], [packTwo, ["s3", "s4"]]] as const) {
+    for (const s of skills) {
+      const sd = path.join(root, "skills", s);
+      fs.mkdirSync(sd, { recursive: true });
+      fs.writeFileSync(path.join(sd, "SKILL.md"), `---\nname: ${s}\ndescription: Mix skill ${s}.\n---\n\n${s}.\n`);
+    }
+  }
+  requests["packdeck.add"]({ source: packOne, folders: [] });
+  requests["packdeck.add"]({ source: packTwo, folders: [] });
+  requests["packdeck.profile.create"]({ name: "Daily" });
+  requests["packdeck.profile.add"]({ name: "Daily", pack: "alpha-mix" });
+  requests["packdeck.profile.create"]({ name: "Review" });
+  requests["packdeck.profile.add"]({ name: "Review", pack: "beta-mix" });
+  const mix = requests["packdeck.draft.mix"]({ name: "Release week", profiles: ["Daily", "Review"] });
+  assert.deepEqual(mix.profiles, ["Daily", "Review"], "mix draft retains chosen source profile names");
+  requests["packdeck.draft.validate"]({ id: mix.id, reply: { selection: ["S1"] } });
+  await refresh();
+
+  doc.querySelector<HTMLButtonElement>('[data-testid="drafts-button"]')!.click();
+  await until("Drafts menu lists Mix: Release week", () => [...doc.querySelectorAll('[role="menuitem"]')].some((m) => m.textContent?.includes("Mix: Release week")));
+  [...doc.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((m) => m.textContent?.includes("Mix: Release week"))!.click();
+  await until("Mix reply opens naming Daily and Review", () =>
+    doc.querySelector('[data-testid="create-reply"]')?.textContent?.includes("2 packs and 4 skills from Daily and Review."),
+  );
+
+  // Pure helper edge cases: legacy mix without profiles falls back to "your profiles", GitHub URLs reduce to repo name.
+  assert.equal(formatMixSentence([{ member: { packId: "a", skillName: "s1" } }], undefined), "1 skill from your profiles.");
+  assert.equal(packShortName("example-labs/review-kit"), "review-kit");
+  assert.equal(packShortName(undefined, "https://github.com/example-labs/review-kit.git"), "review-kit");
 });

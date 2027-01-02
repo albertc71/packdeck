@@ -10,6 +10,7 @@ import { Button } from "@/components/ui/button"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 
 import type { ReachCard } from "../../../src/checks"
+import { packShortName } from "../../../src/draft-title"
 import { MEDIUM, MENU, MENU_ITEM, ScreenHeading } from "./home-parts"
 import { DiffCard } from "./improve-diff"
 import { count, frontMatter, request } from "./model"
@@ -112,7 +113,7 @@ export function CreateSkillPage({
   onDeleteDraft: () => void
 }) {
   const preview = draft?.preview ?? draft
-  const name: string = preview?.name || "Draft"
+  const name: string = preview?.name || (draft?.packId ? packShortName(draft.packId) : "") || "Draft"
   const description: string = preview?.description || ""
   const [files, setFiles] = React.useState<string[]>([])
   const [activeFile, setActiveFile] = React.useState<string>("")

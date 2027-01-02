@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { DRAFT_LIFETIME_MS, runningAlive } from "./draft-lifecycle.ts";
+import { packShortName } from "./draft-title.ts";
 import { PackdeckError } from "./store.ts";
 import { atomicWrite } from "./transaction.ts";
 
@@ -92,6 +93,14 @@ export function createThread(home: string, id: string, kind: ThreadKind, title: 
   return save(home, { v: 1, id, kind, title: title.slice(0, 200), createdAt: now, updatedAt: now, messages: [] });
 }
 
+export function renameThread(home: string, id: string, title: string): void {
+  const thread = readThread(home, id);
+  if (!thread || !title.trim()) return;
+  thread.title = title.trim().slice(0, 200);
+  thread.updatedAt = Date.now();
+  save(home, thread);
+}
+
 // A draft staged from the packdeck command has no thread until the app first acts on it; this starts one then, named
 // as the list names that draft, so the steps the app takes on it are kept like any other.
 export function ensureThread(home: string, id: string): void {
@@ -152,7 +161,11 @@ function draftSummary(home: string, id: string): Omit<DraftSummary, "thread"> | 
   const waiting = kind === "build" ? !draft.preview : kind === "mix" ? !draft.selection : false;
   const expired = typeof draft.expires === "number" && Date.now() > draft.expires;
   const sends = Array.isArray(draft.sends) ? draft.sends : [];
-  const title = kind === "build" ? firstLine(String(draft.request ?? "")) : kind === "mix" ? `Mix: ${String(draft.name ?? "")}` : String(draft.source ?? "");
+  const title = kind === "build"
+    ? firstLine(String(draft.request ?? ""))
+    : kind === "mix"
+      ? `Mix: ${String(draft.name ?? "")}`
+      : packShortName(typeof draft.packId === "string" ? draft.packId : null, String(draft.source ?? ""));
   return {
     ...base,
     kind,

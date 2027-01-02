@@ -174,7 +174,7 @@ import { ANTIGRAVITY_SENDS, findAgy, type AgyProgram, type BuildFolder, type Sen
 import { installedClaude, type ClaudeProgram } from "./claude-code.ts";
 import { FILES_REPLY_LIMITS, parseReplyText, PASTED_DRAFT_BYTES, REVIEW_REPLY_LIMITS } from "./replies.ts";
 import { guardedNetwork, type NetworkOptions } from "./net-guard.ts";
-import { addMessage, closeThread, createThread, deleteThread, ensureThread, listDrafts, readThread } from "./threads.ts";
+import { addMessage, closeThread, createThread, deleteThread, ensureThread, listDrafts, readThread, renameThread } from "./threads.ts";
 import { applyPortableProfileImport, exportPortableProfiles, previewPortableProfileImport, type ExportProfilesResult, type ImportMode, type ImportProfilesResult, type ProfileImportPreview } from "./profile-sync.ts";
 import { appendRestoreOther, exclusiveOwner, journalAgents, normalizeRestoreScope, pathOwnerAgent, quarantineOwnerAgent, RestoreChanged, RestoreRun, withRestoreDetail, type RestoreLeftoverDetail, type RestorePlan, type RestoreScope, type RestoreUntouched } from "./restore-plan.ts";
 import { RESTORED_SETTINGS } from "./restore-leftovers.ts";
@@ -1984,6 +1984,7 @@ export function openEngine(options: EngineOptions) {
       list: () => listDrafts(options.home),
       get: (id: string) => readThread(options.home, id),
       create: (id: string, kind: Parameters<typeof createThread>[2], title: string) => record(() => createThread(options.home, id, kind, title)),
+      rename: (id: string, title: string) => record(() => renameThread(options.home, id, title)),
       ensure: (id: string) => record(() => ensureThread(options.home, id)),
       add: (id: string, message: Parameters<typeof addMessage>[2]) => record(() => addMessage(options.home, id, message)),
       close: (id: string, how: Parameters<typeof closeThread>[2], text: string) => record(() => closeThread(options.home, id, how, text)),
