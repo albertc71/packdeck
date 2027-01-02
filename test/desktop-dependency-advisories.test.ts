@@ -13,6 +13,9 @@ const advisories = [
   { id: "GHSA-c859-jr93-m5j4", name: "minimatch", vulnerable: ">= 7.4.0, <= 11.0.7" },
   { id: "GHSA-p9q2-3w37-w9wr", name: "minimatch", vulnerable: ">= 11.0.0, < 11.0.25" },
   { id: "GHSA-c6wh-w8c3-cv3g", name: "glob", vulnerable: "<= 14.0.5" },
+  { id: "GHSA-ph72-6qx5-m2gq", name: "glob", vulnerable: ">= 10.4.0, <= 15.0.4" },
+  { id: "GHSA-w4g8-mp59-hhc3", name: "glob", vulnerable: ">= 9.2.0, < 15.0.14" },
+  { id: "GHSA-2xrw-5p2q-h55j", name: "js-yaml", vulnerable: ">= 4.0.0, < 4.3.3" },
   { id: "GHSA-25mm-r35j-6hgm", name: "tar", vulnerable: ">= 7.5.22, < 8.0.0" },
   { id: "GHSA-98v3-7xjr-fg83", name: "tar", vulnerable: ">= 7.5.22, < 8.0.0" },
   { id: "GHSA-3wwj-8j6r-q339", name: "tar", vulnerable: ">= 7.5.5, < 8.0.0" },
@@ -62,7 +65,7 @@ function inRange(version: string, range: string): boolean {
   });
 }
 
-test("desktop lockfile installs no tar, glob or minimatch version that an open Dependabot advisory lists as vulnerable", () => {
+test("desktop lockfile installs no tar, glob, minimatch or js-yaml version that an open Dependabot advisory lists as vulnerable", () => {
   const lock = JSON.parse(fs.readFileSync(path.join(root, "desktop", "package-lock.json"), "utf8"));
   const installed = Object.entries(lock.packages as Record<string, { version: string }>)
     .filter(([key]) => key.includes("node_modules/"))
