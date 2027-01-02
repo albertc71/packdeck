@@ -184,3 +184,29 @@ test("CLI preview, JSON output, terminal apply, stale-hash refusal, and Restore 
   assert.match(stale.text, /changed; preview it again/);
   assert.deepEqual(Object.values(files).map((file) => fs.readFileSync(file, "utf8")), Object.values(current));
 });
+
+// Intent: moving the non-plain-file and non-portable-path refusals into helpers must keep exit code 4 (REFUSED).
+test("CLI returns exit 4 (REFUSED) for a hard-linked settings file or a non-portable program path", (t) => {
+  const { root, files, env, spec, run } = setup(t);
+  const hardLink = path.join(root, "codex-hardlink.toml");
+  fs.linkSync(files.codex, hardLink);
+  const linkedRes = run(...translate, spec, "--json");
+  assert.equal(linkedRes.status, 4, linkedRes.stderr);
+  assert.equal(JSON.parse(linkedRes.stderr).error?.code, "REFUSED");
+  assert.match(linkedRes.stderr, /not a plain unlinked file within the size limit/);
+  fs.unlinkSync(hardLink);
+
+  if (process.platform === "win32") return;
+  const tools = path.join(root, "dir$name");
+  fs.mkdirSync(tools);
+  const binary = path.join(tools, "my-mcp-tool");
+  fs.copyFileSync("/usr/bin/true", binary);
+  fs.chmodSync(binary, 0o755);
+  env.PATH = `${tools}${path.delimiter}${env.PATH}`;
+  const stdioSpec = path.join(root, "dollar-path.json");
+  fs.writeFileSync(stdioSpec, JSON.stringify({ name: "dollar_tool", transport: "stdio", command: "my-mcp-tool", args: [] }));
+  const pathRes = run(...translate, stdioSpec, "--json");
+  assert.equal(pathRes.status, 4, pathRes.stderr);
+  assert.equal(JSON.parse(pathRes.stderr).error?.code, "REFUSED");
+  assert.match(pathRes.stderr, /not portable without interpolation/);
+});
