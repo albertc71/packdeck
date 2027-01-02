@@ -9,10 +9,10 @@ import { approvedNow, loadApprovals, type Approval } from "./approvals.ts";
 import { codexAcceptsHooksJsonText } from "./codex-hooks.ts";
 import {
   grokCursorFlatFileAccepted,
+  grokPolicyFiles,
   grokRunsCursorFlatEntry,
-  isCursorShadowedByEarlierGrokJson,
   readGrokAllowManagedHooksOnly,
-  readGrokCursorHookEntries,
+  readGrokCursorConfig,
   stripUtf8Bom,
 } from "./grok-cursor-hooks.ts";
 import { COPY_HARNESSES, givenHarnesses } from "./copy-switches.ts";
@@ -1058,20 +1058,6 @@ function lstatIf(target: string): fs.Stats | undefined {
     if ((error as NodeJS.ErrnoException).code === "ENOTDIR" || isShowing()) return undefined;
     throw error;
   }
-}
-
-export function grokPolicyFiles(homes: Homes): string[] {
-  return [
-    path.join(homes.grok, "config.toml"),
-    path.join(homes.grok, "managed_config.toml"),
-    path.join(homes.grok, "requirements.toml"),
-    ...(homes.grokSystem
-      ? [
-          path.join(homes.grokSystem, "requirements.toml"),
-          path.join(homes.grokSystem, "managed_config.toml"),
-        ]
-      : []),
-  ];
 }
 
 function readGrokConfigText(grokConfigPath: string, warnings?: DedupeWarning[], _within?: string, readSettings?: SettingsReader): string {
@@ -2795,14 +2781,14 @@ function readRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, rea
     stripBom: true,
     onBytes: (bytes) => { cursorBytes = bytes; },
   });
+  let grokCursorConfigMalformed = false;
   if (cursorParsed) {
     const grokAllowManagedOnly = readGrokAllowManagedHooksOnly(homes, { readSettings });
-    const grokCursorFlatFeature = grokCompat.cursor.hooks && grokAllowManagedOnly === false
-      ? readGrokCursorHookEntries(homes, { readSettings })
-      : false;
-    const cursorShadowed = grokCompat.cursor.hooks && grokAllowManagedOnly === false
-      && isCursorShadowedByEarlierGrokJson(homes, cursorHooks, grokCompat.claude.hooks);
-    const cursorFlatFileAccepted = grokCursorFlatFeature === true && !cursorShadowed
+    const grokCursorConfig = grokCompat.cursor.hooks && grokAllowManagedOnly === false
+      ? readGrokCursorConfig(homes, { readSettings })
+      : { cursorHookEntries: false as boolean | null, malformed: false };
+    grokCursorConfigMalformed = grokCursorConfig.malformed;
+    const cursorFlatFileAccepted = grokCursorConfig.cursorHookEntries === true && !grokCursorConfig.malformed
       && cursorBytes !== undefined && grokCursorFlatFileAccepted(cursorBytes, cursorHooks);
     extractHooksFromObject(
       cursorParsed,
@@ -2816,9 +2802,9 @@ function readRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, rea
       false,
       undefined,
       (item, { event, flatEntry, entry }) => {
-        const grokRuns = grokCompat.cursor.hooks && grokAllowManagedOnly === false && (
+        const grokRuns = grokCompat.cursor.hooks && grokAllowManagedOnly === false && !grokCursorConfig.malformed && (
           flatEntry
-            ? grokCursorFlatFeature === true && grokRunsCursorFlatEntry(event, entry, cursorFlatFileAccepted)
+            ? grokCursorConfig.cursorHookEntries === true && grokRunsCursorFlatEntry(event, entry, cursorFlatFileAccepted)
             : grokEventSpec(event) !== null
         );
         if (!grokRuns) item.disabledIn = [...(item.disabledIn ?? []), "grok"];
@@ -2869,8 +2855,8 @@ function readRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, rea
   checkExecutableExtensions(path.join(resolvedHomes.pi, "extensions"), "pi", warnings);
   checkExecutableExtensions(path.join(resolvedHomes.opencode, "plugins"), "opencode", warnings);
 
-  // A standalone hook is not evidence of a duplicate load when policy may suppress it.
-  if (grokPolicyFiles(homes).some(unreadInLibrary)) {
+  // A standalone hook is not evidence of a duplicate load when policy may suppress it (keep Library and Apply in step).
+  if (grokPolicyFiles(homes).some(unreadInLibrary) || grokCursorConfigMalformed) {
     for (const item of items) if (item.kind === "hook") item.disabledIn = [...(item.disabledIn ?? []), "grok"];
   }
 

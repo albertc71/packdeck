@@ -21,16 +21,14 @@ import {
 import { programKind } from "./checks.ts";
 import { codexAcceptsHooksJson } from "./codex-hooks.ts";
 import {
+  analyzeGrokCursorFile,
   cursorHooksPathIsSymlink,
   GROK_CURSOR_FLAT_EVENTS,
   grokCursorFlatEntryFieldsValid,
-  grokCursorFlatFileAccepted,
   grokRunsCursorFlatEntry,
-  grokSupportsCursorMatcher,
-  isCursorShadowedByEarlierGrokJson,
   isStrictUtf8JsonObject,
   readGrokAllowManagedHooksOnly,
-  readGrokCursorHookEntries,
+  readGrokCursorConfig,
   stripUtf8Bom,
 } from "./grok-cursor-hooks.ts";
 import { publicHookRecord } from "./hook-env.ts";
@@ -49,7 +47,6 @@ import {
   firstLineGives,
   grokEventSpec,
   grokJsonHookNames,
-  grokPolicyFiles,
   grokTomlHookNames,
   hookClashName,
   isInterpreterName,
@@ -5260,7 +5257,6 @@ export interface HookReaderEntry {
   id?: string;
   rawEvent?: string;
   event?: string;
-  matcher?: string;
   flatEntry?: boolean;
   kind?: HookKind;
   command?: string;
@@ -5274,7 +5270,6 @@ export function stashedHookReaderEntry(entry: StashedHookEntry): HookReaderEntry
     id: entry.id,
     rawEvent: entry.event,
     event: entry.event,
-    matcher: entry.matcher,
     flatEntry: entry.flatEntry,
     kind: entry.hookSnapshot.kind,
     command: entry.hookSnapshot.command,
@@ -5716,50 +5711,58 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
     ? parseJsonOrJsonc(stripUtf8Bom(cursorHooksBytes.toString("utf8")))
     : null;
   const cursorStrictJson = cursorHooksBytes !== null && isStrictUtf8JsonObject(cursorHooksBytes);
-  const grokCursorFlatFeature = !grokCanReadCursor
-    ? false
+  const grokCursorConfig = !grokCanReadCursor
+    ? { cursorHookEntries: false as boolean | null, malformed: false }
     : grokLeftOut
-      ? true
+      ? { cursorHookEntries: true as boolean | null, malformed: false }
       : cursorHooksBytes !== null || forReaders
-        ? readGrokCursorHookEntries(homes, { skipLeftOut: forReaders })
-        : false;
-  const cursorShadowed = grokCanReadCursor && !grokLeftOut && cursorHooksBytes !== null
-    && isCursorShadowedByEarlierGrokJson(homes, cursorHooksFile, grokCompat.claude.hooks);
-  const cursorFlatFileAccepted = grokCanReadCursor && grokCursorFlatFeature === true && !cursorShadowed
-    && cursorHooksBytes !== null && grokCursorFlatFileAccepted(cursorHooksBytes, cursorHooksFile);
+        ? readGrokCursorConfig(homes, { skipLeftOut: forReaders })
+        : { cursorHookEntries: false as boolean | null, malformed: false };
+  const grokCursorFlatFeature = grokCursorConfig.cursorHookEntries;
+  const cursorFileAnalysis = grokCanReadCursor && grokCursorFlatFeature === true && !grokCursorConfig.malformed && cursorHooksBytes !== null
+    ? analyzeGrokCursorFile(cursorHooksBytes, cursorHooksFile)
+    : null;
+  const cursorFlatFileAccepted = cursorFileAnalysis?.accepted === true;
   const cursorHooksMap = cursorParsed && isRecord(cursorParsed.value) && isRecord(cursorParsed.value.hooks)
     ? cursorParsed.value.hooks
     : null;
   const grokReadsCursorEntry = (rawEvent: string, flatEntry: boolean, group: Record<string, unknown>): boolean => {
-    if (!grokCanReadCursor) return false;
+    if (!grokCanReadCursor || grokCursorConfig.malformed) return false;
     if (!flatEntry) return cursorStrictJson && grokEventSpec(rawEvent) !== null;
     return grokCursorFlatFeature === true && grokRunsCursorFlatEntry(rawEvent, group, cursorFlatFileAccepted);
   };
   const grokReadsCursorReaderEntry = (entry: HookReaderEntry): boolean => {
+    if (grokCursorConfig.malformed) return false;
     const rawEvent = entry.rawEvent ?? entry.event ?? "";
+    const stashedJson = entry.stashed ? (entry.entryJson ?? (entry.id ? stashedById.get(entry.id)?.entryJson : undefined)) : undefined;
+    // Putting back or removing a Cursor entry that flips whole-file Cursor validation changes whether Grok runs
+    // any sibling flat preToolUse command in the same file, so count Grok as a reader before switching for Cursor alone.
+    if (cursorFileAnalysis) {
+      if (entry.stashed && stashedJson) {
+        if (cursorFileAnalysis.accepted && cursorFileAnalysis.hasFlatPreToolUse() && cursorFileAnalysis.wouldRejectWith(rawEvent, Boolean(entry.flatEntry), stashedJson)) {
+          return true;
+        }
+      } else if (!entry.stashed && entry.groupIndex !== undefined) {
+        if (!cursorFileAnalysis.accepted && cursorFileAnalysis.wouldAcceptWithout(rawEvent, entry.groupIndex, Boolean(entry.flatEntry)) && cursorFileAnalysis.hasFlatPreToolUse(rawEvent, entry.groupIndex)) {
+          return true;
+        }
+      }
+    }
     if (!entry.flatEntry) {
       return grokEventSpec(rawEvent) !== null && (Boolean(entry.stashed) || cursorStrictJson);
     }
     if (grokCursorFlatFeature !== true) return false;
     if (entry.stashed) {
-      if (cursorShadowed) return false;
+      if (!stashedJson) return false;
       if (!GROK_CURSOR_FLAT_EVENTS.has(rawEvent)) return false;
       if (entry.kind !== "command" || !(entry.command ?? "").trim()) return false;
       if (cursorHooksPathIsSymlink(cursorHooksFile) !== false) return false;
       if (cursorHooksBytes !== null && !cursorFlatFileAccepted) return false;
-      const stashedJson = entry.entryJson ?? (entry.id ? stashedById.get(entry.id)?.entryJson : undefined);
-      if (stashedJson) {
-        if (!grokRunsCursorFlatEntry(rawEvent, stashedJson, true)) return false;
-        if (!grokCursorFlatEntryFieldsValid(stashedJson, true)) return false;
-      } else if (entry.matcher !== undefined && !grokSupportsCursorMatcher(entry.matcher)) {
-        return false;
-      }
-      return true;
+      return grokRunsCursorFlatEntry(rawEvent, stashedJson, true) && grokCursorFlatEntryFieldsValid(stashedJson, true);
     }
     const groups = cursorHooksMap && Array.isArray(cursorHooksMap[rawEvent]) ? cursorHooksMap[rawEvent] : null;
     const rawGroup = groups && entry.groupIndex !== undefined && isRecord(groups[entry.groupIndex]) ? groups[entry.groupIndex] as Record<string, unknown> : null;
-    if (rawGroup) return grokRunsCursorFlatEntry(rawEvent, rawGroup, cursorFlatFileAccepted);
-    return cursorFlatFileAccepted && GROK_CURSOR_FLAT_EVENTS.has(rawEvent) && entry.kind === "command" && Boolean((entry.command ?? "").trim());
+    return rawGroup !== null && grokRunsCursorFlatEntry(rawEvent, rawGroup, cursorFlatFileAccepted);
   };
   scanStandardJsonHookFile(cursorHooksFile, {
     rootId: "cursor",

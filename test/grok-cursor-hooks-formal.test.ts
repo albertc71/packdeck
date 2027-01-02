@@ -1,14 +1,15 @@
 // Intent: Grok Build 2.0.15 excludes native flat ~/.cursor/hooks.json entries by default unless
-// [features] cursor_hook_entries = true is set across its config layers, and even then runs only
+// [features] cursor_hook_entries = true is set across its five TOML config layers, and even then runs only
 // non-empty command entries under preToolUse when ~/.cursor/hooks.json passes Cursor's whole-file
-// validation without symlinks or earlier-reader shadowing.
+// validation without symlinks and no Grok settings layer has malformed TOML.
 // Rule: for every native flat hook entry in ~/.cursor/hooks.json, the Hooks list, duplicate detection,
 // Loadout, and Grok Build terminal's generated profile plugins count Grok Build terminal as running
-// that entry if and only if [features] cursor_hook_entries resolves to true across Grok's config layers,
-// [compat.cursor] hooks and managed-hooks policy allow Cursor hooks, ~/.cursor/hooks.json passes
-// Grok Build 2.0.15's whole-file Cursor check without symlinks or earlier-reader shadowing, and the
-// entry is a non-empty command entry under preToolUse; nested matcher-group entries on Grok-recognized
-// events stay active in Grok regardless of cursor_hook_entries, and Grok Build desktop keeps its entries.
+// that entry if and only if [features] cursor_hook_entries resolves to true across Grok's five TOML config
+// layers (last layer set wins, default false), [compat.cursor] hooks and managed-hooks policy allow Cursor
+// hooks, no Grok config/policy layer has malformed TOML, ~/.cursor/hooks.json passes Grok Build 2.0.15's
+// whole-file Cursor check without symlinks, and the entry is a non-empty command entry under preToolUse;
+// nested matcher-group entries on Grok-recognized events stay active in Grok regardless of cursor_hook_entries
+// while Grok's settings layers parse cleanly, and Grok Build desktop keeps its entries.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -188,8 +189,63 @@ test("bounded check: native flat ~/.cursor/hooks.json entries run in Grok Build 
   assert.equal(checked, 50);
 });
 
-// Bounded check 2: all 5 Grok config layers and precedence, TOML spellings, compat/managed policy, and malformed TOML.
-test("bounded check: [features] cursor_hook_entries honors Grok's 5-layer precedence, TOML forms, compat, policy, and malformed TOML", (t) => {
+// Bounded check 2: all 3^5 = 243 combinations of Grok's 5 TOML config layers (absent, false, true),
+// verified against an independent last-one-set-wins oracle across Hooks list, dedupe, and Grok plugin omission.
+test("bounded check: [features] cursor_hook_entries across all 243 states of Grok's 5 TOML config layers (absent, false, true; last set wins)", (t) => {
+  const command = "echo layer-guard";
+  const states = ["absent", "false", "true"] as const;
+  type LayerState = (typeof states)[number];
+  const { homes, panel, grokPluginHooksFile } = makeFixture(t, { withProfilePack: true, packCommand: command });
+  writeFile(
+    path.join(homes.cursor!, "hooks.json"),
+    JSON.stringify({ version: 1, hooks: { preToolUse: [{ command }] } }, null, 2),
+  );
+  const layerPaths = [
+    path.join(homes.grokSystem!, "managed_config.toml"),
+    path.join(homes.grok, "managed_config.toml"),
+    path.join(homes.grok, "config.toml"),
+    path.join(homes.grok, "requirements.toml"),
+    path.join(homes.grokSystem!, "requirements.toml"),
+  ];
+
+  let checked = 0;
+  for (const s0 of states) {
+    for (const s1 of states) {
+      for (const s2 of states) {
+        for (const s3 of states) {
+          for (const s4 of states) {
+            const tuple: readonly LayerState[] = [s0, s1, s2, s3, s4];
+            let expectedGrok = false;
+            for (let i = 0; i < layerPaths.length; i += 1) {
+              const st = tuple[i];
+              if (st === "absent") {
+                fs.rmSync(layerPaths[i], { force: true });
+              } else {
+                writeFile(layerPaths[i], `[features]\ncursor_hook_entries = ${st}\n`);
+                expectedGrok = st === "true";
+              }
+            }
+            const label = tuple.join(",");
+            const hooks = panel["packdeck.hooks.list"]({});
+            const cursorRow = hooks.find((h) => h.rootId === "cursor" && h.command === command)!;
+            assert.deepEqual(cursorRow.harnesses, expectedGrok ? ["cursor", "grok"] : ["cursor"], `hooks harnesses: ${label}`);
+            const dups = panel["packdeck.dedupe"]({}).activeDuplicates.filter((d) => d.kind === "hook" && d.harness === "grok");
+            const currentlyInPlugin = grokPluginHasMarker(grokPluginHooksFile!, "layer-guard");
+            assert.equal(dups.length, expectedGrok && currentlyInPlugin ? 1 : 0, `dedupe grok dups: ${label}`);
+            panel["packdeck.dedupe"]({ fix: true });
+            assert.equal(grokPluginHasMarker(grokPluginHooksFile!, "layer-guard"), !expectedGrok, `plugin omission: ${label}`);
+            checked += 1;
+          }
+        }
+      }
+    }
+  }
+  assert.equal(checked, 243);
+});
+
+// Example test: TOML spellings, compat/policy gates, malformed layers beside both flat and nested Cursor hooks,
+// Library vs Apply duplicate agreement, and secret-free TOML parse error notices in Library.
+test("example: TOML forms, compat/policy gates, malformed layers (nested and flat), Library/Apply agreement, and secret-free TOML error notices", (t) => {
   const command = "echo layer-guard";
   const feat = (value: boolean) => `[features]\ncursor_hook_entries = ${value}\n`;
   type LayerFiles = {
@@ -199,21 +255,7 @@ test("bounded check: [features] cursor_hook_entries honors Grok's 5-layer preced
     userReq?: string;
     sysReq?: string;
   };
-  const cases: Array<{ label: string; files: LayerFiles; expectedGrok: boolean }> = [
-    { label: "all absent (default off)", files: {}, expectedGrok: false },
-    { label: "sys managed true", files: { sysManaged: feat(true) }, expectedGrok: true },
-    { label: "user managed true", files: { userManaged: feat(true) }, expectedGrok: true },
-    { label: "user config true", files: { userConfig: feat(true) }, expectedGrok: true },
-    { label: "user req true", files: { userReq: feat(true) }, expectedGrok: true },
-    { label: "sys req true", files: { sysReq: feat(true) }, expectedGrok: true },
-    { label: "sys managed true < user managed false", files: { sysManaged: feat(true), userManaged: feat(false) }, expectedGrok: false },
-    { label: "sys managed false < user managed true", files: { sysManaged: feat(false), userManaged: feat(true) }, expectedGrok: true },
-    { label: "user managed true < user config false", files: { userManaged: feat(true), userConfig: feat(false) }, expectedGrok: false },
-    { label: "user managed false < user config true", files: { userManaged: feat(false), userConfig: feat(true) }, expectedGrok: true },
-    { label: "user config true < user req false", files: { userConfig: feat(true), userReq: feat(false) }, expectedGrok: false },
-    { label: "user config false < user req true", files: { userConfig: feat(false), userReq: feat(true) }, expectedGrok: true },
-    { label: "user req true < sys req false", files: { userReq: feat(true), sysReq: feat(false) }, expectedGrok: false },
-    { label: "user req false < sys req true", files: { userReq: feat(false), sysReq: feat(true) }, expectedGrok: true },
+  const cases: Array<{ label: string; files: LayerFiles; expectedGrok: boolean; malformed?: boolean }> = [
     { label: "user managed true preserved when user config has other feature", files: { userManaged: feat(true), userConfig: "[features]\nother = false\n" }, expectedGrok: true },
     { label: "dotted key features.cursor_hook_entries = true", files: { userConfig: "features.cursor_hook_entries = true\n" }, expectedGrok: true },
     { label: "inline table features = { cursor_hook_entries = true }", files: { userConfig: "features = { cursor_hook_entries = true }\n" }, expectedGrok: true },
@@ -223,13 +265,14 @@ test("bounded check: [features] cursor_hook_entries honors Grok's 5-layer preced
     { label: "feature true + compat.cursor.hooks = false", files: { userConfig: `${feat(true)}[compat.cursor]\nhooks = false\n` }, expectedGrok: false },
     { label: "feature true + compat.cursor.enabled = false", files: { userConfig: `${feat(true)}[compat.cursor]\nenabled = false\n` }, expectedGrok: false },
     { label: "feature true + allow_managed_hooks_only = true", files: { userConfig: feat(true), userManaged: "allow_managed_hooks_only = true\n" }, expectedGrok: false },
-    { label: "malformed config.toml with user managed true", files: { userManaged: feat(true), userConfig: "=broken" }, expectedGrok: false },
-    { label: "malformed user managed_config.toml with config true", files: { userManaged: "=broken", userConfig: feat(true) }, expectedGrok: false },
-    { label: "malformed user requirements.toml with config true", files: { userConfig: feat(true), userReq: "=broken" }, expectedGrok: false },
-    { label: "malformed sys requirements.toml with config true", files: { userConfig: feat(true), sysReq: "=broken" }, expectedGrok: false },
+    { label: "malformed config.toml with user managed true", files: { userManaged: feat(true), userConfig: "=broken" }, expectedGrok: false, malformed: true },
+    { label: "malformed user managed_config.toml with config true", files: { userManaged: "=broken", userConfig: feat(true) }, expectedGrok: false, malformed: true },
+    { label: "malformed sys managed_config.toml with config true", files: { sysManaged: "=broken", userConfig: feat(true) }, expectedGrok: false, malformed: true },
+    { label: "malformed user requirements.toml with config true", files: { userConfig: feat(true), userReq: "=broken" }, expectedGrok: false, malformed: true },
+    { label: "malformed sys requirements.toml with config true", files: { userConfig: feat(true), sysReq: "=broken" }, expectedGrok: false, malformed: true },
   ];
 
-  for (const { label, files, expectedGrok } of cases) {
+  for (const { label, files, expectedGrok, malformed } of cases) {
     const { homes, panel, grokPluginHooksFile } = makeFixture(t, { withProfilePack: true, packCommand: command });
     if (files.sysManaged !== undefined) writeFile(path.join(homes.grokSystem!, "managed_config.toml"), files.sysManaged);
     if (files.userManaged !== undefined) writeFile(path.join(homes.grok, "managed_config.toml"), files.userManaged);
@@ -248,11 +291,51 @@ test("bounded check: [features] cursor_hook_entries honors Grok's 5-layer preced
     assert.equal(dups.length, expectedGrok ? 1 : 0, `dedupe grok dups: ${label}`);
     panel["packdeck.dedupe"]({ fix: true });
     assert.equal(grokPluginHasMarker(grokPluginHooksFile!, "layer-guard"), !expectedGrok, `plugin omission: ${label}`);
+
+    // Malformed settings layer disables nested Cursor matcher groups too and keeps Library and Apply in step.
+    if (malformed) {
+      const nestedFixture = makeFixture(t, { withProfilePack: true, packCommand: command });
+      if (files.sysManaged !== undefined) writeFile(path.join(nestedFixture.homes.grokSystem!, "managed_config.toml"), files.sysManaged);
+      if (files.userManaged !== undefined) writeFile(path.join(nestedFixture.homes.grok, "managed_config.toml"), files.userManaged);
+      if (files.userConfig !== undefined) writeFile(path.join(nestedFixture.homes.grok, "config.toml"), files.userConfig);
+      if (files.userReq !== undefined) writeFile(path.join(nestedFixture.homes.grok, "requirements.toml"), files.userReq);
+      if (files.sysReq !== undefined) writeFile(path.join(nestedFixture.homes.grokSystem!, "requirements.toml"), files.sysReq);
+      writeFile(
+        path.join(nestedFixture.homes.cursor!, "hooks.json"),
+        JSON.stringify({ hooks: { PreToolUse: [{ hooks: [{ type: "command", command }] }] } }, null, 2),
+      );
+      writeFile(
+        path.join(nestedFixture.homes.grok, "hooks", "native.json"),
+        JSON.stringify({ hooks: { PreToolUse: [{ hooks: [{ type: "command", command }] }] } }, null, 2),
+      );
+      const nestedHooks = nestedFixture.panel["packdeck.hooks.list"]({});
+      const nestedCursor = nestedHooks.find((h) => h.rootId === "cursor" && h.command === command)!;
+      assert.deepEqual(nestedCursor.harnesses, ["cursor"], `malformed layer disables nested cursor hook: ${label}`);
+      const snapDups = nestedFixture.panel["packdeck.snapshot"]().dedupe.activeDuplicates.filter((d) => d.kind === "hook" && d.harness === "grok");
+      const applyDups = nestedFixture.panel["packdeck.dedupe"]({}).activeDuplicates.filter((d) => d.kind === "hook" && d.harness === "grok");
+      assert.deepEqual(applyDups.length, snapDups.length, `Library and Apply agree on Grok dups: ${label}`);
+      assert.equal(applyDups.length, 0, `malformed layer suppresses unverified Grok duplicates: ${label}`);
+      nestedFixture.panel["packdeck.dedupe"]({ fix: true });
+      assert.equal(grokPluginHasMarker(nestedFixture.grokPluginHooksFile!, "layer-guard"), true, `malformed layer keeps pack hook in Grok plugin: ${label}`);
+    }
+  }
+
+  // Secret redaction: a TOML syntax mistake near a token in Grok's settings must record only line and column in Library,
+  // never the faulty source line or neighboring tokens.
+  const secret = "sk-fake-grok-token-94821-do-not-show";
+  for (const rel of ["config.toml", "requirements.toml"]) {
+    const { homes, panel } = makeFixture(t);
+    writeFile(path.join(homes.cursor!, "hooks.json"), JSON.stringify({ version: 1, hooks: { preToolUse: [{ command }] } }));
+    writeFile(path.join(homes.grok, rel), `api_key = "${secret}"\n=broken\nnext_key = "${secret}"\n`);
+    const snapshot = panel["packdeck.snapshot"]();
+    assert.ok(snapshot.settingsError, `Library reports malformed ${rel}`);
+    assert.match(snapshot.settingsError!, new RegExp(`${rel} could not be read: invalid TOML \\(line 2 column 1\\)`));
+    assert.equal(JSON.stringify(snapshot).includes(secret), false, `Library snapshot must never leak neighboring secret from ${rel}`);
   }
 });
 
-// Bounded check 3: Cursor whole-file validation (refused vs accepted shapes), per-entry skips, symlinks, and shadowing.
-test("bounded check: whole-file Cursor refusal shapes reject flat entries for Grok while accepted shapes and valid siblings pass", (t) => {
+// Example test: Cursor whole-file validation (refused vs accepted shapes), per-entry skips, and symlinks.
+test("example: whole-file Cursor refusal shapes reject flat entries for Grok while accepted shapes, valid siblings, and symlinks match Grok 2.0.15", (t) => {
   const command = "echo shape-guard";
   const featOn = "[features]\ncursor_hook_entries = true\n";
   const valid = (hooks: Record<string, unknown>, extra: Record<string, unknown> = {}) =>
@@ -378,7 +461,7 @@ test("bounded check: whole-file Cursor refusal shapes reject flat entries for Gr
     assert.equal(grokPluginHasMarker(grokPluginHooksFile!, "shape-guard"), false, `accepted flat omits dup from grok plugin: ${label}`);
   }
 
-  // Symlink and earlier-reader shadowing cases.
+  // Symlink cases.
   const symProbe = scratchFolder(t, "packdeck-grok-cursor-sym-");
   if (canLinkFiles(t, symProbe)) {
     // 1. Symlinked ~/.cursor/hooks.json -> refused for flat entries.
@@ -410,22 +493,7 @@ test("bounded check: whole-file Cursor refusal shapes reject flat entries for Gr
       assert.equal(grokPluginHasMarker(grokPluginHooksFile!, "shape-guard"), true);
     }
 
-    // 3. Earlier Grok reader (~/.grok/hooks/a.json) symlinked to ~/.cursor/hooks.json -> shadows flat Cursor entry.
-    {
-      const { homes, panel, grokPluginHooksFile } = makeFixture(t, { withProfilePack: true, packCommand: command });
-      writeFile(path.join(homes.grok, "config.toml"), featOn);
-      const cursorFile = path.join(homes.cursor!, "hooks.json");
-      writeFile(cursorFile, valid({ preToolUse: [{ command }] }));
-      fs.mkdirSync(path.join(homes.grok, "hooks"), { recursive: true });
-      fs.symlinkSync(cursorFile, path.join(homes.grok, "hooks", "a.json"));
-      const row = panel["packdeck.hooks.list"]({}).find((h) => h.rootId === "cursor" && h.command === command)!;
-      assert.deepEqual(row.harnesses, ["cursor"], "shadowed by earlier grok/hooks/a.json symlink");
-      // Note: a.json itself is a flat entry which Packdeck also scans under grok/hooks, so test dedupe cursor disabledIn specifically via cursor row.
-      assert.equal(row.states.some((s) => s.harness === "grok"), false);
-      assert.ok(grokPluginHooksFile);
-    }
-
-    // 4. Ancestor HOME symlink (while ~/.cursor and ~/.cursor/hooks.json are plain) -> ACCEPTED for flat entries.
+    // 3. Ancestor HOME symlink (while ~/.cursor and ~/.cursor/hooks.json are plain) -> ACCEPTED for flat entries.
     {
       const outer = scratchFolder(t, "packdeck-grok-cursor-home-");
       const realHome = path.join(outer, "real-home");
@@ -444,9 +512,9 @@ test("bounded check: whole-file Cursor refusal shapes reject flat entries for Gr
   }
 });
 
-// Bounded check 4: nested matcher-group entries in ~/.cursor/hooks.json stay active in Grok regardless of
-// cursor_hook_entries, missing version, regex matcher, or symlink, while non-Grok events stay cursor-only.
-test("bounded check: nested matcher-group entries in ~/.cursor/hooks.json run in Grok on Grok events regardless of cursor_hook_entries", (t) => {
+// Example test: nested matcher-group entries in ~/.cursor/hooks.json stay active in Grok regardless of
+// cursor_hook_entries, missing version, or regex matcher, while non-Grok events stay cursor-only.
+test("example: nested matcher-group entries in ~/.cursor/hooks.json run in Grok on Grok events regardless of cursor_hook_entries", (t) => {
   const command = "echo nested-guard";
   const grokNestedEvents = ["PreToolUse", "preToolUse", "beforeShellExecution", "afterFileEdit", "Stop", "SessionStart"];
   const ignoredNestedEvents = ["beforeTabFileRead", "afterTabFileEdit", "unknownEvent"];
@@ -484,8 +552,9 @@ test("bounded check: nested matcher-group entries in ~/.cursor/hooks.json run in
   assert.deepEqual(hooks.find((h) => h.command === "echo nested-one")!.harnesses, ["cursor", "grok"]);
 });
 
-// Bounded check 5: scoped restore and live re-check when cursor_hook_entries flips while a flat preToolUse hook is stashed.
-test("example: scoped cursor restore puts back a cursor-only flat hook, and enabling cursor_hook_entries while stashed guards unstash", (t) => {
+// Example test: scoped restore, live re-check when cursor_hook_entries flips while stashed, and single-agent
+// switches on entries that flip whole-file Cursor acceptance for a sibling flat preToolUse guard in Grok.
+test("example: scoped cursor restore, opt-in while stashed, and single-agent switches that flip whole-file Cursor validity for a sibling preToolUse guard", (t) => {
   const { homes, engine, panel } = makeFixture(t);
   const cursorFile = path.join(homes.cursor!, "hooks.json");
   const original = `${JSON.stringify({
@@ -525,16 +594,87 @@ test("example: scoped cursor restore puts back a cursor-only flat hook, and enab
   engine.restore();
   assert.equal(fs.readFileSync(cursorFile, "utf8"), original);
 
-  // Stash a flat preToolUse hook whose matcher Grok rejects ("Write.*"): even with cursor_hook_entries = true,
-  // unstashing for cursor alone succeeds directly because Grok would refuse the file with that matcher.
-  const regexDoc = `${JSON.stringify({
+  // A bad-matcher entry ALONE (no sibling flat preToolUse) still switches off and back on directly for cursor.
+  const regexAlone = `${JSON.stringify({
     version: 1,
-    hooks: { preToolUse: [{ matcher: "Write.*", command: "echo regex-flat" }] },
+    hooks: { preToolUse: [{ matcher: "Write.*", command: "echo regex-alone" }] },
   }, null, 2)}\n`;
-  writeFile(cursorFile, regexDoc);
-  const regexHook = panel["packdeck.hooks.list"]({}).find((h) => h.command === "echo regex-flat")!;
-  assert.deepEqual(regexHook.harnesses, ["cursor"]);
-  assert.equal(panel["packdeck.hooks.toggle"]({ id: regexHook.id, enabled: false, harness: "cursor", singleAgent: true }).changed, true);
-  assert.equal(panel["packdeck.hooks.toggle"]({ id: regexHook.id, enabled: true, harness: "cursor", singleAgent: true }).changed, true);
-  assert.equal(fs.readFileSync(cursorFile, "utf8"), regexDoc);
+  writeFile(cursorFile, regexAlone);
+  const aloneHook = panel["packdeck.hooks.list"]({}).find((h) => h.command === "echo regex-alone")!;
+  assert.deepEqual(aloneHook.harnesses, ["cursor"]);
+  assert.equal(panel["packdeck.hooks.toggle"]({ id: aloneHook.id, enabled: false, harness: "cursor", singleAgent: true }).changed, true);
+  assert.equal(panel["packdeck.hooks.toggle"]({ id: aloneHook.id, enabled: true, harness: "cursor", singleAgent: true }).changed, true);
+  assert.equal(fs.readFileSync(cursorFile, "utf8"), regexAlone);
+
+  // Two entries in ~/.cursor/hooks.json with cursor_hook_entries = true: a valid flat preToolUse guard beside
+  // an entry Grok refuses (bad matcher on preToolUse, bad matcher on sibling stop, or nested beforeTabFileRead).
+  // Switching the bad entry off starts the sibling guard in Grok; putting it back stops the sibling guard in Grok.
+  const siblingCases: Array<{ label: string; doc: Record<string, unknown>; badCmd: string }> = [
+    {
+      label: "bad matcher on preToolUse beside valid flat preToolUse",
+      doc: {
+        version: 1,
+        hooks: {
+          preToolUse: [
+            { command: "echo pre-sibling" },
+            { matcher: "Write.*", command: "echo bad-pre" },
+          ],
+        },
+      },
+      badCmd: "echo bad-pre",
+    },
+    {
+      label: "bad matcher on sibling stop beside valid flat preToolUse",
+      doc: {
+        version: 1,
+        hooks: {
+          preToolUse: [{ command: "echo pre-sibling" }],
+          stop: [{ matcher: "Write.*", command: "echo bad-stop" }],
+        },
+      },
+      badCmd: "echo bad-stop",
+    },
+    {
+      label: "nested beforeTabFileRead beside valid flat preToolUse",
+      doc: {
+        version: 1,
+        hooks: {
+          preToolUse: [{ command: "echo pre-sibling" }],
+          beforeTabFileRead: [{ hooks: [{ type: "command", command: "echo bad-tab" }] }],
+        },
+      },
+      badCmd: "echo bad-tab",
+    },
+  ];
+
+  for (const sc of siblingCases) {
+    const f = makeFixture(t);
+    const cFile = path.join(f.homes.cursor!, "hooks.json");
+    writeFile(path.join(f.homes.grok, "config.toml"), "[features]\ncursor_hook_entries = true\n");
+    writeFile(cFile, `${JSON.stringify(sc.doc, null, 2)}\n`);
+
+    const liveHooks = f.panel["packdeck.hooks.list"]({});
+    const preSibling = liveHooks.find((h) => h.command === "echo pre-sibling")!;
+    const badEntry = liveHooks.find((h) => h.command === sc.badCmd)!;
+    assert.deepEqual(preSibling.harnesses, ["cursor"], `refused initially: ${sc.label}`);
+    assert.deepEqual(badEntry.harnesses, ["cursor"], `bad entry cursor-only: ${sc.label}`);
+
+    // Switching bad entry off for cursor alone must ask about Grok (removing it starts echo pre-sibling in Grok).
+    const askOff = f.panel["packdeck.hooks.toggle"]({ id: badEntry.id, enabled: false, harness: "cursor", singleAgent: true });
+    assert.equal(askOff.changed, false, `off pauses for confirmation: ${sc.label}`);
+    assert.deepEqual([...(askOff.needsConfirmation?.readers ?? [])].sort(), ["cursor", "grok"], `off names grok: ${sc.label}`);
+    assert.throws(() => f.engine.switchNamedHooks([badEntry.id], false, "cursor"), /cannot be switched for cursor alone/, `CLI off refuses --harness cursor: ${sc.label}`);
+
+    // Switching bad entry off for all agents makes echo pre-sibling active in Grok.
+    assert.equal(f.panel["packdeck.hooks.toggle"]({ id: badEntry.id, enabled: false }).changed, true, `all-agent off succeeds: ${sc.label}`);
+    const afterOff = f.panel["packdeck.hooks.list"]({}).find((h) => h.command === "echo pre-sibling")!;
+    assert.deepEqual(afterOff.harnesses, ["cursor", "grok"], `sibling now active in grok: ${sc.label}`);
+
+    // Putting bad entry back for cursor alone must ask about Grok (restoring it stops echo pre-sibling in Grok).
+    const askOn = f.panel["packdeck.hooks.toggle"]({ id: badEntry.id, enabled: true, harness: "cursor", singleAgent: true });
+    assert.equal(askOn.changed, false, `on pauses for confirmation: ${sc.label}`);
+    assert.deepEqual([...(askOn.needsConfirmation?.readers ?? [])].sort(), ["cursor", "grok"], `on names grok: ${sc.label}`);
+    assert.throws(() => f.engine.switchNamedHooks([badEntry.id], true, "cursor"), /cannot be switched for cursor alone/, `CLI on refuses --harness cursor: ${sc.label}`);
+    assert.equal(f.engine.restorePlan({ kind: "agent", agent: "cursor" }).changes.length, 0, `scoped cursor restore skips entry that breaks Grok sibling: ${sc.label}`);
+  }
 });

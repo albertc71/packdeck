@@ -2,10 +2,9 @@ import { isUtf8 } from "node:buffer";
 import fs from "node:fs";
 import path from "node:path";
 import { parse as parseToml } from "smol-toml";
-import { isLeftOut, isShowing } from "./closed-folders.ts";
-import { normalizePath, type SettingsReader } from "./harness-state.ts";
+import { isLeftOut } from "./closed-folders.ts";
+import type { SettingsReader } from "./harness-state.ts";
 import { isRecord, MAX_SCAN_FILE_BYTES } from "./hook-settings.ts";
-import { resolveLinks } from "./resolve-links.ts";
 import { isGone } from "./skills.ts";
 import { settingsRead, unreadInLibrary, unreadSetting } from "./store.ts";
 import { tomlStatements } from "./toml-edit.ts";
@@ -86,7 +85,6 @@ export function cursorHooksPathIsSymlink(filePath: string): boolean | null {
       if (info?.isSymbolicLink()) return true;
     } catch (error) {
       if (isGone(error)) continue;
-      if (isShowing()) return null;
       return null;
     }
   }
@@ -124,33 +122,6 @@ export function grokCursorFlatEntryFieldsValid(entry: Record<string, unknown>, p
   return true;
 }
 
-// Mirrors Grok Build 2.0.15's whole-file Cursor validation for ~/.cursor/hooks.json before running native flat entries.
-export function grokCursorFlatFileAccepted(raw: Buffer | string, filePath?: string): boolean {
-  if (filePath !== undefined && cursorHooksPathIsSymlink(filePath) !== false) return false;
-  if (Buffer.isBuffer(raw) && !isUtf8(raw)) return false;
-  const text = stripUtf8Bom(Buffer.isBuffer(raw) ? raw.toString("utf8") : raw);
-  let doc: unknown;
-  try {
-    doc = JSON.parse(text, cursorLoopLimitReviver);
-  } catch {
-    return false;
-  }
-  if (!isRecord(doc)) return false;
-  if (typeof doc.version !== "number" || !(doc.version >= 1) || (!Number.isInteger(doc.version) && doc.version !== Infinity)) {
-    return false;
-  }
-  if (!isRecord(doc.hooks)) return false;
-
-  for (const [event, entries] of Object.entries(doc.hooks)) {
-    if (!CURSOR_HOOK_EVENTS.has(event)) return false;
-    if (!Array.isArray(entries)) return false;
-    for (const entry of entries) {
-      if (!isRecord(entry) || !grokCursorFlatEntryFieldsValid(entry)) return false;
-    }
-  }
-  return true;
-}
-
 // Per-entry gate for a native flat entry in ~/.cursor/hooks.json after whole-file validation passes.
 export function grokRunsCursorFlatEntry(rawEvent: string, entry: Record<string, unknown>, fileAccepted: boolean): boolean {
   if (!fileAccepted) return false;
@@ -160,9 +131,91 @@ export function grokRunsCursorFlatEntry(rawEvent: string, entry: Record<string, 
   return typeof entry.command === "string" && entry.command.trim().length > 0;
 }
 
-// Grok Build 2.0.15 config layers in ascending precedence (later layers override earlier ones):
+export interface GrokCursorFileAnalysis {
+  accepted: boolean;
+  hasFlatPreToolUse: (skipEvent?: string, skipGroupIndex?: number) => boolean;
+  wouldAcceptWithout: (rawEvent: string, groupIndex: number, flatEntry: boolean) => boolean;
+  wouldRejectWith: (rawEvent: string, flatEntry: boolean, entryJson: Record<string, unknown>) => boolean;
+}
+
+// Parses ~/.cursor/hooks.json once against Grok Build 2.0.15's whole-file Cursor validation and reports
+// whether adding or removing a single entry would flip Grok's acceptance of sibling flat preToolUse guards.
+export function analyzeGrokCursorFile(raw: Buffer | string, filePath?: string): GrokCursorFileAnalysis {
+  let hooksObj: Record<string, unknown> | null = null;
+  let fileHeaderValid = false;
+  if ((filePath === undefined || cursorHooksPathIsSymlink(filePath) === false) && !(Buffer.isBuffer(raw) && !isUtf8(raw))) {
+    const text = stripUtf8Bom(Buffer.isBuffer(raw) ? raw.toString("utf8") : raw);
+    try {
+      const doc: unknown = JSON.parse(text, cursorLoopLimitReviver);
+      if (
+        isRecord(doc)
+        && typeof doc.version === "number"
+        && doc.version >= 1
+        && (Number.isInteger(doc.version) || doc.version === Infinity)
+        && isRecord(doc.hooks)
+      ) {
+        fileHeaderValid = true;
+        hooksObj = doc.hooks;
+      }
+    } catch {
+      // Invalid JSON fails whole-file validation.
+    }
+  }
+
+  const entriesValid = (skip?: { rawEvent: string; groupIndex: number; flatEntry: boolean }): boolean => {
+    if (!fileHeaderValid || !hooksObj) return false;
+    for (const [event, entries] of Object.entries(hooksObj)) {
+      let removeGroup = false;
+      if (skip && event === skip.rawEvent && Array.isArray(entries) && skip.groupIndex >= 0 && skip.groupIndex < entries.length) {
+        const target = entries[skip.groupIndex];
+        removeGroup = skip.flatEntry || (isRecord(target) && Array.isArray(target.hooks) && target.hooks.length <= 1);
+        if (removeGroup && entries.length === 1) continue;
+      }
+      if (!CURSOR_HOOK_EVENTS.has(event)) return false;
+      if (!Array.isArray(entries)) return false;
+      for (let i = 0; i < entries.length; i += 1) {
+        if (removeGroup && i === skip!.groupIndex) continue;
+        const entry = entries[i];
+        if (!isRecord(entry) || !grokCursorFlatEntryFieldsValid(entry)) return false;
+      }
+    }
+    return true;
+  };
+
+  const accepted = entriesValid();
+  return {
+    accepted,
+    hasFlatPreToolUse(skipEvent?: string, skipGroupIndex?: number): boolean {
+      const list = hooksObj && Array.isArray(hooksObj.preToolUse) ? hooksObj.preToolUse : null;
+      if (!list) return false;
+      for (let i = 0; i < list.length; i += 1) {
+        if (skipEvent === "preToolUse" && i === skipGroupIndex) continue;
+        const entry = list[i];
+        if (isRecord(entry) && grokRunsCursorFlatEntry("preToolUse", entry, true)) return true;
+      }
+      return false;
+    },
+    wouldAcceptWithout(rawEvent: string, groupIndex: number, flatEntry: boolean): boolean {
+      if (!fileHeaderValid || accepted) return false;
+      return entriesValid({ rawEvent, groupIndex, flatEntry });
+    },
+    wouldRejectWith(rawEvent: string, flatEntry: boolean, entryJson: Record<string, unknown>): boolean {
+      if (!accepted) return false;
+      if (!CURSOR_HOOK_EVENTS.has(rawEvent)) return true;
+      if (!flatEntry) return true;
+      return !grokCursorFlatEntryFieldsValid(entryJson, true);
+    },
+  };
+}
+
+// Mirrors Grok Build 2.0.15's whole-file Cursor validation for ~/.cursor/hooks.json before running native flat entries.
+export function grokCursorFlatFileAccepted(raw: Buffer | string, filePath?: string): boolean {
+  return analyzeGrokCursorFile(raw, filePath).accepted;
+}
+
+// Grok Build 2.0.15 config and policy files in ascending precedence (later layers override earlier ones):
 // system managed_config.toml < user managed_config.toml < user config.toml < user requirements.toml < system requirements.toml.
-export function grokCursorFeatureFiles(homes: Homes): string[] {
+export function grokPolicyFiles(homes: Homes): string[] {
   return [
     ...(homes.grokSystem ? [path.join(homes.grokSystem, "managed_config.toml")] : []),
     path.join(homes.grok, "managed_config.toml"),
@@ -170,6 +223,15 @@ export function grokCursorFeatureFiles(homes: Homes): string[] {
     path.join(homes.grok, "requirements.toml"),
     ...(homes.grokSystem ? [path.join(homes.grokSystem, "requirements.toml")] : []),
   ];
+}
+
+// Strips smol-toml's source codeblock from parse errors so tokens near a syntax mistake never appear in notices.
+function sanitizedTomlError(error: unknown): Error {
+  const err = error as { line?: unknown; column?: unknown } | null;
+  const line = typeof err?.line === "number" ? err.line : null;
+  const col = typeof err?.column === "number" ? err.column : null;
+  const loc = line !== null ? ` (line ${line}${col !== null ? ` column ${col}` : ""})` : "";
+  return new Error(`invalid TOML${loc}`);
 }
 
 function readLayerText(file: string, readSettings?: SettingsReader): { status: "missing" } | { status: "unreadable" } | { status: "ok"; text: string } {
@@ -205,17 +267,23 @@ function readLayerText(file: string, readSettings?: SettingsReader): { status: "
   }
 }
 
-// Resolves `[features] cursor_hook_entries` across Grok Build 2.0.15's config layers (default false).
-// Returns false if any layer contains malformed TOML (which stops Grok loading Cursor hooks), or null if a layer
-// cannot be read so callers treat flat Cursor entries conservatively as not known to run in Grok.
-export function readGrokCursorHookEntries(
+export interface GrokCursorConfigState {
+  cursorHookEntries: boolean | null;
+  malformed: boolean;
+}
+
+// Resolves `[features] cursor_hook_entries` across Grok Build 2.0.15's five TOML layers (default false).
+// A malformed TOML layer disables Cursor hooks altogether in Grok Build 2.0.15 (both flat and nested entries;
+// malformed requirements.toml also fails admission), so `malformed: true` disables Cursor hooks for Grok
+// without crashing callers outside Library mode while recording a line/column-only notice in Library.
+export function readGrokCursorConfig(
   homes: Homes,
   opts: { skipLeftOut?: boolean; readSettings?: SettingsReader } = {},
-): boolean | null {
+): GrokCursorConfigState {
   let enabled = false;
   let unknown = false;
   let malformed = false;
-  for (const file of grokCursorFeatureFiles(homes)) {
+  for (const file of grokPolicyFiles(homes)) {
     if (opts.skipLeftOut && isLeftOut(file)) continue;
     const read = readLayerText(file, opts.readSettings);
     if (read.status === "missing") continue;
@@ -228,7 +296,7 @@ export function readGrokCursorHookEntries(
     try {
       parsed = parseToml(read.text) as Record<string, unknown>;
     } catch (error) {
-      unreadSetting(file, error);
+      unreadSetting(file, sanitizedTomlError(error));
       malformed = true;
       continue;
     }
@@ -236,8 +304,8 @@ export function readGrokCursorHookEntries(
       enabled = parsed.features.cursor_hook_entries;
     }
   }
-  if (malformed) return false;
-  return unknown ? null : enabled;
+  if (malformed) return { cursorHookEntries: false, malformed: true };
+  return { cursorHookEntries: unknown ? null : enabled, malformed: false };
 }
 
 export function managedHooksOnly(text: string): boolean {
@@ -257,7 +325,7 @@ export function readGrokAllowManagedHooksOnly(
   opts: { skipLeftOut?: boolean; readSettings?: SettingsReader } = {},
 ): boolean | null {
   let unknown = false;
-  for (const file of grokCursorFeatureFiles(homes)) {
+  for (const file of grokPolicyFiles(homes)) {
     if (opts.skipLeftOut && isLeftOut(file)) continue;
     const read = readLayerText(file, opts.readSettings);
     if (read.status === "ok" && read.text && settingsRead(file, () => managedHooksOnly(read.text), () => false)) {
@@ -266,43 +334,4 @@ export function readGrokAllowManagedHooksOnly(
     if (unreadInLibrary(file)) unknown = true;
   }
   return unknown ? null : false;
-}
-
-function safeRealKey(target: string): string | null {
-  if (isLeftOut(target)) return null;
-  try {
-    return normalizePath(resolveLinks(target));
-  } catch {
-    return null;
-  }
-}
-
-// Grok Build 2.0.15 deduplicates JSON hook files by canonical path in load order:
-// ~/.grok/hooks/*.json (sorted), ~/.claude/settings.json, ~/.claude/settings.local.json, ~/.cursor/hooks.json.
-// If an earlier non-Cursor file resolves to ~/.cursor/hooks.json, Grok parses it as that non-Cursor file
-// (where flat entries are rejected with `missing field 'hooks'`) and skips ~/.cursor/hooks.json.
-export function isCursorShadowedByEarlierGrokJson(
-  homes: Homes,
-  cursorFile: string,
-  claudeCompatHooks: boolean,
-): boolean {
-  const cursorKey = safeRealKey(cursorFile);
-  if (!cursorKey) return false;
-  const grokHooksDir = path.join(homes.grok, "hooks");
-  if (!isLeftOut(grokHooksDir)) {
-    try {
-      for (const entry of fs.readdirSync(grokHooksDir, { withFileTypes: true })) {
-        if (!entry.name.toLowerCase().endsWith(".json")) continue;
-        if (safeRealKey(path.join(grokHooksDir, entry.name)) === cursorKey) return true;
-      }
-    } catch {
-      // Unreadable or absent hooks folder cannot establish shadowing.
-    }
-  }
-  if (claudeCompatHooks) {
-    for (const name of ["settings.json", "settings.local.json"]) {
-      if (safeRealKey(path.join(homes.claude, name)) === cursorKey) return true;
-    }
-  }
-  return false;
 }
