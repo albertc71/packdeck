@@ -119,10 +119,10 @@ test("bounded check: any enabled Claude plugin folder can keep a switched-off li
 });
 
 // Rule: Every direct folder in ~/.claude/skills/ with .claude-plugin/plugin.json is recognized as a @skills-dir plugin
-// with its readable parts whether or not a root SKILL.md is also present, and no folder without .claude-plugin/plugin.json
-// (including ordinary standalone skills, root plugin.json only, empty .claude-plugin/, or a file named .claude-plugin)
-// is treated as a plugin.
-// Bounded: 2 root SKILL.md states x 9 manifest layouts x 3 extra-part layouts x 4 settings.json states = 216 cases.
+// with its readable parts and settings/defaultEnabled state whether or not a root SKILL.md is also present, and no
+// folder without .claude-plugin/plugin.json (including ordinary standalone skills, root plugin.json only, empty
+// .claude-plugin/, or a file named .claude-plugin) is treated as a plugin.
+// Bounded: 2 root SKILL.md states x 10 manifest layouts x 3 extra-part layouts x 4 settings.json states = 240 cases.
 test("bounded check: skills-directory discovery recognizes .claude-plugin/plugin.json with or without root SKILL.md and never treats standalone skills as plugins", (t) => {
   const root = scratchFolder(t, "packdeck-skills-dir-dual-");
   const missingWarning = "Listed in settings.json enabledPlugins without an installed_plugins.json entry";
@@ -138,6 +138,7 @@ test("bounded check: skills-directory discovery recognizes .claude-plugin/plugin
     "empty-manifest-dir",
     "manifest-dir-is-file",
     "valid-init",
+    "valid-default-off",
     "valid-minimal",
     "valid-nameless",
     "invalid-json",
@@ -152,7 +153,8 @@ test("bounded check: skills-directory discovery recognizes .claude-plugin/plugin
         for (const setting of settings) {
           cases += 1;
           const folderName = "my-tool";
-          const manifestName = manifestKind === "valid-init" || manifestKind === "valid-minimal" ? "tool-plugin" : folderName;
+          const manifestName = manifestKind === "valid-init" || manifestKind === "valid-default-off" || manifestKind === "valid-minimal"
+            ? "tool-plugin" : folderName;
           const pluginId = `${manifestName}@skills-dir`;
           const context = `rootSkill=${hasRootSkill} manifest=${manifestKind} extra=${extraParts} setting=${setting.name}`;
           const homes = defaultHomes(path.join(root, String(cases)));
@@ -168,12 +170,13 @@ test("bounded check: skills-directory discovery recognizes .claude-plugin/plugin
             fs.mkdirSync(path.join(folder, ".claude-plugin"), { recursive: true });
           } else if (manifestKind === "manifest-dir-is-file") {
             write(path.join(folder, ".claude-plugin"), "not a directory\n");
-          } else if (manifestKind === "valid-init") {
+          } else if (manifestKind === "valid-init" || manifestKind === "valid-default-off") {
             write(path.join(folder, ".claude-plugin", "plugin.json"), JSON.stringify({
               $schema: "https://anthropic.com/claude-code/plugin.schema.json",
               name: "tool-plugin",
               version: "0.1.0",
               description: "Starter plugin",
+              ...(manifestKind === "valid-default-off" ? { defaultEnabled: false } : {}),
               skills: ["./"],
             }));
           } else if (manifestKind === "valid-minimal") {
@@ -209,8 +212,9 @@ test("bounded check: skills-directory discovery recognizes .claude-plugin/plugin
           assert.equal(JSON.stringify(report).includes(SECRET), false, `${context}: secret leaked`);
 
           // Independent expected outcome derived solely from the rule.
-          const isSkillsDirPlugin = manifestKind === "valid-init" || manifestKind === "valid-minimal"
-            || manifestKind === "valid-nameless" || manifestKind === "invalid-json" || manifestKind === "manifest-is-dir";
+          const isSkillsDirPlugin = manifestKind === "valid-init" || manifestKind === "valid-default-off"
+            || manifestKind === "valid-minimal" || manifestKind === "valid-nameless"
+            || manifestKind === "invalid-json" || manifestKind === "manifest-is-dir";
 
           if (!isSkillsDirPlugin) {
             if (setting.value === undefined) {
@@ -236,15 +240,21 @@ test("bounded check: skills-directory discovery recognizes .claude-plugin/plugin
           assert.equal(rec.marketplace, "skills-dir", context);
           assert.equal(rec.origin, "third-party", context);
           assert.equal(rec.installPath, folder, context);
-          assert.equal(rec.state, setting.value === undefined ? "on" : setting.state, context);
-          assert.equal(rec.stateDetail, setting.value === undefined ? "Enabled by presence in ~/.claude/skills" : setting.detail, context);
+          const expectedState = setting.value !== undefined
+            ? setting.state
+            : manifestKind === "valid-default-off" ? "off" : "on";
+          const expectedDetail = setting.value !== undefined
+            ? setting.detail
+            : manifestKind === "valid-default-off" ? "Manifest defaultEnabled is false" : "Enabled by presence in ~/.claude/skills";
+          assert.equal(rec.state, expectedState, context);
+          assert.equal(rec.stateDetail, expectedDetail, context);
           assert.equal(rec.warnings.includes(missingWarning), false, `${context}: must not warn missing catalog`);
 
           // Expected parts from the fixture layout alone:
           const expectedSkills: string[] = [];
           if (extraParts === "parts") expectedSkills.push("extra-skill");
           if (hasRootSkill) {
-            if (manifestKind === "valid-init") {
+            if (manifestKind === "valid-init" || manifestKind === "valid-default-off") {
               expectedSkills.push(folderName);
             } else if (expectedSkills.length === 0) {
               expectedSkills.push(manifestKind === "valid-minimal" ? manifestName : folderName);
@@ -262,7 +272,7 @@ test("bounded check: skills-directory discovery recognizes .claude-plugin/plugin
       }
     }
   }
-  assert.equal(cases, 216);
+  assert.equal(cases, 240);
 });
 
 // Bounded check for POSIX folder permissions and manifest symlinks under ~/.claude/skills/.
@@ -339,10 +349,19 @@ test("bounded check: closed skill folders stay off the plugin list while closed 
           assert.deepEqual(report.plugins, [], `${context}: must not be treated as a plugin`);
           assert.deepEqual(report.warnings, [], `${context}: no warning expected`);
         } else if (access === "manifest-dir-closed") {
-          assert.equal(report.plugins.length, 1, context);
-          assert.equal(report.plugins[0].id, "claude:tool-a@skills-dir", context);
-          assert.deepEqual(report.plugins[0].unopenedFolders?.map((u) => u.folder), [".claude-plugin"], context);
-          assert.deepEqual(report.plugins[0].parts.commands, ["audit"], context);
+          if (hasRootSkill) {
+            // Where root SKILL.md is present and .claude-plugin/ cannot be opened, no manifest was seen so it is not called a plugin.
+            assert.deepEqual(report.plugins, [], `${context}: skill folder with closed .claude-plugin must not be called a plugin`);
+            assert.ok(
+              report.unseenMods?.includes("Claude Code: skills/tool-a cannot be looked into for a plugin manifest, so Packdeck cannot tell whether it holds a mod"),
+              `${context}: unseenMods must name closed manifest dir`,
+            );
+          } else {
+            assert.equal(report.plugins.length, 1, context);
+            assert.equal(report.plugins[0].id, "claude:tool-a@skills-dir", context);
+            assert.deepEqual(report.plugins[0].unopenedFolders?.map((u) => u.folder), [".claude-plugin"], context);
+            assert.deepEqual(report.plugins[0].parts.commands, ["audit"], context);
+          }
         } else if (access === "manifest-link-valid") {
           assert.equal(report.plugins.length, 1, context);
           assert.equal(report.plugins[0].id, "claude:linked-tool@skills-dir", context);
