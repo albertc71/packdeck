@@ -1151,7 +1151,8 @@ export function undoMergedRestore(
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EXDEV") throw error;
       const source = asCopied(entry.originalPath);
-      // The filter is there for the reason quarantineSkill gives.
+      // The filter keeps Node from copying folders in C++, where on some versions, such as 22.18, a folder it cannot create
+      // ends the whole process instead of throwing, so nothing would be undone.
       fs.cpSync(entry.originalPath, entry.quarantinePath, { recursive: true, verbatimSymlinks: true, filter: () => true });
       try {
         if (entry.sha256 && hashSkill(entry.quarantinePath) !== entry.sha256) throw new PackdeckError(`Undo restore copy verification failed for ${entry.name}`);
@@ -1424,7 +1425,7 @@ export function restoreQuarantinedSkill(home: string, entry: QuarantineEntry, al
         if ((error as NodeJS.ErrnoException).code !== "EXDEV") throw error;
         crossDevice = true;
         leftovers.push(copiedSource(entry));
-        // The filter is there for the reason quarantineSkill gives.
+        // The filter is there for the reason undoMergedRestore gives.
         fs.cpSync(entry.quarantinePath, entry.originalPath, { recursive: true, verbatimSymlinks: true, filter: () => true });
         if (entry.sha256 && hashSkill(entry.originalPath) !== entry.sha256) {
           throw new PackdeckError(`Restore copy verification failed for ${entry.name}; quarantined folder left intact`);
@@ -1488,7 +1489,7 @@ export function restoreQuarantinedSkill(home: string, entry: QuarantineEntry, al
       const confirm = () => made.confirm(staged, entry.name, "folder");
       try {
         leftovers.push(copiedSource(entry));
-        // The filter is there for the reason quarantineSkill gives.
+        // The filter is there for the reason undoMergedRestore gives.
         fs.cpSync(entry.quarantinePath, staged, { recursive: true, verbatimSymlinks: true, filter: () => true });
         if (entry.sha256 && hashSkill(staged) !== entry.sha256) {
           throw new PackdeckError(`Restore copy verification failed for ${entry.name}; quarantined folder left intact`);
