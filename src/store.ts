@@ -277,8 +277,8 @@ export const PROFILES_FILE = "profiles.json";
 export const STATE_FILE = "state.json";
 export const SWITCHES_FILE = "switches.json";
 
-// Removing the switches only switches skills back on. The profiles and the record Restore puts settings back from exist
-// nowhere else, so for those two the advice is never to remove the file.
+// Removing the switches only switches skills back on. The profiles, the record Restore puts settings back from, and
+// the names gone from folders profiles hold whole are kept nowhere else, so the advice is to fix or replace those files.
 const FIX_OR_REMOVE = "fix or remove it in the Packdeck folder";
 const FIX_OR_PUT_BACK = "fix it or put back a working copy in the Packdeck folder";
 
@@ -325,8 +325,7 @@ function isStateFile(value: unknown): value is StateFile {
     && missingOr((homes) => isObject(homes) && [homes.codex, homes.gemini, homes.grok, homes.claude].every(missingOr(isListOf(isText))))(value.agentHomes);
 }
 
-// For profiles.json and state.json, whose readers have always taken a file holding null as nothing saved: saving over it
-// loses nothing.
+// For readers that have always taken a file holding null as nothing saved: saving over it loses nothing.
 const orNull = <T>(holds: (value: unknown) => value is T) => (value: unknown): value is T | null => value === null || holds(value);
 
 // For a change: it stops on a file it cannot read, because saving again would replace what the file holds. Null when
@@ -389,12 +388,16 @@ export interface HeldNames {
   names: string[];
 }
 
+const HELD_NAMES_FILE = "held-names.json";
+
 function readHeldNames(home: string): HeldNames[] {
-  return readJson<HeldNames[]>(path.join(home, "held-names.json")) ?? [];
+  const isHeldNames = (value: unknown): value is HeldNames[] => isListOf((entry) => isObject(entry) && isText(entry.profile)
+    && isText(entry.packId) && isListOf(isText)(entry.names))(value);
+  return parseSaved(HELD_NAMES_FILE, readText(path.join(home, HELD_NAMES_FILE)), orNull(isHeldNames), "a list of held skill names", FIX_OR_PUT_BACK) ?? [];
 }
 
 function saveHeldNames(home: string, held: HeldNames[]): void {
-  atomicWrite(path.join(home, "held-names.json"), JSON.stringify(held, null, 2) + "\n");
+  atomicWrite(path.join(home, HELD_NAMES_FILE), JSON.stringify(held, null, 2) + "\n");
 }
 
 function wholeFolders(profile: Profile): string[] {

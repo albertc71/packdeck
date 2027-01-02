@@ -2,7 +2,9 @@
 
 `packdeck request <draft-id> --review security` or `--review compatibility` prints a review prompt for an import or a build. This page says what that prompt shares, what it leaves out, and how it hides local paths. The same sharing rules apply to a [fix request](building-with-ai.md#fix-replies).
 
-Pass the review reply to `check --review`, as [AI review replies](../README.md#ai-review-replies) describes.
+Pass the review reply to `check --review`, as [AI review replies](built-in-checks.md#ai-review-replies) describes.
+
+The prompt holds skill files only, in full, as text. It leaves out files that are not UTF-8 text, are too large, are credential stores or hold text that looks like a credential, and names each one with the reason. Your home folder, the Packdeck library folder, the temporary folder and an imported folder are written as `~`, and other local paths as `<local path>`.
 
 ## What it shares
 
