@@ -395,7 +395,11 @@ test("bounded check: closure modes and controls on ~/.claude/skills across profi
           assertCleanNotice(applyRes.effects, claudeSkills, mode.expectedCode, `${label} apply`);
           assertCleanNotice(restoreRes, claudeSkills, mode.expectedCode, `${label} restore`);
           assert.equal(claudeHarness.roots[0].exists, false, `${label}: root exists=false`);
-          assert.ok(seenUnopened.includes(claudeSkills), `${label}: installed(unopened) reported ${claudeSkills}`);
+          // Mode 400 still allows listing the skills folder, so discoverSkills reports EACCES on the child skill folder.
+          const expectedUnopened = mode.name === "linked-target-400" || mode.name === "plain-400"
+            ? path.join(claudeSkills, "code-review")
+            : claudeSkills;
+          assert.ok(seenUnopened.includes(expectedUnopened), `${label}: installed(unopened) reported ${expectedUnopened} (got ${JSON.stringify(seenUnopened)})`);
           assert.throws(
             () => engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: "code-review", enabled: false }),
             (error: unknown) =>
