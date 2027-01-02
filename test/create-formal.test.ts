@@ -28,19 +28,24 @@ const GROK_OFF: CreateRoute = { agent: "grok", label: "Grok Build", route: "grok
 // Rule 1: Pressing Enter in Create never sends a request when the input holds a credential, the job is unclear,
 // no eligible connected AI is ready, no target agent is chosen for a build, the input is empty or composing,
 // a request is already running, a Mix lacks a name or source profiles, or the opened request preview is stale.
-test("bounded check: Create Enter gate enforces every safety block across 7,040 input/state combinations", () => {
+test("bounded check: Create Enter gate enforces every safety block across 8,640 input/state combinations", () => {
   type TextCase = { text: string; kind: "empty" | "credential" | "unclear" | "check-pack" | "build-skill" | "build-plugin" | "mix" | "tidy" | "ask" };
   const texts: TextCase[] = [
     { text: "", kind: "empty" },
     { text: "   \n\t ", kind: "empty" },
     { text: "Write release notes from merged changes", kind: "build-skill" },
+    { text: "Can you write release notes from merged changes?", kind: "build-skill" },
     { text: "Make a skill to organize my notes", kind: "build-skill" },
+    { text: "Make a skill that reviews plugins", kind: "build-skill" },
+    { text: "Write a skill for the Figma plugin API", kind: "build-skill" },
     { text: "Can you make a skill that writes release notes?", kind: "build-skill" },
     { text: "I need a new skill for release notes", kind: "build-skill" },
     { text: "Build a plugin to tidy repositories and run checks", kind: "build-plugin" },
     { text: "Make a Node.js plugin for release checks", kind: "build-plugin" },
+    { text: "Make a\nNode.js plugin\nfor release checks", kind: "build-plugin" },
     { text: "Mix a profile from Daily and Review", kind: "mix" },
     { text: "Mix a new profile from my writing skills", kind: "mix" },
+    { text: "Can you mix Daily and Review?", kind: "mix" },
     { text: "github.com/example-labs/review-kit", kind: "check-pack" },
     { text: "~/skills/local-pack", kind: "check-pack" },
     { text: "Tidy my skills and suggest tags", kind: "tidy" },
@@ -62,28 +67,43 @@ test("bounded check: Create Enter gate enforces every safety block across 7,040 
     { label: "claude-ready", routes: [CLAUDE_READY, AGY_READY], hasClaude: true, hasAgy: true },
   ];
 
-  // Explicit job classification assertions for overlap cases before running the matrix.
-  assert.equal(classifyCreateJob("Make a skill to organize my notes"), "build-skill");
-  assert.equal(classifyCreateJob("Make a skill to find duplicates"), "build-skill");
-  assert.equal(classifyCreateJob("Make a skill to mix profiles"), "build-skill");
+  // Explicit job classification assertions for overlap, multi-line, and polite-prefix invariance.
+  const statedSentences: ReadonlyArray<readonly [string, string]> = [
+    ["Make a skill to organize my notes", "build-skill"],
+    ["Make a skill to find duplicates", "build-skill"],
+    ["Make a skill to mix profiles", "build-skill"],
+    ["Make a skill that reviews plugins", "build-skill"],
+    ["Write a skill for the Figma plugin API", "build-skill"],
+    ["Write release notes from merged changes", "build-skill"],
+    ["I need a new skill for release notes", "build-skill"],
+    ["I need a new plugin for release notes", "build-plugin"],
+    ["Make a Node.js plugin for release checks", "build-plugin"],
+    ["Make a\nNode.js plugin\nfor release checks", "build-plugin"],
+    ["Make a skill. Not a plugin", "build-skill"],
+    ["Build a plugin to suggest tags", "build-plugin"],
+    ["Build a plugin to tidy repositories", "build-plugin"],
+    ["Mix Daily and Review", "mix"],
+    ["Mix a new profile from my writing skills", "mix"],
+    ["Tidy my new skills", "tidy"],
+    ["Organize my new skills", "tidy"],
+    ["Tidy my skills and suggest tags", "tidy"],
+    ["Find duplicates", "tidy"],
+    ["Organize library", "tidy"],
+    ["Which of my skills can create plugins?", "ask"],
+    ["Which skills help me organize my notes?", "ask"],
+    ["List my skills", "ask"],
+  ];
+  for (const [sentence, expected] of statedSentences) {
+    assert.equal(classifyCreateJob(sentence), expected, sentence);
+    assert.equal(classifyCreateJob(`Please ${sentence}`), expected, `Please + ${sentence}`);
+    const politeQuestion = sentence.endsWith("?") ? `Can you please ${sentence}` : `Can you please ${sentence}?`;
+    assert.equal(classifyCreateJob(politeQuestion), expected, `Can you please + ${sentence}`);
+  }
   assert.equal(classifyCreateJob("Can you make a skill that writes release notes?"), "build-skill");
   assert.equal(classifyCreateJob("Could you write a skill for changelogs?"), "build-skill");
   assert.equal(classifyCreateJob("Would you build a Node.js plugin for tests?"), "build-plugin");
-  assert.equal(classifyCreateJob("Please make a skill for release notes"), "build-skill");
-  assert.equal(classifyCreateJob("I need a new skill for release notes"), "build-skill");
-  assert.equal(classifyCreateJob("I need a new plugin for release notes"), "build-plugin");
-  assert.equal(classifyCreateJob("Make a Node.js plugin for release checks"), "build-plugin");
-  assert.equal(classifyCreateJob("Make a skill. Not a plugin"), "build-skill");
-  assert.equal(classifyCreateJob("Build a plugin to suggest tags"), "build-plugin");
-  assert.equal(classifyCreateJob("Build a plugin to tidy repositories"), "build-plugin");
-  assert.equal(classifyCreateJob("Mix a new profile from my writing skills"), "mix");
-  assert.equal(classifyCreateJob("Tidy my new skills"), "tidy");
-  assert.equal(classifyCreateJob("Organize my new skills"), "tidy");
-  assert.equal(classifyCreateJob("Tidy my skills and suggest tags"), "tidy");
-  assert.equal(classifyCreateJob("Find duplicates"), "tidy");
-  assert.equal(classifyCreateJob("Organize library"), "tidy");
-  assert.equal(classifyCreateJob("Which of my skills can create plugins?"), "ask");
-  assert.equal(classifyCreateJob("Which skills help me organize my notes?"), "ask");
+  assert.equal(classifyCreateJob("Can you write release notes from merged changes?"), "build-skill");
+  assert.equal(classifyCreateJob("Can you mix Daily and Review?"), "mix");
   assert.equal(classifyCreateJob("Can you list my skills?"), "ask");
 
   let cases = 0;
@@ -158,7 +178,7 @@ test("bounded check: Create Enter gate enforces every safety block across 7,040 
       }
     }
   }
-  assert.equal(cases, 7040);
+  assert.equal(cases, 8640);
 
   // Single route picker for Create line jobs the app calls describeCreateLine with (revise, tidy, ask).
   for (const job of ["revise", "tidy", "ask"] as const) {

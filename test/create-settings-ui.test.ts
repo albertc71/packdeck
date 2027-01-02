@@ -800,3 +800,100 @@ test("Create & Add pack: earlier Ask conversations open without sending, follow-
   assert.match(doc.querySelector('[data-testid="tidy-incomplete-roots"]')!.textContent!, /incomplete for codex/);
   assert.match(doc.querySelector('[data-testid="tidy-skipped-notice"]')!.textContent!, /2 skills left out, 1 skill not audited/);
 });
+
+test("Create: picked build-skill survives plugin words, failed Ask keeps other Create pages open, and stale Ask conversation paste reopens request", async (t) => {
+  const previewKinds: string[] = [];
+  let activeAskSend = "";
+  const { requests, dir, doc, dom, button, nav, type, until, refresh } = await setup(
+    t,
+    (name, result, input) => {
+      if (name === "packdeck.create.preview" && input && typeof input === "object" && "kind" in input) {
+        previewKinds.push(String((input as { kind: unknown }).kind));
+      }
+      if (name === "packdeck.ask.send" && input && typeof input === "object" && "send" in input) {
+        activeAskSend = String((input as { send: unknown }).send);
+      }
+      return result;
+    },
+    claudeIn("hang"),
+  );
+  Object.defineProperty(dom.window.navigator, "clipboard", {
+    configurable: true,
+    value: { writeText: async () => undefined },
+  });
+
+  // 1. Picking "Ask AI: build a skill" in Search or ask keeps build-skill even when the words mention a plugin.
+  nav("studio");
+  await until("Create input renders", () => doc.querySelector('[data-testid="create-input"]'));
+  button("Search or ask").click();
+  await until("Search or ask opens", () => doc.querySelector<HTMLInputElement>('[aria-label="Command palette search"]'));
+  type(doc.querySelector<HTMLInputElement>('[aria-label="Command palette search"]')!, "build a skill");
+  await until("build a skill action shows and palette settles", () =>
+    doc.querySelector('.command-palette [role=listbox][aria-busy="false"]')
+    && [...doc.querySelectorAll<HTMLButtonElement>(".command-palette [role=option] button")].some((b) =>
+      b.textContent?.includes("Ask AI: build a skill"),
+    ),
+  );
+  ([...doc.querySelectorAll<HTMLButtonElement>(".command-palette [role=option] button")].find((b) =>
+    b.textContent?.includes("Ask AI: build a skill"),
+  )!).click();
+  await until("palette closes and Create input returns", () => !doc.querySelector(".command-palette") && doc.querySelector('[data-testid="create-input"]'));
+  const box = () => doc.querySelector<HTMLTextAreaElement>('[data-testid="create-input"]')!;
+  type(box(), "Write release notes for my plugin");
+  await until("line ready", () => doc.querySelector('[data-testid="create-line-toggle"]'));
+  doc.querySelector<HTMLButtonElement>('[data-testid="create-line-toggle"]')!.click();
+  await until("preview opens as skill", () => doc.querySelector('[data-testid="create-request-text"]') && previewKinds.length > 0);
+  assert.equal(previewKinds.at(-1), "skill", "picked New skill stays build-skill even when text mentions a plugin");
+
+  // 2. A failed/stopped first Ask does not kick the person off another Create page (Talk panel in Create) opened meanwhile.
+  requests["packdeck.setting.askPanel"]({ place: "studio" });
+  await refresh();
+  doc.querySelector<HTMLButtonElement>('[data-testid="create-line-toggle"]')!.click();
+  type(box(), "Which skills help me write?");
+  await until("Ask line ready", () => doc.querySelector('[data-testid="create-line-toggle"]')?.textContent?.includes("your skill list"));
+  pressEnter(box());
+  await until("Ask send starts", () => Boolean(activeAskSend));
+  doc.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "j", ctrlKey: true, bubbles: true }));
+  await until("Talk panel opens inside Create", () => doc.querySelector('[aria-label="Ask Packdeck"]'));
+  await requests["packdeck.send.cancel"]({ send: activeAskSend });
+  await until("background Ask stops without leaving Talk panel", () => doc.querySelector("#messages .notice")?.textContent?.includes("cancelled"));
+  assert.ok(doc.querySelector('[aria-label="Ask Packdeck"]'), "stopped first Ask leaves Talk panel open");
+  assert.equal(doc.querySelector('[data-testid="create-input"]'), null, "stopped first Ask does not jump back to Create start");
+
+  // 3. In an open Ask conversation, a pasted answer refused for a changed library refreshes and opens the updated request.
+  const askReq = await requests["packdeck.ask.request"]({ text: "Initial question?", library: true });
+  await requests["packdeck.ask.reply"]({ text: "Initial question?", library: true, request: askReq.sha256, reply: { answer: "Initial answer." } });
+  await refresh();
+  nav("profiles");
+  nav("studio");
+  await until("Past questions shows", () => doc.querySelector('[data-testid="drafts-button"]'));
+  doc.querySelector<HTMLButtonElement>('[data-testid="drafts-button"]')!.click();
+  await until("saved conversation listed", () => [...doc.querySelectorAll('[role="menuitem"]')].find((n) => n.textContent?.includes("Initial question?")));
+  ([...doc.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((n) => n.textContent?.includes("Initial question?"))!).click();
+  await until("Ask conversation opens", () => doc.querySelector('[data-testid="create-ask-view"]'));
+  const followAsk = doc.querySelector<HTMLTextAreaElement>('[data-testid="create-ask-view"] textarea')!;
+  type(followAsk, "Follow up question?");
+  await until("Ask follow-up line ready", () => doc.querySelector('[data-testid="ask-line-toggle"]'));
+  doc.querySelector<HTMLButtonElement>('[data-testid="ask-line-toggle"]')!.click();
+  await until("Copy button shows in Ask follow-up", () => [...doc.querySelectorAll('[data-testid="create-ask-view"] button')].some((b) => b.textContent?.trim() === "Copy"));
+  ([...doc.querySelectorAll<HTMLButtonElement>('[data-testid="create-ask-view"] button')].find((b) => b.textContent?.trim() === "Copy")!).click();
+  await until("Ask paste box opens", () => doc.querySelector('[data-testid="create-paste-box"] textarea'));
+  // Fold the request so we prove stale Check the reply reopens it.
+  doc.querySelector<HTMLButtonElement>('[data-testid="ask-line-toggle"]')!.click();
+  await until("Ask request folds closed", () => !doc.querySelector('[data-testid="create-request-text"]'));
+
+  const extraPack = path.join(dir, "stale-paste-kit");
+  fs.mkdirSync(path.join(extraPack, "skills", "fresh-doc"), { recursive: true });
+  fs.writeFileSync(
+    path.join(extraPack, "skills", "fresh-doc", "SKILL.md"),
+    "---\nname: fresh-doc\ndescription: Fresh docs helper.\n---\n\nWrite fresh docs.\n",
+  );
+  requests["packdeck.add"]({ source: extraPack, folders: [] });
+
+  type(doc.querySelector<HTMLTextAreaElement>('[data-testid="create-paste-box"] textarea')!, JSON.stringify({ answer: "Stale answer." }));
+  button("Check the reply").click();
+  await until("stale Ask conversation paste refuses and reopens updated request", () =>
+    doc.querySelector("#messages .error")
+    && doc.querySelector('[data-testid="create-request-text"]')?.textContent?.includes("fresh-doc"),
+  );
+});

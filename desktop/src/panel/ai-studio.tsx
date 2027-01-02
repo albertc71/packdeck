@@ -554,6 +554,29 @@ function useDraftThread(id: string, autoValidateImport: boolean) {
   const choiceCodesKey = JSON.stringify(listRows.map((c) => c.id))
   const lastSyncedSelectionKey = React.useRef<string>(selectionKey)
 
+  const validateSelection = (codes: string[]) => {
+    const seq = ++validateSeq.current
+    inFlightValidations.current++
+    setValidatingChoices(true)
+    void request("packdeck.draft.validate", { id, reply: { selection: codes } }).then(
+      async (updated) => {
+        inFlightValidations.current = Math.max(0, inFlightValidations.current - 1)
+        // Always record the server write so a later draft refresh does not restore cleared ticks.
+        lastSyncedSelectionKey.current = JSON.stringify(updated?.selection ?? null)
+        if (validateSeq.current !== seq) return
+        setDraft(updated)
+        setValidatingChoices(false)
+        await actions.refreshDrafts()
+      },
+      (error: unknown) => {
+        inFlightValidations.current = Math.max(0, inFlightValidations.current - 1)
+        if (validateSeq.current !== seq) return
+        setValidatingChoices(false)
+        set({ error: (error as Error)?.message || String(error) })
+      },
+    )
+  }
+
   React.useEffect(() => {
     if (inFlightValidations.current > 0) return
     if (checkedSelection) {
@@ -565,30 +588,7 @@ function useDraftThread(id: string, autoValidateImport: boolean) {
       const allCodes = listRows.filter((r) => !r.requiresCodeApproval).map((c) => c.id)
       autoValidated.current = true
       setChosen(allCodes)
-      if (!allCodes.length) return
-      const seq = ++validateSeq.current
-      inFlightValidations.current++
-      setValidatingChoices(true)
-      void request("packdeck.draft.validate", { id, reply: { selection: allCodes } }).then(
-        async (updated) => {
-          inFlightValidations.current = Math.max(0, inFlightValidations.current - 1)
-          if (validateSeq.current !== seq) {
-            // Record the superseded server write so a later draft refresh does not restore cleared ticks.
-            lastSyncedSelectionKey.current = JSON.stringify(updated?.selection ?? null)
-            return
-          }
-          lastSyncedSelectionKey.current = JSON.stringify(updated?.selection ?? null)
-          setDraft(updated)
-          setValidatingChoices(false)
-          await actions.refreshDrafts()
-        },
-        (error: unknown) => {
-          inFlightValidations.current = Math.max(0, inFlightValidations.current - 1)
-          if (validateSeq.current !== seq) return
-          setValidatingChoices(false)
-          set({ error: (error as Error)?.message || String(error) })
-        },
-      )
+      if (allCodes.length) validateSelection(allCodes)
     }
   }, [selectionKey, choiceCodesKey, summary?.kind, checks?.blocked, autoValidateImport])
 
@@ -601,25 +601,7 @@ function useDraftThread(id: string, autoValidateImport: boolean) {
       setValidatingChoices(false)
       return
     }
-    const seq = ++validateSeq.current
-    inFlightValidations.current++
-    setValidatingChoices(true)
-    void request("packdeck.draft.validate", { id, reply: { selection: next } }).then(
-      async (updated) => {
-        inFlightValidations.current = Math.max(0, inFlightValidations.current - 1)
-        if (validateSeq.current !== seq) return
-        lastSyncedSelectionKey.current = JSON.stringify(updated?.selection ?? null)
-        setDraft(updated)
-        setValidatingChoices(false)
-        await actions.refreshDrafts()
-      },
-      (error: unknown) => {
-        inFlightValidations.current = Math.max(0, inFlightValidations.current - 1)
-        if (validateSeq.current !== seq) return
-        setValidatingChoices(false)
-        set({ error: (error as Error)?.message || String(error) })
-      },
-    )
+    validateSelection(next)
   }
 
   return {
@@ -994,7 +976,13 @@ function CreateStart() {
     const fetchNow = () => {
       const seq = ++previewSeq.current
       inFlightKeyRef.current = previewKey
-      setPreview((prev) => ({ key: previewKey, data: prev.key === previewKey ? prev.data : null, error: "", loading: true }))
+      const sameJobPrefix = `["${effectiveJob}",`
+      setPreview((prev) => ({
+        key: previewKey,
+        data: prev.key === previewKey || (wasOpen && prev.key.startsWith(sameJobPrefix)) ? prev.data : null,
+        error: "",
+        loading: true,
+      }))
       void loadPreview(effectiveJob, trimmedText, targetAgents).then(
         (data) => {
           if (previewSeq.current !== seq) return
@@ -1086,7 +1074,6 @@ function CreateStart() {
           // Keep the person's first question when a send fails, stops, or is refused; open the updated request when stale or previously read.
           set((s) => (!s.ask.current && !s.createSession.text.trim()
             ? {
-                compose: "build-skill",
                 createSession: {
                   ...s.createSession,
                   text,
@@ -1407,7 +1394,9 @@ function CreateStart() {
                   patch.stagedDraftKey = ""
                 } else if (session.jobOverrideText === null) {
                   const inferred = classifyCreateJob(next)
-                  if (inferred !== "unclear" && inferred !== session.jobOverride) {
+                  const bothBuilds = (session.jobOverride === "build-skill" || session.jobOverride === "build-plugin")
+                    && (inferred === "build-skill" || inferred === "build-plugin")
+                  if (inferred !== "unclear" && inferred !== session.jobOverride && !bothBuilds) {
                     patch.jobOverride = null
                     patch.stagedDraftId = null
                     patch.stagedDraftKey = ""
@@ -1566,7 +1555,7 @@ function CreateStart() {
             ) : null}
             {preview.key === previewKey && preview.error ? (
               <StateBox tone="bad" title="Could not build the request" detail={preview.error} />
-            ) : preview.key === previewKey && preview.data ? (
+            ) : preview.data && preview.key.startsWith(`["${effectiveJob}",`) ? (
               <>
                 {effectiveJob === "tidy" ? (
                   <TidyNotices
@@ -2435,6 +2424,15 @@ function CreateAskView() {
     return next
   }
 
+  const reopenFreshRequest = async () => {
+    try {
+      await loadAskRequest()
+      setRequestOpen(true)
+    } catch {
+      // Keep the error already shown if the fresh request cannot be built.
+    }
+  }
+
   const handleEnter = (composing = false) => {
     const decision = createSubmitDecision({
       text,
@@ -2454,9 +2452,7 @@ function CreateAskView() {
       setCopyFailed(false)
       const sendRoute = pickEligibleRoute(req.sendable ?? [], state.routes, state.createAi, recentRoutes) ?? decision.route
       void actions.sendAsk(sendRoute, { current, shown: req, text, library, attachment }).then((status) => {
-        if (status === "stale-preview") {
-          void loadAskRequest().then(() => setRequestOpen(true)).catch(() => undefined)
-        }
+        if (status === "stale-preview") void reopenFreshRequest()
       })
     }, "Preparing question")
   }
@@ -2490,6 +2486,7 @@ function CreateAskView() {
       setManualPasteOpen(false)
       setCopyFailed(false)
       setRequestOpen(false)
+      await reopenFreshRequest()
       throw new Error(result.message)
     }
     setManualPasteOpen(false)
