@@ -4746,3 +4746,413 @@ test("bounded check: Antigravity dedupe and profile hooks.json ignore every conf
     assert.equal(agyLibDups.length, rejected ? 0 : 6, `library hook duplicate agreement: ${name}`);
   }
 });
+
+// Intent: a hook in Claude Code's settings.json or settings.local.json whose event name Claude Code ignores, such as
+// Posttooluse, no longer makes Packdeck leave out a pack's approved hook on the accepted spelling or mark it as already
+// loaded, and a Grok Build settings hook on a spelling Grok Build ignores does the same for Grok Build; documented
+// aliases still count and unknown events stay as they are.
+// Rule: for every documented Claude Code or Grok Build hook event, a settings hook in Claude Code's settings.json or
+// settings.local.json, Grok Build's ~/.grok/hooks/*.json or ~/.grok/config.toml, or shared ~/.cursor/hooks.json makes
+// Packdeck leave out a matching approved pack hook or mark it as already loaded for that agent if and only if that
+// agent accepts the written event spelling (including documented Grok Build aliases), while unknown events stay as
+// they are.
+test("bounded check: ignored settings hook event spellings never hide approved pack hooks or mark duplicates for Claude Code or Grok Build, while documented aliases and unknown events stay intact (35 Claude events, 54 Grok spellings, all settings files, disabled-hooks alignment, standby and after-switch)", async (t) => {
+  // Independent tables from https://code.claude.com/docs/en/hooks (35 events) and Grok Build 2.0.15
+  // (test/grok-loader-oracle.ts: 54 accepted spellings across 15 canonical events / 16 PascalCase names + Cursor aliases).
+  const CLAUDE_DOC = new Set([
+    "SessionStart", "Setup", "UserPromptSubmit", "UserPromptExpansion", "PreSkillShellCommand",
+    "PreToolUse", "PermissionRequest", "PermissionDenied", "PostToolUse", "PostToolUseFailure",
+    "PostToolBatch", "Notification", "MessageDisplay", "SubagentStart", "SubagentStop",
+    "TaskCreated", "TaskCompleted", "Stop", "StopFailure", "Interrupt", "TeammateIdle",
+    "InstructionsLoaded", "ConfigChange", "CwdChanged", "DirectoryAdded", "FileChanged",
+    "WorktreeCreate", "WorktreeRemove", "PreCompact", "PostCompact", "PreModelSwitch",
+    "PostModelSwitch", "Elicitation", "ElicitationResult", "SessionEnd",
+  ]);
+  const GROK_CORE_SPELLINGS: ReadonlyArray<readonly [pascal: string, accepted: readonly string[]]> = [
+    ["SessionStart", ["session_start", "SessionStart", "sessionStart"]],
+    ["UserPromptSubmit", ["user_prompt_submit", "UserPromptSubmit"]],
+    ["PreToolUse", ["pre_tool_use", "PreToolUse", "preToolUse"]],
+    ["PostToolUse", ["post_tool_use", "PostToolUse", "postToolUse"]],
+    ["PostToolUseFailure", ["post_tool_use_failure", "PostToolUseFailure", "postToolUseFailure"]],
+    ["Stop", ["stop", "Stop"]],
+    ["StopFailure", ["stop_failure", "StopFailure", "stopFailure"]],
+    ["StopCancelled", ["stop_cancelled", "StopCancelled", "stopCancelled"]],
+    ["Notification", ["notification", "Notification"]],
+    ["PermissionDenied", ["permission_denied", "PermissionDenied", "permissionDenied"]],
+    ["SubagentStart", ["subagent_start", "SubagentStart", "subagentStart"]],
+    ["SubagentStop", ["subagent_stop", "SubagentStop", "subagentStop"]],
+    ["SubagentEnd", ["subagent_end", "SubagentEnd", "subagentEnd"]],
+    ["PreCompact", ["pre_compact", "PreCompact", "preCompact"]],
+    ["PostCompact", ["post_compact", "PostCompact", "postCompact"]],
+    ["SessionEnd", ["session_end", "SessionEnd", "sessionEnd"]],
+  ];
+  const GROK_CURSOR_ALIASES = [
+    "beforeSubmitPrompt",
+    "beforeShellExecution", "beforeMCPExecution", "beforeReadFile",
+    "afterShellExecution", "afterMCPExecution", "afterFileEdit", "afterAgentResponse", "afterAgentThought",
+  ] as const;
+  const GROK_ACCEPTED = new Set([
+    ...GROK_CORE_SPELLINGS.flatMap(([, accepted]) => accepted),
+    ...GROK_CURSOR_ALIASES,
+  ]);
+  assert.equal(CLAUDE_DOC.size, 35);
+  assert.equal(GROK_ACCEPTED.size, 54);
+
+  const wrongCaseOf = (event: string) =>
+    /[A-Z]/.test(event.slice(1)) ? event[0] + event.slice(1).toLowerCase() : event.toUpperCase();
+  const snakeOf = (event: string) => event.replace(/(?<!^)([A-Z])/g, "_$1").toLowerCase();
+  const kebabOf = (event: string) => {
+    const snake = snakeOf(event);
+    return snake.includes("_") ? snake.replaceAll("_", "-") : `${snake.slice(0, 2)}-${snake.slice(2)}`;
+  };
+  const unknownEvents = ["CustomEvent", "BeforeTool", "AfterTool", "PreInvocation", "PostInvocation"];
+
+  for (const fileName of ["settings.json", "settings.local.json"] as const) {
+    await t.test(`Claude Code ${fileName}: all 35 documented events ignored vs exact, shared Grok alias asymmetry, and unknown events`, (t) => {
+      const box = open(t);
+      const settingsPath = path.join(box.homes.claude, fileName);
+      const allClaude = [...CLAUDE_DOC];
+      const packHooks: Hook[] = [
+        ...allClaude.map((event) => ({ event, matcher: "Wrong", command: `echo w-${event}` })),
+        ...allClaude.map((event) => ({ event, matcher: "Snake", command: `echo s-${event}` })),
+        ...allClaude.map((event) => ({ event, matcher: "Kebab", command: `echo k-${event}` })),
+        ...allClaude.map((event) => ({ event, matcher: "Pad", command: `echo p-${event}` })),
+        ...unknownEvents.map((event) => ({ event, matcher: "Unk", command: `echo u-${event}` })),
+        // Cross-agent boundary: documented in Grok only (unknown in Claude).
+        { event: "StopCancelled", matcher: "CrossGrok", command: "echo cross-stopcancelled" },
+        { event: "SubagentEnd", matcher: "CrossGrok", command: "echo cross-subagentend" },
+      ];
+      box.add("guard", packHooks);
+      box.allowAll();
+
+      // 1. Write ignored Claude spellings (wrong-case, snake_case, kebab-case, padded) plus two identical
+      // ignored settings entries (to check self-duplicate suppression) and cross-agent unknown controls.
+      const ignoredSettings: Hook[] = [
+        ...allClaude.map((event) => ({ event: wrongCaseOf(event), matcher: "Wrong", command: `echo w-${event}` })),
+        ...allClaude.map((event) => ({ event: snakeOf(event), matcher: "Snake", command: `echo s-${event}` })),
+        ...allClaude.map((event) => ({ event: kebabOf(event), matcher: "Kebab", command: `echo k-${event}` })),
+        ...allClaude.map((event) => ({ event: ` ${event} `, matcher: "Pad", command: `echo p-${event}` })),
+        { event: "Posttooluse", matcher: "Self", command: "echo self-ignored" },
+        { event: "Posttooluse", matcher: "Self", command: "echo self-ignored" },
+        ...unknownEvents.map((event) => ({ event, matcher: "Unk", command: `echo u-${event}` })),
+        { event: "Stopcancelled", matcher: "CrossGrok", command: "echo cross-stopcancelled" },
+        { event: "Subagentend", matcher: "CrossGrok", command: "echo cross-subagentend" },
+      ];
+      write(settingsPath, declared(ignoredSettings));
+      box.profileOn();
+
+      const claudePlugin = JSON.parse(fs.readFileSync(path.join(box.plugin, "hooks", "hooks.json"), "utf8")).hooks as Record<string, Array<{ matcher?: string }>>;
+      const grokPluginPath = path.join(box.homes.grok, "plugins", "pd-work", "hooks", "hooks.json");
+      const grokPlugin = JSON.parse(fs.readFileSync(grokPluginPath, "utf8")).hooks as Record<string, Array<{ matcher?: string }>>;
+      const hasMatcher = (hooksMap: Record<string, Array<{ matcher?: string }>>, event: string, matcher: string) =>
+        (hooksMap[event] ?? []).some((group) => group.matcher === matcher);
+
+      const dedupe = box.panel["packdeck.dedupe"]({});
+      assert.deepEqual(
+        dedupe.activeDuplicates.filter((d) => d.kind === "hook"),
+        [],
+        `zero active hook duplicates for ignored spellings in ${fileName}`,
+      );
+
+      const libRows = box.list("library");
+      const instRows = box.list("installed");
+      for (const row of instRows.filter((r) => r.matcher === "Self")) {
+        assert.deepEqual(row.duplicateStatus, { status: "unique" }, `two Posttooluse entries do not self-duplicate (${fileName})`);
+      }
+
+      for (const event of allClaude) {
+        for (const matcher of ["Wrong", "Snake", "Kebab", "Pad"] as const) {
+          assert.equal(hasMatcher(claudePlugin, event, matcher), true, `Claude keeps ${event}:${matcher} (${fileName})`);
+          const row = libRows.find((r) => r.rawEvent === event && r.matcher === matcher)!;
+          assert.equal(row.duplicateStatus.harnesses?.includes("claude") ?? false, false, `Claude never marks ${event}:${matcher} duplicate (${fileName})`);
+        }
+        // Grok Build reads ~/.claude/settings*.json too: snake_case of a Grok event IS a documented Grok alias,
+        // while wrong-case / kebab / padded of a Grok event is ignored by Grok.
+        const grokTakesSnake = GROK_ACCEPTED.has(snakeOf(event));
+        const grokDocumented = GROK_ACCEPTED.has(event);
+        const grokOmitsSnake = grokTakesSnake || !grokDocumented;
+        assert.equal(hasMatcher(grokPlugin, event, "Snake"), !grokOmitsSnake, `Grok Snake ${event} (${fileName})`);
+        const snakeRow = libRows.find((r) => r.rawEvent === event && r.matcher === "Snake")!;
+        assert.equal(snakeRow.duplicateStatus.harnesses?.includes("grok") ?? false, grokOmitsSnake, `Grok Snake dup status ${event} (${fileName})`);
+        if (grokDocumented) {
+          for (const matcher of ["Wrong", "Kebab", "Pad"] as const) {
+            assert.equal(hasMatcher(grokPlugin, event, matcher), true, `Grok keeps ${event}:${matcher} (${fileName})`);
+            const row = libRows.find((r) => r.rawEvent === event && r.matcher === matcher)!;
+            assert.equal(row.duplicateStatus.harnesses?.includes("grok") ?? false, false, `Grok ignores ${event}:${matcher} (${fileName})`);
+          }
+        } else {
+          // Events documented in Claude only (e.g. PermissionRequest) are unknown to Grok and stay untouched there.
+          assert.equal(hasMatcher(grokPlugin, event, "Wrong"), false, `Grok leaves unknown ${event} alone (${fileName})`);
+        }
+      }
+
+      // Unknown events stay as they are in both Claude and Grok.
+      for (const event of unknownEvents) {
+        assert.equal(hasMatcher(claudePlugin, event, "Unk"), false, `Claude still omits unknown ${event} (${fileName})`);
+        assert.equal(hasMatcher(grokPlugin, event, "Unk"), false, `Grok still omits unknown ${event} (${fileName})`);
+        const row = libRows.find((r) => r.rawEvent === event && r.matcher === "Unk")!;
+        assert.deepEqual(row.duplicateStatus.harnesses?.slice().sort(), ["claude", "grok"]);
+      }
+
+      // Cross-agent boundary: Stopcancelled / Subagentend are unknown to Claude (so Claude still treats them as matching
+      // StopCancelled / SubagentEnd) while Grok ignores them (so Grok keeps the approved pack hooks).
+      for (const event of ["StopCancelled", "SubagentEnd"] as const) {
+        assert.equal(hasMatcher(claudePlugin, event, "CrossGrok"), false, `Claude leaves unknown ${event} alone (${fileName})`);
+        assert.equal(hasMatcher(grokPlugin, event, "CrossGrok"), true, `Grok ignores wrong-case ${event} (${fileName})`);
+        const row = libRows.find((r) => r.rawEvent === event && r.matcher === "CrossGrok")!;
+        assert.deepEqual(row.duplicateStatus.harnesses, ["claude"], `only Claude omits ${event} (${fileName})`);
+      }
+
+      // 2. Exact control: exact PascalCase spellings in settings still omit all 35 Claude pack hooks and self-duplicate.
+      const exactSettings: Hook[] = [
+        ...allClaude.map((event) => ({ event, matcher: "Wrong", command: `echo w-${event}` })),
+        { event: "PostToolUse", matcher: "Self", command: "echo self-exact" },
+        { event: "PostToolUse", matcher: "Self", command: "echo self-exact" },
+      ];
+      write(settingsPath, declared(exactSettings));
+      box.panel["packdeck.dedupe"]({ fix: true });
+      const exactClaude = JSON.parse(fs.readFileSync(path.join(box.plugin, "hooks", "hooks.json"), "utf8")).hooks as Record<string, Array<{ matcher?: string }>>;
+      for (const event of allClaude) {
+        assert.equal(hasMatcher(exactClaude, event, "Wrong"), false, `exact ${event} still omits for Claude (${fileName})`);
+      }
+      const exactDups = box.panel["packdeck.dedupe"]({}).activeDuplicates.filter((d) => d.kind === "hook" && d.harness === "claude");
+      assert.equal(exactDups.length, 1, `two exact PostToolUse settings hooks still self-duplicate in Claude (${fileName})`);
+    });
+  }
+
+  await t.test("Grok Build ~/.grok/hooks/*.json, ~/.grok/config.toml, and ~/.cursor/hooks.json: all 54 accepted spellings, ignored spellings, disabled-hooks alignment, and hookIds isolation", (t) => {
+    const box = open(t);
+    const grokJson = path.join(box.homes.grok, "hooks", "own.json");
+    const grokToml = path.join(box.homes.grok, "config.toml");
+    const cursorJson = path.join(box.homes.cursor, "hooks.json");
+
+    // Pack holds one hook per accepted Grok core spelling (45) + unknown controls (5) + Cursor-test hook.
+    const coreCases = GROK_CORE_SPELLINGS.flatMap(([pascal, accepted]) =>
+      accepted.map((spelling, idx) => ({ pascal, spelling, matcher: `G${pascal}${idx}`, command: `echo g-${spelling}` })),
+    );
+    assert.equal(coreCases.length, 45);
+    const ignoredGrokSpellings = [
+      ["PostToolUse", "Posttooluse"],
+      ["PostToolUse", "POST_TOOL_USE"],
+      ["PostToolUse", "post-tool-use"],
+      ["PostToolUse", " PostToolUse "],
+      ["PostToolUse", " post_tool_use "],
+      ["UserPromptSubmit", "userPromptSubmit"],
+      ["Stop", "STOP"],
+      ["StopCancelled", "Stopcancelled"],
+      ["SubagentEnd", "Subagentend"],
+      ["SubagentStop", "Subagentstop"],
+      ["Notification", "NOTIFICATION"],
+      ["PermissionDenied", "Permissiondenied"],
+    ] as const;
+
+    box.add("guard", [
+      ...coreCases.map(({ pascal, matcher, command }) => ({ event: pascal, matcher, command })),
+      ...ignoredGrokSpellings.map(([pascal], idx) => ({ event: pascal, matcher: `Ign${idx}`, command: `echo ign-${idx}` })),
+      ...unknownEvents.map((event) => ({ event, matcher: "Unk", command: `echo u-${event}` })),
+      { event: "PostToolUse", matcher: "CursorIgn", command: "echo cursor-ign" },
+      { event: "PostToolUse", matcher: "CursorOk", command: "echo cursor-ok" },
+      { event: "PostToolUse", matcher: "DisOff", command: "echo grok-disabled-zero" },
+      { event: "PostToolUse", matcher: "DisOn", command: "echo grok-enabled-one" },
+      { event: "PreToolUse", matcher: "TomlDisOff", command: "echo toml-disabled-zero" },
+      { event: "PreToolUse", matcher: "TomlDisOn", command: "echo toml-enabled-one" },
+    ]);
+    box.allowAll();
+
+    // 1. Test ~/.grok/hooks/own.json with all 45 accepted core spellings, all 9 Cursor aliases (paired twice for
+    // self-duplicate check), ignored spellings (including wrong-case Cursor aliases), unknown events, AND
+    // disabled-hooks alignment when an ignored event precedes disabled valid group 0 and enabled valid group 1.
+    const jsonHooks: Record<string, unknown[]> = {};
+    const pushGroup = (event: string, matcher: string | undefined, command: string) => {
+      (jsonHooks[event] ??= []).push({ ...(matcher ? { matcher } : {}), hooks: [{ type: "command", command }] });
+    };
+    // Put ignored Posttooluse FIRST in the file before valid PostToolUse groups!
+    pushGroup("Posttooluse", "DisOff", "echo grok-disabled-zero");
+    for (const [, spelling] of ignoredGrokSpellings) {
+      const idx = ignoredGrokSpellings.findIndex(([, s]) => s === spelling);
+      pushGroup(spelling, `Ign${idx}`, `echo ign-${idx}`);
+    }
+    for (const { spelling, matcher, command } of coreCases) pushGroup(spelling, matcher, command);
+    for (const alias of GROK_CURSOR_ALIASES) {
+      pushGroup(alias, `Alias${alias}`, `echo alias-${alias}`);
+      pushGroup(alias, `Alias${alias}`, `echo alias-${alias}`);
+      const wrongAlias = alias[0].toUpperCase() + alias.slice(1);
+      pushGroup(wrongAlias, `BadAlias${alias}`, `echo bad-alias-${alias}`);
+      pushGroup(wrongAlias, `BadAlias${alias}`, `echo bad-alias-${alias}`);
+    }
+    for (const event of unknownEvents) pushGroup(event, "Unk", `echo u-${event}`);
+    write(grokJson, JSON.stringify({ hooks: jsonHooks }, null, 2));
+
+    // Separate file for disabled-hooks alignment: ignored Posttooluse precedes valid PostToolUse group 0
+    // (disabled in ~/.grok/disabled-hooks) and valid PostToolUse group 1 (enabled).
+    write(path.join(box.homes.grok, "hooks", "dis.json"), JSON.stringify({
+      hooks: {
+        Posttooluse: [{ matcher: "DisOff", hooks: [{ type: "command", command: "echo grok-disabled-zero" }] }],
+        PostToolUse: [
+          { matcher: "DisOff", hooks: [{ type: "command", command: "echo grok-disabled-zero" }] },
+          { matcher: "DisOn", hooks: [{ type: "command", command: "echo grok-enabled-one" }] },
+        ],
+      },
+    }, null, 2));
+
+    // 2. Test ~/.grok/config.toml with ignored event before disabled valid group 0 and enabled valid group 1.
+    write(grokToml, [
+      "[[hooks.Pretooluse]]",
+      'matcher = "TomlDisOff"',
+      "[[hooks.Pretooluse.hooks]]",
+      'type = "command"',
+      'command = "echo toml-disabled-zero"',
+      "",
+      "[[hooks.PreToolUse]]",
+      'matcher = "TomlDisOff"',
+      "[[hooks.PreToolUse.hooks]]",
+      'type = "command"',
+      'command = "echo toml-disabled-zero"',
+      "",
+      "[[hooks.PreToolUse]]",
+      'matcher = "TomlDisOn"',
+      "[[hooks.PreToolUse.hooks]]",
+      'type = "command"',
+      'command = "echo toml-enabled-one"',
+      "",
+    ].join("\n"));
+
+    // Disable only group 0 in dis.json and group 0 in config.toml.
+    write(path.join(box.homes.grok, "disabled-hooks"), [
+      "global/dis:post_tool_use[0].hooks[0]",
+      "user:pre_tool_use[0].hooks[0]",
+      "",
+    ].join("\n"));
+
+    // 3. Test shared ~/.cursor/hooks.json with two identical ignored Posttooluse entries (so Cursor marks them
+    // active-duplicate in Cursor, exposing any Reading/hookIds leak to the library pack row) and accepted post_tool_use.
+    write(cursorJson, declared([
+      { event: "Posttooluse", matcher: "CursorIgn", command: "echo cursor-ign" },
+      { event: "Posttooluse", matcher: "CursorIgn", command: "echo cursor-ign" },
+      { event: "post_tool_use", matcher: "CursorOk", command: "echo cursor-ok" },
+    ]));
+
+    box.profileOn();
+    const grokPlugin = JSON.parse(fs.readFileSync(path.join(box.homes.grok, "plugins", "pd-work", "hooks", "hooks.json"), "utf8")).hooks as Record<string, Array<{ matcher?: string }>>;
+    const hasGrok = (event: string, matcher: string) => (grokPlugin[event] ?? []).some((g) => g.matcher === matcher);
+
+    // Every one of the 45 accepted core spellings omitted its pack hook in Grok.
+    for (const { pascal, spelling, matcher } of coreCases) {
+      assert.equal(hasGrok(pascal, matcher), false, `accepted Grok spelling ${spelling} omits ${pascal}`);
+    }
+    // Every ignored Grok spelling kept its pack hook in Grok.
+    for (let idx = 0; idx < ignoredGrokSpellings.length; idx += 1) {
+      const [pascal, spelling] = ignoredGrokSpellings[idx];
+      assert.equal(hasGrok(pascal, `Ign${idx}`), true, `ignored Grok spelling ${JSON.stringify(spelling)} keeps ${pascal}`);
+    }
+    // Unknown events stayed untouched (still omitted).
+    for (const event of unknownEvents) {
+      assert.equal(hasGrok(event, "Unk"), false, `unknown ${event} stays untouched in Grok`);
+    }
+    // disabled-hooks alignment: disabled group 0 keeps pack hook, enabled group 1 omits pack hook (both JSON and TOML).
+    assert.equal(hasGrok("PostToolUse", "DisOff"), true, "disabled valid JSON group keeps pack hook despite preceding ignored Posttooluse");
+    assert.equal(hasGrok("PostToolUse", "DisOn"), false, "enabled valid JSON group still omits pack hook despite preceding ignored Posttooluse");
+    assert.equal(hasGrok("PreToolUse", "TomlDisOff"), true, "disabled valid TOML group keeps pack hook despite preceding ignored Pretooluse");
+    assert.equal(hasGrok("PreToolUse", "TomlDisOn"), false, "enabled valid TOML group still omits pack hook despite preceding ignored Pretooluse");
+
+    // Shared ~/.cursor/hooks.json: ignored Posttooluse keeps pack hook & isolates hookIds; accepted post_tool_use omits it.
+    assert.equal(hasGrok("PostToolUse", "CursorIgn"), true, "ignored Posttooluse in ~/.cursor/hooks.json keeps Grok pack hook");
+    assert.equal(hasGrok("PostToolUse", "CursorOk"), false, "accepted post_tool_use in ~/.cursor/hooks.json omits Grok pack hook");
+
+    const libRows = box.list("library");
+    const instRows = box.list("installed");
+    const cursorIgnPack = libRows.find((r) => r.matcher === "CursorIgn")!;
+    const cursorIgnInsts = instRows.filter((r) => r.matcher === "CursorIgn");
+    assert.equal(cursorIgnInsts.length, 2);
+    assert.deepEqual(cursorIgnPack.duplicateStatus, { status: "unique" }, "pack row beside ~/.cursor/hooks.json Posttooluse stays unique");
+    for (const cursorIgnInst of cursorIgnInsts) {
+      assert.equal(cursorIgnInst.duplicateStatus.harnesses?.includes("grok") ?? false, false, "cursor Posttooluse row not dup in grok");
+      assert.equal(cursorIgnInst.duplicateStatus.hookIds?.includes(cursorIgnPack.id) ?? false, false, "cursor Posttooluse hookIds does not include pack row");
+    }
+    const cursorOkPack = libRows.find((r) => r.matcher === "CursorOk")!;
+    assert.deepEqual([cursorOkPack.duplicateStatus.status, cursorOkPack.duplicateStatus.harnesses], ["inactive-duplicate", ["grok"]]);
+
+    // All 9 Cursor aliases still self-duplicate in Grok, while all 9 wrong-case Cursor aliases do NOT!
+    const grokActiveDups = box.panel["packdeck.dedupe"]({}).activeDuplicates.filter((d) => d.kind === "hook" && d.harness === "grok");
+    assert.equal(grokActiveDups.length, GROK_CURSOR_ALIASES.length, "exactly the 9 accepted Cursor aliases self-duplicate in Grok");
+    for (const alias of GROK_CURSOR_ALIASES) {
+      const okRows = instRows.filter((r) => r.matcher === `Alias${alias}`);
+      assert.equal(okRows.length, 2);
+      assert.ok(okRows.every((r) => r.duplicateStatus.status === "active-duplicate" && r.duplicateStatus.harnesses?.includes("grok")), `accepted Cursor alias ${alias} active-duplicate`);
+      const badRows = instRows.filter((r) => r.matcher === `BadAlias${alias}`);
+      assert.equal(badRows.length, 2);
+      assert.ok(badRows.every((r) => r.duplicateStatus.status === "unique"), `wrong-case Cursor alias ${alias} stays unique`);
+    }
+
+    // Verify ignored TOML hooks in ~/.grok/config.toml never self-duplicate either.
+    write(grokToml, [
+      "[[hooks.Posttooluse]]",
+      'matcher = "TomlSelf"',
+      "[[hooks.Posttooluse.hooks]]",
+      'type = "command"',
+      'command = "echo toml-self-ignored"',
+      "",
+      "[[hooks.Posttooluse]]",
+      'matcher = "TomlSelf"',
+      "[[hooks.Posttooluse.hooks]]",
+      'type = "command"',
+      'command = "echo toml-self-ignored"',
+      "",
+    ].join("\n"));
+    const tomlSelfRows = box.list("installed").filter((r) => r.matcher === "TomlSelf");
+    assert.equal(tomlSelfRows.length, 2);
+    assert.ok(tomlSelfRows.every((r) => r.duplicateStatus.status === "unique"), "ignored TOML hooks never self-duplicate");
+  });
+
+  await t.test("after-switch-on settings additions and direct-script standby (non-Windows)", (t) => {
+    const after = open(t);
+    after.add("guard", [
+      { event: "PostToolUse", matcher: "ClaudeJson", command: "echo after-cj" },
+      { event: "Stop", matcher: "ClaudeLocal", command: "echo after-cl" },
+      { event: "PostToolUse", matcher: "GrokJson", command: "echo after-gj" },
+      { event: "SubagentEnd", matcher: "GrokToml", command: "echo after-gt" },
+      { event: "PostToolUse", matcher: "CursorJson", command: "echo after-cur" },
+    ]);
+    after.allowAll();
+    after.profileOn();
+    write(path.join(after.homes.claude, "settings.json"), declared([{ event: "Posttooluse", matcher: "ClaudeJson", command: "echo after-cj" }]));
+    write(path.join(after.homes.claude, "settings.local.json"), declared([{ event: "STOP", matcher: "ClaudeLocal", command: "echo after-cl" }]));
+    write(path.join(after.homes.grok, "hooks", "own.json"), declared([{ event: "POST_TOOL_USE", matcher: "GrokJson", command: "echo after-gj" }]));
+    write(path.join(after.homes.grok, "config.toml"), [
+      "[[hooks.Subagentend]]",
+      'matcher = "GrokToml"',
+      "[[hooks.Subagentend.hooks]]",
+      'type = "command"',
+      'command = "echo after-gt"',
+      "",
+    ].join("\n"));
+    write(path.join(after.homes.cursor, "hooks.json"), declared([{ event: "Posttooluse", matcher: "CursorJson", command: "echo after-cur" }]));
+
+    assert.deepEqual(after.reported(), [], "dedupe stays clean after adding ignored spellings across all 5 files");
+    for (const row of [...after.list("library"), ...after.list("installed")]) {
+      assert.deepEqual(row.duplicateStatus, { status: "unique" }, `row stays unique after switch-on: ${row.sourceKind}:${row.matcher}`);
+    }
+
+    if (process.platform !== "win32") {
+      const direct = open(t);
+      const script = "#!/usr/bin/env sh\nexit 0\n";
+      const ownScript = path.join(direct.home, "check.sh");
+      write(ownScript, script);
+      write(path.join(direct.homes.claude, "settings.json"), declared([{ event: "Posttooluse", command: `"${ownScript}" --strict` }]));
+      write(path.join(direct.homes.grok, "hooks", "own.json"), declared([{ event: "POST_TOOL_USE", command: `"${ownScript}" --strict` }]));
+      direct.add("guard", [{ event: "PostToolUse", command: `"${ROOT}/check.sh" --strict` }], { "check.sh": script });
+      direct.allowAll();
+      direct.profileOn();
+      for (const [label, file] of [
+        ["claude", path.join(direct.plugin, "hooks", "hooks.json")],
+        ["grok", path.join(direct.homes.grok, "plugins", "pd-work", "hooks", "hooks.json")],
+      ] as const) {
+        const text = fs.readFileSync(file, "utf8");
+        assert.ok(text.includes("check.sh"), `pack script reaches ${label} plugin beside ignored direct start`);
+        assert.ok(!text.includes('p="${PATH}:'), `pack script runs plainly (not standby) in ${label} beside ignored direct start`);
+      }
+      assert.deepEqual(direct.reported(), [], "no duplicate beside ignored direct start");
+      assert.ok([...direct.list("library"), ...direct.list("installed")].every((r) => r.duplicateStatus.status === "unique"));
+    }
+  });
+});

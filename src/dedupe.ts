@@ -13,7 +13,7 @@ import { HARNESSES, agentName, harnessSpec, loadsSkillAt } from "./harness-regis
 import { closedBy, couldNotOpen, folderEntries, isLeftOut, isShowing, leavingOut, noteSkippedWhileShowing, outermostClosed, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { isOpenFolder, withPresentAgents } from "./harnesses.ts";
 import { antigravityExcludes, antigravityRefusedEntries, buildInstalledInventory, isExactExcludeMatch, normalizePath, readAntigravitySettings, readJsonSettings, skillKey, unknownSetting, type SettingsReader } from "./harness-state.ts";
-import { normalizeHookEvent } from "./hook-blocking.ts";
+import { documentedEvent, normalizeHookEvent } from "./hook-blocking.ts";
 import { plainlyQuoted, readHookHome, unknownHome, withoutComments, type HomeReading, type HookHome } from "./hook-home.ts";
 import { antigravityPluginStates, type AntigravityPluginInspection, type AntigravityPluginState, resolveManifestSubpath, resolveWithinPlugin } from "./native-plugins.ts";
 import { insideRoot, insideSource, isPluginSlug, linkedTargets, lstatOrAbsent, packFilesRoot, pluginSlug, readRegularBytes, readRegularText, resolveHarnessHomes, skillLinkName, skillNameKey } from "./paths.ts";
@@ -1548,6 +1548,7 @@ function extractHooksFromObject(
   fromPlugin = pluginRoot !== undefined,
   anyLauncher = false,
   readScript?: ScriptReader,
+  disabledFor?: (event: string) => HarnessId[],
 ): void {
   const hooksVal = obj.hooks;
   if (!hooksVal || typeof hooksVal !== "object" || Array.isArray(hooksVal)) return;
@@ -1583,6 +1584,7 @@ function extractHooksFromObject(
     const everywhere = reading?.everywhere, claude = rootId === "claude" ? reading?.claude : null;
     const identity = identityWith(everywhere);
     const name = `${normalizeHookEvent(event)}:${matcher || "*"}:${rawTarget.trim()}`;
+    const disabledIn = disabledFor?.(event);
     items.push({
       id: `root:${rootId}:hook:${index++}:${identity.sha256.slice(0, 12)}`,
       kind: "hook",
@@ -1591,6 +1593,7 @@ function extractHooksFromObject(
       sourceKind: "root",
       path: filePath,
       identity,
+      ...(disabledIn?.length ? { disabledIn } : {}),
       ...(claude && claude !== everywhere ? { claudeIdentity: identityWith(claude) } : {}),
       ...(rawTarget !== written ? { asksFirst: true } : {}),
       hookMeta: { event: normalizeHookEvent(event), matcher: matcher.trim(), hookType, target: rawTarget.trim() },
@@ -1677,6 +1680,12 @@ export function antigravityGroupRejection(doc: Record<string, unknown>): string 
     }
   }
   return undefined;
+}
+
+// Claude Code runs a settings hook on a documented event only under its exact capitalization; unknown events stay as
+// they are.
+export function claudeRuns(event: string): boolean {
+  return documentedEvent("claude", event) === event;
 }
 
 // Codex 0.180.0 lists a hook in its hooks.json only inside a group ({ matcher?, hooks: [...] }) on one of its own
@@ -2354,6 +2363,14 @@ const GROK_EVENT_CANONICAL: Record<string, string> = {
 
 // Grok Build numbers SubagentEnd groups apart from SubagentStop groups although both print subagent_stop.
 const GROK_SUBAGENT_END_SPELLINGS = new Set(["subagent_end", "SubagentEnd", "subagentEnd"]);
+const GROK_KNOWN_NORMALIZED = new Set(Object.keys(GROK_EVENT_CANONICAL).map(normalizeHookEvent));
+
+// Grok Build runs a settings hook on a documented event only under one of its accepted spellings (snake_case,
+// PascalCase, camelCase, SubagentEnd and Cursor aliases); unknown events stay as they are.
+export function grokRuns(event: string): boolean {
+  if (Object.hasOwn(GROK_EVENT_CANONICAL, event)) return true;
+  return !GROK_KNOWN_NORMALIZED.has(normalizeHookEvent(event)) && documentedEvent("grok", event) === event;
+}
 
 export function grokEventSpec(rawEvent: string): { canonical: string; bucket: string } | null {
   if (!Object.hasOwn(GROK_EVENT_CANONICAL, rawEvent)) return null;
@@ -2502,6 +2519,7 @@ function extractTomlHooks(
   let idx = 0;
   for (let i = 0; i < layout.hooks.length; i += 1) {
     const parsed = layout.hooks[i];
+    if (rootId === "grok" && !grokRuns(parsed.event)) continue;
     const grokName = grokNames?.get(i);
     if (disabledGrokNames && grokName && isGrokHookDisabled(disabledGrokNames, grokName)) continue;
     const rawTarget = parsed.command
@@ -2732,14 +2750,18 @@ function readRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, rea
         const parsed = readJsonSafe(full, warnings, "grok");
         if (!parsed) continue;
         const stem = entry.name.replace(/\.json$/i, "");
+        const activeHooks = parsed.hooks && typeof parsed.hooks === "object" && !Array.isArray(parsed.hooks)
+          ? runHooks(parsed.hooks, grokRuns)
+          : null;
+        if (!activeHooks) continue;
         const before = items.length;
-        extractHooksFromObject(parsed, "grok", full, items, grokHooksDir, hookHome);
+        extractHooksFromObject({ hooks: activeHooks }, "grok", full, items, grokHooksDir, hookHome);
         // Filter out individual handlers disabled in ~/.grok/disabled-hooks using Grok Build's canonical event names.
-        if (grokDisabledHooks.size > 0 && parsed.hooks && typeof parsed.hooks === "object" && !Array.isArray(parsed.hooks)) {
-          const grokNames = grokJsonHookNames(parsed.hooks as Record<string, unknown>, stem);
+        if (grokDisabledHooks.size > 0) {
+          const grokNames = grokJsonHookNames(activeHooks, stem);
           const disabledIndices = new Set<number>();
           let cursor = 0;
-          for (const [ev, val] of Object.entries(parsed.hooks as Record<string, unknown>)) {
+          for (const [ev, val] of Object.entries(activeHooks)) {
             const groups = Array.isArray(val) ? val : [];
             for (let gi = 0; gi < groups.length; gi += 1) {
               const g = groups[gi];
@@ -2771,13 +2793,17 @@ function readRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, rea
   const grokConfigText = readGrokConfigText(grokConfig, undefined, homeScope);
   if (grokConfigText) extractTomlHooks(homes, grokConfigText, "grok", grokConfig, items, homes.grok, hookHome, grokDisabledHooks, "user");
 
+  const claudeSettingsDisabled = (event: string): HarnessId[] => [
+    ...(claudeRuns(event) ? [] : ["claude" as const]),
+    ...(grokRuns(event) ? [] : ["grok" as const]),
+  ];
   for (const file of [path.join(homes.claude, "settings.json"), path.join(homes.claude, "settings.local.json")]) {
     const parsed = readJsonSafe(file, warnings, "claude", homeScope);
-    if (parsed) extractHooksFromObject(parsed, "claude", file, items, homes.claude, hookHome);
+    if (parsed) extractHooksFromObject(parsed, "claude", file, items, homes.claude, hookHome, undefined, false, false, undefined, claudeSettingsDisabled);
   }
   const cursorHooks = path.join(resolvedHomes.cursor, "hooks.json");
   const cursorParsed = readJsonSafe(cursorHooks, warnings, "cursor", homeScope);
-  if (cursorParsed) extractHooksFromObject(cursorParsed, "cursor", cursorHooks, items, path.dirname(cursorHooks), hookHome);
+  if (cursorParsed) extractHooksFromObject(cursorParsed, "cursor", cursorHooks, items, path.dirname(cursorHooks), hookHome, undefined, false, false, undefined, (event) => (grokRuns(event) ? [] : ["grok"]));
 
   const codexHooks = path.join(homes.codex, "hooks.json");
   const codexParsed = readJsonSafe(codexHooks, warnings, "codex", homeScope, undefined, { strictUtf8: true, accept: codexAcceptsHooksJsonText });

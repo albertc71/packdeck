@@ -2185,14 +2185,30 @@ test("bounded check: Loadout counts an eligible grouped Codex settings hook as l
   );
   fs.rmSync(codexFile);
 
+  const cursorFile = path.join(homes.cursor, "hooks.json");
+  write(cursorFile, declared(spelledTwice));
+  const cursorReport = computeLoadout(homes, homes.packdeck);
+  const cursorOnly = cursorReport.agents.find((a) => a.harness === "cursor")!;
+  const codexEmpty = cursorReport.agents.find((a) => a.harness === "codex")!;
+  assert.equal(codexEmpty.totals.loaded, 0);
+  assert.equal(cursorOnly.totals.loaded, 145 * 2);
+  assert.equal(cursorOnly.totals.duplicate, 145);
+  assert.equal(cursorOnly.totals.disabled, 0);
+  fs.rmSync(cursorFile);
+
+  // Claude Code ignores misspelled documented Claude Code events too, while leaving unknown events untouched.
+  const CLAUDE_DOC_IN_SET = new Set([
+    "PreToolUse", "PermissionRequest", "PostToolUse", "PreCompact", "PostCompact", "SessionStart", "SessionEnd",
+    "UserPromptSubmit", "SubagentStart", "SubagentStop", "Stop", "Interrupt", "PostToolUseFailure", "Notification",
+    "TeammateIdle", "TaskCompleted",
+  ]);
+  const claudeExpectedLoaded = spellings.filter(({ event, spelling }) => !CLAUDE_DOC_IN_SET.has(event) || spelling === event).length;
   write(claudeFile, declared(spelledTwice));
   const claudeReport = computeLoadout(homes, homes.packdeck);
   const claudeOnly = claudeReport.agents.find((a) => a.harness === "claude")!;
-  const codexEmpty = claudeReport.agents.find((a) => a.harness === "codex")!;
-  assert.equal(codexEmpty.totals.loaded, 0);
-  assert.equal(claudeOnly.totals.loaded, 145 * 2);
-  assert.equal(claudeOnly.totals.duplicate, 145);
-  assert.equal(claudeOnly.totals.disabled, 0);
+  assert.equal(claudeOnly.totals.loaded, claudeExpectedLoaded * 2);
+  assert.equal(claudeOnly.totals.duplicate, claudeExpectedLoaded);
+  assert.equal(claudeOnly.totals.disabled, (145 - claudeExpectedLoaded) * 2);
   fs.rmSync(claudeFile);
 
   write(
@@ -3657,4 +3673,251 @@ test("Antigravity copy reader anchors routes below gemini home, bounds traversal
   const unrelatedOnly = computeLoadout(homes, homes.packdeck);
   assert.equal(unrelatedOnly.agents.find((a) => a.harness === "antigravity")!.totals.loaded, 0);
   assert.ok(!unrelatedOnly.warnings.some((w) => w.path === configPath));
+});
+
+// Intent: packdeck loadout and the Loadout page do not call a settings hook loaded or duplicate for Claude Code or
+// Grok Build when that agent ignores the written event spelling, while documented Grok Build aliases still count and
+// unknown events stay as they are.
+// Rule: for every documented Claude Code or Grok Build hook event, Loadout counts an eligible settings hook as loaded
+// or duplicate if and only if that agent accepts the written event spelling (including documented Grok Build aliases),
+// keeps ignored spellings disabled with the written event name, and leaves coexisting approved profile hooks active
+// beside ignored spellings while unknown events stay as they are.
+test("bounded check: Loadout excludes ignored Claude Code and Grok Build settings hook event spellings across user, local, TOML, policy, shared and workspace files, preserves documented aliases and unknown events, and keeps coexisting profile hooks active", (t) => {
+  const CLAUDE_DOC = new Set([
+    "SessionStart", "Setup", "UserPromptSubmit", "UserPromptExpansion", "PreSkillShellCommand",
+    "PreToolUse", "PermissionRequest", "PermissionDenied", "PostToolUse", "PostToolUseFailure",
+    "PostToolBatch", "Notification", "MessageDisplay", "SubagentStart", "SubagentStop",
+    "TaskCreated", "TaskCompleted", "Stop", "StopFailure", "Interrupt", "TeammateIdle",
+    "InstructionsLoaded", "ConfigChange", "CwdChanged", "DirectoryAdded", "FileChanged",
+    "WorktreeCreate", "WorktreeRemove", "PreCompact", "PostCompact", "PreModelSwitch",
+    "PostModelSwitch", "Elicitation", "ElicitationResult", "SessionEnd",
+  ]);
+  const GROK_ACCEPTED = new Set([
+    "session_start", "SessionStart", "sessionStart",
+    "user_prompt_submit", "UserPromptSubmit", "beforeSubmitPrompt",
+    "pre_tool_use", "PreToolUse", "preToolUse", "beforeShellExecution", "beforeMCPExecution", "beforeReadFile",
+    "post_tool_use", "PostToolUse", "postToolUse", "afterShellExecution", "afterMCPExecution", "afterFileEdit", "afterAgentResponse", "afterAgentThought",
+    "post_tool_use_failure", "PostToolUseFailure", "postToolUseFailure",
+    "stop", "Stop",
+    "stop_failure", "StopFailure", "stopFailure",
+    "stop_cancelled", "StopCancelled", "stopCancelled",
+    "notification", "Notification",
+    "permission_denied", "PermissionDenied", "permissionDenied",
+    "subagent_start", "SubagentStart", "subagentStart",
+    "subagent_stop", "SubagentStop", "subagentStop",
+    "subagent_end", "SubagentEnd", "subagentEnd",
+    "pre_compact", "PreCompact", "preCompact",
+    "post_compact", "PostCompact", "postCompact",
+    "session_end", "SessionEnd", "sessionEnd",
+  ]);
+  assert.equal(CLAUDE_DOC.size, 35);
+  assert.equal(GROK_ACCEPTED.size, 54);
+  const wrongCaseOf = (event: string) =>
+    /[A-Z]/.test(event.slice(1)) ? event[0] + event.slice(1).toLowerCase() : event.toUpperCase();
+  const snakeOf = (event: string) => event.replace(/(?<!^)([A-Z])/g, "_$1").toLowerCase();
+  const unknownEvents = ["CustomEvent", "BeforeTool", "AfterTool", "PreInvocation", "PostInvocation"];
+
+  const { homes, panel, write, declared, add, allowAll, profileOn } = openLoadoutFixture(t);
+
+  // 1. All 35 Claude Code events (wrong-case + snake_case + padded + exact) + 5 unknown events split across
+  // settings.json and settings.local.json.
+  const claudeMain: Array<{ event: string; matcher: string; command: string }> = [];
+  const claudeLocal: Array<{ event: string; matcher: string; command: string }> = [];
+  let idx = 0;
+  for (const event of CLAUDE_DOC) {
+    const dest = idx % 2 === 0 ? claudeMain : claudeLocal;
+    dest.push(
+      { event: wrongCaseOf(event), matcher: `W${idx}`, command: `echo w-${idx}` },
+      { event: snakeOf(event), matcher: `S${idx}`, command: `echo s-${idx}` },
+      { event: ` ${event} `, matcher: `P${idx}`, command: `echo p-${idx}` },
+      { event, matcher: `E${idx}`, command: `echo e-${idx}` },
+    );
+    idx += 1;
+  }
+  for (const event of unknownEvents) {
+    claudeMain.push({ event, matcher: `U${event}`, command: `echo u-${event}` });
+  }
+  const settingsJson = path.join(homes.claude, "settings.json");
+  const settingsLocal = path.join(homes.claude, "settings.local.json");
+  write(settingsJson, declared(claudeMain));
+  write(settingsLocal, declared(claudeLocal));
+
+  const claudeRep = computeLoadout(homes, homes.packdeck);
+  const claudeAgent = claudeRep.agents.find((a) => a.harness === "claude")!;
+  const grokSharedAgent = claudeRep.agents.find((a) => a.harness === "grok")!;
+  assert.equal(claudeAgent.totals.loaded, 35 + unknownEvents.length);
+  assert.equal(claudeAgent.totals.disabled, 35 * 3);
+  const claudeHooks = claudeAgent.entries.filter((e) => e.kind === "hook");
+  for (const item of [...claudeMain, ...claudeLocal]) {
+    const row = claudeHooks.find((e) => e.matcher === item.matcher)!;
+    const isExactOrUnknown = CLAUDE_DOC.has(item.event) || unknownEvents.includes(item.event);
+    assert.equal(row.resolution, isExactOrUnknown ? "active" : "disabled", `claude ${JSON.stringify(item.event)}`);
+    if (!isExactOrUnknown) {
+      assert.equal(row.event, item.event, `claude preserves written event ${JSON.stringify(item.event)}`);
+      const display = item.event.trim() !== item.event ? JSON.stringify(item.event) : item.event;
+      assert.equal(row.statusDetail, `Claude Code ignores ${display} in settings`);
+    }
+  }
+  // Shared Grok reading of ~/.claude/settings*.json: accepts snake_case of Grok events, rejects wrong-case/padded of Grok events.
+  const grokSharedHooks = grokSharedAgent.entries.filter((e) => e.kind === "hook");
+  const postIdx = [...CLAUDE_DOC].indexOf("PostToolUse");
+  assert.equal(grokSharedHooks.find((e) => e.matcher === `S${postIdx}`)?.resolution, "active");
+  assert.equal(grokSharedHooks.find((e) => e.matcher === `W${postIdx}`)?.resolution, "disabled");
+  assert.equal(grokSharedHooks.find((e) => e.matcher === `W${postIdx}`)?.statusDetail, "Grok Build terminal ignores Posttooluse in settings");
+  assert.equal(grokSharedHooks.find((e) => e.matcher === `P${postIdx}`)?.resolution, "disabled");
+  assert.equal(grokSharedHooks.find((e) => e.matcher === `P${postIdx}`)?.statusDetail, 'Grok Build terminal ignores " PostToolUse " in settings');
+  // Stashing an ignored Claude hook keeps its reversible-stash detail instead of overwriting with ignores detail.
+  const ignoredClaudeHook = panel["packdeck.hooks.list"]({ sourceKind: "installed" }).find((h) => h.rootId === "claude" && h.rawEvent === "Posttooluse")!;
+  panel["packdeck.hooks.toggle"]({ id: ignoredClaudeHook.id, enabled: false });
+  const stashedClaudeRow = computeLoadout(homes, homes.packdeck).agents
+    .find((a) => a.harness === "claude")!.entries
+    .find((e) => e.matcher === ignoredClaudeHook.matcher)!;
+  assert.equal(stashedClaudeRow.resolution, "disabled");
+  assert.equal(stashedClaudeRow.statusDetail, "Disabled in Packdeck reversible stash");
+  panel["packdeck.hooks.toggle"]({ id: ignoredClaudeHook.id, enabled: true });
+  fs.rmSync(settingsJson);
+  fs.rmSync(settingsLocal);
+
+  // 2. Grok Build across ~/.grok/hooks/own.json (all 54 accepted spellings + ignored + unknown), ~/.grok/config.toml,
+  // ~/.grok/requirements.toml (policy), and ~/.cursor/hooks.json.
+  const grokAcceptedItems = [...GROK_ACCEPTED].map((event, i) => ({ event, matcher: `GA${i}`, command: `echo ga-${i}` }));
+  const grokIgnoredItems = [
+    { event: "Posttooluse", matcher: "GI0", command: "echo gi-0" },
+    { event: "POST_TOOL_USE", matcher: "GI1", command: "echo gi-1" },
+    { event: "post-tool-use", matcher: "GI2", command: "echo gi-2" },
+    { event: "STOP", matcher: "GI3", command: "echo gi-3" },
+    { event: "Stopcancelled", matcher: "GI4", command: "echo gi-4" },
+    { event: "Subagentend", matcher: "GI5", command: "echo gi-5" },
+    { event: "userPromptSubmit", matcher: "GI6", command: "echo gi-6" },
+    { event: "AfterShellExecution", matcher: "GI7", command: "echo gi-7" },
+    { event: " PostToolUse ", matcher: "GI8", command: "echo gi-8" },
+  ];
+  const grokUnknownItems = unknownEvents.map((event, i) => ({ event, matcher: `GU${i}`, command: `echo gu-${i}` }));
+  write(path.join(homes.grok, "hooks", "own.json"), declared([...grokAcceptedItems, ...grokIgnoredItems, ...grokUnknownItems]));
+  write(path.join(homes.grok, "config.toml"), [
+    "[[hooks.Posttooluse]]",
+    'matcher = "TomlIgn"',
+    "[[hooks.Posttooluse.hooks]]",
+    'type = "command"',
+    'command = "echo toml-ign"',
+    "",
+    "[[hooks.post_tool_use]]",
+    'matcher = "TomlOk"',
+    "[[hooks.post_tool_use.hooks]]",
+    'type = "command"',
+    'command = "echo toml-ok"',
+    "",
+  ].join("\n"));
+  write(path.join(homes.grok, "requirements.toml"), [
+    "[[hooks.Posttooluse]]",
+    'matcher = "PolIgn"',
+    "[[hooks.Posttooluse.hooks]]",
+    'type = "command"',
+    'command = "echo pol-ign"',
+    "",
+    "[[hooks.PostToolUse]]",
+    'matcher = "PolOk"',
+    "[[hooks.PostToolUse.hooks]]",
+    'type = "command"',
+    'command = "echo pol-ok"',
+    "",
+  ].join("\n"));
+  write(path.join(homes.cursor, "hooks.json"), declared([
+    { event: "Posttooluse", matcher: "CurIgn", command: "echo cur-ign" },
+    { event: "afterShellExecution", matcher: "CurOk", command: "echo cur-ok" },
+  ]));
+
+  const grokRep = computeLoadout(homes, homes.packdeck);
+  const grokAgent = grokRep.agents.find((a) => a.harness === "grok")!;
+  const grokEntries = grokAgent.entries.filter((e) => e.kind === "hook");
+  for (const item of [...grokAcceptedItems, ...grokUnknownItems]) {
+    assert.equal(grokEntries.find((e) => e.matcher === item.matcher)?.resolution, "active", `grok active ${item.event}`);
+  }
+  for (const item of grokIgnoredItems) {
+    const row = grokEntries.find((e) => e.matcher === item.matcher)!;
+    assert.equal(row.resolution, "disabled", `grok disabled ${JSON.stringify(item.event)}`);
+    assert.equal(row.event, item.event);
+    const display = item.event.trim() !== item.event ? JSON.stringify(item.event) : item.event;
+    assert.equal(row.statusDetail, `Grok Build terminal ignores ${display} in settings`);
+  }
+  assert.equal(grokEntries.find((e) => e.matcher === "TomlIgn")?.resolution, "disabled");
+  assert.equal(grokEntries.find((e) => e.matcher === "TomlIgn")?.statusDetail, "Grok Build terminal ignores Posttooluse in settings");
+  assert.equal(grokEntries.find((e) => e.matcher === "TomlOk")?.resolution, "active");
+  assert.equal(grokEntries.find((e) => e.matcher === "PolIgn")?.resolution, "disabled");
+  assert.equal(grokEntries.find((e) => e.matcher === "PolIgn")?.statusDetail, "Grok Build terminal ignores Posttooluse in settings");
+  assert.equal(grokEntries.find((e) => e.matcher === "PolOk")?.resolution, "active");
+  assert.equal(grokEntries.find((e) => e.matcher === "CurIgn")?.resolution, "disabled");
+  assert.equal(grokEntries.find((e) => e.matcher === "CurOk")?.resolution, "active");
+  const grokText = formatLoadoutText(grokRep, "grok");
+  assert.match(grokText, /\[DISABLED\] hook Posttooluse .*Grok Build terminal ignores Posttooluse in settings/);
+  assert.doesNotMatch(grokText, /\[(?:ON|DUPLICATE)\] hook Posttooluse/);
+
+  // Clean up installed Grok/Cursor files before workspace & coexisting profile checks.
+  fs.rmSync(path.join(homes.grok, "hooks"), { recursive: true, force: true });
+  fs.rmSync(path.join(homes.grok, "config.toml"));
+  fs.rmSync(path.join(homes.grok, "requirements.toml"));
+  fs.rmSync(path.join(homes.cursor, "hooks.json"));
+
+  // 3. Workspace .claude/settings.json, .claude/settings.local.json and .cursor/hooks.json.
+  const workspace = path.join(homes.userHome!, "repo");
+  write(path.join(workspace, ".claude", "settings.json"), declared([
+    { event: "Posttooluse", matcher: "WsWrong", command: "echo ws-wrong" },
+    { event: "post_tool_use", matcher: "WsSnake", command: "echo ws-snake" },
+    { event: "PostToolUse", matcher: "WsExact", command: "echo ws-exact" },
+  ]));
+  write(path.join(workspace, ".claude", "settings.local.json"), declared([
+    { event: "STOP", matcher: "WsStop", command: "echo ws-stop" },
+  ]));
+  write(path.join(workspace, ".cursor", "hooks.json"), declared([
+    { event: "Posttooluse", matcher: "WsCurIgn", command: "echo ws-cur-ign" },
+    { event: "afterShellExecution", matcher: "WsCurOk", command: "echo ws-cur-ok" },
+  ]));
+  const wsRep = computeLoadout(homes, homes.packdeck, { workspaceDir: workspace });
+  const wsClaude = wsRep.agents.find((a) => a.harness === "claude")!.entries.filter((e) => e.scope === "workspace" && e.kind === "hook");
+  const wsGrok = wsRep.agents.find((a) => a.harness === "grok")!.entries.filter((e) => e.scope === "workspace" && e.kind === "hook");
+  assert.equal(wsClaude.find((e) => e.matcher === "WsWrong")?.resolution, "disabled");
+  assert.equal(wsClaude.find((e) => e.matcher === "WsWrong")?.statusDetail, "Claude Code ignores Posttooluse in settings");
+  assert.equal(wsClaude.find((e) => e.matcher === "WsSnake")?.resolution, "disabled");
+  assert.equal(wsClaude.find((e) => e.matcher === "WsSnake")?.statusDetail, "Claude Code ignores post_tool_use in settings");
+  assert.equal(wsClaude.find((e) => e.matcher === "WsStop")?.resolution, "disabled");
+  assert.equal(wsClaude.find((e) => e.matcher === "WsExact")?.resolution, "active");
+  assert.equal(wsGrok.find((e) => e.matcher === "WsWrong")?.resolution, "disabled");
+  assert.equal(wsGrok.find((e) => e.matcher === "WsSnake")?.resolution, "active");
+  assert.equal(wsGrok.find((e) => e.matcher === "WsCurIgn")?.resolution, "disabled");
+  assert.equal(wsGrok.find((e) => e.matcher === "WsCurOk")?.resolution, "active");
+
+  // 4. Coexisting approved profile hooks stay active beside ignored settings hooks and become duplicate beside exact/alias hooks.
+  add("guard", [
+    { event: "PostToolUse", matcher: "IgnPair", command: "echo pair-ign" },
+    { event: "PostToolUse", matcher: "SnakePair", command: "echo pair-snake" },
+    { event: "PostToolUse", matcher: "ExactPair", command: "echo pair-exact" },
+  ]);
+  allowAll();
+  profileOn("Work");
+  write(settingsJson, declared([
+    { event: "Posttooluse", matcher: "IgnPair", command: "echo pair-ign" },
+    { event: "post_tool_use", matcher: "SnakePair", command: "echo pair-snake" },
+    { event: "PostToolUse", matcher: "ExactPair", command: "echo pair-exact" },
+  ]));
+  const pairRep = computeLoadout(homes, homes.packdeck);
+  const pairClaude = pairRep.agents.find((a) => a.harness === "claude")!;
+  const pairGrok = pairRep.agents.find((a) => a.harness === "grok")!;
+  assert.equal(pairClaude.entries.find((e) => e.scope === "profile" && e.matcher === "IgnPair")?.resolution, "active");
+  assert.equal(pairClaude.entries.find((e) => e.scope === "installed" && e.matcher === "IgnPair")?.resolution, "disabled");
+  assert.equal(pairClaude.entries.find((e) => e.scope === "profile" && e.matcher === "SnakePair")?.resolution, "active");
+  assert.equal(pairClaude.entries.find((e) => e.scope === "installed" && e.matcher === "SnakePair")?.resolution, "disabled");
+  assert.equal(pairClaude.entries.find((e) => e.scope === "profile" && e.matcher === "ExactPair")?.resolution, "duplicate");
+  assert.equal(pairClaude.totals.loaded, 4);
+  assert.equal(pairClaude.totals.active, 3);
+  assert.equal(pairClaude.totals.duplicate, 1);
+  assert.equal(pairClaude.totals.disabled, 2);
+
+  assert.equal(pairGrok.entries.find((e) => e.scope === "profile" && e.matcher === "IgnPair")?.resolution, "active");
+  assert.equal(pairGrok.entries.find((e) => e.scope === "installed" && e.matcher === "IgnPair")?.resolution, "disabled");
+  assert.equal(pairGrok.entries.find((e) => e.scope === "profile" && e.matcher === "SnakePair")?.resolution, "duplicate");
+  assert.equal(pairGrok.entries.find((e) => e.scope === "profile" && e.matcher === "ExactPair")?.resolution, "duplicate");
+  assert.equal(pairGrok.totals.loaded, 5);
+  assert.equal(pairGrok.totals.active, 3);
+  assert.equal(pairGrok.totals.duplicate, 2);
+  assert.equal(pairGrok.totals.disabled, 1);
 });

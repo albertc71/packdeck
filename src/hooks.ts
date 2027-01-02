@@ -29,6 +29,7 @@ import {
   antigravityRuns,
   cannotCheckPlugins,
   canonicalHookIdentity,
+  claudeRuns,
   codexRuns,
   comparableHookIdentity,
   comparableMatcher,
@@ -36,6 +37,7 @@ import {
   firstLineGives,
   grokJsonHookNames,
   grokPolicyFiles,
+  grokRuns,
   grokTomlHookNames,
   hookClashName,
   isInterpreterName,
@@ -4882,9 +4884,12 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held, un
   // A yes alone runs nothing, and a still-active copy runs the pack's current hook only while that loaded copy still holds it.
   // Two profiles can each hold a copy, and one that does not stand by runs whatever the other does.
   const copiesIn = (hook: HookRecord, harness: HarnessId) => (loaded.get(hook.id) ?? []).filter((copy) => copy.harness === harness);
-  // Antigravity and Codex ignore a settings hook whose event name they do not take; Codex also ignores flat entries
-  // without a hooks list, and refuses its entire hooks.json when any part fails to parse, though a row's switch says on.
+  // Claude Code, Grok Build, Antigravity and Codex ignore a settings hook whose event name they do not take; Codex
+  // also ignores flat entries without a hooks list, and refuses its entire hooks.json when any part fails to parse,
+  // though a row's switch says on.
   const takes: Partial<Record<HarnessId, (hook: HookRecord) => boolean>> = {
+    claude: (hook) => claudeRuns(hook.rawEvent ?? hook.event),
+    grok: (hook) => grokRuns(hook.rawEvent ?? hook.event),
     antigravity: (hook) => antigravityRuns(hook.rawEvent ?? hook.event),
     codex: (hook) => !refusedCodexHooks.has(hook) && codexRuns(hook.rawEvent ?? hook.event, hook.flatEntry),
   };
@@ -4925,13 +4930,13 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held, un
     emitted.set(row, folders);
     return copy.identity.sha256 === digest;
   };
-  // Three agents read a hook in a way of their own. Claude Code may read a path in its settings unlike Grok Build, which
-  // loads those hooks too. Codex and Antigravity lack some events, and there a pack's hook on one matches nothing, though
-  // the agent's settings may name it. Antigravity also names tools differently, so there a pack's hook has the matcher
-  // Packdeck writes for Antigravity, which is none outside the tool events, and matches nothing where Packdeck has no
-  // tool name to write.
-  type Reading = "everywhere" | "claude" | "codex" | "antigravity";
-  const readingOf = (harness: HarnessId): Reading => (harness === "claude" || harness === "codex" || harness === "antigravity" ? harness : "everywhere");
+  // Four agents read a hook in a way of their own. Claude Code may read a path in its settings unlike Grok Build, which
+  // loads those hooks too, and Grok Build ignores different settings event spellings than Claude Code or Cursor. Codex
+  // and Antigravity lack some events, and there a pack's hook on one matches nothing, though the agent's settings may
+  // name it. Antigravity also names tools differently, so there a pack's hook has the matcher Packdeck writes for
+  // Antigravity, which is none outside the tool events, and matches nothing where Packdeck has no tool name to write.
+  type Reading = "everywhere" | "claude" | "grok" | "codex" | "antigravity";
+  const readingOf = (harness: HarnessId): Reading => (harness === "claude" || harness === "grok" || harness === "codex" || harness === "antigravity" ? harness : "everywhere");
   const eventsIn: Partial<Record<Reading, ReadonlySet<string>>> = { codex: CODEX_EVENTS, antigravity: ANTIGRAVITY_EVENTS };
   const readingsOf = (hook: HookRecord) => [...new Set(readIn(hook).map((s) => readingOf(s.harness)))];
   // Only hooks that share an event and a matcher can be the same, so group the rows before reading their scripts again.
@@ -4939,7 +4944,7 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held, un
     if (isHookFile(hook)) return JSON.stringify([reading]);
     const part = parts.get(hook.id);
     if (part && eventsIn[reading]?.has(part.event ?? "") === false) return null;
-    if (part && (reading === "claude" || reading === "everywhere") && packHookEventRejection(part, reading === "claude" ? "claude" : "grok") !== null) return null;
+    if (part && (reading === "claude" || reading === "grok") && packHookEventRejection(part, reading) !== null) return null;
     const matcher = part && reading === "antigravity" ? antigravityMatcher(hook.matcher) : hook.matcher;
     if (typeof matcher !== "string") return null;
     return JSON.stringify([reading, normalizeHookEvent(hook.rawEvent ?? hook.event), part && reading === "antigravity" && !antigravityHookGrouped(part.event) ? "" : comparableMatcher(matcher)]);

@@ -6,6 +6,7 @@ import { scanAgents } from "./agents.ts";
 import { windowPlugin, type ApplyOptions } from "./apply.ts";
 import { writeProfileFile } from "./codex-profile-file.ts";
 import { scanCommands } from "./commands.ts";
+import { claudeRuns } from "./dedupe.ts";
 import { HARNESSES } from "./harness-registry.ts";
 import { isRefusedCodexHook, scanHooks } from "./hooks.ts";
 import { scanMcpServers } from "./mcp.ts";
@@ -154,7 +155,12 @@ export function profileWindow(home: string, options: ApplyOptions, request: Prof
   };
   const skillsDirs = upward(cwd).filter((folder) => folder !== userHome).map((folder) => path.join(folder, agent === "claude" ? ".claude" : ".agents", "skills"));
   name("Skills in this folder", skillsDirs.flatMap(skillFolders));
-  name("Hooks", outsideParts(scanHooks(homes, home).filter((record) => runs(record, agent) && !(agent === "codex" && isRefusedCodexHook(record))), "hook"));
+  name("Hooks", outsideParts(scanHooks(homes, home).filter((record) =>
+    runs(record, agent)
+    && (agent === "claude"
+      ? record.storage !== "inline-json" || claudeRuns(record.rawEvent ?? record.event)
+      : !isRefusedCodexHook(record)),
+  ), "hook"));
   name("MCP servers", outsideParts(scanMcpServers(homes, home).filter((record) => record.enabled !== false && runs(record, agent)), "mcp"));
   name("Subagents", outsideParts(scanAgents(homes, home).filter((record) => runs(record, agent)), "agent"));
   const instructions = agent === "claude" ? ["CLAUDE.md", "CLAUDE.local.md", path.join(".claude", "CLAUDE.md")] : ["AGENTS.md", "AGENTS.override.md"];

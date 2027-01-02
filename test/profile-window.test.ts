@@ -374,6 +374,39 @@ test("a Codex window omits hooks from a refused ~/.codex/hooks.json while keepin
   assert.deepEqual(await outsideHooks(), ["PreToolUse:Bash:echo codex-extra"]);
 });
 
+// Claude Code ignores settings hooks on misspelled documented events in settings.json and settings.local.json, so the
+// profile window omits them from "Also loaded from outside the profile" while keeping exact accepted and unknown events.
+test("a Claude Code window omits ignored-event hooks in settings.json and settings.local.json while keeping exact and unknown events", async (t) => {
+  const { write, open } = setup(t);
+  const g = (command: string, matcher?: string) => ({ ...(matcher ? { matcher } : {}), hooks: [{ type: "command", command }] });
+
+  write(".claude/settings.json", JSON.stringify({
+    model: "opus",
+    enabledPlugins: { "other@market": true },
+    hooks: {
+      Posttooluse: [g("echo ignored-wrong", "Edit")],
+      post_tool_use: [g("echo ignored-snake", "Edit")],
+      " PreToolUse ": [g("echo ignored-padded", "Bash")],
+      PostToolUse: [g("echo exact-main", "Edit")],
+      CustomEvent: [g("echo unknown-main")],
+    },
+  }));
+  write(".claude/settings.local.json", JSON.stringify({
+    hooks: {
+      STOP: [g("echo ignored-stop")],
+      Permissionrequest: [g("echo ignored-perm")],
+      Stop: [g("echo exact-local")],
+    },
+  }));
+
+  const { status, stdout, stderr } = await open("claude");
+  assert.equal(status, 0, stderr);
+  assert.deepEqual(
+    outsideNames(JSON.parse(stdout), "Hooks").sort(),
+    ["CustomEvent:*:echo unknown-main", "PostToolUse:Edit:echo exact-main", "Stop:*:echo exact-local"],
+  );
+});
+
 test("an unreadable agent folder exits 1 for both printed launch-cmd --profile and --launch", { skip: readsEverything }, async (t) => {
   const { home, project, engine, packdeck } = setup(t);
   const before = engine.previewTerminalLaunch({

@@ -7,7 +7,7 @@ import { antigravitySwitchPreview, profileFilePreview } from "./apply.ts";
 import { approvedNow, loadApprovals, type Approval } from "./approvals.ts";
 import { commandPublications, projectedCommands, type ProfileCommand } from "./command-publication.ts";
 import { givenHarnesses } from "./copy-switches.ts";
-import { AGENT_ROOTS, antigravityCopyHooks, antigravityRuns, buildApplyDedupePlan, codexRuns, comparableHookIdentity, formerAntigravityCopies, homeWrittenOut, HOOK_ROOTS, isInterpreterName, normalizeLauncher, qualifyPackHookWords, type DedupeWarning } from "./dedupe.ts";
+import { AGENT_ROOTS, antigravityCopyHooks, antigravityRuns, buildApplyDedupePlan, claudeRuns, codexRuns, comparableHookIdentity, formerAntigravityCopies, grokRuns, homeWrittenOut, HOOK_ROOTS, isInterpreterName, normalizeLauncher, qualifyPackHookWords, type DedupeWarning } from "./dedupe.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { agentName, HARNESSES, harnessSpec, isAgentNamed, loadsSkillAt, reloadLine } from "./harness-registry.ts";
 import { antigravityExcludes, auditSettingsReader, buildInstalledInventory, CODEX_DESCRIPTION_CHARS, CODEX_OMITS_DESCRIPTIONS, codexPluginSkillFile, codexPluginSkillName, isExactExcludeMatch, profileCopiesHeldOff, readCodexSkillDescriptions } from "./harness-state.ts";
@@ -1864,6 +1864,9 @@ function addWorkspaceHooksFromObject(
         const { claude, everywhere } = hookHome({ command, sourceFile: filePath, shell: h.shell, env: h.env, explicitArgv: !!argv });
         for (const harness of readers) {
           const reading = harness === "claude" && relDir === ".claude" ? claude : everywhere;
+          const ignored =
+            (harness === "claude" && !claudeRuns(event)) ||
+            (harness === "grok" && !grokRuns(event));
           pushToMap(entriesByHarness, harness, {
             id: `ws:${harness}:hook:${relDir}:${fileName}:${event}:${gIdx}:${hIdx}`,
             identityKey: hookIdentityKey(event, matcher, kind, target, { argv, home: command !== undefined ? reading : undefined }),
@@ -1874,7 +1877,8 @@ function addWorkspaceHooksFromObject(
             sourcePath: filePath,
             rootId: `ws:${relDir}`,
             precedenceRank,
-            eligible: true,
+            eligible: !ignored,
+            ...(ignored ? { ineligibleResolution: "disabled" as const, statusDetail: `${agentName(harness)} ignores ${formatIgnoredEvent(event)} in settings` } : {}),
             event,
             ...(matcher ? { matcher } : {}),
             commandSummary: display.summary,
@@ -2452,19 +2456,23 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions,
       const state = hook.states.find((s) => s.harness === harness);
       if (!state && !hook.harnesses.includes(harness)) continue;
       const rank = hook.enforced ? 0 : 20 + (hookOrder.get(hook.rootId) ?? 5);
-      // Antigravity and Codex ignore a settings hook whose event name they do not take; Codex also refuses its entire
-      // hooks.json when any part fails to parse. Antigravity can still run UserPromptSubmit from an Agent Plugins copy,
-      // handled in antigravityCopies below.
+      // Claude Code, Grok Build, Antigravity and Codex ignore a settings hook whose event name they do not take; Codex
+      // also refuses its entire hooks.json when any part fails to parse. Antigravity can still run UserPromptSubmit from
+      // an Agent Plugins copy, handled in antigravityCopies below.
       const writtenEvent = hook.rawEvent ?? hook.event;
       const refusedCodex = !hook.enforced && harness === "codex" && isRefusedCodexHook(hook);
       const ignored =
-        !hook.enforced &&
         !refusedCodex &&
-        ((harness === "antigravity" && hook.storage === "inline-json" && !antigravityRuns(writtenEvent)) ||
+        ((harness === "antigravity" && !hook.enforced && hook.storage === "inline-json" && !antigravityRuns(writtenEvent)) ||
           (harness === "codex" &&
+            !hook.enforced &&
             (hook.storage === "inline-json" || isCodexConfigTomlHook(hook)) &&
-            !codexRuns(writtenEvent)));
-      const eligible = hook.enforced ? true : (!refusedCodex && !ignored && !hook.quarantined && !hook.stashed && (state?.status === "on" || (isCodexConfigTomlHook(hook) && state?.status === "read-only")));
+            !codexRuns(writtenEvent)) ||
+          (harness === "claude" && !hook.enforced && hook.storage === "inline-json" && !claudeRuns(writtenEvent)) ||
+          (harness === "grok" &&
+            (hook.storage === "inline-json" || hook.storage === "inline-toml" || hook.storage === "policy") &&
+            !grokRuns(writtenEvent)));
+      const eligible = !refusedCodex && !ignored && (hook.enforced || (!hook.quarantined && !hook.stashed && (state?.status === "on" || (isCodexConfigTomlHook(hook) && state?.status === "read-only"))));
       const statusDetail = hook.enforced
         ? (hook.policyReason ?? "Enforced by policy")
         : (state?.detail ?? (!eligible ? (hook.quarantined ? "Quarantined" : hook.stashed ? "Stashed" : "Off") : undefined));
@@ -2472,9 +2480,9 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions,
         refusedCodex && !hook.quarantined && !hook.stashed
           ? `Codex could not read ${hook.sourceFile}`
           : ignored && (harness === "antigravity" || (!hook.quarantined && !hook.stashed))
-            ? harness === "codex"
-              ? `Codex ignores ${formatIgnoredEvent(writtenEvent)} in settings`
-              : `Antigravity ignores ${writtenEvent} in settings`
+            ? harness === "antigravity"
+              ? `Antigravity ignores ${writtenEvent} in settings`
+              : `${agentName(harness)} ignores ${formatIgnoredEvent(writtenEvent)} in settings`
             : undefined;
       const { claude, everywhere } = hookHome(hook);
       const reading = harness === "claude" && hook.rootId === "claude" ? claude : everywhere;
