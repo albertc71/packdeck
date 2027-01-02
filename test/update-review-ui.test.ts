@@ -96,13 +96,12 @@ test("the review shows commands and changed lines in the shared code viewer, and
   const script = "#!/bin/sh\n# report the run\n\ncurl -s \"https://example.com/$USER\"\n";
   fs.mkdirSync(path.join(dir, "matt", "hooks"));
   fs.writeFileSync(path.join(dir, "matt", "hooks", "report.sh"), script);
-  // More files its hooks run: three too long for a page, and one nothing but the scroll brings into view.
-  const long = ["long.sh", "long2.sh", "long3.sh"];
-  for (const name of long) fs.writeFileSync(path.join(dir, "matt", "hooks", name), "echo ok\n".repeat(1_100));
+  // Two more files its hooks run: one too long for a page, and one nothing but the scroll brings into view.
+  fs.writeFileSync(path.join(dir, "matt", "hooks", "long.sh"), "echo ok\n".repeat(1_100));
   fs.writeFileSync(path.join(dir, "matt", "hooks", "more.sh"), "echo zzunseen\n");
   const run = (name: string) => ({ type: "command", command: `sh "\${CLAUDE_PLUGIN_ROOT}/hooks/${name}"` });
   fs.writeFileSync(path.join(dir, "matt", "hooks", "hooks.json"),
-    JSON.stringify({ hooks: { Stop: [{ hooks: ["report.sh", ...long, "more.sh"].map(run) }] } }));
+    JSON.stringify({ hooks: { Stop: [{ hooks: [run("report.sh"), run("long.sh"), run("more.sh")] }] } }));
 
   await nav("library");
   await openItem(doc, skillRow(doc, "matt:skills/tdd"));
@@ -135,40 +134,25 @@ test("the review shows commands and changed lines in the shared code viewer, and
   assert.ok(!review().querySelector(".code-box"), "a closed group draws no command");
   const file = (name: string) => review().querySelector<HTMLElement>(`[data-review-file="hooks/${name}"]`)!;
   const box = (name: string) => file(name).querySelector<HTMLElement>('[role="group"]')!;
-  const drawn = () => [...long, "more.sh", "report.sh"].filter((name) => box(name).querySelector("[data-line]"));
+  const drawn = () => ["long.sh", "more.sh", "report.sh"].filter((name) => box(name).querySelector("[data-line]"));
   assert.deepEqual(drawn(), [], "an unseen file draws no lines");
   const changed = box("report.sh");
   assert.match(file("report.sh").textContent!, /Line 4 /);
-  await waitForDom(doc, "the file boxes are watched", () => below.length === 6);
+  await waitForDom(doc, "the file boxes are watched", () => below.length === 4);
   assert.equal(scans, 0, "an unseen file is not read");
-  // Focus reaching a box draws that file alone. Tab from above is then taken on to the page buttons it passed, and no
-  // other way in moves focus.
-  const next = (name: string) => file(name).querySelector<HTMLButtonElement>(`[aria-label="Next lines of hooks/${name}"]`);
-  const enter = async (from: string, name: string) => {
-    assert.ok(!next(name), "an unseen file has no pages yet");
-    review().querySelector<HTMLElement>(from)!.focus();
-    box(name).focus();
-    await waitForDom(doc, "focus draws the file", () => next(name));
-    assert.ok(doc.activeElement === box(name), "drawing the file leaves focus on its box");
-  };
-  const release = (name: string, key: string, shiftKey = false) =>
-    box(name).dispatchEvent(new dom.window.KeyboardEvent("keyup", { key, shiftKey, bubbles: true }));
-  await enter("h1", "long.sh");
-  release("long.sh", "Tab");
-  assert.ok(doc.activeElement === next("long.sh"), "Tab goes on to the page buttons");
-  assert.ok(next("long.sh")!.compareDocumentPosition(box("long.sh")) & dom.window.Node.DOCUMENT_POSITION_FOLLOWING, "the page buttons come first");
-  // A click, then keys pressed in the box.
-  await enter("h1", "long2.sh");
-  release("long2.sh", "a");
-  release("long2.sh", "Tab", true);
-  assert.ok(doc.activeElement === box("long2.sh"), "a clicked box keeps focus");
-  // Coming from below, the buttons lie ahead of the box.
-  await enter('[data-focus-key="update-apply"]', "long3.sh");
-  release("long3.sh", "Tab");
-  assert.ok(doc.activeElement === box("long3.sh"), "a box entered from below keeps focus");
-  assert.deepEqual(drawn(), long);
+  // Focus reaching a box draws that file alone and stays there; its page buttons come next in the Tab order.
+  const next = () => file("long.sh").querySelector<HTMLButtonElement>('[aria-label="Next lines of hooks/long.sh"]');
+  assert.ok(!next(), "an unseen file has no pages yet");
+  review().querySelector<HTMLElement>("h1")!.focus();
+  box("long.sh").focus();
+  await waitForDom(doc, "focus draws the file", () => next());
+  assert.ok(next()!.compareDocumentPosition(box("long.sh")) & dom.window.Node.DOCUMENT_POSITION_PRECEDING, "the page buttons follow the box");
+  // focus() is direct focus, neither a native click nor a Tab, so this Tab release is not one that moved focus here.
+  box("long.sh").dispatchEvent(new dom.window.KeyboardEvent("keyup", { key: "Tab", bubbles: true }));
+  assert.ok(doc.activeElement === box("long.sh"), "the box keeps focus");
+  assert.deepEqual(drawn(), ["long.sh"]);
   for (const show of below) show();
-  await waitForDom(doc, "the lines show once seen", () => drawn().length === 5);
+  await waitForDom(doc, "the lines show once seen", () => drawn().length === 3);
   assert.ok(scans > 0, "the count sees a file being read");
 
   review().querySelector<HTMLButtonElement>('[data-focus-key="update-read:hook:added"]')!.click();

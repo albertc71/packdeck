@@ -92,7 +92,7 @@ const SIGN = { removed: ["-", "text-warning-foreground", "Removed line"], added:
 
 const NO_FLAGS: LineFlag[] = []
 
-// A box below the fold reads and draws its lines once it comes into view or the keyboard reaches it, so however many
+// A box below the fold reads and draws its lines once it comes into view or takes focus, so however many
 // files a pack runs, opening the review draws only those on screen.
 function useSeen(later: boolean) {
   const box = React.useRef<HTMLDivElement>(null)
@@ -112,32 +112,12 @@ function Rows({ path, rows, flags = NO_FLAGS, later = false }: { path: string; r
   const pages = read?.pages ?? []
   const [turned, setTurned] = React.useState(0)
   const at = Math.max(0, Math.min(turned, pages.length - 1))
-  // A file is cut into pages only once it is read, so its page buttons can appear after the keyboard is already on its
-  // box. Where Tab brought it there from above, releasing the key goes on to the button it would have met first. A click
-  // or other direct focus stays where it was put.
-  const passed = React.useRef(false)
-  const next = React.useRef<HTMLButtonElement>(null)
-  const enter = (event: React.FocusEvent<HTMLElement>) => {
-    const from = event.relatedTarget as Node | null
-    passed.current = !seen && !!from && !!(from.compareDocumentPosition(event.currentTarget) & 4 /* Node.DOCUMENT_POSITION_FOLLOWING */)
-    ready()
-  }
-  const arrived = (event: React.KeyboardEvent) => {
-    if (event.key === "Tab" && !event.shiftKey && passed.current) next.current?.focus()
-  }
   const flagged = new Set(flags.map((flag) => flag.line))
   const digits = String(Math.max(0, ...rows.map((row) => (row.right ?? row.left)!.n))).length
   return (
     <>
-      {pages.length > 1 ? (
-        <div className="flex flex-wrap items-center gap-2 px-3 py-1.5 text-xs">
-          <Button type="button" size="sm" variant="outline" aria-label={`Previous lines of ${path}`} disabled={at === 0} onClick={() => setTurned(at - 1)}>Previous lines</Button>
-          <Button ref={next} type="button" size="sm" variant="outline" aria-label={`Next lines of ${path}`} disabled={at === pages.length - 1} onClick={() => setTurned(at + 1)}>Next lines</Button>
-          <span aria-live="polite">{`Page ${at + 1} of ${pages.length}`}</span>
-        </div>
-      ) : null}
       {read?.note ? <p className="px-3 py-1 text-xs text-muted-foreground">{read.note}</p> : null}
-      <div key={at} ref={box} onFocus={enter} onKeyUp={arrived} role="group" aria-label={`Changed lines of ${path}`} tabIndex={0} className="code-text max-h-72 overflow-auto py-1 outline-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
+      <div key={at} ref={box} onFocus={ready} role="group" aria-label={`Changed lines of ${path}`} tabIndex={0} className="code-text max-h-72 overflow-auto py-1 outline-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
         style={{ "--code-gutter": `${digits}ch`, minHeight: read ? undefined : `min(${rows.length * 1.5}em, 18rem)` } as React.CSSProperties} onCopy={(event) => copySource(event)} onKeyDown={selectAllWithin}>
         {read && read.pages[at].map(({ row, from, to }, index) => {
           const line = (row.right ?? row.left)!
@@ -168,6 +148,14 @@ function Rows({ path, rows, flags = NO_FLAGS, later = false }: { path: string; r
           )
         })}
       </div>
+      {/* Below the box: a file may be cut into pages only as focus lands on it, and Tab still meets the buttons next. */}
+      {pages.length > 1 ? (
+        <div className="flex flex-wrap items-center gap-2 px-3 py-1.5 text-xs">
+          <Button type="button" size="sm" variant="outline" aria-label={`Previous lines of ${path}`} disabled={at === 0} onClick={() => setTurned(at - 1)}>Previous lines</Button>
+          <Button type="button" size="sm" variant="outline" aria-label={`Next lines of ${path}`} disabled={at === pages.length - 1} onClick={() => setTurned(at + 1)}>Next lines</Button>
+          <span aria-live="polite">{`Page ${at + 1} of ${pages.length}`}</span>
+        </div>
+      ) : null}
       {flags.length ? <div className="px-3 py-1.5"><FlagNotes flags={flags} /></div> : null}
     </>
   )
