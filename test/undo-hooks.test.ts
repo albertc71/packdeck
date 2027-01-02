@@ -411,6 +411,38 @@ test("Undo refreshes an unchanged Grok Build folder and rebases unchanged journa
     fs.writeFileSync(beside.stateFile, left);
     beside.engine.plugins.undo(beside.third.id);
   });
+
+  await t.test("Packdeck's own update of an earlier Codex record lets Undo refresh an unchanged journal and unwind earlier sets, while an outside edit before that update still refuses", { skip: readsEverything }, (t) => {
+    for (const update of ["dedupe", "on-other"] as const) {
+      const beside = setupCodexJournal(t, true);
+      const codexConfig = path.join(beside.root, ".codex/config.toml");
+      const configBefore = fs.readFileSync(codexConfig, "utf8");
+      assert.equal(codexKey(JSON.parse(fs.readFileSync(beside.stateFile, "utf8")) as Journal).wrote, undefined);
+      if (update === "dedupe") beside.engine.dedupe({ fix: true });
+      else beside.engine.on("Other");
+      assert.equal(fs.readFileSync(codexConfig, "utf8"), configBefore, `${update}: config.toml unchanged`);
+      assert.equal(codexKey(JSON.parse(fs.readFileSync(beside.stateFile, "utf8")) as Journal).wrote, "true", `${update}: wrote backfilled`);
+      beside.write(beside.grokSettings, JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: `"${beside.ownA}"` }] }] } }));
+      const hooksFile = path.join(beside.grokPlugin, "hooks/hooks.json");
+      const hooksBefore = fs.readFileSync(hooksFile, "utf8");
+      beside.engine.plugins.undo(beside.third.id);
+      assert.notEqual(fs.readFileSync(hooksFile, "utf8"), hooksBefore, `${update}: Grok standby hook refreshed`);
+      beside.engine.plugins.undo(beside.second.id);
+      beside.engine.plugins.undo(beside.first.id);
+      assert.equal(fs.existsSync(beside.grokPlugin), false, `${update}: full chain undone`);
+    }
+
+    const tamperedBefore = setupCodexJournal(t, true);
+    const state = JSON.parse(fs.readFileSync(tamperedBefore.stateFile, "utf8")) as Journal;
+    codexKey(state).wrote = "true";
+    fs.writeFileSync(tamperedBefore.stateFile, JSON.stringify(state, null, 2) + "\n");
+    tamperedBefore.engine.dedupe({ fix: true });
+    tamperedBefore.write(tamperedBefore.grokSettings, JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: `"${tamperedBefore.ownA}"` }] }] } }));
+    const hooksFile = path.join(tamperedBefore.grokPlugin, "hooks/hooks.json");
+    const hooksBefore = fs.readFileSync(hooksFile, "utf8");
+    assert.throws(() => tamperedBefore.engine.plugins.undo(tamperedBefore.third.id), /state\.json changed after this set/);
+    assert.equal(fs.readFileSync(hooksFile, "utf8"), hooksBefore);
+  });
 });
 
 // History and Undo: identical contents alone do not make a Grok Build folder Packdeck's to replace.
