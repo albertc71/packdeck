@@ -7,6 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { resolveLinks } from "./resolve-links.ts";
+import { blockedCodeOf, markBlockedCode } from "./profile-window.ts";
 import { PackdeckError } from "./store.ts";
 import { inStorePackage, outsidePackageWindow } from "./store-package.ts";
 import {
@@ -589,10 +590,11 @@ export function buildTerminalLaunchPreview(opts: BuildPreviewOptions): TerminalL
     if (!normalized) {
       throw new PackdeckError(
         `Unknown harness CLI "${opts.harness}". Choose one of: grok, claude, codex, agy (antigravity), pi, copilot, kimi, opencode.`,
+        "INVALID_USAGE",
       );
     }
     if (offered && !offered.includes(normalized)) {
-      throw new PackdeckError(`Packdeck can open a profile in Claude Code or Codex, not in ${getTerminalHarnessSpec(normalized).label}.`);
+      throw new PackdeckError(`Packdeck can open a profile in Claude Code or Codex, not in ${getTerminalHarnessSpec(normalized).label}.`, "INVALID_USAGE");
     }
     selectedId = normalized;
   } else {
@@ -609,7 +611,7 @@ export function buildTerminalLaunchPreview(opts: BuildPreviewOptions): TerminalL
     ? (terminalEnv.terminals.find((item) => item.id === opts.terminalId) ?? null)
     : (terminalEnv.terminals[0] ?? null);
   if (opts.terminalId && !terminal) {
-    throw new PackdeckError(`Native terminal "${opts.terminalId}" is not available on this computer.`);
+    throw new PackdeckError(`Native terminal "${opts.terminalId}" is not available on this computer.`, "NOT_FOUND");
   }
 
   const workspace = resolveWorkspaceDirectory(opts.cwd, {
@@ -621,10 +623,10 @@ export function buildTerminalLaunchPreview(opts: BuildPreviewOptions): TerminalL
   const defaultPrompt = defaultTestPrompt(opts.targetInfo);
   const rawPrompt = opts.prompt !== undefined ? opts.prompt : defaultPrompt;
   if (rawPrompt.includes("\0")) {
-    throw new PackdeckError("Test prompt cannot contain NUL characters.");
+    throw new PackdeckError("Test prompt cannot contain NUL characters.", "INVALID_USAGE");
   }
   if (rawPrompt.length > MAX_PROMPT_CHARS) {
-    throw new PackdeckError(`Test prompt exceeds the ${MAX_PROMPT_CHARS} character limit.`);
+    throw new PackdeckError(`Test prompt exceeds the ${MAX_PROMPT_CHARS} character limit.`, "INVALID_USAGE");
   }
 
   const window = opts.targetInfo.kind === "profile" ? opts.profileCommand!(selectedId, workspace.cwd) : null;
@@ -636,10 +638,10 @@ export function buildTerminalLaunchPreview(opts: BuildPreviewOptions): TerminalL
   const command = opts.command !== undefined ? opts.command : generatedCommand;
 
   if (command.includes("\0")) {
-    throw new PackdeckError("Command cannot contain NUL characters.");
+    throw new PackdeckError("Command cannot contain NUL characters.", "INVALID_USAGE");
   }
   if (command.length > MAX_COMMAND_CHARS) {
-    throw new PackdeckError(`Command exceeds the ${MAX_COMMAND_CHARS} character limit.`);
+    throw new PackdeckError(`Command exceeds the ${MAX_COMMAND_CHARS} character limit.`, "INVALID_USAGE");
   }
 
   const inactiveHint = harness.inactiveHint ?? null;
@@ -675,6 +677,13 @@ export function buildTerminalLaunchPreview(opts: BuildPreviewOptions): TerminalL
     terminalId: terminal?.id ?? null,
   });
 
+  const profile = window
+    ? { name: opts.targetInfo.name, outside: window.outside, blocked: window.blocked, notices: window.notices }
+    : undefined;
+  if (profile && window?.blocked) {
+    markBlockedCode(profile, blockedCodeOf(window) ?? "REFUSED");
+  }
+
   return {
     platform,
     target: {
@@ -700,7 +709,7 @@ export function buildTerminalLaunchPreview(opts: BuildPreviewOptions): TerminalL
     launchUnavailableReason: window?.blocked ?? gate.reason,
     warnings,
     previewHash,
-    ...(window ? { profile: { name: opts.targetInfo.name, outside: window.outside, blocked: window.blocked, notices: window.notices } } : {}),
+    ...(profile ? { profile } : {}),
   };
 }
 
@@ -734,9 +743,9 @@ export async function executeTerminalLaunch(opts: ExecuteLaunchOptions): Promise
     command: preview.command,
   });
 
-  if (preview.profile?.blocked) throw new PackdeckError(preview.profile.blocked);
+  if (preview.profile?.blocked) throw new PackdeckError(preview.profile.blocked, blockedCodeOf(preview.profile) ?? "REFUSED");
   if (!gate.allowed || !preview.terminal) {
-    throw new PackdeckError(gate.reason ?? "Terminal launch was refused.");
+    throw new PackdeckError(gate.reason ?? "Terminal launch was refused.", "REFUSED");
   }
 
   const env = opts.env ?? process.env;

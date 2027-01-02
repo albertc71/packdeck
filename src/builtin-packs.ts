@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { PACKDECK_TOOLS_ID, type BuiltinPackStatus } from "./builtin-pack-contract.ts";
 import { packDir } from "./paths.ts";
 import { removeTree } from "./remove-tree.ts";
 import { bindLostCopySlot, commitRecoveredPack, copyFilesProblem, inspectCopyFiles, type PackSlotBinding } from "./pack-recovery.ts";
@@ -8,7 +9,7 @@ import { checkPackSlot, describePack, ensureHome, loadPacks, PackdeckError } fro
 import { atomicWrite } from "./transaction.ts";
 import type { PackRecord } from "./types.ts";
 
-export const PACKDECK_TOOLS_ID = "builtin:packdeck-tools";
+export { PACKDECK_TOOLS_ID, type BuiltinPackStatus };
 export const BUILTIN_SOURCE = "built into Packdeck";
 export const BUILTIN_AUTHOR = "Packdeck";
 
@@ -165,18 +166,91 @@ export function builtinVersion(files: Record<string, string>): string {
   return hash.digest("hex");
 }
 
+// Read-only status of a shipped built-in pack in the user's library, distinguishing absent, up-to-date, outdated,
+// missing-files recovery, and unowned/symlinked slot problems without touching disk.
+export function builtinPackStatus(home: string, id: string, packs?: PackRecord[]): BuiltinPackStatus {
+  const files = builtinPackFiles(id);
+  if (!files) throw new PackdeckError(`unknown built-in pack ${id}; built-in packs: ${Object.keys(BUILTIN_PACKS).join(", ")}`, "INVALID_USAGE");
+  const shippedVersion = builtinVersion(files);
+  const skills = Object.keys(files)
+    .filter((relative) => relative.endsWith("/SKILL.md"))
+    .map((relative) => relative.split("/")[0])
+    .sort();
+  const existing = (packs ?? loadPacks(home)).find((pack) => pack.id === id);
+  if (!existing) {
+    return { id, state: "not-installed", installedVersion: null, shippedVersion, skills };
+  }
+  const outdated = existing.version !== shippedVersion || existing.source !== BUILTIN_SOURCE;
+  const fileState = inspectCopyFiles(home, existing);
+  if (fileState.kind === "invalid" || fileState.kind === "unreadable" || fileState.kind === "unexpected") {
+    return {
+      id,
+      state: "problem",
+      installedVersion: existing.version ?? null,
+      shippedVersion,
+      skills,
+      message: copyFilesProblem(existing.id, fileState).message,
+    };
+  }
+  if (fileState.kind === "partial") {
+    if (outdated) {
+      return {
+        id,
+        state: "update-available",
+        installedVersion: existing.version ?? null,
+        shippedVersion,
+        skills,
+      };
+    }
+    return {
+      id,
+      state: "problem",
+      installedVersion: existing.version ?? null,
+      shippedVersion,
+      skills,
+      message: copyFilesProblem(existing.id, fileState).message,
+    };
+  }
+  if (fileState.kind === "gone") {
+    return {
+      id,
+      state: "files-missing",
+      installedVersion: existing.version ?? null,
+      shippedVersion,
+      skills,
+      message: `${existing.id}'s files are missing from the library.`,
+    };
+  }
+  if (outdated) {
+    return {
+      id,
+      state: "update-available",
+      installedVersion: existing.version ?? null,
+      shippedVersion,
+      skills,
+    };
+  }
+  return { id, state: "installed", installedVersion: existing.version ?? null, shippedVersion, skills };
+}
+
 export function addBuiltinPack(home: string, id: string): PackRecord & { updated?: boolean } {
   const files = builtinPackFiles(id);
-  if (!files) throw new PackdeckError(`unknown built-in pack ${id}; built-in packs: ${Object.keys(BUILTIN_PACKS).join(", ")}`);
+  if (!files) throw new PackdeckError(`unknown built-in pack ${id}; built-in packs: ${Object.keys(BUILTIN_PACKS).join(", ")}`, "INVALID_USAGE");
   ensureHome(home);
   const version = builtinVersion(files);
   const existing = loadPacks(home).find((pack) => pack.id === id);
   let restoreBinding: PackSlotBinding | null = null;
-  if (existing && existing.version === version && existing.source === BUILTIN_SOURCE) {
+  if (existing) {
     const state = inspectCopyFiles(home, existing);
-    if (state.kind === "present") return existing;
-    if (state.kind !== "gone") throw copyFilesProblem(existing.id, state);
-    restoreBinding = bindLostCopySlot(home, existing);
+    const upToDate = existing.version === version && existing.source === BUILTIN_SOURCE;
+    if (state.kind === "invalid" || state.kind === "unreadable" || state.kind === "unexpected") {
+      throw copyFilesProblem(existing.id, state);
+    }
+    if (upToDate) {
+      if (state.kind === "present") return existing;
+      if (state.kind !== "gone") throw copyFilesProblem(existing.id, state);
+      restoreBinding = bindLostCopySlot(home, existing);
+    }
   }
   const target = packDir(home, id);
   const temporary = fs.mkdtempSync(path.join(path.resolve(home), ".builtin-"));

@@ -4,7 +4,7 @@ import path from "node:path";
 import { applyAfterMove, type ApplyOptions } from "./apply.ts";
 import { AGENTS, PACKDECK_WRITES_FOR, RULES } from "./compatibility.ts";
 import { commandPublications } from "./command-publication.ts";
-import { couldNotOpen, folderEntries, leftOutItem } from "./closed-folders.ts";
+import { closedFolderCliCode, couldNotOpen, folderEntries, leftOutItem } from "./closed-folders.ts";
 import { codexCopy, type DedupeWarning } from "./dedupe.ts";
 import { frontMatterText } from "./front-matter.ts";
 import { agentName, HARNESSES, reloadLine } from "./harness-registry.ts";
@@ -773,35 +773,37 @@ function switchCommand(
 ): CommandSwitch {
   const qState = commandQuarantineState(options.homes, home, id);
   const closed = leftOutItem(options.homes, id);
-  if (closed) throw new PackdeckError(`${couldNotOpen(closed)}, so it cannot switch the slash commands in it`);
+  if (closed) throw new PackdeckError(`${couldNotOpen(closed)}, so it cannot switch the slash commands in it`, closedFolderCliCode(closed));
   if (id.endsWith("#quarantined") || qState?.status === "occupied" || (enabled && qState?.status === "unverified")) {
     const baseId = id.endsWith("#quarantined") ? id.slice(0, -"#quarantined".length) : id;
     const baseState = commandQuarantineState(options.homes, home, baseId);
     if (baseState?.status === "occupied") {
       throw new PackdeckError(
         `cannot toggle command ${id}: ${id.endsWith("#quarantined") ? QUARANTINE_CONFLICT_BACKUP_DETAIL : QUARANTINE_CONFLICT_LIVE_DETAIL}`,
+        "CONFLICT",
       );
     }
     if (enabled && baseState?.status === "unverified") {
       throw new PackdeckError(
         `cannot restore command ${id}: cannot verify restore route (${baseState.reason ?? "ancestor is linked or unreadable"})`,
+        "REFUSED",
       );
     }
   }
   const target = scanCommands(options.homes, home).find((item) => item.id === id);
-  if (!target) throw new PackdeckError(`no slash command found: ${id}`);
+  if (!target) throw new PackdeckError(`no slash command found: ${id}`, "NOT_FOUND");
   if (target.sourceKind !== "installed") {
-    throw new PackdeckError(`library command ${target.slashName} is managed through profiles, not direct toggling`);
+    throw new PackdeckError(`library command ${target.slashName} is managed through profiles, not direct toggling`, "REFUSED");
   }
   if (target.isSymlink && !target.quarantined) {
-    throw new PackdeckError(`cannot toggle linked command ${target.slashName}: Packdeck leaves symbolic links untouched`);
+    throw new PackdeckError(`cannot toggle linked command ${target.slashName}: Packdeck leaves symbolic links untouched`, "REFUSED");
   }
 
   const allowRoots = [...new Set([...options.allowRoots, ...entityAllowRoots(options.homes)])];
   if (!enabled) {
     if (target.quarantined) return { command: target, changed: false, effects: [] };
     if (loadEntityQuarantine(home).some((item) => item.entityKind === "command" && item.id === target.id)) {
-      throw new PackdeckError(`cannot disable ${target.slashName}: a quarantined backup already exists at that path; restore or remove the conflict first`);
+      throw new PackdeckError(`cannot disable ${target.slashName}: a quarantined backup already exists at that path; restore or remove the conflict first`, "CONFLICT");
     }
     quarantineEntity(
       home,
@@ -824,7 +826,7 @@ function switchCommand(
   } else {
     if (!target.quarantined) return { command: target, changed: false, effects: [] };
     const entry = loadEntityQuarantine(home).find((item) => item.entityKind === "command" && item.id === target.id);
-    if (!entry) throw new PackdeckError(`no quarantined command record found for ${target.id}`);
+    if (!entry) throw new PackdeckError(`no quarantined command record found for ${target.id}`, "NOT_FOUND");
     restoreQuarantinedEntity(home, entry, allowRoots);
   }
 
@@ -866,14 +868,14 @@ export function readCommandSource(homes: Homes, home: string, id: string): Comma
     const resolved = resolveInstalledCommandFile(homes, spec.packId, relative, entityAllowRoots(homes));
     if (!resolved) {
       if (commandQuarantineState(homes, home, id)?.status === "occupied") {
-        throw new PackdeckError(`command ${id}: ${QUARANTINE_CONFLICT_LIVE_DETAIL} (recreated path is linked or not a plain markdown file)`);
+        throw new PackdeckError(`command ${id}: ${QUARANTINE_CONFLICT_LIVE_DETAIL} (recreated path is linked or not a plain markdown file)`, "CONFLICT");
       }
-      throw new PackdeckError(`command ${id} is outside allowed command folders, linked, or not a plain markdown file`);
+      throw new PackdeckError(`command ${id} is outside allowed command folders, linked, or not a plain markdown file`, "REFUSED");
     }
     bytes = safeReadPlainBytes(resolved.file, spec.relativeBase, MAX_COMMAND_BYTES);
   }
-  if (!command) throw new PackdeckError(`no slash command found: ${id}`);
-  if (!bytes) throw new PackdeckError(`command ${id} is missing, linked, or too large to preview`);
-  if (sha256Buffer(bytes) !== command.sha256) throw new PackdeckError(`command ${id} changed while it was being read`);
+  if (!command) throw new PackdeckError(`no slash command found: ${id}`, "NOT_FOUND");
+  if (!bytes) throw new PackdeckError(`command ${id} is missing, linked, or too large to preview`, "REFUSED");
+  if (sha256Buffer(bytes) !== command.sha256) throw new PackdeckError(`command ${id} changed while it was being read`, "CONFLICT");
   return { command, content: bytes.toString("utf8") };
 }

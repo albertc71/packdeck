@@ -44,7 +44,7 @@ test("CLI previews without changing settings and rejects a noninteractive apply"
   assert.equal(shown.status, 0, shown.stderr);
   const { sha256 } = JSON.parse(shown.stdout);
   const refused = run(...translate, spec, "--apply", "--hash", sha256);
-  assert.equal(refused.status, 1, refused.stderr);
+  assert.equal(refused.status, 4, refused.stderr);
   assert.match(refused.stderr, /needs an interactive terminal/);
   assert.deepEqual(Object.values(files).map((file) => fs.readFileSync(file, "utf8")), Object.values(current));
 });
@@ -57,7 +57,7 @@ test("terminal preview, decline, exact-byte yes, installed inventory and Restore
   const { sha256 } = JSON.parse(shown.stdout);
   const settings = () => Object.values(files).map((file) => fs.readFileSync(file, "utf8"));
   const no = await terminal([...translate, spec, "--apply", "--hash", sha256], env, "no");
-  assert.equal(no.status, 1, no.text);
+  assert.equal(no.status, 4, no.text);
   assert.match(no.text, /nothing was written/);
   assert.deepEqual(settings(), Object.values(current));
   const yes = await terminal([...translate, spec, "--apply", "--hash", sha256], env, "yes");
@@ -91,7 +91,7 @@ test("the spec is read from a folder reached through a link, and refused when it
   assert.equal(JSON.parse(shown.stdout).specSha256, createHash("sha256").update(linearSpec).digest("hex"));
   fs.symlinkSync(path.join(specs, "linear.json"), spec, "file");
   const refused = run(...translate, spec, "--json");
-  assert.equal(refused.status, 1, refused.stdout);
+  assert.equal(refused.status, 4, refused.stdout);
   assert.match(refused.stderr, /must be a plain file, not a link/);
 });
 
@@ -121,7 +121,7 @@ test("a package runner is written by its own name, and only when its link leads 
   const opencode = shown.writes.find((write) => write.harness === "opencode")!.added;
   assert.ok(opencode.includes(JSON.stringify([path.join(tools, "bunx"), "@modelcontextprotocol/server-filesystem@2025.8.21", "/workspace"])), opencode);
   const fetch = preview("fetch", "uvx", ["mcp-server-fetch==2025.4.7"]);
-  assert.equal(fetch.status, 1, fetch.stdout);
+  assert.equal(fetch.status, 4, fetch.stdout);
   assert.ok(fetch.stderr.includes(`which is ${fs.realpathSync.native("/usr/bin/env")}, not the package runner uvx`), fetch.stderr);
 });
 
@@ -180,7 +180,7 @@ test("CLI preview, JSON output, terminal apply, stale-hash refusal, and Restore 
 
   // Changing OpenCode's availability after preview must invalidate the preview hash before any write happens.
   const stale = await terminal([...translate, spec, "--apply", "--hash", closedSha], env, "yes");
-  assert.equal(stale.status, 1, stale.text);
+  assert.equal(stale.status, 5, stale.text);
   assert.match(stale.text, /changed; preview it again/);
   assert.deepEqual(Object.values(files).map((file) => fs.readFileSync(file, "utf8")), Object.values(current));
 });

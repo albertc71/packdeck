@@ -21,14 +21,14 @@ const reserved = /^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(\..*)?$/i;
 // or mean something special to Windows or macOS file systems. Repository metadata (.git, or its
 // Windows short name) is refused too: the preview hash skips it, so it would reach a pack unseen.
 export function safeSegments(name: string): string[] {
-  if (name.length > ARCHIVE_MAX_PATH) throw new PackdeckError(`archive path is longer than ${ARCHIVE_MAX_PATH} characters`);
-  if (!name ||name.includes("\0") || name.includes("\\") || /[\u0000-\u001f\u007f]/.test(name)) throw new PackdeckError(`unsafe archive path ${JSON.stringify(name)}`);
-  if (name.startsWith("/") || /^[A-Za-z]:/.test(name)) throw new PackdeckError(`unsafe archive path ${JSON.stringify(name)}`);
+  if (name.length > ARCHIVE_MAX_PATH) throw new PackdeckError(`archive path is longer than ${ARCHIVE_MAX_PATH} characters`, "REFUSED");
+  if (!name ||name.includes("\0") || name.includes("\\") || /[\u0000-\u001f\u007f]/.test(name)) throw new PackdeckError(`unsafe archive path ${JSON.stringify(name)}`, "REFUSED");
+  if (name.startsWith("/") || /^[A-Za-z]:/.test(name)) throw new PackdeckError(`unsafe archive path ${JSON.stringify(name)}`, "REFUSED");
   const trimmed = name.replace(/^(\.\/)+/, "").replace(/\/$/, "");
   const segments = trimmed.split("/");
   for (const segment of segments) {
     if (!segment || segment === "." || segment === ".." || /[<>:"|?*]/.test(segment) || /[. ]$/.test(segment) || reserved.test(segment) || /^\.git$|^git~\d+$/i.test(segment)) {
-      throw new PackdeckError(`unsafe archive path ${JSON.stringify(name)}`);
+      throw new PackdeckError(`unsafe archive path ${JSON.stringify(name)}`, "REFUSED");
     }
   }
   return segments;
@@ -114,7 +114,7 @@ async function storedChecksum(data: Buffer, totals: SourceTotals): Promise<numbe
 export function countFile(totals: SourceTotals, size: number): void {
   inTime(totals);
   totals.bytes += size;
-  if (++totals.files > ARCHIVE_MAX_FILES || totals.bytes > ARCHIVE_MAX_BYTES) throw new PackdeckError(SOURCE_LIMIT_MESSAGE);
+  if (++totals.files > ARCHIVE_MAX_FILES || totals.bytes > ARCHIVE_MAX_BYTES) throw new PackdeckError(SOURCE_LIMIT_MESSAGE, "REFUSED");
 }
 
 class Budget {
@@ -128,7 +128,7 @@ class Budget {
   add(size: number) {
     this.bytes += size;
     countFile(this.totals, size);
-    if (this.bytes > Math.max(this.archiveSize, 1) * ARCHIVE_MAX_RATIO) throw new PackdeckError("archive expands more than 100 to 1");
+    if (this.bytes > Math.max(this.archiveSize, 1) * ARCHIVE_MAX_RATIO) throw new PackdeckError("archive expands more than 100 to 1", "REFUSED");
   }
   remaining(): number {
     return Math.min(ARCHIVE_MAX_BYTES - this.totals.bytes, Math.max(this.archiveSize, 1) * ARCHIVE_MAX_RATIO - this.bytes);
@@ -144,10 +144,10 @@ async function readZip(bytes: Buffer, totals: SourceTotals): Promise<Entry[]> {
   const count = bytes.readUInt16LE(end + 10);
   const directorySize = bytes.readUInt32LE(end + 12);
   let offset = bytes.readUInt32LE(end + 16);
-  if (count === 0xffff || offset === 0xffffffff || directorySize === 0xffffffff) throw new PackdeckError("zip64 archives are not supported");
-  if (bytes.readUInt16LE(end + 4) !== 0 || bytes.readUInt16LE(end + 8) !== count) throw new PackdeckError("split zip archives are not supported");
+  if (count === 0xffff || offset === 0xffffffff || directorySize === 0xffffffff) throw new PackdeckError("zip64 archives are not supported", "REFUSED");
+  if (bytes.readUInt16LE(end + 4) !== 0 || bytes.readUInt16LE(end + 8) !== count) throw new PackdeckError("split zip archives are not supported", "REFUSED");
   if (offset + directorySize > end) throw new PackdeckError("invalid zip archive");
-  if (totals.files + count > ARCHIVE_MAX_FILES) throw new PackdeckError(SOURCE_LIMIT_MESSAGE);
+  if (totals.files + count > ARCHIVE_MAX_FILES) throw new PackdeckError(SOURCE_LIMIT_MESSAGE, "REFUSED");
   const budget = new Budget(bytes.length, totals);
   const entries: Entry[] = [];
   for (let index = 0; index < count; index++) {
@@ -166,13 +166,13 @@ async function readZip(bytes: Buffer, totals: SourceTotals): Promise<Entry[]> {
     const local = bytes.readUInt32LE(offset + 42);
     const rawName = bytes.subarray(offset + 46, offset + 46 + nameLength);
     offset += 46 + nameLength + extraLength + commentLength;
-    if (flags & 0x41) throw new PackdeckError("encrypted zip archives are not supported");
+    if (flags & 0x41) throw new PackdeckError("encrypted zip archives are not supported", "REFUSED");
     const name = new TextDecoder("utf-8", { fatal: true }).decode(rawName);
     const directory = name.endsWith("/");
     const mode = madeBy === 3 ? external >>> 16 : 0;
     const type = mode & 0o170000;
-    if (type === 0o120000) throw new PackdeckError(`archive links are refused: ${name}`);
-    if (type !== 0 && type !== 0o100000 && type !== 0o040000) throw new PackdeckError(`archive devices and special files are refused: ${name}`);
+    if (type === 0o120000) throw new PackdeckError(`archive links are refused: ${name}`, "REFUSED");
+    if (type !== 0 && type !== 0o100000 && type !== 0o040000) throw new PackdeckError(`archive devices and special files are refused: ${name}`, "REFUSED");
     if (directory || type === 0o040000) {
       entries.push({ name, directory: true });
       continue;
@@ -181,7 +181,7 @@ async function readZip(bytes: Buffer, totals: SourceTotals): Promise<Entry[]> {
     const start = local + 30 + bytes.readUInt16LE(local + 26) + bytes.readUInt16LE(local + 28);
     if (start + compressedSize > bytes.length) throw new PackdeckError("invalid zip archive");
     const packed = bytes.subarray(start, start + compressedSize);
-    if (size > budget.remaining()) throw new PackdeckError(size > ARCHIVE_MAX_BYTES - totals.bytes ? SOURCE_LIMIT_MESSAGE : "archive expands more than 100 to 1");
+    if (size > budget.remaining()) throw new PackdeckError(size > ARCHIVE_MAX_BYTES - totals.bytes ? SOURCE_LIMIT_MESSAGE : "archive expands more than 100 to 1", "REFUSED");
     let data: Buffer;
     let sum: number;
     if (method === 0) {
@@ -197,7 +197,7 @@ async function readZip(bytes: Buffer, totals: SourceTotals): Promise<Entry[]> {
       }
       if (!inflated) throw new PackdeckError(`invalid zip entry ${name}`);
       ({ data, crc: sum } = inflated);
-    } else throw new PackdeckError(`unsupported zip compression in ${name}`);
+    } else throw new PackdeckError(`unsupported zip compression in ${name}`, "REFUSED");
     if (data.length !== size || sum !== crc) throw new PackdeckError(`invalid zip entry ${name}`);
     budget.add(data.length);
     entries.push({ name, directory: false, data });
@@ -212,7 +212,7 @@ function field(block: Buffer, start: number, length: number): string {
 }
 
 function octal(block: Buffer, start: number, length: number): number {
-  if (block[start] & 0x80) throw new PackdeckError("archive entry is too large");
+  if (block[start] & 0x80) throw new PackdeckError("archive entry is too large", "REFUSED");
   const text = field(block, start, length).trim();
   if (!/^[0-7]*$/.test(text)) throw new PackdeckError("invalid tar archive");
   return text ? parseInt(text, 8) : 0;
@@ -248,7 +248,7 @@ async function readTar(compressed: Buffer, totals: SourceTotals): Promise<Entry[
     if (error instanceof PackdeckError) throw error;
     throw new PackdeckError("invalid gzip archive");
   }
-  if (!inflated) throw new PackdeckError("archive expands more than 100 to 1");
+  if (!inflated) throw new PackdeckError("archive expands more than 100 to 1", "REFUSED");
   const bytes = inflated.data;
   const entries: Entry[] = [];
   let offset = 0;
@@ -271,7 +271,7 @@ async function readTar(compressed: Buffer, totals: SourceTotals): Promise<Entry[
     const data = bytes.subarray(dataStart, dataStart + size);
     offset = dataStart + Math.ceil(size / 512) * 512;
     if (type === "x" || type === "L") {
-      if (size > TAR_EXTENSION_MAX_BYTES || (type === "x" ? pax !== null : longName !== null)) throw new PackdeckError("archive has an oversized or repeated tar extension header");
+      if (size > TAR_EXTENSION_MAX_BYTES || (type === "x" ? pax !== null : longName !== null)) throw new PackdeckError("archive has an oversized or repeated tar extension header", "REFUSED");
       if (type === "x") pax = paxRecords(data, totals);
       else longName = data.toString("utf8").replace(/\0+$/, "");
       continue;
@@ -281,13 +281,13 @@ async function readTar(compressed: Buffer, totals: SourceTotals): Promise<Entry[
     const name = pax?.path ?? longName ?? (prefix ? `${prefix}/${field(block, 0, 100)}` : field(block, 0, 100));
     longName = null;
     pax = null;
-    if (type === "1" || type === "2" || type === "K") throw new PackdeckError(`archive links are refused: ${name}`);
+    if (type === "1" || type === "2" || type === "K") throw new PackdeckError(`archive links are refused: ${name}`, "REFUSED");
     if (type === "5") {
-      if (totals.files + ++folders > ARCHIVE_MAX_FILES) throw new PackdeckError(SOURCE_LIMIT_MESSAGE);
+      if (totals.files + ++folders > ARCHIVE_MAX_FILES) throw new PackdeckError(SOURCE_LIMIT_MESSAGE, "REFUSED");
       entries.push({ name, directory: true });
       continue;
     }
-    if (type !== "0" && type !== "7") throw new PackdeckError(`archive devices and special files are refused: ${name}`);
+    if (type !== "0" && type !== "7") throw new PackdeckError(`archive devices and special files are refused: ${name}`, "REFUSED");
     budget.add(size);
     entries.push({ name, directory: false, data: Buffer.from(data) });
   }
@@ -333,7 +333,7 @@ export async function extractArchive(bytes: Buffer, target: string, totals: Sour
       const directory = !explicit || entry.directory;
       const earlier = level.get(key);
       if (earlier && (earlier.spelling !== spelling || earlier.directory !== directory || !directory || (explicit && earlier.explicit))) {
-        throw new PackdeckError(`archive has duplicate or case-colliding names: ${entry.name}`);
+        throw new PackdeckError(`archive has duplicate or case-colliding names: ${entry.name}`, "REFUSED");
       }
       if (!earlier && directory) countFile(totals, 0);
       const node = earlier ?? { spelling, directory, explicit, children: new Map() };

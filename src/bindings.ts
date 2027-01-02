@@ -88,10 +88,10 @@ export function canonicalizeDirectory(
   rawDir: string,
   options: PathOptions & { requireExists?: boolean } = {},
 ): string {
-  if (typeof rawDir !== "string") throw new PackdeckError("directory path must be text");
+  if (typeof rawDir !== "string") throw new PackdeckError("directory path must be text", "INVALID_USAGE");
   const trimmed = rawDir.trim();
-  if (!trimmed) throw new PackdeckError("Enter a directory path.");
-  if (/[\0\r\n]/.test(trimmed)) throw new PackdeckError("directory path cannot contain null or newline characters");
+  if (!trimmed) throw new PackdeckError("Enter a directory path.", "INVALID_USAGE");
+  if (/[\0\r\n]/.test(trimmed)) throw new PackdeckError("directory path cannot contain null or newline characters", "INVALID_USAGE");
   const platform = options.platform ?? process.platform;
   const api = pathApi(platform);
   const resolved = resolveRawPath(trimmed, options);
@@ -103,11 +103,11 @@ export function canonicalizeDirectory(
       } catch (error) {
         const code = (error as NodeJS.ErrnoException | null)?.code;
         if (code === "ENOENT" || code === "ENOTDIR") {
-          throw new PackdeckError(`directory not found: ${resolved}`);
+          throw new PackdeckError(`directory not found: ${resolved}`, "NOT_FOUND");
         }
         throw new PackdeckError(`cannot access directory ${resolved}${code ? ` (${code})` : ""}`);
       }
-      if (!stat.isDirectory()) throw new PackdeckError(`not a directory: ${resolved}`);
+      if (!stat.isDirectory()) throw new PackdeckError(`not a directory: ${resolved}`, "INVALID_USAGE");
       const real = resolveLinks(resolved);
       return stripTrailingSeparators(real, api.sep, api.parse(real).root);
     }
@@ -153,7 +153,7 @@ function assertBindingsFileSafe(home: string): string {
   const file = bindingsFilePath(home);
   const stat = fs.lstatSync(file, { throwIfNoEntry: false });
   if (stat && (stat.isSymbolicLink() || !stat.isFile())) {
-    throw new PackdeckError(`${BINDINGS_FILE} must be a plain file, not a link or folder`);
+    throw new PackdeckError(`${BINDINGS_FILE} must be a plain file, not a link or folder`, "REFUSED");
   }
   return file;
 }
@@ -261,7 +261,7 @@ export function setBinding(
 ): { binding: FolderBinding; previousProfile: string | null; bindings: FolderBinding[] } {
   const platform = options.platform ?? process.platform;
   if (!profiles.some((item) => item.name === profileName)) {
-    throw new PackdeckError(`no profile ${profileName}`);
+    throw new PackdeckError(`no profile ${profileName}`, "NOT_FOUND");
   }
   const directory = canonicalizeDirectory(rawDir, { ...options, requireExists: true });
   const key = directoryKey(directory, platform);
@@ -301,7 +301,7 @@ export function removeBinding(
     return entryCanonicalKey === canonicalKey || entryRawKey === canonicalKey || entryRawKey === rawKey;
   });
   if (index === -1) {
-    throw new PackdeckError(`no folder binding for ${canonical}`);
+    throw new PackdeckError(`no folder binding for ${canonical}`, "NOT_FOUND");
   }
   const removed = current.bindings[index];
   const remaining = current.bindings.filter((_, i) => i !== index);

@@ -3,7 +3,7 @@ import { codeViews, viewsAllowed, withdrawViews, type CodeRun } from "./code-vie
 import { answersAs, binding, chooseRoute, chooseSource, packagedWorker, purposeOf, type Invoke } from "./code-contracts.ts";
 import { readRecords, restoreSwitches, switchOwner } from "./harness-switch.ts";
 import { hasProfileFiles, removeProfileFiles } from "./codex-profile-file.ts";
-import { isWindowAgent, profileWindow, type ProfileWindow } from "./profile-window.ts";
+import { blockedCodeOf, isWindowAgent, markBlockedCode, profileWindow, type ProfileWindow } from "./profile-window.ts";
 import { spawn, spawnSync, type SpawnSyncReturns, type SpawnSyncOptionsWithStringEncoding } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
@@ -33,7 +33,7 @@ import { computeSnapshotDrift } from "./doctor.ts";
 import { computeHealth, type HealthReport } from "./health.ts";
 import { computeTriggerTest } from "./trigger-test.ts";
 import { computeBlindSpots, type BlindSpotOptions } from "./blind-spots.ts";
-import { closedAgentFolders, closedWhileShowing, couldNotOpen, emptiedAgentFolders, foldersToLeaveOut, insideClosed, isLeftOut, isShowing, leavingOut, leftOutAt, whileShowing, type ClosedFolder } from "./closed-folders.ts";
+import { closedAgentFolders, closedFolderCliCode, closedWhileShowing, couldNotOpen, emptiedAgentFolders, foldersToLeaveOut, insideClosed, isLeftOut, isShowing, leavingOut, leftOutAt, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { computeLoadout, type LoadoutReport } from "./loadout.ts";
 import { configHarnessesForRoot, defaultHomes, entityAllowRoots, envValue, harnessRootForInstalledPack, harnessesForRoot, homesFromEnv, libraryRoot, linkPlaces, packDir, packFilesRoot, pathsOverlap, pluginSlug, readPlain, resolveHarnessHomes, resolveInstalledAgentFile, resolveInstalledCommandFile, routeLeaf, sameEntry, skillLinkName, skillNameKey, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
 import { antigravityExcludes, buildInstalledInventory, normalizePath, type InstalledSkillView } from "./harness-state.ts";
@@ -82,9 +82,12 @@ import { gateFrontMatter, packParts, shownEntries, SOURCE_LIMITS, unlistedFolder
 import { fingerprint, frontmatter, isGone, linkedInsideDetail, linkedParentDetail, linksBefore, listSkillFiles, readSkillFile, readSkillText, skillTextFile, unopenedInsideDetail, unreadableDetail, type DiscoverOptions } from "./skills.ts";
 import {
   parseSource,
+  cliCodeOf,
+  combineCliErrorCodes,
   commandLimit,
   CommandStillRunning,
   PackdeckError,
+  type CliErrorCode,
   nothingSwitched,
   addPackAtomic,
   checkImportSlot,
@@ -156,7 +159,7 @@ import { cancelImport, checkImport, confirmImport, inspectImport, listTree, prev
 import { buildRequest, cancelBuild, checkBuild, confirmBuild, fixRequest, improveDiff, inspectBuild, reviewFilesOfBuild, reviseRequest, stageBuild, stageImprove, validateBuild, type DraftMaker, type PersonConfirmation } from "./build-draft.ts";
 import { AskRequestChanged, CONVERSATION_LIMITS, conversationRouteUses, converseRequest, decideSuggestion, deleteConversation, forgetConversation, keepExchange, listConversations, parseConverseReply, readConversation, requireConversationSpace, type ConverseInput, type ConverseTarget } from "./conversation.ts";
 import { discoverOrganizerSkills, inventoryPause, keepOrganizerReply, libraryListing, ORGANIZER_LIMITS, organizerRequest, organizerRouteUses, parseOrganizerReply, recheckOrganizerBatch, retainedOrganizerReply, type OrganizerReply, type OrganizerRequest, type OrganizerSkill } from "./organizer.ts";
-import { addBuiltinPack, isBuiltinSource } from "./builtin-packs.ts";
+import { addBuiltinPack, builtinPackStatus, isBuiltinSource, PACKDECK_TOOLS_ID } from "./builtin-packs.ts";
 import { changePlanRequest, decidePlan, keepPlanExchange, parseChangePlanReply, readPlan, undoPlan, type ChangePlanAnswer, type ChangePlanInput } from "./change-plan.ts";
 import { agentLabels, assertNoCredential, filesText, findingsText, finishRequest, type DraftRequest } from "./draft-requests.ts";
 import { compatibilityFor } from "./compatibility.ts";
@@ -276,7 +279,7 @@ function sha256(text: string): string {
 
 // The JSON file a draft lives in: a mix is one file, a staged import has a folder.
 function draftFile(home: string, id: string): string | null {
-  if (!/^[0-9a-f-]{36}$/.test(id)) throw new PackdeckError("invalid draft id");
+  if (!/^[0-9a-f-]{36}$/.test(id)) throw new PackdeckError("invalid draft id", "INVALID_USAGE");
   for (const file of [path.join(home, "drafts", `${id}.json`), path.join(home, "drafts", id, "draft.json")]) {
     if (fs.existsSync(file)) return file;
   }
@@ -451,7 +454,7 @@ export function openEngine(options: EngineOptions) {
     const ids = new Set(held.map((item) => item.id));
     const keys = undoKeys(kind, scan().filter((row) => ids.has(row.id)));
     for (const { id, expect } of held) {
-      if (keys[id] !== expect) throw new PackdeckError(`Cannot undo ${id}: the item or its readers changed since the switch`);
+      if (keys[id] !== expect) throw new PackdeckError(`Cannot undo ${id}: the item or its readers changed since the switch`, "CONFLICT");
     }
   };
   const candidateRestoreAgents = (homes: Homes): HarnessId[] => {
@@ -566,7 +569,7 @@ export function openEngine(options: EngineOptions) {
     return { ...request, ...(sendSystem ? { sendSystem } : {}), ...(sendAgent ? { sendAgent } : {}), sha256: sha256(JSON.stringify(shown)) };
   };
   const assertOn = (id: string, what: string) => {
-    if (isOff(options.home, id)) throw new PackdeckError(`${what} is switched off in Plugins; switch ${id} on to use it`);
+    if (isOff(options.home, id)) throw new PackdeckError(`${what} is switched off in Plugins; switch ${id} on to use it`, "REFUSED");
   };
   // A link is read as the kind of source it is; a link that does not parse is left for the import to refuse in its own words.
   const assertLinkSourceOn = (source: string) => {
@@ -650,11 +653,11 @@ export function openEngine(options: EngineOptions) {
   const findSkill = (packId: string, name: string, relativePath?: string, studioKey?: string): SkillRecord => {
     const requested = (item: SkillRecord) => item.name === name && (!relativePath || item.relativePath === relativePath);
     const pack = loadPack(options.home, packId, requested);
-    if (!pack) throw new PackdeckError(`unknown pack ${packId}`);
+    if (!pack) throw new PackdeckError(`unknown pack ${packId}`, "NOT_FOUND");
     const matches = addressed(pack).filter((item) => requested(item)
       && (studioKey === undefined || item.studioKey === studioKey));
-    if (!matches.length) throw new PackdeckError(`no skill ${name} in ${packId}`);
-    if (matches.length > 1) throw new PackdeckError(`more than one skill ${name} in ${packId}; choose a folder`);
+    if (!matches.length) throw new PackdeckError(`no skill ${name} in ${packId}`, "NOT_FOUND");
+    if (matches.length > 1) throw new PackdeckError(`more than one skill ${name} in ${packId}; choose a folder`, "INVALID_USAGE");
     return matches[0];
   };
   const catalog = () => {
@@ -782,7 +785,7 @@ export function openEngine(options: EngineOptions) {
   };
   const organizerPreviews = new Map<string, OrganizerRequest>();
   const organizerPreviewKey = (page: number, snapshot: string, digest: string) => `${page}:${snapshot}:${digest}`;
-  const organizerStale = (next: string) => new PackdeckError(`the library changed since the request was shown; ${next}`);
+  const organizerStale = (next: string) => new PackdeckError(`the library changed since the request was shown; ${next}`, "CONFLICT");
   const recheckOrganizer = async (page: number, snapshot: string, digest: string, next: string, signal?: AbortSignal) => {
     const pause = inventoryPause(signal);
     const request = organizerPreviews.get(organizerPreviewKey(page, snapshot, digest));
@@ -844,7 +847,7 @@ export function openEngine(options: EngineOptions) {
   const draftStep = <T>(operation: string, run: () => T): T => fileStep(operation, () => withWriteLock(options.home, run, (result) => withLockWarning(result)));
   const code = codeViews(options.home, () => options.homes);
   const worker = async () => {
-    if (!options.worker) throw new PackdeckError("Code off: the packaged worker is unavailable");
+    if (!options.worker) throw new PackdeckError("Code off: the packaged worker is unavailable", "REFUSED");
     return options.worker();
   };
   // Starts an effect of approved code under the library lock, the authority withdrawal writes under too, so nothing
@@ -870,7 +873,7 @@ export function openEngine(options: EngineOptions) {
   const shownDraft = <T,>(result: T): T => mutedReport(result, pluginEffects(options.home).off);
   // A pasted reply and a sent one meet these same steps; only a Send passes the record the draft keeps of it.
   const checkDraft = (id: string, review?: { kind: "security" | "compatibility"; reply: unknown }, send?: SendRecord) => {
-    if (review !== undefined && (review === null || typeof review !== "object" || (review.kind !== "security" && review.kind !== "compatibility"))) throw new PackdeckError("--review needs security or compatibility");
+    if (review !== undefined && (review === null || typeof review !== "object" || (review.kind !== "security" && review.kind !== "compatibility"))) throw new PackdeckError("--review needs security or compatibility", "INVALID_USAGE");
     const kind = draftKind(options.home, id);
     if (kind === "build") return checkBuild(options.home, id, review, send);
     return kind === "import" ? checkImport(options.home, id, review, send) : checkMix(options.home, options.homes.skillRoots, id, review);
@@ -880,7 +883,7 @@ export function openEngine(options: EngineOptions) {
     const kind = draftKind(options.home, id);
     if (kind === "build") return validateBuild(options.home, id, draft, send, made);
     const raw = typeof draft === "string" || Buffer.isBuffer(draft) ? draft : undefined;
-    if (raw !== undefined && Buffer.byteLength(raw) > PASTED_DRAFT_BYTES) throw new PackdeckError("draft is too large");
+    if (raw !== undefined && Buffer.byteLength(raw) > PASTED_DRAFT_BYTES) throw new PackdeckError("draft is too large", "INVALID_USAGE");
     const value = raw !== undefined ? parseReplyText(raw, PASTED_DRAFT_BYTES) : draft;
     return kind === "import" ? validateImport(options.home, id, value) : validateMix(options.home, options.homes.skillRoots, id, value, send);
   };
@@ -975,7 +978,7 @@ export function openEngine(options: EngineOptions) {
     const { base } = publicationHome(options.home);
     const profiles = loadProfiles(base);
     const profile = profiles.find((item) => item.name === name);
-    if (!profile) throw new PackdeckError(`no profile ${name}`);
+    if (!profile) throw new PackdeckError(`no profile ${name}`, "NOT_FOUND");
     const held = [...profile.members];
     for (const item of items) {
       const resolved = resolveProfileMemberInput(options, item);
@@ -1002,7 +1005,7 @@ export function openEngine(options: EngineOptions) {
     const { base } = publicationHome(options.home);
     const profiles = loadProfiles(base);
     const profile = profiles.find((item) => item.name === name);
-    if (!profile) throw new PackdeckError(`no profile ${name}`);
+    if (!profile) throw new PackdeckError(`no profile ${name}`, "NOT_FOUND");
     const matchMember = (item: ProfileMember) => {
       if (member?.kind === "hook" || member?.kind === "agent" || member?.kind === "mcp" || member?.kind === "command") {
         if (item.kind !== member.kind) return false;
@@ -1024,7 +1027,7 @@ export function openEngine(options: EngineOptions) {
         const matches = profile.members.map((item, idx) => (matchMember(item) ? idx : -1)).filter((idx) => idx >= 0);
         if (matches.length > 1) {
           const ids = matches.map((idx) => profile.members[idx].memberId ?? profile.members[idx].packId).join(", ");
-          throw new PackdeckError(`multiple ${member.kind} members match "${member.memberName}" in profile ${name}: ${ids}; pass an exact member id`);
+          throw new PackdeckError(`multiple ${member.kind} members match "${member.memberName}" in profile ${name}: ${ids}; pass an exact member id`, "INVALID_USAGE");
         }
         index = matches[0] ?? -1;
       }
@@ -1037,7 +1040,7 @@ export function openEngine(options: EngineOptions) {
       const packs = loadPacks(options.home);
       const blocked = unopenedFolderForHeldName(profile, packs, held, skillName, options.homes);
       if (blocked) {
-        throw new PackdeckError(`${couldNotOpen(blocked)}, so ${name} cannot give up the name ${skillName} until the folder opens`);
+        throw new PackdeckError(`${couldNotOpen(blocked)}, so ${name} cannot give up the name ${skillName} until the folder opens`, closedFolderCliCode(blocked));
       }
       // The folder's record may predate the skill's going, and only a name the folder no longer has can be let go.
       const key = skillNameKey(skillName);
@@ -1050,7 +1053,7 @@ export function openEngine(options: EngineOptions) {
         if (root) scanRoot(options.home, root, referenced, quarantine, { unopened: (folder, error) => { if (!isGone(error)) metUnopened ??= { path: folder, error }; } });
       }
       if (metUnopened) {
-        throw new PackdeckError(`${couldNotOpen(metUnopened)}, so ${name} cannot give up the name ${skillName} until the folder opens`);
+        throw new PackdeckError(`${couldNotOpen(metUnopened)}, so ${name} cannot give up the name ${skillName} until the folder opens`, closedFolderCliCode(metUnopened));
       }
       const folder = releaseHeldName(options.home, profile, packId, skillName, options.homes);
       if (folder !== null) {
@@ -1058,7 +1061,7 @@ export function openEngine(options: EngineOptions) {
         return { profile, report: { clashes: [], effects, commands: [] } };
       }
     }
-    if (index < 0) throw new PackdeckError(`profile ${name} does not contain that member`);
+    if (index < 0) throw new PackdeckError(`profile ${name} does not contain that member`, "NOT_FOUND");
     profile.members.splice(index, 1);
     const report = apply(options.home, options, {
       profiles,
@@ -1086,7 +1089,7 @@ export function openEngine(options: EngineOptions) {
       const profile = profiles.find((item) => item.name === name);
       if (profile && !profile.on) {
         const index = profile.members.findIndex((member) => isSkillMember(member) && member.packId === packId && member.skillName === skillName);
-        if (index < 0) throw new PackdeckError(`profile ${name} does not contain that member`);
+        if (index < 0) throw new PackdeckError(`profile ${name} does not contain that member`, "NOT_FOUND");
         profile.members.splice(index, 1);
         saveProfiles(options.home, profiles);
         return null;
@@ -1098,7 +1101,7 @@ export function openEngine(options: EngineOptions) {
       const all = loadQuarantine(options.home);
       const held = orderQuarantineRestores(all.filter((entry) => entry.packId === packId && (!only || only.includes(entry.id))));
       if (held.length !== reviewed.length || held.some((entry, i) => checkQuarantineRestore(entry, options.allowRoots, true, all).stamp !== reviewed[i])) {
-        throw new PackdeckError("the checked quarantine restores changed; review the set again");
+        throw new PackdeckError("the checked quarantine restores changed; review the set again", "CONFLICT");
       }
       for (const [i, entry] of held.entries()) restoreQuarantinedSkill(options.home, entry, options.allowRoots, reviewed[i]);
     },
@@ -1178,7 +1181,7 @@ export function openEngine(options: EngineOptions) {
   const libraryReaders = () => {
     const readers = configHarnessesForRoot("library");
     const active = readers.filter((id) => !options.homes.inactiveAgents?.includes(id));
-    if (!active.length) throw new PackdeckError("no Agent is switched on for library skills");
+    if (!active.length) throw new PackdeckError("no Agent is switched on for library skills", "REFUSED");
     return { active, paused: readers.filter((id) => !active.includes(id)) };
   };
   const switchReaders = (item: SkillSwitch) => item.harness ? [item.harness] : configHarnessesForRoot(item.packId);
@@ -1242,7 +1245,7 @@ export function openEngine(options: EngineOptions) {
   const sendRequest = (id: string, text: string | undefined, ask: { fix?: boolean; revise?: boolean; review?: "security" | "compatibility" }) => {
     const kind = draftKind(options.home, id);
     const request = engine.draftRequest(id, text, ask) as { prompt?: { id: string; version: number; text: string }; sha256?: string; revision?: string; sendSystem?: ReturnType<typeof getPrompt>; sendAgent?: ReturnType<typeof getPrompt> };
-    if (!request.prompt || !request.sha256) throw new PackdeckError("this draft's request has no prompt to send; copy its choices instead");
+    if (!request.prompt || !request.sha256) throw new PackdeckError("this draft's request has no prompt to send; copy its choices instead", "INVALID_USAGE");
     return { kind, prompt: request.prompt, system: request.sendSystem ?? getPrompt("send"), agentText: request.sendAgent ?? getPrompt("send-agent"), sha256: request.sha256, revision: request.revision };
   };
   const routed = async (id: string, input: { route: string; text?: string; fix?: boolean; review?: "security" | "compatibility"; signal?: AbortSignal }) => {
@@ -1271,7 +1274,7 @@ export function openEngine(options: EngineOptions) {
   // the parser and the source kind stay on, and the draft is kept only if they still are.
   const stageParsed = async (link: string, input: { parser: string; destination: string; signal?: AbortSignal }, started?: (id: string) => void) => {
     const chosen = await parsedSource(link, input.parser, input.signal);
-    if (chosen.shown.destination !== input.destination) throw new PackdeckError("the parser's source differs from the one shown; read it again and fetch the destination it shows now");
+    if (chosen.shown.destination !== input.destination) throw new PackdeckError("the parser's source differs from the one shown; read it again and fetch the destination it shows now", "CONFLICT");
     const approval = new AbortController();
     const refuse = (error: unknown) => approval.abort(error instanceof PackdeckError ? error : new PackdeckError((error as Error).message));
     const cancel = () => refuse(new PackdeckError("import cancelled"));
@@ -1371,19 +1374,23 @@ export function openEngine(options: EngineOptions) {
   };
   const assertOpen = (packId: string) => {
     const folder = closedRoot(packId);
-    if (folder) throw new PackdeckError(`${couldNotOpen(folder)}, so it cannot switch the skills in it`);
+    if (folder) throw new PackdeckError(`${couldNotOpen(folder)}, so it cannot switch the skills in it`, closedFolderCliCode(folder));
   };
   const leftOutFolders = () => foldersToLeaveOut(options.home, options.homes).filter((folder) => isLeftOut(folder.path));
   const unseen = () => leftOutFolders().map((folder) => `; ${couldNotOpen(folder)}`).join("");
+  const unseenCode = (fallback: CliErrorCode): CliErrorCode => {
+    const folders = leftOutFolders();
+    return folders.length ? combineCliErrorCodes(folders.map(closedFolderCliCode)) : fallback;
+  };
   const notFound = (harness: HarnessId) => {
     const spec = HARNESSES.find((item) => item.id === harness);
     const display = spec?.display ?? harness;
     const home = spec?.settings && options.homes[spec.settings.home];
     const folder = [...(home ? [home] : []), ...options.homes.skillRoots.filter((root) => spec?.own.includes(root.id)).map((root) => root.path)].map(leftOutAt).find(Boolean);
-    if (folder) return new PackdeckError(`${couldNotOpen(folder)}, so it does not switch skills for ${display}`);
-    return new PackdeckError(`Packdeck found no ${display} folder on this computer, so it does not switch skills for ${display}`);
+    if (folder) return new PackdeckError(`${couldNotOpen(folder)}, so it does not switch skills for ${display}`, closedFolderCliCode(folder));
+    return new PackdeckError(`Packdeck found no ${display} folder on this computer, so it does not switch skills for ${display}`, "REFUSED");
   };
-  const switchedOffInPlugins = (harness: HarnessId) => new PackdeckError(`agent:${harness} is switched off in Plugins`);
+  const switchedOffInPlugins = (harness: HarnessId) => new PackdeckError(`agent:${harness} is switched off in Plugins`, "REFUSED");
   // Said before any skill is looked for: a mistyped agent reads no skill, so the refusal would blame the skill's name.
   const assertSwitchesFor = (harness: HarnessId) => {
     const missing = absentAgents(options.homes);
@@ -1391,12 +1398,12 @@ export function openEngine(options: EngineOptions) {
     // Skills in a folder the person added are listed for "custom", which the registry leaves out as it is no agent.
     if (harness !== "custom" && !known.includes(harness)) {
       const usable = known.filter((id) => !missing.has(id) && !options.homes.inactiveAgents?.includes(id));
-      throw new PackdeckError(`no agent Packdeck can switch skills for is called ${harness}; agents here: ${usable.join(", ") || "none"}`);
+      throw new PackdeckError(`no agent Packdeck can switch skills for is called ${harness}; agents here: ${usable.join(", ") || "none"}`, "INVALID_USAGE");
     }
     if (options.homes.inactiveAgents?.includes(harness)) throw switchedOffInPlugins(harness);
     if (missing.has(harness)) throw notFound(harness);
   };
-  const noReader = (name: string) => new PackdeckError(`no agent Packdeck found on this computer reads ${name}, so there is nothing to switch${unseen()}`);
+  const noReader = (name: string) => new PackdeckError(`no agent Packdeck found on this computer reads ${name}, so there is nothing to switch${unseen()}`, unseenCode("REFUSED"));
   // Why a skill's own folder stays in place, when what stops one of these agents' switch is a linked folder it lies in, a
   // closed folder inside it or a link in it that leads to another skill.
   const heldBy = (item: InstalledSkillView, states = item.states) => {
@@ -1408,8 +1415,9 @@ export function openEngine(options: EngineOptions) {
   const isAsAsked = (item: InstalledSkillView, state: HarnessSkillState, enabled: boolean) => enabled
     ? state.status === "on" || state.status === "custom-external" || (state.status === "read-only" && item.system && !item.unreadable && !skillRootMeta(item).configHarnesses.includes(state.harness))
     : state.status === "off-packdeck" || state.status === "off-external" || state.status === "quarantined";
-  const refusal = (state: HarnessSkillState | undefined, reason: string) =>
-    state?.offAnyway ? new LinkedSkillKept(`${reason}. ${state.offAnyway}`) : new PackdeckError(reason);
+  const refusal = (state: HarnessSkillState | undefined, reason: string, unreadable = false) =>
+    unreadable ? new PackdeckError(reason, "RUNTIME_ERROR")
+      : state?.offAnyway ? new LinkedSkillKept(`${reason}. ${state.offAnyway}`) : new PackdeckError(reason, "REFUSED");
   const notSwitched = (name: string, states: HarnessSkillState[]) => {
     const lines: string[] = [];
     for (const detail of new Set(states.map((state) => state.detail))) {
@@ -1431,17 +1439,18 @@ export function openEngine(options: EngineOptions) {
     }
     return [...byName].flatMap(([name, states]) => notSwitched(name, states));
   };
-  const refuseNotSwitched = (name: string, states: HarnessSkillState[]) => {
+  const refuseNotSwitched = (name: string, states: HarnessSkillState[], unreadable = false) => {
     const reason = notSwitched(name, states).map((line) => line.replace(/\.$/, "")).join("; ");
+    if (unreadable) return new PackdeckError(reason, "RUNTIME_ERROR");
     const warnings = [...new Set(states.flatMap((state) => state.offAnyway ? [state.offAnyway] : []))];
-    return warnings.length ? new LinkedSkillKept(`${reason}. ${warnings.join(" ")}`) : new PackdeckError(reason);
+    return warnings.length ? new LinkedSkillKept(`${reason}. ${warnings.join(" ")}`) : new PackdeckError(reason, "REFUSED");
   };
   // Filter to states not yet as asked: offAnyway only sits on an "on" state, so switching on never wraps the refusal in
   // LinkedSkillKept or blames an already-on link when another agent keeps the skill off.
   const readOnly = (item: InstalledSkillView, enabled: boolean) => {
     const left = item.states.filter((state) => !isAsAsked(item, state, enabled));
-    if (left.length) return refuseNotSwitched(item.name, left);
-    return refusal(item.states.find((state) => state.offAnyway), heldBy(item) ?? item.states[0]?.detail ?? `${item.name} is read-only`);
+    if (left.length) return refuseNotSwitched(item.name, left, Boolean(item.unreadable));
+    return refusal(item.states.find((state) => state.offAnyway), heldBy(item) ?? item.states[0]?.detail ?? `${item.name} is read-only`, Boolean(item.unreadable));
   };
   // anyway says that the person asked for this switch knowing what offAnyway says. No switch of a whole pack or of
   // every skill passes it.
@@ -1457,7 +1466,7 @@ export function openEngine(options: EngineOptions) {
   type NamedSwitch = { names: string[]; pack?: string; path?: string; harness?: HarnessId | "all"; enabled: boolean };
   const oneAgent = (input: NamedSwitch) => input.harness === "all" ? undefined : input.harness;
   const namedItems = (inventory: InstalledSkillView[], input: NamedSwitch) => {
-    if (!input.names.length || input.names.includes("")) throw new PackdeckError("skill needs a name");
+    if (!input.names.length || input.names.includes("")) throw new PackdeckError("skill needs a name", "INVALID_USAGE");
     const agent = oneAgent(input);
     if (agent) assertSwitchesFor(agent);
     if (input.pack) assertOpen(input.pack);
@@ -1477,6 +1486,7 @@ export function openEngine(options: EngineOptions) {
     const library = loadPacks(options.home).filter((pack) => !pack.id.startsWith("installed:") && (!input.pack || pack.id === input.pack)).flatMap((pack) => pack.skills);
     const lines: string[] = [];
     const warnings: string[] = [];
+    const codes: CliErrorCode[] = [];
     let unmatched = false;
     const reasons = [...new Set(input.names)].flatMap((name) => {
       const inLibrary = library.filter((skill) => skill.name === name);
@@ -1487,39 +1497,62 @@ export function openEngine(options: EngineOptions) {
       const folders = read.filter((item) => item.name === name).map((item) => closedRoot(item.packId));
       // Packdeck moved this one out of a folder that is closed now: it is off already and cannot be put back until that folder opens.
       const folder = !alsoIn.size && folders.every(Boolean) && folders[0];
-      if (folder) return input.enabled ? `${name} cannot be switched${agent ? ` for ${agent}` : ""}: ${couldNotOpen(folder)}` : [];
+      if (folder) {
+        if (!input.enabled) return [];
+        codes.push(closedFolderCliCode(folder));
+        return `${name} cannot be switched${agent ? ` for ${agent}` : ""}: ${couldNotOpen(folder)}`;
+      }
       const asked = copies.flatMap((item) => item.states.filter((state) => !agent || state.harness === agent).map((state) => ({ item, state })));
       // A folder Packdeck moved can be put back even when no agent found here reads it.
       if (!asked.length && (agent || !input.enabled || !copies.some((item) => item.quarantined))) {
         unmatched = true;
-        if (listed.length && !folders.length) return `${name} is not loaded by ${agent}`;
-        if (copies.length && !agent) return `no agent Packdeck found on this computer reads ${name}`;
-        return inLibrary.length ? `${name} is a library skill, switched only by itself and without --harness all` : noSkill(name, input.pack, input.path);
+        if (listed.length && !folders.length) {
+          codes.push("REFUSED");
+          return `${name} is not loaded by ${agent}`;
+        }
+        if (copies.length && !agent) {
+          codes.push("REFUSED");
+          return `no agent Packdeck found on this computer reads ${name}`;
+        }
+        if (inLibrary.length) {
+          codes.push("REFUSED");
+          return `${name} is a library skill, switched only by itself and without --harness all`;
+        }
+        codes.push("NOT_FOUND");
+        return noSkill(name, input.pack, input.path);
       }
       const left = asked.filter(({ item, state }) => !isAsAsked(item, state, input.enabled)
         && !ops.some((op) => op.packId === item.packId && op.relativePath === item.relativePath && (!op.harness || op.harness === state.harness)));
-      if (left.some(({ item, state }) => item.system && state.canToggle)) return `${name} is a system skill, switched off only by itself or with --harness`;
+      if (left.some(({ item, state }) => item.system && state.canToggle)) {
+        codes.push("REFUSED");
+        return `${name} is a system skill, switched off only by itself or with --harness`;
+      }
       const stops: string[] = [];
       if (left.length && (agent || left.length === asked.length)) {
+        const hasUnreadable = left.some(({ item }) => Boolean(item.unreadable));
         if (!agent && !alsoIn.size && input.names.length === 1) {
-          throw refuseNotSwitched(name, left.map(({ state }) => state));
+          throw refuseNotSwitched(name, left.map(({ state }) => state), hasUnreadable);
         }
         if (left.every(({ state }) => state.offAnyway)) warnings.push([...new Set(left.map(({ state }) => state.offAnyway))].join(" "));
+        codes.push(hasUnreadable ? "RUNTIME_ERROR" : "REFUSED");
         stops.push(`${name} cannot be switched${agent ? ` for ${agent}` : ""}: ${left[0].state.detail}`);
       }
       if (alsoIn.size) {
         const installed = [...new Set(copies.map((item) => item.packId))].join(" or ");
+        codes.push("REFUSED");
         stops.push(`${name} is also a library skill in ${[...alsoIn].join(" and ")}, switched only by itself and without --harness all (add --pack ${installed} for the installed copy alone)`);
       }
       if (stops.length) return stops;
       lines.push(...notSwitched(name, left.map(({ state }) => state)));
       return [];
     });
-    const refused = nothingSwitched(reasons, unmatched ? unseen() : "");
+    const unseenText = unmatched ? unseen() : "";
+    if (unseenText) codes.push(unseenCode("RUNTIME_ERROR"));
+    const refused = nothingSwitched(reasons, unseenText);
     // Only when --anyway would let the whole switch through is it offered, with what it does to each of these skills. Any
     // other reason, such as a library copy of the same skill, makes reasons the longer list.
     if (reasons.length && warnings.length === reasons.length) throw new LinkedSkillKept(`${refused}. ${warnings.join(" ")}`);
-    if (reasons.length) throw new PackdeckError(refused);
+    if (reasons.length) throw new PackdeckError(refused, combineCliErrorCodes(codes));
     return lines;
   };
   // The selection and the move share the first lookup. Later inventory checks can veto a switch,
@@ -1531,16 +1564,16 @@ export function openEngine(options: EngineOptions) {
     return { routes, skills, inventory: () => buildInstalledInventory(options.homes, options.home, skills, missing) };
   };
   const windowFor = (name: string, agent: TerminalHarnessId, cwd: string, write: boolean): ProfileWindow => {
-    if (!isWindowAgent(agent)) throw new PackdeckError("Packdeck can open a profile in Claude Code or Codex only.");
+    if (!isWindowAgent(agent)) throw new PackdeckError("Packdeck can open a profile in Claude Code or Codex only.", "INVALID_USAGE");
     const profile = loadProfiles(options.home).find((item) => item.name === name);
-    if (!profile) throw new PackdeckError(`no profile ${name}`);
+    if (!profile) throw new PackdeckError(`no profile ${name}`, "NOT_FOUND");
     assertCanTurnOn(options.home, profile);
     const { agents, subagents, geminiCliFiles } = closedFolders(options.homes);
     const own = agents.find((folder) => insideClosed([folder], options.homes[agent]));
     // Answered rather than thrown, so the dialog keeps its choice of agent when only this one's folder is left out.
     if (own) {
       const blocked = `${couldNotOpen(own)}, so it opened no window there.${own.emptied ? " Once its files are back, open it again. If you emptied it yourself, put any file in it first." : ""}`;
-      return { profile: name, agent, argv: [], env: [], outside: [], blocked, notices: [] };
+      return markBlockedCode({ profile: name, agent, argv: [], env: [], outside: [], blocked, notices: [] }, closedFolderCliCode(own));
     }
     // Beside another agent's folder it goes on as a switch does: the plugin both load keeps what was found there before.
     return leavingOut([...agents, ...subagents], () => profileWindow(options.home, options, { name, agent, cwd, write }), geminiCliFiles);
@@ -1553,11 +1586,11 @@ export function openEngine(options: EngineOptions) {
     profileCommand?: (harness: TerminalHarnessId, cwd: string) => ProfileWindow;
   } => {
     if (!target || (target.kind !== "skill" && target.kind !== "agent" && target.kind !== "profile")) {
-      throw new PackdeckError("terminal launch target must be a skill, an agent or a profile");
+      throw new PackdeckError("terminal launch target must be a skill, an agent or a profile", "INVALID_USAGE");
     }
     if (target.kind === "profile") {
       const profile = loadProfiles(options.home).find((item) => item.name === target.name);
-      if (!profile) throw new PackdeckError(`no profile ${target.name}`);
+      if (!profile) throw new PackdeckError(`no profile ${target.name}`, "NOT_FOUND");
       return {
         targetInfo: { kind: "profile", id: profile.name, name: profile.name, harnesses: [...PROFILE_TERMINAL_HARNESS_IDS] },
         inactiveHintForHarness: () => null,
@@ -1569,7 +1602,7 @@ export function openEngine(options: EngineOptions) {
         throw new PackdeckError("agent target needs an agent id");
       }
       const found = scanAgents(options.homes, options.home).find((item) => item.id === target.id);
-      if (!found) throw new PackdeckError(`no agent found: ${target.id}`);
+      if (!found) throw new PackdeckError(`no agent found: ${target.id}`, "NOT_FOUND");
       const activeProfiles = found.sourceKind === "library" ? loadProfiles(options.home).filter((p) => p.on) : [];
       return {
         targetInfo: {
@@ -1618,7 +1651,7 @@ export function openEngine(options: EngineOptions) {
     }
 
     if (typeof target.packId !== "string" || !target.packId.trim() || typeof target.name !== "string" || !target.name.trim()) {
-      throw new PackdeckError("skill target needs a packId and skill name");
+      throw new PackdeckError("skill target needs a packId and skill name", "INVALID_USAGE");
     }
     const installedMatch = engine.installed().find(
       (item) =>
@@ -1660,7 +1693,7 @@ export function openEngine(options: EngineOptions) {
         (!target.studioKey || item.studioKey === target.studioKey),
     );
     if (!pack || !skill) {
-      throw new PackdeckError(`no skill found: ${target.name} in ${target.packId}`);
+      throw new PackdeckError(`no skill found: ${target.name} in ${target.packId}`, "NOT_FOUND");
     }
     const skillHarnesses = skillRootMeta({
       packId: pack.id,
@@ -1701,9 +1734,10 @@ export function openEngine(options: EngineOptions) {
   };
   const engine = {
     codePlugins: () => code.list(),
+    agentToolsStatus: (packs?: PackRecord[]) => builtinPackStatus(options.home, PACKDECK_TOOLS_ID, packs),
     add(source: string, skillFolders: string[] = []): PackRecord & { ignoredLinkPart?: string } {
       if (isBuiltinSource(source)) {
-        if (skillFolders.length > 0) throw new PackdeckError("a built-in pack is added whole; it takes no --skills");
+        if (skillFolders.length > 0) throw new PackdeckError("a built-in pack is added whole; it takes no --skills", "INVALID_USAGE");
         return addBuiltinPack(options.home, source);
       }
       const parsed = parseSource(source);
@@ -1727,7 +1761,7 @@ export function openEngine(options: EngineOptions) {
     // With code, the link goes to that parser and only the source shown for destination is fetched.
     stageImport(source: string, started?: (id: string) => void, entry?: string, code?: { parser: string; destination: string; signal?: AbortSignal }) {
       if (code) {
-        if (entry !== undefined) throw new PackdeckError("--entry is only for marketplace links");
+        if (entry !== undefined) throw new PackdeckError("--entry is only for marketplace links", "INVALID_USAGE");
         return stageParsed(source, code, started).then(shownDraft);
       }
       assertLinkSourceOn(source);
@@ -1743,10 +1777,10 @@ export function openEngine(options: EngineOptions) {
       if (!Array.isArray(agents)) return stageBuild(options.home, text, agents, kind, made);
       const named = agents;
       const switchedOff = named.find((agent) => off.has(`agent:${agent}`));
-      if (switchedOff !== undefined) throw new PackdeckError(`${switchedOff} is switched off in Plugins; switch agent:${switchedOff} on to build for it`);
+      if (switchedOff !== undefined) throw new PackdeckError(`${switchedOff} is switched off in Plugins; switch agent:${switchedOff} on to build for it`, "REFUSED");
       // No agent named means every agent that is on.
       const chosen = named.length === 0 ? HARNESSES.filter((spec) => spec.profile !== "none" && !off.has(`agent:${spec.id}`)).map((spec) => spec.id) : named;
-      if (named.length === 0 && chosen.length === 0) throw new PackdeckError("every agent is switched off in Plugins");
+      if (named.length === 0 && chosen.length === 0) throw new PackdeckError("every agent is switched off in Plugins", "REFUSED");
       return stageBuild(options.home, text, chosen, kind, made);
     },
     // Resolve the exact catalog key without running the link-following installed scan.
@@ -1777,7 +1811,7 @@ export function openEngine(options: EngineOptions) {
     },
     async organizerCheck(raw: unknown, sha256: string, page: number, snapshot: string) {
       const review = await recheckOrganizer(page, snapshot, sha256, "read the new request and paste the reply to it");
-      if (review.request.skills === 0) throw new PackdeckError("there are no skills to tag in this batch");
+      if (review.request.skills === 0) throw new PackdeckError("there are no skills to tag in this batch", "REFUSED");
       const reply = parseOrganizerReply(raw, review.request.ids);
       await keepOrganizer(review, reply);
       return reply;
@@ -1788,10 +1822,10 @@ export function openEngine(options: EngineOptions) {
     async organizerSend(input: { agent: string; sha256: string; snapshot: string; page?: number; model?: string; signal?: AbortSignal; timeoutMs?: number; onStage?: (stage: SendStage) => void; onReply?: (text: string) => void }) {
       assertSendRoute(input.agent);
       const backend = runner().backend(input.agent);
-      if (!/^[0-9a-f]{64}$/.test(input.sha256)) throw new PackdeckError("send needs the sha256 of the request that was shown");
+      if (!/^[0-9a-f]{64}$/.test(input.sha256)) throw new PackdeckError("send needs the sha256 of the request that was shown", "INVALID_USAGE");
       const shown = async (signal = input.signal) => {
         const review = await recheckOrganizer(input.page ?? 0, input.snapshot, input.sha256, "read the new request and send it", signal);
-        if (review.request.skills === 0) throw new PackdeckError("there are no skills to send; the offline audit is all this library has");
+        if (review.request.skills === 0) throw new PackdeckError("there are no skills to send; the offline audit is all this library has", "REFUSED");
         return review;
       };
       const { request } = await shown();
@@ -1840,7 +1874,7 @@ export function openEngine(options: EngineOptions) {
     async converseSend(input: ConverseInput & { agent: string; sha256: string; model?: string; signal?: AbortSignal; timeoutMs?: number; onStage?: (stage: SendStage) => void }) {
       assertSendRoute(input.agent);
       const backend = runner().backend(input.agent);
-      if (!/^[0-9a-f]{64}$/.test(input.sha256)) throw new PackdeckError("send needs the sha256 of the request that was shown");
+      if (!/^[0-9a-f]{64}$/.test(input.sha256)) throw new PackdeckError("send needs the sha256 of the request that was shown", "INVALID_USAGE");
       const asShown = (request: Awaited<ReturnType<typeof requestFrom>>) => {
         if (request.sha256 !== input.sha256) throw new AskRequestChanged("the conversation changed since the request was shown; read the new request and send it");
         return request;
@@ -1890,7 +1924,7 @@ export function openEngine(options: EngineOptions) {
     async changePlanSend(input: ChangePlanInput & { agent: string; sha256: string; model?: string; signal?: AbortSignal; timeoutMs?: number; onStage?: (stage: SendStage) => void }) {
       assertSendRoute(input.agent);
       const backend = runner().backend(input.agent);
-      if (!/^[0-9a-f]{64}$/.test(input.sha256)) throw new PackdeckError("send needs the sha256 of the request that was shown");
+      if (!/^[0-9a-f]{64}$/.test(input.sha256)) throw new PackdeckError("send needs the sha256 of the request that was shown", "INVALID_USAGE");
       const asShown = (request: Awaited<ReturnType<typeof planRequestFrom>>) => {
         if (request.sha256 !== input.sha256) throw new AskRequestChanged("the conversation or the plugin list changed since the request was shown; read the new request and send it");
         return request;
@@ -1953,14 +1987,14 @@ export function openEngine(options: EngineOptions) {
     // Adds the tags a person picked, each to a skill of the request they reviewed, in one write: a refused pick
     // leaves every tag as it was. A library that changed since the request was shown is refused.
     async organizerApply(picks: Array<{ key: string; add: string[] }>, sha256: string, page: number, snapshot: string) {
-      if (!Array.isArray(picks) || picks.length === 0) throw new PackdeckError("pick at least one tag to add");
+      if (!Array.isArray(picks) || picks.length === 0) throw new PackdeckError("pick at least one tag to add", "INVALID_USAGE");
       const next = "read the new request and check the reply again";
       const { request, confirm, settle } = await recheckOrganizer(page, snapshot, sha256, next);
       const reviewed = new Set(request.keys);
       const merged = new Map<string, string[]>();
       for (const pick of picks) {
-        if (!pick || typeof pick.key !== "string" || pick.key.trim() !== pick.key || !reviewed.has(pick.key)) throw new PackdeckError("a picked skill is not in the request that was reviewed");
-        if (!Array.isArray(pick.add) || pick.add.some((tag) => typeof tag !== "string" || !new RegExp(`^[a-z0-9][a-z0-9-]{0,${ORGANIZER_LIMITS.tagChars - 1}}$`).test(tag))) throw new PackdeckError("tags are lowercase letters, digits and hyphens");
+        if (!pick || typeof pick.key !== "string" || pick.key.trim() !== pick.key || !reviewed.has(pick.key)) throw new PackdeckError("a picked skill is not in the request that was reviewed", "REFUSED");
+        if (!Array.isArray(pick.add) || pick.add.some((tag) => typeof tag !== "string" || !new RegExp(`^[a-z0-9][a-z0-9-]{0,${ORGANIZER_LIMITS.tagChars - 1}}$`).test(tag))) throw new PackdeckError("tags are lowercase letters, digits and hyphens", "INVALID_USAGE");
         merged.set(pick.key, [...(merged.get(pick.key) ?? []), ...pick.add]);
       }
       return withWriteLockYielding(options.home, async () => {
@@ -1968,7 +2002,7 @@ export function openEngine(options: EngineOptions) {
         const before = JSON.stringify(current);
         for (const [key, add] of merged) {
           const updated = mergeTags(current[key] ?? [], add);
-          if (updated.length - (current[key] ?? []).length > ORGANIZER_LIMITS.tagsPerSkill) throw new PackdeckError(`a skill takes at most ${ORGANIZER_LIMITS.tagsPerSkill} new tags in one Apply`);
+          if (updated.length - (current[key] ?? []).length > ORGANIZER_LIMITS.tagsPerSkill) throw new PackdeckError(`a skill takes at most ${ORGANIZER_LIMITS.tagsPerSkill} new tags in one Apply`, "REFUSED");
           current[key] = updated;
         }
         await saveTagsYielding(options.home, current, () => {
@@ -1999,29 +2033,29 @@ export function openEngine(options: EngineOptions) {
     // Every one is returned whole, so the person sees each byte before copying it.
     draftRequest(id: string, text?: string, ask: { fix?: boolean; revise?: boolean; review?: "security" | "compatibility" } = {}): unknown {
       const kind = draftKind(options.home, id);
-      if (ask.fix && ask.review) throw new PackdeckError("ask for fixes or a review, not both");
+      if (ask.fix && ask.review) throw new PackdeckError("ask for fixes or a review, not both", "INVALID_USAGE");
       if (ask.revise) {
-        if (ask.fix || ask.review) throw new PackdeckError("a revise request asks for neither fixes nor a review");
-        if (kind !== "build") throw new PackdeckError("revise requests are for build drafts");
+        if (ask.fix || ask.review) throw new PackdeckError("a revise request asks for neither fixes nor a review", "INVALID_USAGE");
+        if (kind !== "build") throw new PackdeckError("revise requests are for build drafts", "INVALID_USAGE");
         const request = reviseRequest(options.home, id, text ?? "");
         return { ...seal(request), revision: (engine.inspectDraft(id) as { preview?: { hash?: string } }).preview?.hash };
       }
-      if (ask.review !== undefined && ask.review !== "security" && ask.review !== "compatibility") throw new PackdeckError("--review needs security or compatibility");
-      if ((ask.fix || ask.review) && text !== undefined) throw new PackdeckError("fix and review requests take no --text");
+      if (ask.review !== undefined && ask.review !== "security" && ask.review !== "compatibility") throw new PackdeckError("--review needs security or compatibility", "INVALID_USAGE");
+      if ((ask.fix || ask.review) && text !== undefined) throw new PackdeckError("fix and review requests take no --text", "INVALID_USAGE");
       if (ask.review) return seal(reviewRequest(options.home, id, kind, ask.review));
       if (ask.fix) {
-        if (kind !== "build") throw new PackdeckError("fix requests are for build drafts");
+        if (kind !== "build") throw new PackdeckError("fix requests are for build drafts", "INVALID_USAGE");
         return seal(fixRequest(options.home, id));
       }
       if (kind === "build") {
-        if (text !== undefined) throw new PackdeckError("a build draft keeps the text given when it was staged");
+        if (text !== undefined) throw new PackdeckError("a build draft keeps the text given when it was staged", "INVALID_USAGE");
         return seal(buildRequest(options.home, id));
       }
-      if (text === undefined || text === "") throw new PackdeckError("request needs --text");
-      if (text.length > 4096) throw new PackdeckError("request is too long");
+      if (text === undefined || text === "") throw new PackdeckError("request needs --text", "INVALID_USAGE");
+      if (text.length > 4096) throw new PackdeckError("request is too long", "INVALID_USAGE");
       assertNoCredential(text, "the request");
       const draft = kind === "import" ? inspectImport(options.home, id) : inspectMix(options.home, id);
-      if (!("choices" in draft)) throw new PackdeckError("import is still running");
+      if (!("choices" in draft)) throw new PackdeckError("import is still running", "REFUSED");
       const publicSource = draft.kind === "import" && "publicSource" in draft && draft.publicSource;
       const choices = draft.choices.map((choice) => {
         if ("name" in choice) return { code: choice.code, label: publicSource ? choice.name : `Skill ${choice.code}` };
@@ -2048,7 +2082,7 @@ export function openEngine(options: EngineOptions) {
     validateDraft(id: string, draft: unknown, made: Omit<DraftMaker, "reviewedRevise"> = {}, shown?: { request: unknown; revision?: unknown; text?: string }) {
       if (shown === undefined) return shownDraft(validateReply(id, draft, undefined, made));
       const now = engine.draftRequest(id, shown.text, { revise: true }) as DraftRequest;
-      if (typeof shown.request !== "string" || typeof shown.revision !== "string" || now.sha256 !== shown.request || now.revision !== shown.revision) throw new PackdeckError("the skill changed since the request was shown; read the new request and paste the reply to it");
+      if (typeof shown.request !== "string" || typeof shown.revision !== "string" || now.sha256 !== shown.request || now.revision !== shown.revision) throw new PackdeckError("the skill changed since the request was shown; read the new request and paste the reply to it", "CONFLICT");
       return shownDraft(validateReply(id, draft, undefined, { ...made, reviewedRevise: { sha256: now.sha256, version: now.prompt.version } }));
     },
     confirmDraft(id: string, confirmation: PersonConfirmation = {}) {
@@ -2060,15 +2094,15 @@ export function openEngine(options: EngineOptions) {
     // cannot reach outside the draft; links are never listed or followed.
     readDraft(id: string, file?: string): { files: string[]; text?: string } {
       const kind = draftKind(options.home, id);
-      if (kind === "mix") throw new PackdeckError("a mix draft's skills are already in the library");
+      if (kind === "mix") throw new PackdeckError("a mix draft's skills are already in the library", "REFUSED");
       const staged = kind === "build" ? inspectBuild(options.home, id).preview : inspectImport(options.home, id);
-      if (!staged || !("hash" in staged)) throw new PackdeckError(kind === "build" ? "check a reply first" : "import is still running");
+      if (!staged || !("hash" in staged)) throw new PackdeckError(kind === "build" ? "check a reply first" : "import is still running", "REFUSED");
       const folder = staged.filesFolder ?? "files";
-      if (folder !== "files" && !/^rev-[0-9a-f-]{36}$/.test(folder)) throw new PackdeckError("preview changed; check the reply again");
+      if (folder !== "files" && !/^rev-[0-9a-f-]{36}$/.test(folder)) throw new PackdeckError("preview changed; check the reply again", "CONFLICT");
       const root = path.join(options.home, "drafts", id, folder);
       const files = listTree(root);
       if (file === undefined) return { files };
-      if (!files.includes(file)) throw new PackdeckError(`no file ${file}`);
+      if (!files.includes(file)) throw new PackdeckError(`no file ${file}`, "NOT_FOUND");
       return { files, text: readSkillFile(root, file) };
     },
     cancelDraft(id: string) {
@@ -2088,8 +2122,8 @@ export function openEngine(options: EngineOptions) {
       return accountStore().remove(id);
     },
     connect(route: string, signIn: SignInOptions) {
-      if (route === "antigravity") throw new PackdeckError("Packdeck does not sign in to Antigravity; run agy in a terminal and sign in there");
-      if (!isRoute(route)) throw new PackdeckError("account connect needs codex or grok");
+      if (route === "antigravity") throw new PackdeckError("Packdeck does not sign in to Antigravity; run agy in a terminal and sign in there", "REFUSED");
+      if (!isRoute(route)) throw new PackdeckError("account connect needs codex or grok", "INVALID_USAGE");
       const store = accountStore();
       store.check();
       const withEndpoints = { ...signIn, endpoints: signIn.endpoints ?? options.endpoints };
@@ -2105,16 +2139,16 @@ export function openEngine(options: EngineOptions) {
     // remove the draft while it runs. A code route's choice takes the place of the agent and model, and its approval
     // is held again as the call starts and before the reply is applied.
     async send(id: string, input: { agent?: string; route?: string; destination?: string; sha256: string; revision?: string; text?: string; fix?: boolean; revise?: boolean; review?: "security" | "compatibility"; model?: string; signal?: AbortSignal; timeoutMs?: number; made?: DraftMaker; onStage?: (stage: SendStage) => void; onReply?: (text: string) => void; onText?: OnText; onCap?: (replyBytes: number) => void; onPermission?: AskPerson }) {
-      if (!/^[0-9a-f]{64}$/.test(input.sha256)) throw new PackdeckError("--request needs the sha256 that packdeck request showed");
+      if (!/^[0-9a-f]{64}$/.test(input.sha256)) throw new PackdeckError("--request needs the sha256 that packdeck request showed", "INVALID_USAGE");
       let chosen: Awaited<ReturnType<typeof routed>> | undefined;
       if (input.route !== undefined) {
-        if (input.agent !== undefined || input.model !== undefined) throw new PackdeckError("a code route chooses the backend and model; leave out --agent and --model");
-        if (input.revise) throw new PackdeckError("a code route takes only build, fix, review and mix requests");
+        if (input.agent !== undefined || input.model !== undefined) throw new PackdeckError("a code route chooses the backend and model; leave out --agent and --model", "INVALID_USAGE");
+        if (input.revise) throw new PackdeckError("a code route takes only build, fix, review and mix requests", "REFUSED");
         input.onStage?.("starting");
         chosen = await routed(id, { route: input.route, text: input.text, fix: input.fix, review: input.review, signal: input.signal }).catch((error) => {
           throw input.signal?.aborted ? new PackdeckError("Send cancelled") : error;
         });
-      } else if (input.destination !== undefined) throw new PackdeckError("--destination goes with --route");
+      } else if (input.destination !== undefined) throw new PackdeckError("--destination goes with --route", "INVALID_USAGE");
       const agent = chosen?.shown.agent ?? input.agent ?? "";
       const routeOn = () => assertSendRoute(agent);
       routeOn();
@@ -2122,10 +2156,10 @@ export function openEngine(options: EngineOptions) {
       const ask = { fix: input.fix, revise: input.revise, review: input.review };
       const shown = () => {
         const request = sendRequest(id, input.text, ask);
-        if (request.sha256 !== input.sha256) throw new PackdeckError("the request differs from the one shown for that sha256; run packdeck request again with the same options, read it, and send its sha256");
-        if (input.revise && request.revision !== input.revision) throw new PackdeckError("the skill changed since the request was shown; read the new request and send it");
+        if (request.sha256 !== input.sha256) throw new PackdeckError("the request differs from the one shown for that sha256; run packdeck request again with the same options, read it, and send its sha256", "CONFLICT");
+        if (input.revise && request.revision !== input.revision) throw new PackdeckError("the skill changed since the request was shown; read the new request and send it", "CONFLICT");
         // The route chose for the request as it stood before the worker ran, so that one is the only one its choice covers.
-        if (chosen && (chosen.shown.request !== request.sha256 || input.destination !== chosen.shown.destination)) throw new PackdeckError("the route's choice differs from the one shown; read it again and send the destination it shows now");
+        if (chosen && (chosen.shown.request !== request.sha256 || input.destination !== chosen.shown.destination)) throw new PackdeckError("the route's choice differs from the one shown; read it again and send the destination it shows now", "CONFLICT");
         return request;
       };
       // A draft that would refuse any reply is refused before any allowance is spent: when the Send starts and again
@@ -2228,9 +2262,9 @@ export function openEngine(options: EngineOptions) {
     },
     createProfile(name: string): Profile {
       const profiles = loadProfiles(options.home);
-      if (profiles.some((profile) => profile.name === name)) throw new PackdeckError(`${name} already exists`);
+      if (profiles.some((profile) => profile.name === name)) throw new PackdeckError(`${name} already exists`, "CONFLICT");
       const taken = profiles.find((profile) => pluginSlug(profile.name) === pluginSlug(name));
-      if (taken) throw new PackdeckError(`${name} uses the same plugin as ${taken.name}`);
+      if (taken) throw new PackdeckError(`${name} uses the same plugin as ${taken.name}`, "CONFLICT");
       const profile = { name, members: [], on: false };
       profiles.push(profile);
       saveProfiles(options.home, profiles);
@@ -2239,8 +2273,8 @@ export function openEngine(options: EngineOptions) {
     renameProfile(name: string, nextName: string): Profile {
       const { profiles, version: beforeProfiles } = loadProfilesFile(options.home);
       const profile = profiles.find((item) => item.name === name);
-      if (!profile) throw new PackdeckError(`no profile ${name}`);
-      if (profile.on) throw new PackdeckError(`turn off ${name} before renaming it`);
+      if (!profile) throw new PackdeckError(`no profile ${name}`, "NOT_FOUND");
+      if (profile.on) throw new PackdeckError(`turn off ${name} before renaming it`, "REFUSED");
       const trimmed = validateProfileName(profiles, nextName, profile);
       const bindingPlan = prepareBindingProfileRename(options.home, name, trimmed);
       profile.name = trimmed;
@@ -2260,7 +2294,7 @@ export function openEngine(options: EngineOptions) {
     duplicateProfile(name: string, nextName: string): Profile {
       const profiles = loadProfiles(options.home);
       const original = profiles.find((item) => item.name === name);
-      if (!original) throw new PackdeckError(`no profile ${name}`);
+      if (!original) throw new PackdeckError(`no profile ${name}`, "NOT_FOUND");
       const trimmed = validateProfileName(profiles, nextName);
       const profile = { ...structuredClone(original), name: trimmed, on: false };
       profiles.push(profile);
@@ -2270,8 +2304,8 @@ export function openEngine(options: EngineOptions) {
     deleteProfile(name: string): void {
       const { profiles, version: beforeProfiles } = loadProfilesFile(options.home);
       const profile = profiles.find((item) => item.name === name);
-      if (!profile) throw new PackdeckError(`no profile ${name}`);
-      if (profile.on) throw new PackdeckError(`turn off ${name} before deleting it`);
+      if (!profile) throw new PackdeckError(`no profile ${name}`, "NOT_FOUND");
+      if (profile.on) throw new PackdeckError(`turn off ${name} before deleting it`, "REFUSED");
       const bindingPlan = prepareBindingProfileDelete(options.home, name);
       const remaining = profiles.filter((item) => item !== profile);
       writeProfiles(options.home, remaining);
@@ -2800,16 +2834,16 @@ export function openEngine(options: EngineOptions) {
     // tool servers.
     removePack(packId: string): string[] {
       const pack = loadPacks(options.home).find((item) => item.id === packId);
-      if (!pack) throw new PackdeckError(`unknown pack ${packId}`);
+      if (!pack) throw new PackdeckError(`unknown pack ${packId}`, "NOT_FOUND");
       const used = loadProfiles(options.home).find((profile) => profile.members.some((member) => member.packId === packId));
-      if (used) throw new PackdeckError(`remove ${packId} from profile ${used.name} first`);
+      if (used) throw new PackdeckError(`remove ${packId} from profile ${used.name} first`, "REFUSED");
       const switches = loadSwitches(options.home);
       const ownSwitches = switches.filter((item) => item.packId === packId);
-      if (ownSwitches.some((item) => !isSavedCopy(pack, item.name))) throw new PackdeckError(`restore settings before removing ${packId}`);
+      if (ownSwitches.some((item) => !isSavedCopy(pack, item.name))) throw new PackdeckError(`restore settings before removing ${packId}`, "REFUSED");
       const inventory = packStorage(options.home, pack) === "inventory";
       checkPackSlot(options.home, packId, inventory);
       const target = path.resolve(packDir(options.home, packId));
-      if (path.dirname(target) !== path.resolve(options.home, "library")) throw new PackdeckError("invalid library pack path");
+      if (path.dirname(target) !== path.resolve(options.home, "library")) throw new PackdeckError("invalid library pack path", "INVALID_USAGE");
       if (ownSwitches.length) saveSwitches(options.home, switches.filter((item) => item.packId !== packId));
       const standing = loadApprovals(options.home);
       const approvals = standing.filter((approval) => approval.packId !== packId);
@@ -2850,7 +2884,7 @@ export function openEngine(options: EngineOptions) {
       const { base } = publicationHome(options.home);
       const profiles = loadProfiles(base);
       const target = profiles.find((item) => item.name === name);
-      if (!target) throw new PackdeckError(`no profile ${name}`);
+      if (!target) throw new PackdeckError(`no profile ${name}`, "NOT_FOUND");
       assertCanTurnOn(base, target);
       const activated = !target.on;
       const deactivated: string[] = [];
@@ -2871,7 +2905,7 @@ export function openEngine(options: EngineOptions) {
       assertOpen(packId);
       const packs = loadPacks(options.home);
       const pack = packs.find((item) => item.id === packId);
-      if (!pack) throw new PackdeckError(`unknown pack ${packId}`);
+      if (!pack) throw new PackdeckError(`unknown pack ${packId}`, "NOT_FOUND");
       if (pack.id.startsWith("installed:")) {
         const lookup = switchLookup();
         const inventory = lookup.inventory().filter((item) => item.packId === packId);
@@ -2892,7 +2926,7 @@ export function openEngine(options: EngineOptions) {
         }, lookup);
         return { ...report, effects: [...new Set([...report.effects, ...left])] };
       }
-      if (pack.libraryOnly) throw new PackdeckError(`${packId} is available in the library only`);
+      if (pack.libraryOnly) throw new PackdeckError(`${packId} is available in the library only`, "REFUSED");
       const changed = pack.skills
         .filter((s) => enabled || !s.system)
         .map((s) => ({ name: s.name, packId, enabled }));
@@ -2943,17 +2977,17 @@ export function openEngine(options: EngineOptions) {
         });
       if (named.length === 0) {
         if (packId) assertOpen(packId);
-        throw new PackdeckError(`${noSkill(name, packId, opts?.path)}${unseen()}`);
+        throw new PackdeckError(`${noSkill(name, packId, opts?.path)}${unseen()}`, unseenCode("NOT_FOUND"));
       }
       const read = opts?.harness ? named.filter((skill) => skillRootMeta(skill).harnesses.includes(opts.harness!)) : named;
-      if (read.length === 0) throw new PackdeckError(`${name} is not loaded by ${opts!.harness}${unseen()}`);
+      if (read.length === 0) throw new PackdeckError(`${name} is not loaded by ${opts!.harness}${unseen()}`, unseenCode("REFUSED"));
       // One in a closed folder cannot be compared with the others or switched, so it is asked for only when it is the only one.
       const open = read.filter((skill) => !closedRoot(skill.packId));
       const skills = open.length ? open : read;
       if (!open.length) assertOpen(skills[0].packId);
       const lookup = skills.some((skill) => skill.packId.startsWith("installed:")) ? switchLookup() : undefined;
       if (!packId && new Set(skills.map((skill) => skill.directory)).size > 1 && new Set(skills.map((skill) => fileHash(skill))).size > 1) {
-        throw new PackdeckError(`${name} names more than one skill; pass --pack`);
+        throw new PackdeckError(`${name} names more than one skill; pass --pack`, "INVALID_USAGE");
       }
       if (opts?.harness) {
         return engine.skillSwitchMany(
@@ -3022,7 +3056,7 @@ export function openEngine(options: EngineOptions) {
         const matches = allPackSkills.filter(
           (skill) => skill.packId === target.packId && skill.name === target.name && (!target.relativePath || skill.relativePath === target.relativePath),
         );
-        if (matches.length === 0) throw new PackdeckError(`no skill ${target.name} in ${target.packId}`);
+        if (matches.length === 0) throw new PackdeckError(`no skill ${target.name} in ${target.packId}`, "NOT_FOUND");
         for (const skill of matches) {
           const harness = target.harness;
           const rel = skill.relativePath ?? path.basename(skill.directory);
@@ -3034,9 +3068,9 @@ export function openEngine(options: EngineOptions) {
           const allowedConfig = configHarnesses.filter((id) => !options.homes.inactiveAgents?.includes(id) && (!installed || !missing.has(id)));
           if (harness && options.homes.inactiveAgents?.includes(harness)) throw switchedOffInPlugins(harness);
           if (harness && missing.has(harness)) throw notFound(harness);
-          if (!installed && !allowedConfig.length) throw new PackdeckError("no Agent is switched on for library skills");
+          if (!installed && !allowedConfig.length) throw new PackdeckError("no Agent is switched on for library skills", "REFUSED");
           if (harness && !harnesses.includes(harness)) {
-            throw new PackdeckError(`${skill.name} in ${skill.packId} is not loaded by ${harness}`);
+            throw new PackdeckError(`${skill.name} in ${skill.packId} is not loaded by ${harness}`, "REFUSED");
           }
           // Every route that switches an installed skill for one harness ends here, so the inventory's read-only
           // decision is enforced once, where the switch is executed.
@@ -3053,13 +3087,13 @@ export function openEngine(options: EngineOptions) {
               const state = states.find((s) => s.harness === harness);
               if (state && !switchable(state, target.enabled, target.anyway)) {
                 if (target.enabled && entry && isAsAsked(entry, state, true)) continue;
-                throw refusal(state, state.detail ?? `${skill.name} is read-only for ${harness}`);
+                throw refusal(state, state.detail ?? `${skill.name} is read-only for ${harness}`, Boolean(entry?.unreadable));
               }
               if (allowedConfig.includes(harness)) recordSwitched(state);
             } else {
               for (const checked of allowedConfig) {
                 const state = states.find((s) => s.harness === checked);
-                if (state && !switchable(state, target.enabled, target.anyway)) throw refusal(state, state.detail ?? `${skill.name} is read-only for ${checked}`);
+                if (state && !switchable(state, target.enabled, target.anyway)) throw refusal(state, state.detail ?? `${skill.name} is read-only for ${checked}`, Boolean(entry?.unreadable));
                 recordSwitched(state);
               }
             }
@@ -3372,11 +3406,11 @@ export function openEngine(options: EngineOptions) {
       assertOpen(input.packId);
       const items = lookup.inventory();
       const item = items.find((entry) => entry.packId === input.packId && entry.relativePath === input.relativePath);
-      if (!item) throw new PackdeckError(`no installed skill at ${input.packId}:${input.relativePath}`);
+      if (!item) throw new PackdeckError(`no installed skill at ${input.packId}:${input.relativePath}`, "NOT_FOUND");
       if (input.harness && input.harness !== "all") {
         const state = item.states.find((s) => s.harness === input.harness);
         if (!state && absentAgents(options.homes).has(input.harness)) throw notFound(input.harness);
-        if (!state) throw new PackdeckError(`${item.name} is not loaded by ${input.harness}`);
+        if (!state) throw new PackdeckError(`${item.name} is not loaded by ${input.harness}`, "REFUSED");
         return engine.skillSwitchMany([{ packId: item.packId, relativePath: item.relativePath, name: item.name, harness: input.harness, enabled: input.enabled, anyway: input.anyway }], lookup);
       }
       const toggleable = item.states.filter((s) => switchable(s, input.enabled, input.anyway));
@@ -3441,7 +3475,10 @@ export function openEngine(options: EngineOptions) {
           if (single && !single.states.length) throw noReader(single.name);
           if (single && !(input.enabled && single.states.every((s) => isAsAsked(single, s, true)))) throw readOnly(single, input.enabled);
         }
-        if (singleName && !hasLibrary && blocked.length) throw refuseNotSwitched(singleName, blocked);
+        if (singleName && !hasLibrary && blocked.length) {
+          const hasUnreadable = asked.some(({ item, states }) => Boolean(item.unreadable) && states.some((s) => !isAsAsked(item, s, input.enabled)));
+          throw refuseNotSwitched(singleName, blocked, hasUnreadable);
+        }
         return { clashes: clashes(options.home), effects: left, commands: [] };
       }
       let report: ApplyReport;
@@ -3458,7 +3495,7 @@ export function openEngine(options: EngineOptions) {
     addCustomSkillRoot(folderPath: string) {
       const resolved = path.resolve(folderPath);
       if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
-        throw new PackdeckError(`Folder does not exist: ${folderPath}`);
+        throw new PackdeckError(`Folder does not exist: ${folderPath}`, "NOT_FOUND");
       }
       const existingRoots = [
         options.home,
@@ -3470,7 +3507,7 @@ export function openEngine(options: EngineOptions) {
         ...registry().all.map((r) => path.resolve(r.path)),
       ];
       if (existingRoots.some((root) => pathsOverlap(resolved, root))) {
-        throw new PackdeckError(`Custom folder overlaps an existing Packdeck or agent folder: ${resolved}`);
+        throw new PackdeckError(`Custom folder overlaps an existing Packdeck or agent folder: ${resolved}`, "CONFLICT");
       }
       const current = loadSettings(options.home);
       const existing = current.customSkillRoots ?? [];
@@ -3489,7 +3526,7 @@ export function openEngine(options: EngineOptions) {
     },
     removeCustomSkillRoot(id: string) {
       if (loadQuarantine(options.home).some((entry) => entry.rootId === id)) {
-        throw new PackdeckError(`Restore quarantined skills in ${id} before removing the folder`);
+        throw new PackdeckError(`Restore quarantined skills in ${id} before removing the folder`, "REFUSED");
       }
       const current = loadSettings(options.home);
       const existing = current.customSkillRoots ?? [];
@@ -3503,7 +3540,7 @@ export function openEngine(options: EngineOptions) {
       const skill = findSkill(packId, skillName, relativePath, studioKey);
       const files = listSkillFiles(skill.directory);
       // Checked before a linked SKILL.md is added: no link in an added Agent's folders is read.
-      if (file && packId.startsWith("installed:agent-") && !files.includes(file)) throw new PackdeckError("not a plain file in the Agent skill");
+      if (file && packId.startsWith("installed:agent-") && !files.includes(file)) throw new PackdeckError("not a plain file in the Agent skill", "REFUSED");
       // The list passes over links, and a SKILL.md can be one. One that leads nowhere is listed too, so that reading it says so.
       if (!files.includes("SKILL.md") && fs.lstatSync(path.join(skill.directory, "SKILL.md"), { throwIfNoEntry: false })?.isSymbolicLink()) {
         files.push("SKILL.md");
@@ -3551,7 +3588,7 @@ export function openEngine(options: EngineOptions) {
     },
     setGrokDedupeMode(mode: GrokDedupeMode): ApplyReport {
       if (mode !== "smart-omission" && mode !== "disable-compat") {
-        throw new PackdeckError("grok-dedupe needs smart-omission or disable-compat");
+        throw new PackdeckError("grok-dedupe needs smart-omission or disable-compat", "INVALID_USAGE");
       }
       return locked(() => {
         const { base } = publicationHome(options.home);
@@ -3633,12 +3670,12 @@ export function openEngine(options: EngineOptions) {
       return loadSettings(options.home).agentDraftSave ?? "app";
     },
     setAgentDraftSave(mode: "app" | "typed-name"): { agentDraftSave: "app" | "typed-name" } {
-      if (mode !== "app" && mode !== "typed-name") throw new PackdeckError("agent draft saving needs app or typed-name");
+      if (mode !== "app" && mode !== "typed-name") throw new PackdeckError("agent draft saving needs app or typed-name", "INVALID_USAGE");
       saveSettings(options.home, { ...loadSettings(options.home), agentDraftSave: mode });
       return { agentDraftSave: mode };
     },
     setLiveReply(place: "thread" | "tab"): { liveReply: "thread" | "tab" } {
-      if (place !== "thread" && place !== "tab") throw new PackdeckError("the live reply place needs thread or tab");
+      if (place !== "thread" && place !== "tab") throw new PackdeckError("the live reply place needs thread or tab", "INVALID_USAGE");
       saveSettings(options.home, { ...loadSettings(options.home), liveReply: place });
       return { liveReply: place };
     },
@@ -3667,7 +3704,7 @@ export function openEngine(options: EngineOptions) {
       return { batchLibrarySwitch: next };
     },
     setAskPanel(place: "dock" | "studio"): { askPanel: "dock" | "studio" } {
-      if (place !== "dock" && place !== "studio") throw new PackdeckError("Ask Packdeck opens as dock or studio");
+      if (place !== "dock" && place !== "studio") throw new PackdeckError("Ask Packdeck opens as dock or studio", "INVALID_USAGE");
       saveSettings(options.home, { ...loadSettings(options.home), askPanel: place });
       return { askPanel: place };
     },
@@ -3728,8 +3765,8 @@ export function openEngine(options: EngineOptions) {
       });
     },
     setTags(key: string, tags: string[]) {
-      if (!key || key.trim() !== key) throw new PackdeckError("invalid skill key");
-      if (!Array.isArray(tags)) throw new PackdeckError("tags must be a list");
+      if (!key || key.trim() !== key) throw new PackdeckError("invalid skill key", "INVALID_USAGE");
+      if (!Array.isArray(tags)) throw new PackdeckError("tags must be a list", "INVALID_USAGE");
       const current = loadTags(options.home);
       const [k] = tagKeys([key], current);
       const normalized = normalizeTags(tags);
@@ -3740,13 +3777,13 @@ export function openEngine(options: EngineOptions) {
       return { key: k, tags: allTags[k] ?? [], allTags };
     },
     batchTags(keys: string[], ops: { add?: string[]; remove?: string[]; set?: string[] }) {
-      if (!Array.isArray(keys)) throw new PackdeckError("keys must be a list");
-      if (keys.some((key) => typeof key !== "string" || !key || key.trim() !== key)) throw new PackdeckError("invalid skill key");
-      if (keys.length === 0) throw new PackdeckError("select at least one skill");
+      if (!Array.isArray(keys)) throw new PackdeckError("keys must be a list", "INVALID_USAGE");
+      if (keys.some((key) => typeof key !== "string" || !key || key.trim() !== key)) throw new PackdeckError("invalid skill key", "INVALID_USAGE");
+      if (keys.length === 0) throw new PackdeckError("select at least one skill", "INVALID_USAGE");
       const current = loadTags(options.home);
       const uniqueKeys = [...new Set(tagKeys(keys, current))];
       if (ops.set !== undefined) {
-        if (!Array.isArray(ops.set)) throw new PackdeckError("tags must be a list");
+        if (!Array.isArray(ops.set)) throw new PackdeckError("tags must be a list", "INVALID_USAGE");
         const normalized = normalizeTags(ops.set);
         for (const k of uniqueKeys) {
           if (normalized.length > 0) current[k] = normalized;
@@ -3762,7 +3799,7 @@ export function openEngine(options: EngineOptions) {
         }
       }
       saveTags(options.home, current);
-      return { updated: uniqueKeys.length, allTags: loadTags(options.home) };
+      return { keys: uniqueKeys, updated: uniqueKeys.length, allTags: loadTags(options.home) };
     },
     setSingleSkillSwitch(enabled: boolean): ApplyReport {
       const { base } = publicationHome(options.home);
@@ -3979,7 +4016,7 @@ export function openEngine(options: EngineOptions) {
       input: TerminalLaunchPreviewInput,
       detectOpts: TerminalDetectOptions = {},
     ): TerminalLaunchPreview {
-      if (!input || typeof input !== "object") throw new PackdeckError("terminal launch preview needs a target");
+      if (!input || typeof input !== "object") throw new PackdeckError("terminal launch preview needs a target", "INVALID_USAGE");
       const resolved = resolveTerminalLaunchTarget(input.target);
       return buildTerminalLaunchPreview({
         env: crewEnv,
@@ -3997,15 +4034,15 @@ export function openEngine(options: EngineOptions) {
     // Writes the files a profile terminal's command reads, so the command then runs as previewed. A refusal writes nothing.
     prepareProfileTerminal(name: string, harness: string, cwd: string): void {
       const agent = normalizeTerminalHarnessId(harness);
-      if (!agent) throw new PackdeckError("Packdeck can open a profile in Claude Code or Codex only.");
-      const { blocked } = windowFor(name, agent, cwd, true);
-      if (blocked) throw new PackdeckError(blocked);
+      if (!agent) throw new PackdeckError("Packdeck can open a profile in Claude Code or Codex only.", "INVALID_USAGE");
+      const result = windowFor(name, agent, cwd, true);
+      if (result.blocked) throw new PackdeckError(result.blocked, blockedCodeOf(result) ?? "REFUSED");
     },
     async launchTerminalTest(
       input: TerminalLaunchRunInput,
       runOpts: TerminalDetectOptions & { spawnFn?: TerminalSpawnFn } = {},
     ): Promise<TerminalLaunchResult> {
-      if (!input || typeof input !== "object") throw new PackdeckError("terminal launch needs a target");
+      if (!input || typeof input !== "object") throw new PackdeckError("terminal launch needs a target", "INVALID_USAGE");
       const resolved = resolveTerminalLaunchTarget(input.target);
       return await executeTerminalLaunch({
         env: crewEnv,
@@ -4052,7 +4089,7 @@ export function openEngine(options: EngineOptions) {
       } | null = null;
       if (profileName !== undefined) {
         const profile = loadProfiles(options.home).find((item) => item.name === profileName);
-        if (!profile) throw new PackdeckError(`no profile ${profileName}`);
+        if (!profile) throw new PackdeckError(`no profile ${profileName}`, "NOT_FOUND");
         const wholePackIds = new Set(profile.members.filter(isWholePackMember).map((member) => member.packId));
         const selectedHookIds = new Set(profile.members.filter((member) => member.kind === "hook" && member.memberId).map((member) => member.memberId!));
         const selectedMcpIds = new Set(profile.members.filter((member) => member.kind === "mcp" && member.memberId).map((member) => member.memberId!));
@@ -4162,8 +4199,8 @@ export function openEngine(options: EngineOptions) {
     // Records a person's yes to one hook or tool server, for the exact hash they were shown.
     allowPart(id: string, hash: string): ApplyReport | { effects: string[] } {
       const part = findPart(options.home, id);
-      if (part.refused) throw new PackdeckError(`the ${part.label} cannot be switched on: ${part.refused}`);
-      if (part.hash !== hash) throw new PackdeckError(`the ${part.label} changed since it was shown; list it again`);
+      if (part.refused) throw new PackdeckError(`the ${part.label} cannot be switched on: ${part.refused}`, "REFUSED");
+      if (part.hash !== hash) throw new PackdeckError(`the ${part.label} changed since it was shown; list it again`, "CONFLICT");
       const approvals = loadApprovals(options.home).filter((approval) => approval.id !== id);
       approvals.push(yesFor(part, new Date().toISOString()));
       const report = reapply(options, part.packId, approvals);
@@ -4200,7 +4237,7 @@ export function openEngine(options: EngineOptions) {
         if (releasePluginRecovery(destination.base, path.join(destination.base, "approvals.json"), [id])) {
           return { effects: [`${id} was taken out of the yes record by a write that was interrupted; Packdeck will not give it back when that write is finished`] };
         }
-        throw new PackdeckError(`no yes recorded for ${id}`);
+        throw new PackdeckError(`no yes recorded for ${id}`, "NOT_FOUND");
       }
       return reapply(options, found.packId, approvals.filter((approval) => approval.id !== id), destination);
     },
@@ -4225,7 +4262,7 @@ export function openEngine(options: EngineOptions) {
         assertStageRoom(options.home, file.text);
         let value: unknown;
         try { value = JSON.parse(file.text); }
-        catch { throw new PackdeckError("the change set file is not valid JSON"); }
+        catch { throw new PackdeckError("the change set file is not valid JSON", "INVALID_USAGE"); }
         const set = await prepareLogos(parseChangeSet(value), options.network);
         return stageSet(options.home, { name: file.name, file: file.text, set, checked: checkSet(set) });
       },
@@ -4899,7 +4936,7 @@ function withLockWarning<T>(result: T): T {
 // Imports and builds keep a folder with draft.json (an import also while it is fetching); a mix keeps one file.
 // Null when there is no such draft, such as one cancelled, saved or expired.
 function findDraftKind(home: string, id: string): "import" | "build" | "mix" | null {
-  if (!/^[0-9a-f-]{36}$/.test(id)) throw new PackdeckError("invalid draft id");
+  if (!/^[0-9a-f-]{36}$/.test(id)) throw new PackdeckError("invalid draft id", "INVALID_USAGE");
   const folder = path.join(home, "drafts", id);
   if (fs.existsSync(path.join(folder, "running"))) return "import";
   try {
@@ -4912,18 +4949,18 @@ function findDraftKind(home: string, id: string): "import" | "build" | "mix" | n
 
 function draftKind(home: string, id: string): "import" | "build" | "mix" {
   const kind = findDraftKind(home, id);
-  if (kind === null) throw new PackdeckError("no such draft");
+  if (kind === null) throw new PackdeckError("no such draft", "NOT_FOUND");
   return kind;
 }
 
 // Reviews share only the chosen skills' files, shown whole, with Packdeck's current findings about those files
 // and nothing earlier. Other plugin parts stay on this computer, so the compatibility table sent covers skills only.
 function reviewRequest(home: string, id: string, kind: "import" | "build" | "mix", review: "security" | "compatibility"): DraftRequest {
-  if (kind === "mix") throw new PackdeckError("review requests are for imports and builds");
+  if (kind === "mix") throw new PackdeckError("review requests are for imports and builds", "INVALID_USAGE");
   const found = kind === "build" ? reviewFilesOfBuild(home, id) : reviewFilesOfImport(home, id);
   const checks = "preview" in found ? found.preview.checks : found.draft.checks;
   const agents: AgentId[] = "preview" in found ? found.draft.agents : ["claude", "codex", "antigravity", "grok"];
-  if (found.shared.length === 0) throw new PackdeckError("no skill file in this draft can be shared for review");
+  if (found.shared.length === 0) throw new PackdeckError("no skill file in this draft can be shared for review", "REFUSED");
   const reply = `Save the reply, unchanged, as a JSON file and run packdeck check ${id} --review ${review} --reply <file>.`;
   // A folder import's source is a folder on this computer, which its files may name.
   const folders = "preview" in found || found.draft.publicSource ? [] : [found.draft.source];
@@ -4941,7 +4978,7 @@ function configuredAgentRegistry(base: Homes, home: string, images = false) {
 
 function auditWorkspace(dir: string | undefined, userHome: string): string {
   const raw = typeof dir === "string" ? dir.trim() : "";
-  if (raw.includes("\0")) throw new PackdeckError("workspace path cannot contain a null byte");
+  if (raw.includes("\0")) throw new PackdeckError("workspace path cannot contain a null byte", "INVALID_USAGE");
   return raw === "~" ? userHome : /^~[\\/]/.test(raw) ? path.join(userHome, raw.slice(2)) : raw;
 }
 
@@ -5279,7 +5316,7 @@ function setProfile(options: EngineOptions, name: string, on: boolean, checkedHo
   const { base } = publicationHome(options.home);
   const profiles = loadProfiles(base);
   const profile = profiles.find((item) => item.name === name);
-  if (!profile) throw new PackdeckError(`no profile ${name}`);
+  if (!profile) throw new PackdeckError(`no profile ${name}`, "NOT_FOUND");
   if (on) assertCanTurnOn(base, profile);
   profile.on = on;
   const report = apply(options.home, options, { profiles, plugins: { base }, ...(checkedHomes ? { checkedHomes } : {}), profileSwitch: true });
@@ -5379,7 +5416,7 @@ function findPart(home: string, id: string): ExecPart {
       if (found) return found;
     }
   }
-  throw new PackdeckError(`no hook or tool server ${id}`);
+  throw new PackdeckError(`no hook or tool server ${id}`, "NOT_FOUND");
 }
 
 // Whether a profile that is on may hold hooks or tool servers of these packs.
@@ -5500,11 +5537,11 @@ function fileHash(skill: SkillRecord): string {
 
 function validateProfileName(profiles: readonly Profile[], rawName: string, ignore?: Profile): string {
   const trimmed = rawName.trim();
-  if (!trimmed) throw new PackdeckError("Enter a profile name.");
-  if (trimmed.length > 100 || /[\u0000-\u001f]/.test(trimmed)) throw new PackdeckError(`${trimmed} is not a profile name`);
-  if (profiles.some((item) => item !== ignore && item.name === trimmed)) throw new PackdeckError(`${trimmed} already exists`);
+  if (!trimmed) throw new PackdeckError("Enter a profile name.", "INVALID_USAGE");
+  if (trimmed.length > 100 || /[\u0000-\u001f]/.test(trimmed)) throw new PackdeckError(`${trimmed} is not a profile name`, "INVALID_USAGE");
+  if (profiles.some((item) => item !== ignore && item.name === trimmed)) throw new PackdeckError(`${trimmed} already exists`, "CONFLICT");
   const taken = profiles.find((item) => item !== ignore && pluginSlug(item.name) === pluginSlug(trimmed));
-  if (taken) throw new PackdeckError(`${trimmed} uses the same plugin as ${taken.name}`);
+  if (taken) throw new PackdeckError(`${trimmed} uses the same plugin as ${taken.name}`, "CONFLICT");
   return trimmed;
 }
 
@@ -5577,23 +5614,23 @@ function resolveProfileMemberInput(
     if (!found && item.packId && item.memberName) {
       const matches = hooks.filter((hook) => hook.packId === item.packId && hook.name.toLowerCase() === item.memberName!.toLowerCase());
       if (matches.length > 1) {
-        throw new PackdeckError(`multiple hooks match "${item.memberName}" in ${item.packId}: ${matches.map((m) => m.id).join(", ")}; pass an exact hook id`);
+        throw new PackdeckError(`multiple hooks match "${item.memberName}" in ${item.packId}: ${matches.map((m) => m.id).join(", ")}; pass an exact hook id`, "INVALID_USAGE");
       }
       found = matches[0];
     }
     if (!found && !item.packId && item.memberName) {
       const matches = hooks.filter((hook) => hook.name.toLowerCase() === item.memberName!.toLowerCase());
       if (matches.length > 1) {
-        throw new PackdeckError(`multiple hooks match "${item.memberName}": ${matches.map((m) => m.id).join(", ")}; pass --pack or an exact hook id`);
+        throw new PackdeckError(`multiple hooks match "${item.memberName}": ${matches.map((m) => m.id).join(", ")}; pass --pack or an exact hook id`, "INVALID_USAGE");
       }
       found = matches[0];
     }
     if (!found && !item.memberId && !item.memberName && item.packId) {
       found = hooks.find((hook) => hook.id === item.packId);
     }
-    if (!found) throw new PackdeckError(`no hook found: ${query}`);
+    if (!found) throw new PackdeckError(`no hook found: ${query}`, "NOT_FOUND");
     const checked = profileHookMember(found);
-    if (!checked.ok) throw new PackdeckError(checked.error);
+    if (!checked.ok) throw new PackdeckError(checked.error, "REFUSED");
     return checked.member;
   }
   if (item.kind === "agent") {
@@ -5603,23 +5640,23 @@ function resolveProfileMemberInput(
     if (!found && item.packId && item.memberName) {
       const matches = agents.filter((agent) => agent.packId === item.packId && agent.name.toLowerCase() === item.memberName!.toLowerCase());
       if (matches.length > 1) {
-        throw new PackdeckError(`multiple agents match "${item.memberName}" in ${item.packId}: ${matches.map((m) => m.id).join(", ")}; pass an exact agent id`);
+        throw new PackdeckError(`multiple agents match "${item.memberName}" in ${item.packId}: ${matches.map((m) => m.id).join(", ")}; pass an exact agent id`, "INVALID_USAGE");
       }
       found = matches[0];
     }
     if (!found && !item.packId && item.memberName) {
       const matches = agents.filter((agent) => agent.name.toLowerCase() === item.memberName!.toLowerCase());
       if (matches.length > 1) {
-        throw new PackdeckError(`multiple agents match "${item.memberName}": ${matches.map((m) => m.id).join(", ")}; pass --pack or an exact agent id`);
+        throw new PackdeckError(`multiple agents match "${item.memberName}": ${matches.map((m) => m.id).join(", ")}; pass --pack or an exact agent id`, "INVALID_USAGE");
       }
       found = matches[0];
     }
     if (!found && !item.memberId && !item.memberName && item.packId) {
       found = agents.find((agent) => agent.id === item.packId);
     }
-    if (!found) throw new PackdeckError(`no agent found: ${query}`);
+    if (!found) throw new PackdeckError(`no agent found: ${query}`, "NOT_FOUND");
     const checked = profileAgentMember(found, options.homes, options.allowRoots);
-    if (!checked.ok) throw new PackdeckError(checked.error);
+    if (!checked.ok) throw new PackdeckError(checked.error, "REFUSED");
     return checked.member;
   }
   if (item.kind === "mcp") {
@@ -5634,23 +5671,23 @@ function resolveProfileMemberInput(
     if (!found && !item.memberId && item.packId && item.memberName) {
       const matches = servers.filter((srv) => srv.packId === item.packId && srv.name.toLowerCase() === item.memberName!.toLowerCase());
       if (matches.length > 1) {
-        throw new PackdeckError(`multiple MCP servers match "${item.memberName}" in ${item.packId}: ${matches.map((m) => m.id).join(", ")}; pass an exact server id`);
+        throw new PackdeckError(`multiple MCP servers match "${item.memberName}" in ${item.packId}: ${matches.map((m) => m.id).join(", ")}; pass an exact server id`, "INVALID_USAGE");
       }
       found = matches[0];
     }
     if (!found && !item.memberId && !item.packId && item.memberName) {
       const matches = servers.filter((srv) => srv.name.toLowerCase() === item.memberName!.toLowerCase());
       if (matches.length > 1) {
-        throw new PackdeckError(`multiple MCP servers match "${item.memberName}": ${matches.map((m) => m.id).join(", ")}; pass --pack or an exact server id`);
+        throw new PackdeckError(`multiple MCP servers match "${item.memberName}": ${matches.map((m) => m.id).join(", ")}; pass --pack or an exact server id`, "INVALID_USAGE");
       }
       found = matches[0];
     }
     if (!found && !item.memberId && !item.memberName && item.packId) {
       found = servers.find((srv) => srv.id === item.packId);
     }
-    if (!found) throw new PackdeckError(`no MCP server found: ${query}`);
+    if (!found) throw new PackdeckError(`no MCP server found: ${query}`, "NOT_FOUND");
     const checked = profileMcpMember(found);
-    if (!checked.ok) throw new PackdeckError(checked.error);
+    if (!checked.ok) throw new PackdeckError(checked.error, "REFUSED");
     return checked.member;
   }
   if (item.kind === "command") {
@@ -5665,23 +5702,23 @@ function resolveProfileMemberInput(
     if (!found && !item.memberId && item.packId && item.memberName) {
       const matches = commands.filter((cmd) => cmd.packId === item.packId && cmd.name.toLowerCase() === item.memberName!.toLowerCase());
       if (matches.length > 1) {
-        throw new PackdeckError(`multiple commands match "${item.memberName}" in ${item.packId}: ${matches.map((m) => m.id).join(", ")}; pass an exact command id`);
+        throw new PackdeckError(`multiple commands match "${item.memberName}" in ${item.packId}: ${matches.map((m) => m.id).join(", ")}; pass an exact command id`, "INVALID_USAGE");
       }
       found = matches[0];
     }
     if (!found && !item.memberId && !item.packId && item.memberName) {
       const matches = commands.filter((cmd) => cmd.name.toLowerCase() === item.memberName!.toLowerCase());
       if (matches.length > 1) {
-        throw new PackdeckError(`multiple commands match "${item.memberName}": ${matches.map((m) => m.id).join(", ")}; pass --pack or an exact command id`);
+        throw new PackdeckError(`multiple commands match "${item.memberName}": ${matches.map((m) => m.id).join(", ")}; pass --pack or an exact command id`, "INVALID_USAGE");
       }
       found = matches[0];
     }
     if (!found && !item.memberId && !item.memberName && item.packId) {
       found = commands.find((cmd) => cmd.id === item.packId);
     }
-    if (!found) throw new PackdeckError(`no slash command found: ${query}`);
+    if (!found) throw new PackdeckError(`no slash command found: ${query}`, "NOT_FOUND");
     const checked = profileCommandMember(found, options.homes, options.allowRoots);
-    if (!checked.ok) throw new PackdeckError(checked.error);
+    if (!checked.ok) throw new PackdeckError(checked.error, "REFUSED");
     return checked.member;
   }
   return item.skillName === undefined

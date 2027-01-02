@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { MessageChannel, receiveMessageOnPort, Worker } from "node:worker_threads";
 import { readPlain } from "./paths.ts";
+import type { CliErrorCode } from "./errors.ts";
 import { nodeArgs, nodeWithFfi, powershellLimitedNote, withoutNodeVariables } from "./windows-job.ts";
 
 // Capture the real host OS at module load so tests overriding process.platform for path rules still invoke this host's OS tools.
@@ -25,7 +26,13 @@ export interface SettingsAccess {
 
 // A file or its access rules are not what Packdeck expects there, as opposed to a check that could not be made, such as one whose
 // tool timed out.
-export class ChangedOutside extends Error {}
+export class ChangedOutside extends Error {
+  readonly cliCode: CliErrorCode;
+  constructor(message: string, code: CliErrorCode = "CONFLICT") {
+    super(message);
+    this.cliCode = code;
+  }
+}
 
 export interface OwnedFileHandle {
   identity: fs.BigIntStats;
@@ -48,8 +55,8 @@ export type DarwinApplyPlan =
 
 export function assertPlainWritableSettingsTarget(file: string, stat: fs.Stats | fs.BigIntStats | undefined, links = 1): void {
   if (!stat) return;
-  if (!stat.isFile()) throw new ChangedOutside(`${file} is not a plain settings file`);
-  if (Number(stat.nlink) > links) throw new ChangedOutside(`${file} has another hard link, so Packdeck cannot replace it without breaking the link`);
+  if (!stat.isFile()) throw new ChangedOutside(`${file} is not a plain settings file`, "REFUSED");
+  if (Number(stat.nlink) > links) throw new ChangedOutside(`${file} has another hard link, so Packdeck cannot replace it without breaking the link`, "REFUSED");
   // rename(2) checks only parent directory write permission on POSIX, so enforce the target file's own write permission first.
   fs.accessSync(file, fs.constants.W_OK);
 }

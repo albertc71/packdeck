@@ -94,13 +94,13 @@ test("a pack hook switched on or off with --harness stops, says why and changes 
         async (enabled, harness) => {
           const { status, stdout, stderr } = await packdeck("hooks", enabled ? "on" : "off", hook.id, "--harness", harness);
           assert.equal(stdout, "", `${state} cli single ${enabled} ${harness}`);
-          assert.equal(status, 1, `${state} cli single ${enabled} ${harness}`);
+          assert.equal(status, 4, `${state} cli single ${enabled} ${harness}`);
           return stderr;
         },
         async (enabled, harness) => {
           const { status, stdout, stderr } = await packdeck("hooks", enabled ? "on" : "off", codexHook.id, hook.id, "--harness", harness);
           assert.equal(stdout, "", `${state} cli batch ${enabled} ${harness}`);
-          assert.equal(status, 1, `${state} cli batch ${enabled} ${harness}`);
+          assert.equal(status, 4, `${state} cli batch ${enabled} ${harness}`);
           return stderr;
         },
         async (enabled, harness) => {
@@ -158,7 +158,7 @@ test("packdeck hooks on and off refuse --harness before or between ids for a pac
     ["hooks", "off", "--harness", "codex", hook.id, codexHook.id],
   ]) {
     const stderr = `${reason}; ${args.includes(codexHook.id) ? "nothing was switched" : "nothing was changed"}`;
-    assert.deepEqual(await packdeck(...args), { status: 1, stdout: "", stderr }, args.join(" "));
+    assert.deepEqual(await packdeck(...args), { status: 4, stdout: "", stderr }, args.join(" "));
     assert.deepEqual(files(), before, args.join(" "));
   }
 
@@ -186,7 +186,7 @@ test("packdeck hooks on and off refuse --harness before or between ids for a pac
   for (const harness of ["claude", "codex"]) {
     const expectedFm = `library hook ${fmHook.id} has one yes for every agent, so it cannot be switched for ${harness} alone; nothing was changed`;
     for (const action of ["off", "on"] as const) {
-      assert.deepEqual(await packdeck("hooks", action, fmHook.id, "--harness", harness), { status: 1, stdout: "", stderr: expectedFm });
+      assert.deepEqual(await packdeck("hooks", action, fmHook.id, "--harness", harness), { status: 4, stdout: "", stderr: expectedFm });
       assert.deepEqual(files(), beforeFm);
     }
   }
@@ -196,12 +196,12 @@ test("packdeck hooks on and off refuse --harness before or between ids for a pac
   assert.equal(libraryHook().approvalStatus, "needs-yes");
   assert.equal(loadApprovals(homes.packdeck).some((item) => item.id === hook.id), false);
   const reenable = await packdeck("hooks", "on", hook.id);
-  assert.equal(reenable.status, 1);
+  assert.equal(reenable.status, 4);
   assert.match(reenable.stderr, /packdeck parts allow /);
 
   const codexFile = path.join(home, ".codex", "hooks.json");
   const codexStart = fs.readFileSync(codexFile, "utf8");
-  assert.equal((await packdeck("hooks", "off", codexHook.id, "--harness", "claude")).status, 1);
+  assert.equal((await packdeck("hooks", "off", codexHook.id, "--harness", "claude")).status, 4);
   assert.equal(fs.readFileSync(codexFile, "utf8"), codexStart);
   assert.equal((await packdeck("hooks", "off", codexHook.id, "--harness", "codex")).status, 0);
   assert.notEqual(fs.readFileSync(codexFile, "utf8"), codexStart);

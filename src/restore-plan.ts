@@ -7,7 +7,7 @@ import { HARNESSES, agentName, loadsSkillAt } from "./harness-registry.ts";
 import { resolvedPlace, resolveHarnessHomes, sameSpelling } from "./paths.ts";
 import { RESTORE_GROUPS, restoreUntouchedSentence, type RestoreChange, type RestoreGroup, type RestorePlan, type RestoreScope, type RestoreUntouched } from "./restore-groups.ts";
 import { appendRestoreOther, briefly, summarizeRestoreLeftovers, type RestoreLeftoverDetail, type RestoreLeftoverEntry, type RestoreLeftoverObserved } from "./restore-leftovers.ts";
-import { PackdeckError } from "./store.ts";
+import { PackdeckError } from "./errors.ts";
 import type { FileJournal, HarnessId, Homes, QuarantineEntry, SkillRoot, StateFile } from "./types.ts";
 
 export { RESTORE_GROUPS, restoreUntouchedSentence, type RestoreChange, type RestoreGroup, type RestorePlan, type RestoreScope, type RestoreUntouched };
@@ -23,10 +23,10 @@ export function normalizeRestoreScope(scope?: RestoreScope, registered?: Readonl
   if (scope?.kind === "agent" && typeof scope.agent === "string") {
     const agent = scope.agent.trim();
     const ids = new Set([...VALID_RESTORE_AGENTS, ...(registered?.keys() ?? [])]);
-    if (!ids.has(agent)) throw new PackdeckError(`Unknown agent "${scope.agent}". Choose one of: ${[...ids].join(", ")}.`);
+    if (!ids.has(agent)) throw new PackdeckError(`Unknown agent "${scope.agent}". Choose one of: ${[...ids].join(", ")}.`, "INVALID_USAGE");
     return { kind: "agent", agent };
   }
-  throw new PackdeckError("Restore scope must be all, switched-off, or a known agent id.");
+  throw new PackdeckError("Restore scope must be all, switched-off, or a known agent id.", "INVALID_USAGE");
 }
 
 export function restoreScopeCliArgs(scope?: RestoreScope): string[] {
@@ -277,12 +277,15 @@ export class RestoreRun {
   }
 }
 
-export class RestoreChanged extends Error {
+export class RestoreChanged extends PackdeckError {
   // done names what Restore had already changed when it found the list no longer held.
   constructor(done: string[] = []) {
-    super(done.length === 0
-      ? "What Restore would do has changed since that list, so it changed nothing."
-      : `What Restore would do has changed since that list, so it put nothing back. Before it found that, it ${done.join(" and ")}.`);
+    super(
+      done.length === 0
+        ? "What Restore would do has changed since that list, so it changed nothing."
+        : `What Restore would do has changed since that list, so it put nothing back. Before it found that, it ${done.join(" and ")}.`,
+      "CONFLICT",
+    );
     this.name = "RestoreChanged";
   }
 }

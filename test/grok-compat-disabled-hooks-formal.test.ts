@@ -866,14 +866,14 @@ test("example: custom CLAUDE_CONFIG_DIR, shared-line collision, mixed native-Gro
     const guardId = listed.find((h) => h.command === "echo guard")!.id;
 
     const refusedSingle = await packdeck("hooks", "off", logId);
-    assert.equal(refusedSingle.status, 1);
+    assert.equal(refusedSingle.status, 4);
     assert.equal(refusedSingle.stdout, "");
     assert.match(refusedSingle.stderr, /global\/settings:pre_tool_use\[0\]\.hooks\[1\].*shift off echo noisy and onto echo guard/);
     assert.match(refusedSingle.stderr, /leave it in .* to keep the disabled hook off in Grok Build, or remove it first only if you want/);
     assert.equal(fs.readFileSync(fullPath, "utf8"), threeHooks);
 
     const refusedBatch = await packdeck("hooks", "off", logId, guardId);
-    assert.equal(refusedBatch.status, 1);
+    assert.equal(refusedBatch.status, 4);
     assert.equal(refusedBatch.stdout, "");
     assert.ok(refusedBatch.stderr.includes(logId) && !refusedBatch.stderr.includes(guardId));
     assert.match(refusedBatch.stderr, /nothing was switched$/);

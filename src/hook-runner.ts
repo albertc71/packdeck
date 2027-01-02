@@ -1850,20 +1850,20 @@ function resolvePreviewInternal(
   rawHook: HookRecord;
 } {
   if (typeof id !== "string" || !id.trim()) {
-    throw new PackdeckError("hook test requires a hook id");
+    throw new PackdeckError("hook test requires a hook id", "INVALID_USAGE");
   }
   if (options.envOptIn !== undefined && (!Array.isArray(options.envOptIn) || !options.envOptIn.every((item) => typeof item === "string"))) {
-    throw new PackdeckError("envOptIn must be an array of environment variable names");
+    throw new PackdeckError("envOptIn must be an array of environment variable names", "INVALID_USAGE");
   }
   if (options.extraEnv !== undefined && (!isRecord(options.extraEnv) || !Object.values(options.extraEnv).every((v) => typeof v === "string"))) {
-    throw new PackdeckError("extraEnv must be an object of string values");
+    throw new PackdeckError("extraEnv must be an object of string values", "INVALID_USAGE");
   }
   const hooks = scanHooks(homes, home);
   const hook = hooks.find((item) => item.id === id);
-  if (!hook) throw new PackdeckError(`no hook found with id ${id}`);
+  if (!hook) throw new PackdeckError(`no hook found with id ${id}`, "NOT_FOUND");
 
   const dialect: HookDialect = options.dialect !== undefined
-    ? (isHookDialect(options.dialect) ? options.dialect : (() => { throw new PackdeckError(`unsupported hook dialect "${String(options.dialect)}"; expected ${HOOK_DIALECTS.join(", ")}`); })())
+    ? (isHookDialect(options.dialect) ? options.dialect : (() => { throw new PackdeckError(`unsupported hook dialect "${String(options.dialect)}"; expected ${HOOK_DIALECTS.join(", ")}`, "INVALID_USAGE"); })())
     : inferHookDialect(hook);
 
   const userHome = homes.userHome ?? os.homedir();
@@ -1879,10 +1879,10 @@ function resolvePreviewInternal(
     try {
       stat = fs.statSync(resolvedCwd);
     } catch {
-      throw new PackdeckError(`selected working directory does not exist: ${resolvedCwd}`);
+      throw new PackdeckError(`selected working directory does not exist: ${resolvedCwd}`, "NOT_FOUND");
     }
     if (!stat.isDirectory()) {
-      throw new PackdeckError(`selected working directory is not a folder: ${resolvedCwd}`);
+      throw new PackdeckError(`selected working directory is not a folder: ${resolvedCwd}`, "INVALID_USAGE");
     }
     cwdMode = "custom";
     previewCwd = resolvedCwd;
@@ -1906,7 +1906,7 @@ function resolvePreviewInternal(
     ? options.stdinJson
     : `${JSON.stringify(presetObj.payload, null, 2)}\n`;
   if (Buffer.byteLength(stdinJson, "utf8") > MAX_STDIN_BYTES) {
-    throw new PackdeckError(`stdin JSON payload exceeds the ${MAX_STDIN_BYTES / 1024} KiB limit`);
+    throw new PackdeckError(`stdin JSON payload exceeds the ${MAX_STDIN_BYTES / 1024} KiB limit`, "INVALID_USAGE");
   }
   let stdinValidJson = true;
   try {
@@ -2373,7 +2373,7 @@ function readGuardrails(home: string): HookGuardrail[] {
     cases.push({ id, hookId, hookKey, name, expect, dialect, event, stdinJson });
     ids.add(id);
     const total = (byHook.get(hookKey) ?? 0) + 1;
-    if (total > MAX_GUARDRAILS_PER_HOOK) throw new PackdeckError("A hook has too many saved guardrails.");
+    if (total > MAX_GUARDRAILS_PER_HOOK) throw new PackdeckError("A hook has too many saved guardrails.", "REFUSED");
     byHook.set(hookKey, total);
   }
   return cases;
@@ -2381,7 +2381,7 @@ function readGuardrails(home: string): HookGuardrail[] {
 
 function writeGuardrails(home: string, cases: HookGuardrail[]): void {
   const contents = JSON.stringify({ version: 1, cases }, null, 2) + "\n";
-  if (Buffer.byteLength(contents, "utf8") > MAX_GUARDRAIL_STORE_BYTES) throw new PackdeckError("Saved guardrails exceed the local storage size limit; remove an old case first.");
+  if (Buffer.byteLength(contents, "utf8") > MAX_GUARDRAIL_STORE_BYTES) throw new PackdeckError("Saved guardrails exceed the local storage size limit; remove an old case first.", "REFUSED");
   atomicWrite(path.join(home, STORE_NAME), contents, undefined, undefined, 0o600);
 }
 
@@ -2719,7 +2719,7 @@ function guardrailsForHook(
   for (const fixture of fixtures) {
     const resolved = resolveGuardrailFixture(index, fixture);
     if (resolved.status === "ambiguous" && resolved.candidates.includes(target)) {
-      throw new PackdeckError(AMBIGUOUS_GUARDRAIL_MESSAGE);
+      throw new PackdeckError(AMBIGUOUS_GUARDRAIL_MESSAGE, "CONFLICT");
     }
     if (resolved.status === "unique" && resolved.hook === target) owned.push(fixture);
   }
@@ -2747,15 +2747,15 @@ function guardrailTarget(
   const resolved = new Set<HookRecord>();
   for (const fixture of prior) {
     const match = resolveGuardrailFixture(index, fixture);
-    if (match.status === "ambiguous") throw new PackdeckError(AMBIGUOUS_GUARDRAIL_MESSAGE);
+    if (match.status === "ambiguous") throw new PackdeckError(AMBIGUOUS_GUARDRAIL_MESSAGE, "CONFLICT");
     if (match.status === "unique") resolved.add(match.hook);
   }
   if (resolved.size !== 1) {
     const displaced = hooks.some((hook) => legacyHookRefOf(hook)?.legacyId === id);
     if (displaced) {
-      throw new PackdeckError(`hook ${id} changed ID after its group matcher was restored; refresh the hook list and preview again.`);
+      throw new PackdeckError(`hook ${id} changed ID after its group matcher was restored; refresh the hook list and preview again.`, "CONFLICT");
     }
-    throw new PackdeckError("Could not match this hook to its current declaration. Refresh the hook list and preview again.");
+    throw new PackdeckError("Could not match this hook to its current declaration. Refresh the hook list and preview again.", "NOT_FOUND");
   }
   const [target] = resolved;
   return { id: target.id, key: index.keyOf.get(target)!, hook: target, hooks, index };
@@ -2768,18 +2768,18 @@ export function hookGuardrails(homes: Homes, home: string, hookId: string, unope
 }
 
 function requireLocalGuardrail(preview: HookTestPreview): void {
-  if (!preview.runnable) throw new PackdeckError(preview.refusedReason ?? "This hook is not runnable.");
+  if (!preview.runnable) throw new PackdeckError(preview.refusedReason ?? "This hook is not runnable.", "REFUSED");
   if (preview.kind !== "command" || preview.useShell || !preview.scriptPath || !preview.scriptSha256) {
-    throw new PackdeckError("Saved guardrails need a local command hook with a file Packdeck can hash. They cannot use remote or inline shell hooks.");
+    throw new PackdeckError("Saved guardrails need a local command hook with a file Packdeck can hash. They cannot use remote or inline shell hooks.", "REFUSED");
   }
 }
 
 export function saveHookGuardrail(homes: Homes, home: string, hookId: string, input: HookGuardrailInput, baseEnv?: NodeJS.ProcessEnv): HookGuardrail {
-  if (!input || !validCaseName(input.name) || !validExpectation(input.expect)) throw new PackdeckError("A guardrail needs a short name and an allow or deny expectation.");
+  if (!input || !validCaseName(input.name) || !validExpectation(input.expect)) throw new PackdeckError("A guardrail needs a short name and an allow or deny expectation.", "INVALID_USAGE");
   if (input.stdinJson !== undefined && (typeof input.stdinJson !== "string" || !validFixtureJson(input.stdinJson))) {
-    throw new PackdeckError("Guardrail input must be one JSON object within the hook input size limit.");
+    throw new PackdeckError("Guardrail input must be one JSON object within the hook input size limit.", "INVALID_USAGE");
   }
-  if (input.event !== undefined && typeof input.event !== "string") throw new PackdeckError("Guardrail event must be text.");
+  if (input.event !== undefined && typeof input.event !== "string") throw new PackdeckError("Guardrail event must be text.", "INVALID_USAGE");
   const options = { dialect: input.dialect, event: input.event, stdinJson: input.stdinJson, baseEnv };
   const fixtures = readGuardrails(home);
   const target = guardrailTarget(homes, home, hookId, fixtures);
@@ -2790,13 +2790,13 @@ export function saveHookGuardrail(homes: Homes, home: string, hookId: string, in
   const hookKey = index.keyOf.get(rawHook)!;
   const ownerCheck = resolveGuardrailFixture(index, { hookKey, hookId: preview.hook.id });
   if ((index.byCurrentKey.get(hookKey)?.length ?? 0) !== 1 || ownerCheck.status !== "unique" || ownerCheck.hook !== rawHook) {
-    throw new PackdeckError("More than one hook shares this declaration key, so Packdeck cannot safely save a guardrail for it; resolve the duplicate hook first.");
+    throw new PackdeckError("More than one hook shares this declaration key, so Packdeck cannot safely save a guardrail for it; resolve the duplicate hook first.", "CONFLICT");
   }
   if (siblings.length >= MAX_GUARDRAILS_PER_HOOK || fixtures.filter((fixture) => fixture.hookKey === hookKey).length >= MAX_GUARDRAILS_PER_HOOK) {
-    throw new PackdeckError(`A hook can hold up to ${MAX_GUARDRAILS_PER_HOOK} guardrails.`);
+    throw new PackdeckError(`A hook can hold up to ${MAX_GUARDRAILS_PER_HOOK} guardrails.`, "REFUSED");
   }
   const name = input.name.trim();
-  if (siblings.some((fixture) => fixture.name === name)) throw new PackdeckError("A guardrail with that name already exists for this hook.");
+  if (siblings.some((fixture) => fixture.name === name)) throw new PackdeckError("A guardrail with that name already exists for this hook.", "CONFLICT");
   const fixture = { id: randomUUID(), hookId: preview.hook.id, hookKey, name, expect: input.expect, dialect: preview.dialect, event: preview.event, stdinJson: preview.stdinJson };
   writeGuardrails(home, [...fixtures, fixture]);
   return fixture;
@@ -2807,7 +2807,7 @@ export function removeHookGuardrail(homes: Homes, home: string, hookId: string, 
   const target = guardrailTarget(homes, home, hookId, fixtures);
   const owned = new Set(guardrailsForHook(target.index, target.hook, fixtures).map((fixture) => fixture.id));
   const remaining = fixtures.filter((fixture) => !owned.has(fixture.id) || fixture.id !== caseId);
-  if (remaining.length === fixtures.length) throw new PackdeckError("No saved guardrail with that ID belongs to this hook.");
+  if (remaining.length === fixtures.length) throw new PackdeckError("No saved guardrail with that ID belongs to this hook.", "NOT_FOUND");
   writeGuardrails(home, remaining);
 }
 
@@ -2815,13 +2815,13 @@ function previewHookGuardrailsInternal(homes: Homes, home: string, hookId: strin
   const all = readGuardrails(home);
   const target = guardrailTarget(homes, home, hookId, all);
   const fixtures = guardrailsForHook(target.index, target.hook, all);
-  if (!fixtures.length) throw new PackdeckError("Save a guardrail for this hook before verifying it.");
+  if (!fixtures.length) throw new PackdeckError("Save a guardrail for this hook before verifying it.", "REFUSED");
   const cases = fixtures.map((fixture) => {
     const { dialect, event, stdinJson } = fixture;
     const { preview, hooks: previewHooks, rawHook } = resolvePreviewInternal(homes, home, target.id, { dialect, event, stdinJson, baseEnv });
     requireLocalGuardrail(preview);
     const previewKey = indexGuardrailHooks(previewHooks, home).keyOf.get(rawHook);
-    if (previewKey !== target.key) throw new PackdeckError("Hook declaration changed while building the preview. Preview again.");
+    if (previewKey !== target.key) throw new PackdeckError("Hook declaration changed while building the preview. Preview again.", "CONFLICT");
     return { fixture, preview };
   });
   return {
@@ -2839,10 +2839,10 @@ export function guardrailPasses(expect: HookExpectation, actual: HookVerdictKind
 }
 
 export async function verifyHookGuardrails(homes: Homes, home: string, hookId: string, previewHash: string, signal?: AbortSignal, baseEnv?: NodeJS.ProcessEnv): Promise<HookGuardrailResult[]> {
-  if (typeof previewHash !== "string" || !/^[0-9a-f]{64}$/.test(previewHash)) throw new PackdeckError("Preview the saved guardrails first and pass their exact preview hash.");
+  if (typeof previewHash !== "string" || !/^[0-9a-f]{64}$/.test(previewHash)) throw new PackdeckError("Preview the saved guardrails first and pass their exact preview hash.", "INVALID_USAGE");
   const { review, targetKey } = previewHookGuardrailsInternal(homes, home, hookId, baseEnv);
   const changed = "Saved guardrails or hook bytes changed since preview; preview again before verifying.";
-  if (previewHash !== review.previewHash) throw new PackdeckError(changed);
+  if (previewHash !== review.previewHash) throw new PackdeckError(changed, "CONFLICT");
   const saved = JSON.stringify(review.cases.map(({ fixture }) => fixture));
   const targetId = review.cases[0].preview.hook.id;
   const results: HookGuardrailResult[] = [];
@@ -2851,8 +2851,8 @@ export async function verifyHookGuardrails(homes: Homes, home: string, hookId: s
     const currentHooks = scanHooks(homes, home);
     const currentHook = currentHooks.find((item) => item.id === targetId);
     const currentIndex = indexGuardrailHooks(currentHooks, home);
-    if (!currentHook || currentIndex.keyOf.get(currentHook) !== targetKey) throw new PackdeckError(changed);
-    if (JSON.stringify(guardrailsForHook(currentIndex, currentHook, readGuardrails(home))) !== saved) throw new PackdeckError(changed);
+    if (!currentHook || currentIndex.keyOf.get(currentHook) !== targetKey) throw new PackdeckError(changed, "CONFLICT");
+    if (JSON.stringify(guardrailsForHook(currentIndex, currentHook, readGuardrails(home))) !== saved) throw new PackdeckError(changed, "CONFLICT");
     const { id, name, expect, dialect, event, stdinJson } = fixture;
     const result = await runHookTest(homes, home, preview.hook.id, { dialect, event, stdinJson, baseEnv, previewHash: preview.previewHash, signal });
     if (result.cancelled) throw new PackdeckError("Guardrail verification cancelled.");
@@ -3878,7 +3878,7 @@ export function isBlockedMetadataHost(hostname: string): boolean {
 
 function quoteCmdBatchArg(arg: string): string {
   if (/[\r\n\0]/.test(arg)) {
-    throw new PackdeckError("Windows batch hook arguments cannot contain newlines or NUL bytes.");
+    throw new PackdeckError("Windows batch hook arguments cannot contain newlines or NUL bytes.", "INVALID_USAGE");
   }
   if (arg === "") return '""';
   if (!/[\s"&|<>()^%!;,]/.test(arg)) return arg;
@@ -3945,14 +3945,14 @@ export function buildWindowsJobCommandLine(argv: string[], env: NodeJS.ProcessEn
   if (useShell && rest.length >= 2 && /^(?:.*[/\\])?cmd(?:\.exe)?$/i.test(target) && rest[0].toLowerCase() === "/d") {
     const shellCmd = rest[rest.length - 1];
     if (/[\r\n\0]/.test(shellCmd)) {
-      throw new PackdeckError("Windows shell hook commands cannot contain newlines or NUL bytes.");
+      throw new PackdeckError("Windows shell hook commands cannot contain newlines or NUL bytes.", "INVALID_USAGE");
     }
     return `${quoteWindowsArgument(target)} /d /s /c "${shellCmd}"`;
   }
   if (/\.(?:cmd|bat)$/i.test(target)) {
     const cmd = path.win32.join(env.SystemRoot ?? process.env.SystemRoot ?? "C:\\Windows", "System32", "cmd.exe");
     if (/["\r\n\0%!]/.test(target)) {
-      throw new PackdeckError("Windows batch hook path contains characters unsupported by cmd.exe.");
+      throw new PackdeckError("Windows batch hook path contains characters unsupported by cmd.exe.", "INVALID_USAGE");
     }
     const quotedTarget = /[\s&|<>()^;,]/.test(target) ? `"${target}"` : target;
     const inner = [quotedTarget, ...rest.map(quoteCmdBatchArg)].join(" ");
@@ -4555,14 +4555,14 @@ function executeHttpHookLive(params: {
 function createScratchWorkspace(home: string): string {
   const homeResolved = path.resolve(home);
   if (fs.existsSync(homeResolved) && fs.lstatSync(homeResolved).isSymbolicLink()) {
-    throw new PackdeckError(`refusing to create hook scratch workspace under symlinked home: ${homeResolved}`);
+    throw new PackdeckError(`refusing to create hook scratch workspace under symlinked home: ${homeResolved}`, "REFUSED");
   }
   fs.mkdirSync(homeResolved, { recursive: true });
   const tmpParent = path.join(homeResolved, "tmp");
   if (fs.existsSync(tmpParent)) {
     const stat = fs.lstatSync(tmpParent);
     if (stat.isSymbolicLink() || !stat.isDirectory()) {
-      throw new PackdeckError(`refusing to create hook scratch workspace: ${tmpParent} is not a plain folder`);
+      throw new PackdeckError(`refusing to create hook scratch workspace: ${tmpParent} is not a plain folder`, "REFUSED");
     }
   } else {
     fs.mkdirSync(tmpParent, { recursive: true, mode: 0o700 });
@@ -4607,20 +4607,20 @@ export async function runHookTest(
   options: HookRunOptions = {},
 ): Promise<HookTestResult> {
   if (options.confirmed === false || !options.previewHash) {
-    throw new PackdeckError("Hook tests never auto-run; preview first and pass the exact 64-character previewHash returned by previewHookTest.");
+    throw new PackdeckError("Hook tests never auto-run; preview first and pass the exact 64-character previewHash returned by previewHookTest.", "REFUSED");
   }
   if (!/^[0-9a-f]{64}$/.test(options.previewHash)) {
-    throw new PackdeckError("previewHash must be the exact 64-character SHA-256 hash returned by previewHookTest.");
+    throw new PackdeckError("previewHash must be the exact 64-character SHA-256 hash returned by previewHookTest.", "INVALID_USAGE");
   }
 
   const resolved = resolvePreviewInternal(homes, home, id, options);
   const { preview, rawHttpHeaders } = resolved;
 
   if (options.previewHash !== preview.previewHash) {
-    throw new PackdeckError("Hook preview changed since it was shown (hook config, script bytes, or test options changed); preview again before running.");
+    throw new PackdeckError("Hook preview changed since it was shown (hook config, script bytes, or test options changed); preview again before running.", "CONFLICT");
   }
   if (!preview.runnable) {
-    throw new PackdeckError(preview.refusedReason ?? `hook ${id} cannot be executed by the hook script test-runner`);
+    throw new PackdeckError(preview.refusedReason ?? `hook ${id} cannot be executed by the hook script test-runner`, "REFUSED");
   }
 
   const failConfig = hookFailureConfig(preview.hook);

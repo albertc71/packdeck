@@ -44,7 +44,7 @@ const LOCK_POLL_MS = 50;
 export function accountsHomeFromEnv(env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform, home = os.homedir()): string {
   const override = envValue(env, "PACKDECK_ACCOUNTS_HOME", platform);
   if (override !== undefined) {
-    if (!override.trim()) throw new PackdeckError("PACKDECK_ACCOUNTS_HOME is set but empty");
+    if (!override.trim()) throw new PackdeckError("PACKDECK_ACCOUNTS_HOME is set but empty", "INVALID_USAGE");
     return path.resolve(override);
   }
   if (platform === "win32") return path.join(envValue(env, "LOCALAPPDATA", platform) || path.join(home, "AppData", "Local"), "Packdeck", "accounts");
@@ -188,28 +188,28 @@ function assertPrivate(items: [target: string, what: string][], hooks?: PrivacyH
 
 function assertPrivateMode(target: string, what: string): void {
   const stat = fs.lstatSync(target);
-  if (typeof process.getuid === "function" && stat.uid !== process.getuid()) throw new PackdeckError(`${what} belongs to another user`);
-  if ((stat.mode & 0o077) !== 0) throw new PackdeckError(`${what} can be opened by other users; remove their access or set PACKDECK_ACCOUNTS_HOME to a new folder`);
+  if (typeof process.getuid === "function" && stat.uid !== process.getuid()) throw new PackdeckError(`${what} belongs to another user`, "REFUSED");
+  if ((stat.mode & 0o077) !== 0) throw new PackdeckError(`${what} can be opened by other users; remove their access or set PACKDECK_ACCOUNTS_HOME to a new folder`, "REFUSED");
 }
 
 function judgeMac(what: string, output: string | null): void {
   if (output === null) throw new PackdeckError(`cannot read who may open ${what}`);
-  if (macAclAllows(output)) throw new PackdeckError(`${what} can be opened by other users through an access entry; remove it or set PACKDECK_ACCOUNTS_HOME to a new folder`);
+  if (macAclAllows(output)) throw new PackdeckError(`${what} can be opened by other users through an access entry; remove it or set PACKDECK_ACCOUNTS_HOME to a new folder`, "REFUSED");
 }
 
 function judgeWindows(items: [target: string, what: string][], descriptors: string[], sid: string): void {
   items.forEach(([target, what], index) => {
     if (descriptors[index] === undefined) throw new PackdeckError(`cannot read who owns or may open ${what}`);
     const sddl = descriptors[index];
-    if (sddl.match(/^O:(S-1-[0-9-]+|[A-Z]{2})/)?.[1] !== sid) throw new PackdeckError(`${what} belongs to another account; set PACKDECK_ACCOUNTS_HOME to a new folder`);
+    if (sddl.match(/^O:(S-1-[0-9-]+|[A-Z]{2})/)?.[1] !== sid) throw new PackdeckError(`${what} belongs to another account; set PACKDECK_ACCOUNTS_HOME to a new folder`, "REFUSED");
     const dacl = new RegExp(`^O:${sid}D:([A-Z]*)(?:\\(A;[A-Z]*;\\w+;;;${sid}\\))+$`).exec(sddl);
     if (!dacl) {
-      throw new PackdeckError(`${what} can be opened by other accounts; remove their access or set PACKDECK_ACCOUNTS_HOME to a new folder`);
+      throw new PackdeckError(`${what} can be opened by other accounts; remove their access or set PACKDECK_ACCOUNTS_HOME to a new folder`, "REFUSED");
     }
     const stat = fs.lstatSync(target, { throwIfNoEntry: false });
-    if (!stat) throw new PackdeckError(`${what} changed after it was checked; try again`);
+    if (!stat) throw new PackdeckError(`${what} changed after it was checked; try again`, "CONFLICT");
     if (stat.isDirectory() && !dacl[1].includes("P")) {
-      throw new PackdeckError(`${what} can be opened by other accounts; remove their access or set PACKDECK_ACCOUNTS_HOME to a new folder`);
+      throw new PackdeckError(`${what} can be opened by other accounts; remove their access or set PACKDECK_ACCOUNTS_HOME to a new folder`, "REFUSED");
     }
   });
 }
@@ -397,13 +397,13 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
   // The boundary is checked where the folder stands before every read and write, and before any folder is
   // made: a cached store would otherwise follow a folder above it that was replaced by a link into the library.
   function assertOutsideLibrary(): void {
-    if (overlaps(home, library)) throw new PackdeckError("the Packdeck accounts folder must be outside the Packdeck library; set PACKDECK_ACCOUNTS_HOME elsewhere");
+    if (overlaps(home, library)) throw new PackdeckError("the Packdeck accounts folder must be outside the Packdeck library; set PACKDECK_ACCOUNTS_HOME elsewhere", "REFUSED");
   }
   assertOutsideLibrary();
 
   function assertPlainFolder(): void {
     assertOutsideLibrary();
-    if (!fs.lstatSync(home).isDirectory()) throw new PackdeckError(`the accounts folder ${home} is a link; set PACKDECK_ACCOUNTS_HOME to a plain folder`);
+    if (!fs.lstatSync(home).isDirectory()) throw new PackdeckError(`the accounts folder ${home} is a link; set PACKDECK_ACCOUNTS_HOME to a plain folder`, "REFUSED");
   }
 
   // Owner-only: mode 700 on macOS and Linux, and on Windows an access list that keeps only this account,
@@ -447,7 +447,7 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
     if (process.platform !== "win32") return;
     const made = fs.lstatSync(folder, { bigint: true });
     const verify = () => {
-      if (!made.isDirectory() || !sameObject(made, fs.lstatSync(folder, { bigint: true, throwIfNoEntry: false }))) throw new PackdeckError(`${what} changed while it was being prepared`);
+      if (!made.isDirectory() || !sameObject(made, fs.lstatSync(folder, { bigint: true, throwIfNoEntry: false }))) throw new PackdeckError(`${what} changed while it was being prepared`, "CONFLICT");
     };
     const prepared = preparing(folder);
     try {
@@ -496,7 +496,7 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
     }
     const present = routes.filter((route) => {
       try {
-        if (!fs.lstatSync(file(route)).isFile()) throw new PackdeckError(`the ${route} account file is not a plain file; disconnect and connect again`);
+        if (!fs.lstatSync(file(route)).isFile()) throw new PackdeckError(`the ${route} account file is not a plain file; disconnect and connect again`, "REFUSED");
         return true;
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
@@ -555,7 +555,7 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
   }
 
   const plainStat = (target: string) => fs.lstatSync(target, { bigint: true, throwIfNoEntry: false });
-  const changed = (what: string) => new PackdeckError(`${what} changed after it was checked; try again`);
+  const changed = (what: string) => new PackdeckError(`${what} changed after it was checked; try again`, "CONFLICT");
 
   function openTemporary(target: string, what: string) {
     const folder = path.dirname(target);
@@ -727,7 +727,7 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
           if (!["EEXIST", "ENOTEMPTY", "EPERM", "EACCES", "EBUSY"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
         }
         if (await recoverDeadHolder(parent, lock, marker, markerStat, signal)) continue;
-        if (Date.now() > deadline) throw new PackdeckError(isRoute(route) ? `another Packdeck process is refreshing or changing the ${route} sign-in; try again` : `another Packdeck process is changing the ${route}; try again`);
+        if (Date.now() > deadline) throw new PackdeckError(isRoute(route) ? `another Packdeck process is refreshing or changing the ${route} sign-in; try again` : `another Packdeck process is changing the ${route}; try again`, "REFUSED");
         try { await delay(LOCK_POLL_MS, undefined, { signal }); }
         catch (error) { throwIfCancelled(signal); throw error; }
       }
@@ -786,7 +786,7 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
     const parents: [string, string][] = [[home, `the accounts folder ${home}`]];
     if (folder !== home) parents.push([folder, what]);
     function assertPlain(): void {
-      if (!fs.lstatSync(folder).isDirectory()) throw new PackdeckError(`${what} is a link; remove it`);
+      if (!fs.lstatSync(folder).isDirectory()) throw new PackdeckError(`${what} is a link; remove it`, "REFUSED");
     }
 
     async function inspect(items: [string, string][], signal?: AbortSignal) {
@@ -862,7 +862,7 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
       }
       const found = names.filter((file) => {
         try {
-          if (!fs.lstatSync(path.join(folder, file)).isFile()) throw new PackdeckError(`${whatFile(file)} is not a plain file; remove it`);
+          if (!fs.lstatSync(path.join(folder, file)).isFile()) throw new PackdeckError(`${whatFile(file)} is not a plain file; remove it`, "REFUSED");
           return true;
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
@@ -1017,9 +1017,9 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
     },
     // Under the account's lock, so a refresh running now finishes first and cannot write the account back.
     async remove(id: string): Promise<{ disconnected: RouteId }> {
-      if (!isRoute(id)) throw new PackdeckError(`no account ${id}; accounts: ${ACCOUNT_ROUTES.join(", ")}`);
+      if (!isRoute(id)) throw new PackdeckError(`no account ${id}; accounts: ${ACCOUNT_ROUTES.join(", ")}`, "INVALID_USAGE");
       return withLock(id, undefined, async () => {
-        if (!fs.existsSync(file(id))) throw new PackdeckError(`no ${id} account is connected`);
+        if (!fs.existsSync(file(id))) throw new PackdeckError(`no ${id} account is connected`, "NOT_FOUND");
         fs.rmSync(file(id));
         return { disconnected: id };
       });

@@ -577,7 +577,7 @@ test("packdeck restore --dry-run prints what Restore would do and changes nothin
   assert.deepEqual(differences(start, tree(made.root)), [], "listing changed files");
 
   const stale = run(made.root, "restore", "--hash", "0".repeat(64));
-  assert.equal(stale.status, 1);
+  assert.equal(stale.status, 5);
   assert.match(stale.stderr, /has changed since that list, so it changed nothing\. Run packdeck restore --dry-run/);
   assert.deepEqual(differences(start, tree(made.root)), []);
   const held = run(made.root, "restore", "--hash", plan.sha256);
@@ -683,10 +683,10 @@ test("CLI restore flags --agent and --switched-off match the shared plan and rej
   const start = tree(made.root);
 
   const both = run(made.root, "restore", "--agent", "codex", "--switched-off");
-  assert.equal(both.status, 1);
+  assert.equal(both.status, 64);
   assert.match(both.stderr, /restore does not take --switched-off with --agent/);
   const unknown = run(made.root, "restore", "--agent", "nope", "--dry-run");
-  assert.equal(unknown.status, 1);
+  assert.equal(unknown.status, 64);
   assert.match(unknown.stderr, /Unknown agent "nope"/);
 
   const allPlan = JSON.parse(run(made.root, "restore", "--dry-run", "--json").stdout) as RestorePlan;
@@ -699,7 +699,7 @@ test("CLI restore flags --agent and --switched-off match the shared plan and rej
   assert.deepEqual(differences(start, tree(made.root)), [], "scoped dry-run changed files");
 
   const crossScope = run(made.root, "restore", "--agent", "codex", "--hash", allPlan.sha256);
-  assert.equal(crossScope.status, 1);
+  assert.equal(crossScope.status, 5);
   assert.match(crossScope.stderr, /Run packdeck restore --dry-run --agent codex/);
   assert.deepEqual(differences(start, tree(made.root)), []);
 

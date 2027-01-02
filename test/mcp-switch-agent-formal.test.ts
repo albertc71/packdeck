@@ -50,7 +50,7 @@ test("a server switched for a named agent changes that agent's file alone, or st
   const ways: Array<(id: string, enabled: boolean, harness: string) => Promise<string | null>> = [
     async (id, enabled, harness) => {
       const { status, stderr } = await packdeck("mcp", enabled ? "on" : "off", id, "--harness", harness);
-      assert.equal(status, stderr ? 1 : 0);
+      assert.equal(status, stderr ? 4 : 0);
       return stderr || null;
     },
     async (id, enabled, harness) => {
@@ -95,7 +95,7 @@ test("packdeck mcp on and off take --harness before the id too", async (t) => {
   assert.equal((await packdeck("mcp", "off", "--harness", "codex", "codex:mcp:notes")).status, 0);
   assert.deepEqual(theirs(), { ...start, ".codex/config.toml": toml.replace("[mcp_servers.notes]\n", "[mcp_servers.notes]\nenabled = false\n") });
   assert.deepEqual(await packdeck("mcp", "on", "--harness", "claude", "codex:mcp:notes"), {
-    status: 1, stdout: "", stderr: "MCP server codex:mcp:notes is in the settings of codex, not claude; nothing was changed",
+    status: 4, stdout: "", stderr: "MCP server codex:mcp:notes is in the settings of codex, not claude; nothing was changed",
   });
   assert.equal((await packdeck("mcp", "on", "--harness", "codex", "codex:mcp:notes")).status, 0);
   assert.deepEqual(theirs(), start);

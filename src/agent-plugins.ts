@@ -93,7 +93,7 @@ export async function prepareLogos(set: ChangeSet, network?: NetworkOptions, sig
     const value = op.op === "add" ? op.manifest?.logo : op.op === "set" && op.key === "logo" ? op.value : null;
     if (!value || !/^https:/i.test(value)) continue;
     if (!links.has(value)) {
-      if (links.size >= 8) throw new PackdeckError("review at most eight different Agent logo links in one set");
+      if (links.size >= 8) throw new PackdeckError("review at most eight different Agent logo links in one set", "REFUSED");
       links.set(value, await fetchLogo(value, network, signal));
     }
     const logo = links.get(value) ?? null;

@@ -111,15 +111,15 @@ function read(home: string, id: string): BuildDraft {
   try {
     draft = JSON.parse(fs.readFileSync(path.join(directory(home, id), "draft.json"), "utf8")) as BuildDraft;
   } catch {
-    throw new PackdeckError("no such build draft");
+    throw new PackdeckError("no such build draft", "NOT_FOUND");
   }
-  if (draft.kind !== "build") throw new PackdeckError("no such build draft");
+  if (draft.kind !== "build") throw new PackdeckError("no such build draft", "NOT_FOUND");
   return draft;
 }
 
 function readCurrent(home: string, id: string): BuildDraft {
   const draft = read(home, id);
-  if (Date.now() > draft.expires) throw new PackdeckError("build draft expired; stage it again");
+  if (Date.now() > draft.expires) throw new PackdeckError("build draft expired; stage it again", "CONFLICT");
   return draft;
 }
 
@@ -128,16 +128,16 @@ function save(home: string, draft: BuildDraft): void {
 }
 
 export function stageBuild(home: string, text: string, agents: string[], kind: string, made: DraftMaker = {}): BuildDraft {
-  if (typeof text !== "string" || !text.trim()) throw new PackdeckError("say what the skill or plugin should do");
-  if (text.length > REQUEST_CHARS) throw new PackdeckError("request is too long");
+  if (typeof text !== "string" || !text.trim()) throw new PackdeckError("say what the skill or plugin should do", "INVALID_USAGE");
+  if (text.length > REQUEST_CHARS) throw new PackdeckError("request is too long", "INVALID_USAGE");
   assertNoCredential(text, "the request");
-  if (ambiguousPathIn(text)) throw new PackdeckError(`the request ${AMBIGUOUS_PATH}`);
-  if (kind !== "skill" && kind !== "plugin") throw new PackdeckError("--kind needs skill or plugin");
-  if (!Array.isArray(agents) || agents.some((agent) => typeof agent !== "string")) throw new PackdeckError("agents must be a list of agent names");
+  if (ambiguousPathIn(text)) throw new PackdeckError(`the request ${AMBIGUOUS_PATH}`, "REFUSED");
+  if (kind !== "skill" && kind !== "plugin") throw new PackdeckError("--kind needs skill or plugin", "INVALID_USAGE");
+  if (!Array.isArray(agents) || agents.some((agent) => typeof agent !== "string")) throw new PackdeckError("agents must be a list of agent names", "INVALID_USAGE");
   const known = AGENTS.map((agent) => agent.id);
   const chosen = agents.length === 0 ? known : agents;
   const unknown = chosen.find((agent) => !known.includes(agent as AgentId));
-  if (unknown !== undefined) throw new PackdeckError(`unknown agent ${unknown}; agents: ${known.join(", ")}`);
+  if (unknown !== undefined) throw new PackdeckError(`unknown agent ${unknown}; agents: ${known.join(", ")}`, "INVALID_USAGE");
   cleanExpiredDrafts(home);
   const id = randomUUID();
   const draft: BuildDraft = {
@@ -161,19 +161,19 @@ export function stageBuild(home: string, text: string, agents: string[], kind: s
 // the copy is checked like any reply, revised by asking an AI, compared with the original line by line, and saved as
 // a new local pack. The copy must carry every file of the skill, since a fix or revise reply replaces them all.
 export function stageImprove(home: string, source: { directory: string; boundary?: string; sourceRoot?: import("./import-draft.ts").StudioSource; name: string; pack: string }, mode: "improve" | "fork", newName?: string): BuildDraft {
-  if (mode !== "improve" && mode !== "fork") throw new PackdeckError("improve needs improve or fork");
+  if (mode !== "improve" && mode !== "fork") throw new PackdeckError("improve needs improve or fork", "INVALID_USAGE");
   const name = (newName ?? `${source.name}-${mode === "fork" ? "fork" : "improved"}`).trim();
-  if (name.length > 64 || !SKILL_NAME.test(name)) throw new PackdeckError("the copy's name must be 1 to 64 lowercase letters, digits and single hyphens");
-  if (loadPacks(home).some((pack) => pack.id === builtPackId(name))) throw new PackdeckError(`the library already has a pack built with AI named ${name}; choose another name`);
+  if (name.length > 64 || !SKILL_NAME.test(name)) throw new PackdeckError("the copy's name must be 1 to 64 lowercase letters, digits and single hyphens", "INVALID_USAGE");
+  if (loadPacks(home).some((pack) => pack.id === builtPackId(name))) throw new PackdeckError(`the library already has a pack built with AI named ${name}; choose another name`, "CONFLICT");
   const { shared, omitted } = copyFiles(source.directory, source.boundary ?? source.directory, source.sourceRoot);
-  if (omitted.length > 0) throw new PackdeckError(`a copy must carry every file of the skill; ${safePathLabel(home, omitted[0].path)} cannot be shared (${omitted[0].reason})`);
+  if (omitted.length > 0) throw new PackdeckError(`a copy must carry every file of the skill; ${safePathLabel(home, omitted[0].path)} cannot be shared (${omitted[0].reason})`, "REFUSED");
   const skillMd = shared.find((file) => file.path === "SKILL.md");
-  if (!skillMd) throw new PackdeckError("the skill has no SKILL.md at its top");
+  if (!skillMd) throw new PackdeckError("the skill has no SKILL.md at its top", "REFUSED");
   const description = frontmatter(skillMd.text, "description");
   const block = frontmatterBlock(skillMd.text);
-  if (!block || description === null || frontmatter(skillMd.text, "name") === null) throw new PackdeckError("SKILL.md needs front matter with a name and a description");
+  if (!block || description === null || frontmatter(skillMd.text, "name") === null) throw new PackdeckError("SKILL.md needs front matter with a name and a description", "REFUSED");
   const renamed = block.replace(/^name[ \t]*:.*$/m, `name: ${name}`) + skillMd.text.slice(block.length);
-  if (frontmatter(renamed, "name") !== name) throw new PackdeckError("SKILL.md's name could not be renamed for the copy");
+  if (frontmatter(renamed, "name") !== name) throw new PackdeckError("SKILL.md's name could not be renamed for the copy", "REFUSED");
   const label = `${mode === "fork" ? "Fork" : "Improve"} ${source.name}`;
   const draft = stageBuild(home, label, [], "skill");
   try {
@@ -188,7 +188,7 @@ export function stageImprove(home: string, source: { directory: string; boundary
 
 // A copy replaces the whole skill on revision. Refuse incomplete inventories instead of silently dropping files.
 function copyFiles(root: string, boundary: string, source?: import("./import-draft.ts").StudioSource) {
-  const rejected = new PackdeckError("a copy must carry every file of the skill; the source is linked, unreadable, too large or changed");
+  const rejected = new PackdeckError("a copy must carry every file of the skill; the source is linked, unreadable, too large or changed", "REFUSED");
   const observed = new Map<string, fs.BigIntStats>();
   const files: string[] = [];
   let bytes = 0, entries = 0;
@@ -245,7 +245,7 @@ export function improveDiff(home: string, id: string, hash?: string): ImproveDif
   const draft = readCurrent(home, id);
   if (!draft.improvedFrom) throw new PackdeckError("this draft is not a copy of a skill");
   const preview = currentPreview(home, draft);
-  if (hash !== undefined && hash !== preview.hash) throw new PackdeckError("the draft changed after it was shown; compare it again");
+  if (hash !== undefined && hash !== preview.hash) throw new PackdeckError("the draft changed after it was shown; compare it again", "CONFLICT");
   const root = filesOf(home, preview);
   const prefix = `${preview.name}/`;
   const after = new Map(listTree(root).filter((file) => file.startsWith(prefix)).map((file) => [file.slice(prefix.length), fs.readFileSync(path.join(root, ...file.split("/")), "utf8")]));
@@ -283,10 +283,10 @@ export function fixRequest(home: string, id: string): DraftRequest {
 // A revise request carries the same skill files as a fix request with the person's follow-up words instead of the
 // findings, and its reply takes the same shape and the same path back in.
 export function reviseRequest(home: string, id: string, text: string): DraftRequest {
-  if (typeof text !== "string" || !text.trim()) throw new PackdeckError("say what to change");
-  if (text.length > REQUEST_CHARS) throw new PackdeckError("request is too long");
+  if (typeof text !== "string" || !text.trim()) throw new PackdeckError("say what to change", "INVALID_USAGE");
+  if (text.length > REQUEST_CHARS) throw new PackdeckError("request is too long", "INVALID_USAGE");
   assertNoCredential(text, "the request");
-  if (ambiguousPathIn(text)) throw new PackdeckError(`the request ${AMBIGUOUS_PATH}`);
+  if (ambiguousPathIn(text)) throw new PackdeckError(`the request ${AMBIGUOUS_PATH}`, "REFUSED");
   return fixPreflight(home, readCurrent(home, id), text).request;
 }
 
@@ -296,19 +296,19 @@ export function reviseRequest(home: string, id: string, text: string): DraftRequ
 // request showed. Given words, it renders the revise request, which needs no findings; a marked reply is read with
 // words too, since it may answer either request.
 function fixPreflight(home: string, draft: BuildDraft, words?: string): { request: DraftRequest; shared: SharedFile[] } {
-  if (!draft.preview) throw new PackdeckError("validate a reply before asking for fixes");
+  if (!draft.preview) throw new PackdeckError("validate a reply before asking for fixes", "REFUSED");
   const preview = currentPreview(home, draft);
   const { files, shareable } = skillFilesOfBuild(home, draft, preview);
   const { shared, omitted } = shareFiles(files, shareable);
   // A fix reply replaces every skill file, so a skill file the request cannot share would be lost.
-  if (omitted.length > 0) throw new PackdeckError(`a fix request must carry every skill file; ${safePathLabel(home, omitted[0].path)} cannot be shared (${omitted[0].reason})`);
+  if (omitted.length > 0) throw new PackdeckError(`a fix request must carry every skill file; ${safePathLabel(home, omitted[0].path)} cannot be shared (${omitted[0].reason})`, "REFUSED");
   const sharedPaths = shared.map((file) => file.path);
   const sharedSkills = preview.choices.filter((choice) => sharedPaths.includes(choice.folder ? `${choice.folder}/SKILL.md` : "SKILL.md")).map((choice) => choice.code);
   if (words !== undefined) {
     return { request: finishRequest(home, draft.id, "revise", "revise", { name: preview.name, request: words, files: filesText(shared) }, shared, omitted, replyHint(draft.id)), shared };
   }
   const findings = findingsText(preview.checks, sharedPaths, sharedSkills);
-  if (findings === "[]") throw new PackdeckError(preview.checks && preview.checks.findings.length > 0 ? "the checks found nothing to fix in the skill files; change the plugin's other parts on this computer" : "the checks found nothing to fix");
+  if (findings === "[]") throw new PackdeckError(preview.checks && preview.checks.findings.length > 0 ? "the checks found nothing to fix in the skill files; change the plugin's other parts on this computer" : "the checks found nothing to fix", "REFUSED");
   return { request: finishRequest(home, draft.id, "fix", "fix-findings", { name: preview.name, findings, files: filesText(shared) }, shared, omitted, replyHint(draft.id)), shared };
 }
 
@@ -328,13 +328,13 @@ function skillFilesOfBuild(home: string, draft: BuildDraft, preview: BuildPrevie
 // a skill file the request showed with a local path cleaned that the reply hands back unchanged. A reply without the
 // mark replaces the whole preview, so it must be a whole skill or plugin.
 function fixReplyFiles(home: string, draft: BuildDraft, reply: FilesReply): { written: FilesReply["files"]; kept: FilesReply["files"] } {
-  if (!draft.preview) throw new PackdeckError("invalid reply: a fix reply needs a checked preview; validate a whole reply first");
-  if (draft.preview.name !== reply.name) throw new PackdeckError(`invalid reply: a fix reply keeps the name ${draft.preview.name}`);
+  if (!draft.preview) throw new PackdeckError("invalid reply: a fix reply needs a checked preview; validate a whole reply first", "INVALID_USAGE");
+  if (draft.preview.name !== reply.name) throw new PackdeckError(`invalid reply: a fix reply keeps the name ${draft.preview.name}`, "INVALID_USAGE");
   let shown: SharedFile[];
   try {
     shown = fixPreflight(home, draft, "").shared;
   } catch (error) {
-    throw error instanceof PackdeckError ? new PackdeckError(`invalid reply: ${error.message}`) : error;
+    throw error instanceof PackdeckError ? new PackdeckError(`invalid reply: ${error.message}`, { cause: error, code: "INVALID_USAGE" }) : error;
   }
   const preview = currentPreview(home, draft);
   const { files, all, shareable, parts, standalone } = skillFilesOfBuild(home, draft, preview);
@@ -343,7 +343,7 @@ function fixReplyFiles(home: string, draft: BuildDraft, reply: FilesReply): { wr
   const skills = preview.choices.map((choice) => choice.code);
   reply.files.forEach((file, index) => {
     if (leftFolded.has(file.path.toLowerCase()) || !skillFileOf(preview.choices, file.path, skills, parts, standalone)) {
-      throw new PackdeckError(`invalid reply: a fix reply writes only skill files, and files[${index}] is not one`);
+      throw new PackdeckError(`invalid reply: a fix reply writes only skill files, and files[${index}] is not one`, "INVALID_USAGE");
     }
   });
   const text = (relative: string) => fs.readFileSync(path.join(files, ...relative.split("/")), "utf8");
@@ -363,7 +363,7 @@ function replyValue(raw: unknown): unknown {
   if (typeof raw === "string" || Buffer.isBuffer(raw)) return parseReplyText(raw, FILES_REPLY_LIMITS.replyBytes);
   let text: string | undefined;
   try { text = JSON.stringify(raw); } catch { text = undefined; }
-  if (text === undefined) throw new PackdeckError("invalid reply: not a single JSON object");
+  if (text === undefined) throw new PackdeckError("invalid reply: not a single JSON object", "INVALID_USAGE");
   return parseReplyText(text, FILES_REPLY_LIMITS.replyBytes);
 }
 
@@ -371,20 +371,20 @@ const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[
 const REVISION = /^rev-[0-9a-f-]{36}$/;
 
 function checkReply(reply: FilesReply, kind: BuildKind): void {
-  if (!SKILL_NAME.test(reply.name)) throw new PackdeckError("invalid reply: name must be lowercase letters, digits and single hyphens");
+  if (!SKILL_NAME.test(reply.name)) throw new PackdeckError("invalid reply: name must be lowercase letters, digits and single hyphens", "INVALID_USAGE");
   // A refusal names a file by its place in the reply, never by its path, which may hold what a request never shows.
   reply.files.forEach((file, index) => {
     // A lone surrogate cannot be written as a file name; the file system would store a different name.
-    if (LONE_SURROGATE.test(file.path)) throw new PackdeckError(`invalid reply: files[${index}] has a path that is not UTF-8 text`);
+    if (LONE_SURROGATE.test(file.path)) throw new PackdeckError(`invalid reply: files[${index}] has a path that is not UTF-8 text`, "INVALID_USAGE");
     // Packdeck's scans and hashes skip .git folders, so a file there would be saved unchecked.
-    if (file.path.split("/").some((part) => part.toLowerCase() === ".git")) throw new PackdeckError(`invalid reply: files[${index}] is inside a .git folder`);
-    if (file.text.includes("\0")) throw new PackdeckError(`invalid reply: files[${index}] is not text`);
-    if (LONE_SURROGATE.test(file.text)) throw new PackdeckError(`invalid reply: files[${index}] is not UTF-8 text`);
+    if (file.path.split("/").some((part) => part.toLowerCase() === ".git")) throw new PackdeckError(`invalid reply: files[${index}] is inside a .git folder`, "INVALID_USAGE");
+    if (file.text.includes("\0")) throw new PackdeckError(`invalid reply: files[${index}] is not text`, "INVALID_USAGE");
+    if (LONE_SURROGATE.test(file.text)) throw new PackdeckError(`invalid reply: files[${index}] is not UTF-8 text`, "INVALID_USAGE");
   });
   if (kind === "skill") {
     const outside = reply.files.findIndex((file) => !file.path.startsWith(`${reply.name}/`));
-    if (outside >= 0) throw new PackdeckError(`invalid reply: files[${outside}] is outside the skill folder that name gives`);
-    if (!reply.files.some((file) => file.path === `${reply.name}/SKILL.md`)) throw new PackdeckError("invalid reply: a skill needs a SKILL.md in the folder its name gives");
+    if (outside >= 0) throw new PackdeckError(`invalid reply: files[${outside}] is outside the skill folder that name gives`, "INVALID_USAGE");
+    if (!reply.files.some((file) => file.path === `${reply.name}/SKILL.md`)) throw new PackdeckError("invalid reply: a skill needs a SKILL.md in the folder its name gives", "INVALID_USAGE");
   }
 }
 
@@ -394,7 +394,7 @@ function writeFiles(folder: string, files: FilesReply["files"], label: (index: n
   const root = path.resolve(folder);
   for (const [index, file] of files.entries()) {
     const target = path.resolve(root, ...file.path.split("/"));
-    if (!target.startsWith(root + path.sep)) throw new PackdeckError(`invalid reply: ${label(index)} is outside the draft`);
+    if (!target.startsWith(root + path.sep)) throw new PackdeckError(`invalid reply: ${label(index)} is outside the draft`, "INVALID_USAGE");
     try {
       fs.mkdirSync(path.dirname(target), { recursive: true });
       fs.writeFileSync(target, file.text, { encoding: "utf8", flag: "wx" });
@@ -408,16 +408,16 @@ function writeFiles(folder: string, files: FilesReply["files"], label: (index: n
 // A skill reply holds exactly the one skill it names; a plugin reply has a plugin manifest at its top.
 function checkKind(preview: ImportDraft, reply: FilesReply, kind: BuildKind): void {
   if (kind === "skill") {
-    if (preview.choices.length !== 1 || preview.choices[0].folder !== reply.name) throw new PackdeckError("invalid reply: a skill reply must hold exactly one skill, in the folder its name gives");
+    if (preview.choices.length !== 1 || preview.choices[0].folder !== reply.name) throw new PackdeckError("invalid reply: a skill reply must hold exactly one skill, in the folder its name gives", "INVALID_USAGE");
     return;
   }
-  if (!preview.manifests.some((manifest) => MANIFESTS.includes(manifest.replaceAll("\\", "/")))) throw new PackdeckError("invalid reply: a plugin reply needs .claude-plugin/plugin.json");
+  if (!preview.manifests.some((manifest) => MANIFESTS.includes(manifest.replaceAll("\\", "/")))) throw new PackdeckError("invalid reply: a plugin reply needs .claude-plugin/plugin.json", "INVALID_USAGE");
 }
 
 // The draft folder that holds a preview's files: a revision folder, or files for a draft saved before them.
 function filesOf(home: string, preview: ImportDraft): string {
   const folder = preview.filesFolder ?? "files";
-  if (folder !== "files" && !REVISION.test(folder)) throw new PackdeckError("preview changed; validate the reply again");
+  if (folder !== "files" && !REVISION.test(folder)) throw new PackdeckError("preview changed; validate the reply again", "CONFLICT");
   return path.join(directory(home, preview.id), folder);
 }
 
@@ -444,10 +444,10 @@ function sentPrompt(send: unknown): { id: string; version: number } | null {
 export function validateBuild(home: string, id: string, raw: unknown, send?: unknown, made: DraftMaker = {}): BuildDraft {
   const draft = readCurrent(home, id);
   const reply = parseFilesReply(replyValue(raw));
-  if (made.marked === true && reply.fix !== true) throw new PackdeckError('invalid reply: a revise reply must be marked "fix": true and keep the skill\'s name');
+  if (made.marked === true && reply.fix !== true) throw new PackdeckError('invalid reply: a revise reply must be marked "fix": true and keep the skill\'s name', "INVALID_USAGE");
   checkReply(reply, draft.buildKind);
   const packId = builtPackId(reply.name);
-  if (loadPacks(home).some((pack) => pack.id === packId)) throw new PackdeckError("the library already has a pack built with AI under the reply's name");
+  if (loadPacks(home).some((pack) => pack.id === packId)) throw new PackdeckError("the library already has a pack built with AI under the reply's name", "CONFLICT");
   // A Send names the prompt version its request was rendered with, which may be newer than the one recorded at
   // staging; the saved pack records the version a verified reply was asked with, and a pasted reply keeps the staged one.
   const asked = sentPrompt(send);
@@ -461,10 +461,10 @@ export function validateBuild(home: string, id: string, raw: unknown, send?: unk
   // A fix reply's restored lines can make a file larger than the reply that was parsed, so the caps hold here on
   // the files as written.
   merged.forEach((file, index) => {
-    if (Buffer.byteLength(file.text, "utf8") > FILES_REPLY_LIMITS.fileBytes) throw new PackdeckError(`invalid reply: ${label(index)} is over ${FILES_REPLY_LIMITS.fileBytes} bytes once the lines the request cleaned are restored`);
+    if (Buffer.byteLength(file.text, "utf8") > FILES_REPLY_LIMITS.fileBytes) throw new PackdeckError(`invalid reply: ${label(index)} is over ${FILES_REPLY_LIMITS.fileBytes} bytes once the lines the request cleaned are restored`, "INVALID_USAGE");
   });
-  if (merged.length > FILES_REPLY_LIMITS.files) throw new PackdeckError(`invalid reply: with the plugin's other parts kept, the build would hold more than ${FILES_REPLY_LIMITS.files} files`);
-  if (merged.reduce((total, file) => total + Buffer.byteLength(file.text, "utf8"), 0) > FILES_REPLY_LIMITS.totalBytes) throw new PackdeckError(`invalid reply: with the plugin's other parts kept, the build would hold more than ${FILES_REPLY_LIMITS.totalBytes} bytes`);
+  if (merged.length > FILES_REPLY_LIMITS.files) throw new PackdeckError(`invalid reply: with the plugin's other parts kept, the build would hold more than ${FILES_REPLY_LIMITS.files} files`, "INVALID_USAGE");
+  if (merged.reduce((total, file) => total + Buffer.byteLength(file.text, "utf8"), 0) > FILES_REPLY_LIMITS.totalBytes) throw new PackdeckError(`invalid reply: with the plugin's other parts kept, the build would hold more than ${FILES_REPLY_LIMITS.totalBytes} bytes`, "INVALID_USAGE");
   const folder = `rev-${randomUUID()}`;
   const files = path.join(dir, folder);
   fileStep("make the draft's scratch folder", () => fs.mkdirSync(files));
@@ -490,7 +490,7 @@ export function validateBuild(home: string, id: string, raw: unknown, send?: unk
       const keptPaths = new Set(kept.map((file) => file.path));
       const newParts = partFilesOf(home, preview);
       const added = reply.files.findIndex((file) => newParts.has(file.path) && !keptPaths.has(file.path));
-      if (added >= 0) throw new PackdeckError(`invalid reply: a fix reply writes only skill files, and files[${added}] is a part of the plugin`);
+      if (added >= 0) throw new PackdeckError(`invalid reply: a fix reply writes only skill files, and files[${added}] is a part of the plugin`, "INVALID_USAGE");
     }
     const listed = written.map((name) => ({ path: name, bytes: fs.statSync(path.join(files, ...name.split("/"))).size }));
     const improvedFrom = copyAttribution(draft, preview.hash, reply, made, send);
@@ -517,7 +517,7 @@ export function validateBuild(home: string, id: string, raw: unknown, send?: unk
 // reply can never hold, so a build's files must list the same here as there: otherwise something was added after
 // the checks and would be saved unchecked.
 function buildInventory(root: string): string[] {
-  const changed = () => new PackdeckError("preview changed; validate the reply again");
+  const changed = () => new PackdeckError("preview changed; validate the reply again", "CONFLICT");
   let stat: fs.Stats;
   try { stat = fs.lstatSync(root); } catch { throw changed(); }
   if (!stat.isDirectory()) throw changed();
@@ -539,12 +539,12 @@ function buildInventory(root: string): string[] {
 function assertChecked(folder: string, hash: string): string[] {
   const all = buildInventory(folder);
   const listed = listTree(folder).sort();
-  if (all.length !== listed.length || all.some((name, index) => name !== listed[index]) || treeHash(folder) !== hash) throw new PackdeckError("preview changed; validate the reply again");
+  if (all.length !== listed.length || all.some((name, index) => name !== listed[index]) || treeHash(folder) !== hash) throw new PackdeckError("preview changed; validate the reply again", "CONFLICT");
   return all;
 }
 
 function currentPreview(home: string, draft: BuildDraft): BuildPreview {
-  if (!draft.preview) throw new PackdeckError("validate a reply first");
+  if (!draft.preview) throw new PackdeckError("validate a reply first", "REFUSED");
   assertChecked(filesOf(home, draft.preview), draft.preview.hash);
   return draft.preview;
 }
@@ -602,12 +602,12 @@ export function confirmBuild(home: string, id: string, confirmation: PersonConfi
   const preview = currentPreview(home, draft);
   if (draft.agentMade === true) {
     const mode = loadSettings(home).agentDraftSave ?? "app";
-    if (confirmation.person !== true || (confirmation.via === "typed-name" && mode !== "typed-name")) throw new PackdeckError(agentMadeRefusal(mode));
+    if (confirmation.person !== true || (confirmation.via === "typed-name" && mode !== "typed-name")) throw new PackdeckError(agentMadeRefusal(mode), "REFUSED");
   }
-  if (confirmation.hash !== undefined && confirmation.hash !== preview.hash) throw new PackdeckError("the draft changed after it was shown; review it again");
+  if (confirmation.hash !== undefined && confirmation.hash !== preview.hash) throw new PackdeckError("the draft changed after it was shown; review it again", "CONFLICT");
   const checks = runChecks(home, preview);
-  if (checks.blocked) throw new PackdeckError(`fix or drop the blockers first: ${describeBlockers(checks)}`);
-  if (loadPacks(home).some((pack) => pack.id === preview.packId)) throw new PackdeckError(`the library already has a pack built with AI named ${preview.name}`);
+  if (checks.blocked) throw new PackdeckError(`fix or drop the blockers first: ${describeBlockers(checks)}`, "REFUSED");
+  if (loadPacks(home).some((pack) => pack.id === preview.packId)) throw new PackdeckError(`the library already has a pack built with AI named ${preview.name}`, "CONFLICT");
   const dir = directory(home, id);
   const sourceFiles = filesOf(home, preview);
   const target = packDir(home, preview.packId);

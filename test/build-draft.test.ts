@@ -1505,7 +1505,7 @@ test("a local path whose end cannot be told apart from the words after it is nev
   engine.validateDraft(draft.id, JSON.stringify(blocked));
   assert.throws(() => engine.draftRequest(draft.id, undefined, { fix: true }), /a fix request must carry every skill file; release-notes\/SKILL\.md cannot be shared \(it names a local path without quotes/);
   const printed = run(env, "request", draft.id, "--fix");
-  assert.equal(printed.status, 1);
+  assert.equal(printed.status, 4);
   assert.doesNotMatch(`${printed.stdout}${printed.stderr}`, /morgan|Release Log/);
   // A reply marked as a fix answers a fix request, so it is refused while that request would be, and changes nothing:
   // not even what an interrupted earlier validate left behind, which only a reply that passes its checks clears.
@@ -1650,7 +1650,7 @@ test("the build prompt and request steps work from the packdeck command", (t) =>
   const reply = path.join(dir, "reply.json");
   // A reply file the computer cannot open is named by the step and the system's code, never by the path typed.
   const missing = run(env, "validate", id, "--draft", path.join(dir, "Morgan Private", "reply.json"));
-  assert.equal(missing.status, 1);
+  assert.equal(missing.status, 3);
   assert.equal(missing.stderr.trim(), "this computer cannot open the reply file (ENOENT)");
   // A Packdeck folder that cannot be made, here because a file holds its place, is named by the step, never the path.
   const blocker = path.join(dir, "Morgan Private Home");
@@ -1746,61 +1746,61 @@ test("a rejected opener is read as ordinary text and a quoted pre opener only th
 test("the packdeck command refuses nested credentials and punctuated paths, keeps a marked file handed back, and reports cleanup and lock trouble beside a saved step", (t) => {
   const { dir, env } = workspace(t);
   const nested = run(env, "stage", "build", "--text", "Use these settings:\n> ```properties\n> db.password   cli-hunter2\n> ```", "--json");
-  assert.equal(nested.status, 1);
+  assert.equal(nested.status, 4);
   assert.match(nested.stderr, /looks like it holds a credential/);
   assert.doesNotMatch(`${nested.stdout}${nested.stderr}`, /hunter2/);
   const punctuated = run(env, "stage", "build", "--text", "Keep the notes in file:///home/morgan/Secret;, Plans for later", "--json");
-  assert.equal(punctuated.status, 1);
+  assert.equal(punctuated.status, 4);
   assert.match(punctuated.stderr, /names a local path without quotes whose end cannot be told apart from the words after it/);
   assert.doesNotMatch(`${punctuated.stdout}${punctuated.stderr}`, /morgan|Secret/);
   const afterQuote = run(env, "stage", "build", "--text", "> ```md\n> Notes.\n\n```properties\ndb.password   cli-hunter2\n```", "--json");
-  assert.equal(afterQuote.status, 1);
+  assert.equal(afterQuote.status, 4);
   assert.match(afterQuote.stderr, /looks like it holds a credential/);
   assert.doesNotMatch(`${afterQuote.stdout}${afterQuote.stderr}`, /hunter2/);
   const colon = run(env, "stage", "build", "--text", "Keep the notes in /home/morgan/notes:Secret", "--json");
-  assert.equal(colon.status, 1);
+  assert.equal(colon.status, 4);
   assert.match(colon.stderr, /names a local path without quotes whose end cannot be told apart from the words after it/);
   assert.doesNotMatch(`${colon.stdout}${colon.stderr}`, /morgan|Secret/);
   const padded = run(env, "stage", "build", "--text", "> ```properties\n>db.password   cli-hunter2\n> ```", "--json");
-  assert.equal(padded.status, 1);
+  assert.equal(padded.status, 4);
   assert.match(padded.stderr, /looks like it holds a credential/);
   assert.doesNotMatch(`${padded.stdout}${padded.stderr}`, /hunter2/);
   const firstColon = run(env, "stage", "build", "--text", "Keep the notes in /team:alpha/notes for later", "--json");
-  assert.equal(firstColon.status, 1);
+  assert.equal(firstColon.status, 4);
   assert.match(firstColon.stderr, /names a local path without quotes whose end cannot be told apart from the words after it/);
   assert.doesNotMatch(`${firstColon.stdout}${firstColon.stderr}`, /team:alpha|later/);
   const continued = run(env, "stage", "build", "--text", "- Notes:\n  ```md\n  Notes.\nAfter the list.\n```properties\ndb.password   cli-hunter2\n```", "--json");
-  assert.equal(continued.status, 1);
+  assert.equal(continued.status, 4);
   assert.match(continued.stderr, /looks like it holds a credential/);
   assert.doesNotMatch(`${continued.stdout}${continued.stderr}`, /hunter2/);
   const quotedList = run(env, "stage", "build", "--text", "> - Notes:\n>   ```md\n>   Notes.\n> After the list.\n> ```properties\n> db.password   cli-hunter2\n> ```", "--json");
-  assert.equal(quotedList.status, 1);
+  assert.equal(quotedList.status, 4);
   assert.match(quotedList.stderr, /looks like it holds a credential/);
   assert.doesNotMatch(`${quotedList.stdout}${quotedList.stderr}`, /hunter2/);
   const listedQuote = run(env, "stage", "build", "--text", "- Notes:\n  > ```md\n  > Notes.\n> After the list.\n> ```properties\n> db.password   cli-hunter2\n> ```", "--json");
-  assert.equal(listedQuote.status, 1);
+  assert.equal(listedQuote.status, 4);
   assert.match(listedQuote.stderr, /looks like it holds a credential/);
   assert.doesNotMatch(`${listedQuote.stdout}${listedQuote.stderr}`, /hunter2/);
   const tabbed = run(env, "stage", "build", "--text", "- Notes:\n\n\t> ```properties\n\t> db.password   cli-hunter2\n\t> ```", "--json");
-  assert.equal(tabbed.status, 1);
+  assert.equal(tabbed.status, 4);
   assert.match(tabbed.stderr, /looks like it holds a credential/);
   assert.doesNotMatch(`${tabbed.stdout}${tabbed.stderr}`, /hunter2/);
   const unclosed = run(env, "stage", "build", "--text", "Keep notes like [notes](</srv/notes\\>Escaped Plans.md) for later.", "--json");
-  assert.equal(unclosed.status, 1);
+  assert.equal(unclosed.status, 4);
   assert.match(unclosed.stderr, /names a local path without quotes whose end cannot be told apart/);
   assert.doesNotMatch(`${unclosed.stdout}${unclosed.stderr}`, /Escaped Plans/);
   const unclosedShort = run(env, "stage", "build", "--text", "Keep notes like [notes](</Short Plans.md) for later.", "--json");
-  assert.equal(unclosedShort.status, 1);
+  assert.equal(unclosedShort.status, 4);
   assert.match(unclosedShort.stderr, /names a local path without quotes whose end cannot be told apart/);
   assert.doesNotMatch(`${unclosedShort.stdout}${unclosedShort.stderr}`, /Short Plans/);
   const overindented = run(env, "stage", "build", "--text", "```properties\nname   deploy\n    ```\ndb.password   cli-hunter2\n```", "--json");
-  assert.equal(overindented.status, 1);
+  assert.equal(overindented.status, 4);
   assert.match(overindented.stderr, /looks like it holds a credential/);
   assert.doesNotMatch(`${overindented.stdout}${overindented.stderr}`, /hunter2/);
   const closedExcerpt = run(env, "stage", "build", "--text", "```properties\nname   deploy\n   ```\ndb.password   rotates weekly.", "--json");
   assert.equal(closedExcerpt.status, 0, closedExcerpt.stderr);
   const inlineBackticks = run(env, "stage", "build", "--text", "```inline``` is code, not a fence.\n```properties\ndb.password   cli-hunter2\n```", "--json");
-  assert.equal(inlineBackticks.status, 1);
+  assert.equal(inlineBackticks.status, 4);
   assert.match(inlineBackticks.stderr, /looks like it holds a credential/);
   assert.doesNotMatch(`${inlineBackticks.stdout}${inlineBackticks.stderr}`, /hunter2/);
   const quotedRoot = run(env, "stage", "build", "--text", "Keep \"/Quoted Root.md\" and '\\Quoted Drive.md' as `/review` says.", "--json");
@@ -1809,25 +1809,25 @@ test("the packdeck command refuses nested credentials and punctuated paths, keep
   assert.match(quotedRootRequest.stdout, /Keep "<local path>" and '<local path>' as `\/review` says\./);
   assert.doesNotMatch(`${quotedRootRequest.stdout}${quotedRootRequest.stderr}`, /Quoted Root|Quoted Drive/);
   const alignedList = run(env, "stage", "build", "--text", "Use these settings:\n```yaml\npassword:\n- cli-hunter2\n```", "--json");
-  assert.equal(alignedList.status, 1);
+  assert.equal(alignedList.status, 4);
   assert.match(alignedList.stderr, /looks like it holds a credential/);
   assert.doesNotMatch(`${alignedList.stdout}${alignedList.stderr}`, /hunter2/);
   const commentedList = run(env, "stage", "build", "--text", "Use these settings:\n```yaml\npassword:\n# rotated weekly\n- cli-hunter2\n```", "--json");
-  assert.equal(commentedList.status, 1);
+  assert.equal(commentedList.status, 4);
   assert.match(commentedList.stderr, /looks like it holds a credential/);
   assert.doesNotMatch(`${commentedList.stdout}${commentedList.stderr}`, /hunter2/);
   const htmlSettings = run(env, "stage", "build", "--text", "Keep:\n<!--\n> ```properties\n> db.password   html-cli-hunter2\n> ```\n-->", "--json");
-  assert.equal(htmlSettings.status, 1);
+  assert.equal(htmlSettings.status, 4);
   assert.match(htmlSettings.stderr, /looks like it holds a credential/);
   assert.doesNotMatch(`${htmlSettings.stdout}${htmlSettings.stderr}`, /hunter2/);
   for (const text of ["Keep:\n<!--\n> q\n```\n-->\n```properties\ndb.password   html-owner-cli-hunter2\n```", "Keep:\n<!--\n```properties\ndb.password   html-prefix-cli-hunter2 -->", "Keep:\n<!--\n```text -->\n```properties\ndb.password   html-open-cli-hunter2\n```"]) {
     const refused = run(env, "stage", "build", "--text", text, "--json");
-    assert.equal(refused.status, 1);
+    assert.equal(refused.status, 4);
     assert.match(refused.stderr, /looks like it holds a credential/);
     assert.doesNotMatch(`${refused.stdout}${refused.stderr}`, /hunter2/);
   }
   const htmlFence = run(env, "stage", "build", "--text", "Keep:\n<!--\n```\n-->\n```properties\ndb.password   html-after-cli-hunter2\n```", "--json");
-  assert.equal(htmlFence.status, 1);
+  assert.equal(htmlFence.status, 4);
   assert.match(htmlFence.stderr, /looks like it holds a credential/);
   assert.doesNotMatch(`${htmlFence.stdout}${htmlFence.stderr}`, /hunter2/);
   const plainLink = run(env, "stage", "build", "--text", "Keep [notes](/PlainRoot.md), [drive](\\PlainDrive.md), [nested](/PlainNested(July(draft)).md \"Notes\"), [wrapped](/PlainWrapped.md\n\"Wrapped notes\"\n), [titled](/PlainTitled.md\n\"/Title Path.md\"\n) and [site](https://example.com/public) as /review says.\n[ref]: /PlainRef.md\nKeep \"/usr Private/SystemQuoted.md\" apart from /usr/bin/env.\nKeep </Standalone Private>.\nKeep </ Spaced Standalone>.\nKeep </ Wide Standalone>.\nKeep \"/ Quoted Lead.md\".\nKeep </usr>, </b> and <svg:g><svg:path d=\"M0\"></svg:path></svg:g> beside /usr/bin/env.\nKeep [escaped](/EscapedWrap.md \"Wrapped\\\nnotes\").\nKeep [bang](/BangTitle.md \"Wrapped\n<! wow\").\nKeep \"/ NbspLead\".\nKeep <!-- <svg:path> --> then </svg:path>.\nKeep <svg:rect\n  x=\"1\"></svg:rect > beside /usr/bin/env.\nKeep [raw](/RawClose.md \"Wrapped\n</pre> ok\").\nKeep `<svg:path>` then </svg:path>.\nKeep <svg:path d=\"/My Attr/x.md\"></svg:path>.\n```\n<svg:path>\n````\nKeep </svg:path> after a long fence.\nKeep [tagged](/TitleTag.md \"<svg:path>t</svg:path>\").\nKeep <svg:a>x [y](</svg:a>).\nKeep a list-looking code line:\n\n    - <svg:h>\n\nThen </svg:h>.\nKeep a span `x\n\nacross blocks <svg:g>y</svg:g> and `z`.\nKeep <svg:g>See /x</svg:g>/Folder/AdjacentFile.md.\nKeep [opened](/TitleOpen.md \"<svg:q>\") then </svg:q>.\n\n-      <svg:p>\n\nSpaced code: </svg:p>.\n-    <svg:r>\n\nSpaced text: </svg:r>.\nRule span `x\n***\nAfter rule: <svg:g>y</svg:g> and `z`.\nHtml span `x\n<div>\nAfter html: <svg:g>y</svg:g> and `z`.\n\n> Quoted title: [q](/TitleQuote.md\n> \"<svg:u>\") then </svg:u>.\n\nDeep title: [d](/TitleDeep(a(b(c(d)))).md \"<svg:v>\") then </svg:v>.\nNo label: x](/TitleNone.md \"<svg:w>\") then </svg:w>.\nCode label: [a `]` b](/TitleCode.md \"<svg:c>\") then </svg:c>.\nLong dest: [l](/TitleLong" + "a".repeat(1100) + ".md \"<svg:l>\") then </svg:l>.\n1. First [a\n2. second ](/TitleOrd.md \"<svg:o>\") then </svg:o>.\n\n[a\n\n```\ncode\n```\n](/TitleFence.md \"<svg:f>\") then </svg:f>.\n\n- First [a\n- 2. second ](/TitleNest.md \"<svg:n>\") then </svg:n>.\n\n- First [a\n  2. second ](/TitleSame.md \"<svg:m>\") then </svg:m>.\n\n- First [a\n  2. mid\n  3. end ](/TitleRun.md \"<svg:r>\") then </svg:r>.\n\n<!-- c -->\n2. First [a\n3. second ](/TitleCom.md \"<svg:k>\") then </svg:k>.\n\n<!--\nc\n-->\n2. First [a\n3. second ](/TitleMul.md \"<svg:z>\") then </svg:z>.\n\n<!--\n<div>\n-->\n2. First [a\n3. second ](/TitleDiv.md \"<svg:y>\") then </svg:y>.\n\n<!--\n- a\n2. b\n> q\n-->\n2. First [a\n3. second ](/TitleLst.md \"<svg:x>\") then </svg:x>.\n\n> <!--\n> c\n\n<svg:j>See</svg:j> end -->\n\n<!--\n```\n-->\n2. First [a\n3. second ](/TitleFnc.md \"<svg:e>\") then </svg:e>.\n\n<pre>\n<svg:i>x</svg:i>\n</pre>\n\n<script>\n<svg:s>x</svg:s>\n</script>\n\n<script><svg:s>x</svg:s></script>\n\n<pre>\n\n    <svg:b>x</svg:b>\n</pre>\n\n<script>q</script> <svg:d>x</svg:d>\n\n<pre>\n`<svg:t>x` </svg:t>\n</pre>\n\nInline <script><svg:aa>x</script> then </svg:aa>.\n\n<pre>\n<!-- <svg:cc> -->\n</svg:cc>\n</pre>\n\n<pre>\n<script><svg:ee>x\n\n</script >\n</svg:ee>\n</pre>\n\n<pre>\n<!-- </pre> <svg:ff> -->\n</svg:ff>\n</pre>", "--json");
@@ -1842,22 +1842,22 @@ test("the packdeck command refuses nested credentials and punctuated paths, keep
   assert.doesNotMatch(`${plainLinkRequest.stdout}${plainLinkRequest.stderr}`, /PlainRoot|PlainDrive|PlainRef|PlainNested|PlainWrapped|PlainTitled|Title Path|SystemQuoted|Private|Standalone|EscapedWrap|Quoted Lead|BangTitle|NbspLead|RawClose|My Attr|TitleTag|AdjacentFile|TitleOpen|TitleCrlf|TitleQuote|TitleDeep|TitleNone|TitleCode|TitleLong|TitleOrd|TitleFence|TitleNest|TitleSame|TitleRun|TitleCom|TitleMul|TitleDiv|TitleLst|TitleFnc|<\/svg:p>|<\/svg:u>|<\/svg:v>|<\/svg:q>|<\/svg:h>|<\/svg:a>|July|draft\)/);
   // A title holding a closing tag that never closes leaves its link unfinished all the same.
   const tagOpen = run(env, "stage", "build", "--text", "Keep [x](/TagOpen.md \"<svg:path>t</svg:path> for later.", "--json");
-  assert.equal(tagOpen.status, 1);
+  assert.equal(tagOpen.status, 4);
   assert.match(tagOpen.stderr, /names a local path without quotes whose end cannot be told apart/);
   assert.doesNotMatch(`${tagOpen.stdout}${tagOpen.stderr}`, /TagOpen/);
   // A list item starts a new block, so the title and parenthesis on it cannot complete the link above it.
   for (const text of ["Keep [notes](/Unfinished.md \"Secret plans for later.", "Keep [notes](C\\:\\Unfinished.md \"Secret plans for later.", "Keep [notes](/Unfinished.md \"Secret\n- plans for later\")", "Keep [notes](/Unfinished.md \"Secret\\\n- plans for later\")", "Keep [notes](/Unfinished.md \"Secret\n<!-- plans for later\")", "Keep [notes](</                    Unfinished Padded.md for later.", "Keep /home/morgan/Unfinished\u00a0Secret for later."]) {
     const unfinished = run(env, "stage", "build", "--text", text, "--json");
-    assert.equal(unfinished.status, 1);
+    assert.equal(unfinished.status, 4);
     assert.match(unfinished.stderr, /names a local path without quotes whose end cannot be told apart/);
     assert.doesNotMatch(`${unfinished.stdout}${unfinished.stderr}`, /Unfinished|Secret/);
   }
   const unclosedDrive = run(env, "stage", "build", "--text", "Keep notes like [notes](<\\Drive Plans.md) for later.", "--json");
-  assert.equal(unclosedDrive.status, 1);
+  assert.equal(unclosedDrive.status, 4);
   assert.match(unclosedDrive.stderr, /names a local path without quotes whose end cannot be told apart/);
   assert.doesNotMatch(`${unclosedDrive.stdout}${unclosedDrive.stderr}`, /Drive Plans/);
   const indentedCode = run(env, "stage", "build", "--text", "Example:\n\n    ```md\n    Notes.\nAfter the example.\n```properties\ndb.password   cli-hunter2\n```", "--json");
-  assert.equal(indentedCode.status, 1);
+  assert.equal(indentedCode.status, 4);
   assert.match(indentedCode.stderr, /looks like it holds a credential/);
   assert.doesNotMatch(`${indentedCode.stdout}${indentedCode.stderr}`, /hunter2/);
   const angled = run(env, "stage", "build", "--text", "> Keep notes like [ledger](</srv/acme/angle ledger.md>), [budget](</Angle Budget.md>) and [plan]( </Padded Budget.md>),\n> [quoted](\n> </Quoted Budget.md>), [escaped](</srv/notes\\>Escaped Budget.md>) and [root](<\\/Escaped Root.md>),\n> [drive](<\\Drive Root.md>) and [site](<https://example.com/Public Page>), in <b>bold</b>.", "--json");

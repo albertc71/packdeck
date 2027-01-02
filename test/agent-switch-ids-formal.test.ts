@@ -55,7 +55,7 @@ test("every refused pair of agent ids names all the reasons and leaves every fil
         const { status, stderr, stdout } = await packdeck(...args);
         const context = `${args.join(" ")}: ${stderr}`;
         assert.deepEqual(files(), before, context);
-        assert.equal(status, 1, context);
+        assert.equal(status, refused.every((id) => id === missing) ? 3 : 4, context);
         assert.equal(stdout, "", context);
         assert.match(stderr, /; nothing was switched$/, context);
         const reasons = stderr.split("; ");
@@ -74,7 +74,7 @@ test("a changed saved subagent or an occupied destination stops the other moves 
   const before = files();
   const { status, stderr } = await packdeck("agents", "on", native, review, audit);
   assert.deepEqual(files(), before);
-  assert.equal(status, 1, stderr);
+  assert.equal(status, 5, stderr);
   assert.ok(stderr.includes(review) && stderr.includes("already exists"), stderr);
   assert.ok(stderr.includes(audit) && stderr.includes("SHA-256"), stderr);
   assert.match(stderr, /nothing was switched$/);
@@ -144,7 +144,7 @@ test("linked Grok settings stop only the ids that need a write",
   const before = files();
   const { status, stderr } = await packdeck("agents", "off", review, native);
   assert.deepEqual(files(), before);
-  assert.equal(status, 1);
+  assert.equal(status, 4);
   assert.ok(stderr.startsWith(`${native} cannot be switched: `) && stderr.endsWith("; nothing was switched"), stderr);
 });
 
@@ -181,7 +181,7 @@ test("an unsafe Grok settings edit cannot leave a file switched off", async (t) 
   const before = files();
   const { status, stderr } = await packdeck("agents", "off", review, native);
   assert.deepEqual(files(), before);
-  assert.equal(status, 1, stderr);
+  assert.equal(status, 4, stderr);
   assert.ok(stderr.includes(native) && stderr.includes("cannot safely edit"), stderr);
   assert.match(stderr, /nothing was switched$/);
 });

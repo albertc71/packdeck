@@ -5,7 +5,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { agentRegistry } from "./agent-plugins.ts";
 import { insideSource, pathsOverlap, routeLeaf } from "./paths.ts";
 import { loadPlugins } from "./plugins.ts";
-import { PackdeckError, rootSkills } from "./store.ts";
+import { PackdeckError, rootSkills, type CliErrorCode } from "./store.ts";
 import { editTomlStringArray, readTomlValue, tomlArrayValueItems, tomlStatements } from "./toml-edit.ts";
 import { atomicWrite, atomicWriteSettings } from "./transaction.ts";
 import type { Homes } from "./types.ts";
@@ -24,7 +24,7 @@ const settingsNames = ["settings.json", "config.toml"];
 const settingsLimit = 256 * 1024;
 const skillName = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const sha = (text: string) => createHash("sha256").update(text).digest("hex");
-const refuse = (why: string) => new PackdeckError(why);
+const refuse = (why: string, code: CliErrorCode = "REFUSED") => new PackdeckError(why, code);
 
 export interface Binding {
   agent: string;
@@ -77,7 +77,7 @@ export function assertHarnessOn(homes: Homes, binding: Binding): void {
 // Read only through a plain route to one unlinked plain file; stamp tells a replaced file from an unchanged one.
 function readPlain(file: string): { text: string; stamp: string; mode: number } {
   const info = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
-  if (!info) throw refuse(`${file} does not exist`);
+  if (!info) throw refuse(`${file} does not exist`, "NOT_FOUND");
   if (!info.isFile() || info.nlink !== 1n || fs.realpathSync.native(path.dirname(file)) !== path.dirname(file)) throw refuse(`${file} is linked or redirected; settings must be one plain file`);
   if (info.size > BigInt(settingsLimit)) throw refuse(`${file} is too large to switch safely`);
   const bytes = fs.readFileSync(file);
@@ -343,7 +343,7 @@ export function restoreSwitches(home: string, switchedAgents: Set<string>, run?:
       if (run?.dry) run.leftOut(record.file, next);
       else {
         replaceSettings(record.file, next, () => {
-          if (readSettings(record.file).text !== text) throw refuse(`${record.file} changed while Restore ran`);
+          if (readSettings(record.file).text !== text) throw refuse(`${record.file} changed while Restore ran`, "CONFLICT");
         });
       }
       switchedAgents.add(record.agentId ? `agent:${record.agentId}` : record.agent);

@@ -816,7 +816,7 @@ test("refusals across change-set shapes name the closed or emptied folder and ne
         assert.doesNotMatch(msg, MISLEADING_CLOSED_WORDS, msg);
       }
       const cliApply = spawnSync(process.execPath, [cliPath, "plugins", "apply", setFile, "--digest", cliDigest], { env: fileOnlyEnv(home), encoding: "utf8" });
-      assert.equal(cliApply.status, 1);
+      assert.equal(cliApply.status, 4);
       assert.ok(cliApply.stderr.includes(`Packdeck could not open ${claudeDir} (EACCES)`), cliApply.stderr);
       assert.doesNotMatch(cliApply.stderr, MISLEADING_CLOSED_WORDS, cliApply.stderr);
     });
@@ -1078,7 +1078,7 @@ test("refusals across change-set shapes name the closed or emptied folder and ne
     closed([deepseekDir], () => {
       engine.scan();
       const cliDeepseekApply = spawnSync(process.execPath, [cliPath, "plugins", "apply", deepseekFile, "--digest", cliDeepseekDigest], { env: fileOnlyEnv(home), encoding: "utf8" });
-      assert.equal(cliDeepseekApply.status, 1);
+      assert.equal(cliDeepseekApply.status, 4);
       assert.ok(cliDeepseekApply.stderr.includes(`Packdeck could not open ${deepseekDir} (EACCES)`), cliDeepseekApply.stderr);
       assert.doesNotMatch(cliDeepseekApply.stderr, MISLEADING_CLOSED_WORDS, cliDeepseekApply.stderr);
     });

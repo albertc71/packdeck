@@ -221,13 +221,13 @@ export function parsePastedAddress(input: string): { code: string; state: string
   try {
     url = new URL(input.trim());
   } catch {
-    throw new PackdeckError("paste the whole address the browser shows after signing in");
+    throw new PackdeckError("paste the whole address the browser shows after signing in", "INVALID_USAGE");
   }
   const error = url.searchParams.get("error");
   if (error) throw new PackdeckError(`ChatGPT refused the sign-in${errorCode(error) ? `: ${error}` : ""}`);
   const code = url.searchParams.get("code");
   const state = url.searchParams.get("state");
-  if (!code || !state) throw new PackdeckError("the pasted address has no sign-in code and state; paste the whole address");
+  if (!code || !state) throw new PackdeckError("the pasted address has no sign-in code and state; paste the whole address", "INVALID_USAGE");
   return { code, state };
 }
 
@@ -317,7 +317,7 @@ export async function connectCodex(store: AccountStore, options: SignInOptions):
     const fromPaste = options.pasted
       ? options.pasted(controller.signal).then((input) => {
         const parsed = parsePastedAddress(input);
-        if (parsed.state !== state) throw new PackdeckError("the pasted address belongs to another sign-in; paste the address from this one");
+        if (parsed.state !== state) throw new PackdeckError("the pasted address belongs to another sign-in; paste the address from this one", "INVALID_USAGE");
         return parsed.code;
       })
       : new Promise<string>(() => undefined);
@@ -437,11 +437,11 @@ export const REFRESH_EARLY_MS = 5 * 60 * 1000;
 export async function freshAccount(store: AccountStore, route: RouteId, options: { endpoints?: Endpoints; signal?: AbortSignal; now?: () => number; dispatch?: <T>(start: () => T) => T } = {}): Promise<Account> {
   const now = options.now ?? Date.now;
   const current = await store.readYielding(route, options.signal);
-  if (!current) throw new PackdeckError(`the ${route} route is off: no Packdeck sign-in; run packdeck account connect ${route}`);
+  if (!current) throw new PackdeckError(`the ${route} route is off: no Packdeck sign-in; run packdeck account connect ${route}`, "REFUSED");
   if (current.expires - now() > REFRESH_EARLY_MS) return current;
   return store.withLock(route, options.signal, async () => {
     const account = await store.readYielding(route, options.signal);
-    if (!account) throw new PackdeckError(`no ${route} account is connected; run packdeck account connect ${route}`);
+    if (!account) throw new PackdeckError(`no ${route} account is connected; run packdeck account connect ${route}`, "NOT_FOUND");
     if (account.expires - now() > REFRESH_EARLY_MS) return account;
     const endpoints = options.endpoints ?? PROVIDER_ENDPOINTS;
     const signal = options.signal ?? new AbortController().signal;

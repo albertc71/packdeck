@@ -72,7 +72,7 @@ test("every refused pair of hook ids names all the reasons and leaves every file
         const { status, stderr, stdout } = await packdeck(...args);
         const context = `${args.join(" ")}: ${stderr}`;
         assert.deepEqual(files(), before, context);
-        assert.equal(status, 1, context);
+        assert.equal(status, refused.every((id) => id === missing) ? 3 : 4, context);
         assert.equal(stdout, "", context);
         assert.match(stderr, /; nothing was switched$/, context);
         for (const id of refused) assert.ok(stderr.split("; ").some((line) => line.includes(id)) && stderr.includes(why.get(id)!), context);
@@ -228,7 +228,7 @@ test("a hook switched off by hand where Packdeck cannot switch it counts as off,
     const before = files();
     const { status: exit, stderr } = await packdeck("hooks", action, ...named);
     assert.deepEqual(files(), before, stderr);
-    assert.equal(exit, 1, stderr);
+    assert.equal(exit, 4, stderr);
     const lines = stderr.split(/; (?=\S+ cannot be switched: |nothing was switched$)/);
     assert.equal(lines.length, why.length + 1, stderr);
     for (const [index, [item, reason]] of why.entries()) assert.ok(lines[index].startsWith(`${item} cannot be switched: `) && lines[index].includes(reason), stderr);
@@ -253,7 +253,7 @@ test("every file that cannot be written is found before the first write, in eith
     const before = files();
     const { status, stderr } = await packdeck("hooks", action, ...Object.values(own));
     assert.deepEqual(files(), before, stderr);
-    assert.equal(status, 1, stderr);
+    assert.equal(status, action === "on" ? 5 : 4, stderr);
     const reasons = stderr.split("; ");
     assert.equal(reasons.pop(), "nothing was switched", stderr);
     for (const [id, reason] of why) assert.ok(reasons.some((line) => line.startsWith(`${id} cannot be switched: `) && line.includes(reason)), `${id}: ${stderr}`);
@@ -272,6 +272,6 @@ test("one entry listed under two ids is refused, since taking it out twice would
   const before = files();
   const { status, stderr } = await packdeck("hooks", "off", found[0], found[2]);
   assert.deepEqual(files(), before);
-  assert.equal(status, 1);
+  assert.equal(status, 4);
   assert.ok(stderr.includes(found[0]) && stderr.includes(found[2]) && stderr.includes("same entry"), stderr);
 });

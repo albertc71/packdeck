@@ -308,7 +308,7 @@ export function runChecks(home: string, draft: ImportDraft, retained?: Retained,
 }
 
 export function directory(home: string, id: string): string {
-  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id)) throw new PackdeckError("invalid draft id");
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id)) throw new PackdeckError("invalid draft id", "INVALID_USAGE");
   // Resolved, so the prefix checks on paths under it hold when the Packdeck home is given as a relative path.
   return path.resolve(home, "drafts", id);
 }
@@ -317,7 +317,7 @@ function read(home: string, id: string): ImportDraft {
   try {
     return JSON.parse(fs.readFileSync(path.join(directory(home, id), "draft.json"), "utf8")) as ImportDraft;
   } catch {
-    throw new PackdeckError("no such import draft");
+    throw new PackdeckError("no such import draft", "NOT_FOUND");
   }
 }
 
@@ -372,16 +372,16 @@ export function treeHash(root: string, totals?: SourceTotals): string {
       if (totals) inTime(totals);
       if (entry.name === ".git") continue;
       const file = path.join(folder, entry.name);
-      if (entry.isSymbolicLink()) throw new PackdeckError("links are not allowed in an imported source");
+      if (entry.isSymbolicLink()) throw new PackdeckError("links are not allowed in an imported source", "REFUSED");
       if (entry.isDirectory()) walk(file);
       else if (entry.isFile()) {
         const stat = fs.statSync(file);
         size += stat.size;
-        if (++count > 10000 || size > 100 * 1024 * 1024) throw new PackdeckError("source is too large");
+        if (++count > 10000 || size > 100 * 1024 * 1024) throw new PackdeckError("source is too large", "REFUSED");
         const contents = fs.readFileSync(file);
         hash.update(path.relative(root, file).replaceAll("\\", "/") + "\0" + contents.length + "\0");
         hash.update(contents);
-      } else throw new PackdeckError("unsupported source entry");
+      } else throw new PackdeckError("unsupported source entry", "REFUSED");
     }
   }
   walk(root);
@@ -392,11 +392,11 @@ export function describeTree(home: string, id: string, source: string, publicSou
   const files = path.join(directory(home, id), folder);
   const hash = treeHash(files, totals);
   const selectedRoot = path.resolve(files, subpath);
-  if (selectedRoot !== files && !selectedRoot.startsWith(files + path.sep)) throw new PackdeckError("source is outside the repository");
-  if (!fs.existsSync(selectedRoot) || !fs.statSync(selectedRoot).isDirectory()) throw new PackdeckError("no such source folder");
+  if (selectedRoot !== files && !selectedRoot.startsWith(files + path.sep)) throw new PackdeckError("source is outside the repository", "REFUSED");
+  if (!fs.existsSync(selectedRoot) || !fs.statSync(selectedRoot).isDirectory()) throw new PackdeckError("no such source folder", "NOT_FOUND");
   const described = describePack(files, packId, source, fallback, commit, branch, defaultBranch, [], subpath || null, totals && (() => inTime(totals)));
   const skills = described.skills;
-  if (skills.length > 500 || skills.some((skill) => !skill.name.trim() || /[\u0000-\u001f\u007f]/.test(skill.name))) throw new PackdeckError("source has invalid or too many skill names");
+  if (skills.length > 500 || skills.some((skill) => !skill.name.trim() || /[\u0000-\u001f\u007f]/.test(skill.name))) throw new PackdeckError("source has invalid or too many skill names", "INVALID_USAGE");
   const manifests: string[] = [];
   const ignored = new Set<string>();
   for (const manifest of findManifests(files, selectedRoot, totals)) {
@@ -413,9 +413,9 @@ export function describeTree(home: string, id: string, source: string, publicSou
       if (fs.existsSync(path.join(files, pluginRoot, relative))) ignored.add(label);
     }
   }
-  if (skills.length === 0 && manifests.length === 0) throw new PackdeckError("source has no skills or recognised plugin manifest");
+  if (skills.length === 0 && manifests.length === 0) throw new PackdeckError("source has no skills or recognised plugin manifest", "INVALID_USAGE");
   const author = described.author;
-  if ([author, ...skills.map((skill) => skill.author)].some((label) => label.length > 120 || /[\u0000-\u001f\u007f]/.test(label))) throw new PackdeckError("source has invalid author labels");
+  if ([author, ...skills.map((skill) => skill.author)].some((label) => label.length > 120 || /[\u0000-\u001f\u007f]/.test(label))) throw new PackdeckError("source has invalid author labels", "INVALID_USAGE");
   const license = fs.readdirSync(files).find((name) => /^licen[cs]e(?:\..*)?$/i.test(name) && fs.statSync(path.join(files, name)).isFile()) ?? null;
   const licenseExcerpt = license ? fs.readFileSync(path.join(files, license)).subarray(0, 1024).toString("utf8") : null;
   // null means a choice is still to be checked. A source with no skill offers none, so the review never draws the check
@@ -466,7 +466,7 @@ interface StageContext {
 // 100 MB allowance.
 async function fetchFor(context: StageContext, link: string | URL, options: { maxBytes?: number; sameOrigin?: string; discardBody?: boolean } = {}) {
   const left = FETCH_LIMIT_BYTES - context.received;
-  if (left <= 0) throw new PackdeckError(SOURCE_LIMIT_MESSAGE);
+  if (left <= 0) throw new PackdeckError(SOURCE_LIMIT_MESSAGE, "REFUSED");
   const fetched = await fetchPublic(link, context.network, { ...options, sameOrigin: context.origin ?? options.sameOrigin, signal: context.signal, maxBytes: Math.min(options.maxBytes ?? FETCH_LIMIT_BYTES, left) });
   context.received += fetched.bytes.length;
   return fetched;
@@ -491,7 +491,7 @@ function json(bytes: Buffer, what: string): unknown {
 function keepOnlySkill(draft: ImportDraft, skill: string | undefined): ImportDraft {
   if (!skill) return draft;
   const chosen = draft.choices.filter((choice) => choice.name === skill || path.posix.basename(choice.folder) === skill);
-  if (chosen.length !== 1) throw new PackdeckError(chosen.length ? `${skill} names more than one skill in this source` : `no skill named ${skill} in this source`);
+  if (chosen.length !== 1) throw new PackdeckError(chosen.length ? `${skill} names more than one skill in this source` : `no skill named ${skill} in this source`, chosen.length ? "INVALID_USAGE" : "NOT_FOUND");
   return { ...draft, choices: [{ ...chosen[0], code: "S1" }], hidden: draft.choices.filter((choice) => choice !== chosen[0]).map((choice) => choice.folder) };
 }
 
@@ -549,7 +549,7 @@ export function hardenedGit(noHooks: string): string[] {
 function gitFailure(error: unknown): Error {
   const text = `${(error as { stderr?: string }).stderr ?? ""} ${(error as Error).message ?? ""}`;
   if (/Authentication failed|could not read Username|could not read Password|terminal prompts disabled|returned error: 40[13]/i.test(text)) {
-    return new PackdeckError("this link needs a sign-in; only public links are supported");
+    return new PackdeckError("this link needs a sign-in; only public links are supported", "REFUSED");
   }
   return error as Error;
 }
@@ -600,7 +600,7 @@ async function stageGit(context: StageContext, target: GitSource): Promise<Impor
   const address = await resolvePublic(remoteUrl, context.network, context.signal);
   const noHooks = path.join(context.dir, "no-hooks");
   fs.mkdirSync(noHooks, { recursive: true });
-  const tunnel = await openTunnel(remoteUrl, address, FETCH_LIMIT_BYTES - context.received - GIT_INDEX_RESERVE_BYTES, () => context.abort(new PackdeckError(SOURCE_LIMIT_MESSAGE)), context.network.connect);
+  const tunnel = await openTunnel(remoteUrl, address, FETCH_LIMIT_BYTES - context.received - GIT_INDEX_RESERVE_BYTES, () => context.abort(new PackdeckError(SOURCE_LIMIT_MESSAGE, "REFUSED")), context.network.connect);
   context.cleanups.push(() => tunnel.close());
   if (context.signal.aborted) throw stopReason(context.signal);
   context.signal.addEventListener("abort", () => tunnel.close(), { once: true });
@@ -619,7 +619,7 @@ async function stageGit(context: StageContext, target: GitSource): Promise<Impor
   const candidatesFor = (name: string) => /^refs\/(heads|tags)\//.test(name) ? [name] : [`refs/heads/${name}`, `refs/tags/${name}`];
   const commitId = /^[0-9a-f]{40}$/i;
   const parts = target.refpath === undefined ? [] : target.refpath.replace(/\/+$/, "").split("/");
-  if (parts.some((part) => !part || part === "." || part === ".." || part.includes("\\") || part.includes("\0"))) throw new PackdeckError("invalid link path");
+  if (parts.some((part) => !part || part === "." || part === ".." || part.includes("\\") || part.includes("\0"))) throw new PackdeckError("invalid link path", "INVALID_USAGE");
   const named = target.ref ?? target.at ?? target.version;
   // The branches and tags the link could mean: a leading part of a folder link, or the name it
   // gives; a full commit needs none. A leading part is a candidate's name, qualified or short as
@@ -677,7 +677,7 @@ async function stageGit(context: StageContext, target: GitSource): Promise<Impor
       }
     });
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") throw new PackdeckError(SOURCE_LIMIT_MESSAGE);
+    if ((error as NodeJS.ErrnoException).code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") throw new PackdeckError(SOURCE_LIMIT_MESSAGE, "REFUSED");
     throw error;
   }
   const fullRefFor = (name: string) => candidatesFor(name).find((full) => ids.has(full));
@@ -703,14 +703,14 @@ async function stageGit(context: StageContext, target: GitSource): Promise<Impor
         length = 1;
       }
     }
-    if (length === 0 || ref.startsWith("-")) throw new PackdeckError("no such revision");
+    if (length === 0 || ref.startsWith("-")) throw new PackdeckError("no such revision", "NOT_FOUND");
     pathParts = parts.slice(length);
     if (target.blob) {
-      if (pathParts.at(-1)?.toLowerCase() !== "skill.md") throw new PackdeckError("a file link must name SKILL.md");
+      if (pathParts.at(-1)?.toLowerCase() !== "skill.md") throw new PackdeckError("a file link must name SKILL.md", "INVALID_USAGE");
       pathParts = pathParts.slice(0, -1);
     }
     if (target.fileDepth !== undefined) {
-      if (pathParts.length < target.fileDepth) throw new PackdeckError("invalid link path");
+      if (pathParts.length < target.fileDepth) throw new PackdeckError("invalid link path", "INVALID_USAGE");
       catalogPath = pathParts.join("/");
       pathParts = pathParts.slice(0, pathParts.length - target.fileDepth);
     }
@@ -732,11 +732,11 @@ async function stageGit(context: StageContext, target: GitSource): Promise<Impor
     else {
       const fullRef = fullRefFor(named);
       if (fullRef) ref = fullRef;
-      else if (target.ref !== undefined) throw new PackdeckError("no such revision");
+      else if (target.ref !== undefined) throw new PackdeckError("no such revision", "NOT_FOUND");
       else skill = named;
     }
   }
-  if (ref.startsWith("-")) throw new PackdeckError("no such revision");
+  if (ref.startsWith("-")) throw new PackdeckError("no such revision", "NOT_FOUND");
   const label = target.sha && !target.ref ? null : ref === "HEAD" ? defaultBranch : ref.replace(/^refs\/(heads|tags)\//, "");
   const refKind: GitRefKind =
     target.sha && !target.ref
@@ -791,7 +791,7 @@ async function stageGit(context: StageContext, target: GitSource): Promise<Impor
       const found = event.argv.map((arg) => /^--pack_header=(\d+),(\d+)$/.exec(String(arg))).find(Boolean);
       if (!found) continue;
       objects = Number(found[2]);
-      if (objects > GIT_MAX_OBJECTS) context.abort(new PackdeckError(`Git is sending ${objects} objects, more than a source within the 10,000-file limit holds`));
+      if (objects > GIT_MAX_OBJECTS) context.abort(new PackdeckError(`Git is sending ${objects} objects, more than a source within the 10,000-file limit holds`, "REFUSED"));
       else tunnel.release();
       return;
     }
@@ -812,11 +812,11 @@ async function stageGit(context: StageContext, target: GitSource): Promise<Impor
   if (objects === null) throw new PackdeckError("Git fetched no pack");
   // The forwarder bounds what arrives over the network and Git keeps it as one pack; this measures
   // what Git kept, with its index.
-  if (folderBytes(path.join(context.files, ".git")) > ARCHIVE_MAX_BYTES) throw new PackdeckError(SOURCE_LIMIT_MESSAGE);
+  if (folderBytes(path.join(context.files, ".git")) > ARCHIVE_MAX_BYTES) throw new PackdeckError(SOURCE_LIMIT_MESSAGE, "REFUSED");
   // A pin names what was fetched, which for an annotated tag is the tag; the files checked out
   // are its commit's, so that commit is what the draft records.
   const fetched = (await git(["rev-parse", "FETCH_HEAD"], context.files)).trim();
-  if (commitId.test(wanted) && fetched !== wanted.toLowerCase()) throw new PackdeckError("the fetched commit is not the pinned one");
+  if (commitId.test(wanted) && fetched !== wanted.toLowerCase()) throw new PackdeckError("the fetched commit is not the pinned one", "REFUSED");
   const [commit, rootTree] = (await git(["rev-parse", "FETCH_HEAD^{commit}", "FETCH_HEAD^{tree}"], context.files)).trim().split(/\r?\n/);
   if (target.catalog !== undefined) {
     // The entry, its kind and its folder all come from the marketplace file in the commit just
@@ -826,8 +826,8 @@ async function stageGit(context: StageContext, target: GitSource): Promise<Impor
     let entries: ReturnType<typeof marketplaceEntries>;
     try { entries = marketplaceEntries(new URL(link), JSON.parse(text ?? "")); } catch { throw new PackdeckError("the fetched commit has no valid marketplace file"); }
     const found = entries.find((item) => item.name === entry);
-    if (!found) throw new PackdeckError(`the marketplace has no entry named ${entry}`);
-    if (!found.stage) throw new PackdeckError(`${found.name}: ${found.refused}`);
+    if (!found) throw new PackdeckError(`the marketplace has no entry named ${entry}`, "NOT_FOUND");
+    if (!found.stage) throw new PackdeckError(`${found.name}: ${found.refused}`, "REFUSED");
     if (found.stage.kind !== "git" || !found.stage.catalog) {
       // An entry kept elsewhere is staged from its own source with its own pins; nothing
       // fetched here stays.
@@ -845,7 +845,7 @@ async function stageGit(context: StageContext, target: GitSource): Promise<Impor
   try {
     tree = await git(["ls-tree", "-r", "-t", "-l", "-z", "FETCH_HEAD"], context.files, 16 * 1024 * 1024);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") throw new PackdeckError(SOURCE_LIMIT_MESSAGE);
+    if ((error as NodeJS.ErrnoException).code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") throw new PackdeckError(SOURCE_LIMIT_MESSAGE, "REFUSED");
     throw error;
   }
   const links: string[] = [];
@@ -872,7 +872,7 @@ async function stageGit(context: StageContext, target: GitSource): Promise<Impor
   // the 100 MB. The attributes file, which outranks any in the source, turns off every conversion
   // that would write a file larger than its blob: line endings, $Id$ expansion, filters and
   // re-encoding.
-  if (folderBytes(path.join(context.files, ".git")) + treeBytes + indexBytes > ARCHIVE_MAX_BYTES) throw new PackdeckError(SOURCE_LIMIT_MESSAGE);
+  if (folderBytes(path.join(context.files, ".git")) + treeBytes + indexBytes > ARCHIVE_MAX_BYTES) throw new PackdeckError(SOURCE_LIMIT_MESSAGE, "REFUSED");
   fs.mkdirSync(path.join(context.files, ".git", "info"), { recursive: true });
   fs.writeFileSync(path.join(context.files, ".git", "info", "attributes"), "* -text -eol -ident -filter -working-tree-encoding\n");
   await git(["checkout", "--detach", "FETCH_HEAD"], context.files);
@@ -897,7 +897,7 @@ async function stageArchive(context: StageContext, target: Extract<LinkSource, {
   checkRecoveryCandidate(context.home, packId, { kind: "link", route: "import", source: context.source, ...(context.entry === undefined ? {} : { entry: context.entry }), parser: Boolean(context.parser) });
   const fetched = await fetchFor(context, target.url);
   const digest = sha256(fetched.bytes);
-  if (target.sha256 && digest !== target.sha256) throw new PackdeckError(`archive SHA-256 is ${digest}, not the pinned ${target.sha256}`);
+  if (target.sha256 && digest !== target.sha256) throw new PackdeckError(`archive SHA-256 is ${digest}, not the pinned ${target.sha256}`, "REFUSED");
   await extractArchive(fetched.bytes, context.files, context.totals);
   const draft = describeTree(context.home, context.id, context.source, true, null, packId, target.url.hostname, null, null, null, "", context.totals);
   draft.sourceKind = "archive";
@@ -945,11 +945,11 @@ async function stageWellKnown(context: StageContext, target: Extract<LinkSource,
   // Files resolve against where the index was actually read, and every hop must stay on that site.
   const site = index.url.origin;
   const download = async (link: URL) => {
-    if (link.origin !== site) throw new PackdeckError("a skills index may only name files on its own site");
+    if (link.origin !== site) throw new PackdeckError("a skills index may only name files on its own site", "REFUSED");
     return (await fetchFor(context, link, { sameOrigin: site })).bytes;
   };
   const entries = (parsed.skills as Record<string, unknown>[]).filter((entry) => !target.skill || entry?.name === target.skill);
-  if (target.skill && entries.length === 0) throw new PackdeckError(`no skill named ${target.skill} in this index`);
+  if (target.skill && entries.length === 0) throw new PackdeckError(`no skill named ${target.skill} in this index`, "NOT_FOUND");
   fs.mkdirSync(context.files, { recursive: true });
   const seen = new Set<string>();
   for (const entry of entries) {
@@ -963,7 +963,7 @@ async function stageWellKnown(context: StageContext, target: Extract<LinkSource,
       const digest = typeof entry.digest === "string" ? /^sha256:([0-9a-f]{64})$/.exec(entry.digest)?.[1] : undefined;
       if (!digest) throw new PackdeckError(`${name} has no sha256 digest in the index`);
       const bytes = await download(checkLink(new URL(entry.url, index.url)));
-      if (sha256(bytes) !== digest) throw new PackdeckError(`${name} does not match its digest in the index`);
+      if (sha256(bytes) !== digest) throw new PackdeckError(`${name} does not match its digest in the index`, "REFUSED");
       if (entry.type === "skill-md") {
         skillText(bytes);
         countFile(context.totals, bytes.length);
@@ -1024,13 +1024,13 @@ async function resolveStage(context: StageContext, parsed: LinkSource, entry: st
     if (repository) draft = await stageGit(context, repository);
     else {
       const found = marketplace(parsed.url, (await fetchFor(context, rawGithubFile(parsed.url), { maxBytes: SMALL_FILE_BYTES })).bytes).find((item) => item.name === entry);
-      if (!found) throw new PackdeckError(`the marketplace has no entry named ${entry}`);
-      if (!found.stage) throw new PackdeckError(`${found.name}: ${found.refused}`);
+      if (!found) throw new PackdeckError(`the marketplace has no entry named ${entry}`, "NOT_FOUND");
+      if (!found.stage) throw new PackdeckError(`${found.name}: ${found.refused}`, "REFUSED");
       draft = await resolveStage(context, found.stage, undefined);
     }
     return { ...draft, sourceKind: `marketplace ${draft.sourceKind}` };
   }
-  if (entry !== undefined) throw new PackdeckError("--entry is only for marketplace links");
+  if (entry !== undefined) throw new PackdeckError("--entry is only for marketplace links", "INVALID_USAGE");
   if (parsed.kind === "skills-sh") {
     const page = await fetchFor(context, parsed.url, { maxBytes: 4 * SMALL_FILE_BYTES });
     const listed = skillsShRepository(page.bytes.toString("utf8"), parsed.owner, parsed.repo, parsed.skill);
@@ -1171,10 +1171,16 @@ export async function stageImport(home: string, source: string, started?: (id: s
 
 export function stageFolder(home: string, source: string, started?: (id: string) => void) {
   cleanExpiredDrafts(home);
-  const original = fs.realpathSync.native(source);
-  if (!fs.statSync(original).isDirectory()) throw new PackdeckError("choose a folder");
+  let original: string;
+  try {
+    original = fs.realpathSync.native(source);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new PackdeckError(`folder not found: ${source}`, { cause: error, code: "NOT_FOUND" });
+    throw error;
+  }
+  if (!fs.statSync(original).isDirectory()) throw new PackdeckError("choose a folder", "INVALID_USAGE");
   const homePath = resolveLinks(home);
-  if (insideSource(homePath, original)) throw new PackdeckError("the library cannot be inside the source folder");
+  if (insideSource(homePath, original)) throw new PackdeckError("the library cannot be inside the source folder", "REFUSED");
   const packs = loadPacks(home);
   const rawResolved = path.resolve(source);
   const matched = findMatchingLocalCopyPack(home, packs, rawResolved, original);
@@ -1188,9 +1194,9 @@ export function stageFolder(home: string, source: string, started?: (id: string)
     started?.(id);
     const before = treeHash(original);
     fs.cpSync(original, path.join(dir, "files"), { recursive: true, filter: (entry) => path.basename(entry) !== ".git" });
-    if (treeHash(original) !== before) throw new PackdeckError("source changed; stage again");
+    if (treeHash(original) !== before) throw new PackdeckError("source changed; stage again", "CONFLICT");
     const draft = describeTree(home, id, original, false, before, packId, packId, null, null, null, "");
-    if (draft.hash !== before) throw new PackdeckError("source changed; stage again");
+    if (draft.hash !== before) throw new PackdeckError("source changed; stage again", "CONFLICT");
     if (existing) assertRestoredSkills(home, existing, draft.choices, path.join(dir, "files"));
     draft.checks = runChecks(home, draft, withRetention(home, draft));
     save(home, draft);
@@ -1239,20 +1245,20 @@ export function validateImport(home: string, id: string, value: unknown) {
 function validated(home: string, id: string, value: unknown, write = true): { draft: ImportDraft; retained: string[] } {
   const dir = directory(home, id);
   if (fs.existsSync(path.join(dir, "running"))) {
-    if (runningAlive(dir)) throw new PackdeckError("import is still running");
+    if (runningAlive(dir)) throw new PackdeckError("import is still running", "REFUSED");
     if (write) removeTree(dir, true);
-    throw new PackdeckError("import was interrupted; stage again");
+    throw new PackdeckError("import was interrupted; stage again", "CONFLICT");
   }
   const draft = read(home, id);
-  if (Date.now() > draft.expires) throw new PackdeckError("preview expired; stage again");
-  if (draft.originalHash !== null && treeHash(draft.source) !== draft.originalHash) throw new PackdeckError("source changed; stage again");
-  if (treeHash(path.join(directory(home, id), "files")) !== draft.hash) throw new PackdeckError("preview changed; stage again");
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw new PackdeckError("invalid draft");
+  if (Date.now() > draft.expires) throw new PackdeckError("preview expired; stage again", "CONFLICT");
+  if (draft.originalHash !== null && treeHash(draft.source) !== draft.originalHash) throw new PackdeckError("source changed; stage again", "CONFLICT");
+  if (treeHash(path.join(directory(home, id), "files")) !== draft.hash) throw new PackdeckError("preview changed; stage again", "CONFLICT");
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new PackdeckError("invalid draft", "INVALID_USAGE");
   const input = value as Record<string, unknown>;
-  if (Object.keys(input).some((key) => key !== "selection") || !Array.isArray(input.selection) || input.selection.length > draft.choices.length || input.selection.some((code) => typeof code !== "string")) throw new PackdeckError("invalid draft");
+  if (Object.keys(input).some((key) => key !== "selection") || !Array.isArray(input.selection) || input.selection.length > draft.choices.length || input.selection.some((code) => typeof code !== "string")) throw new PackdeckError("invalid draft", "INVALID_USAGE");
   const selection = input.selection as string[];
-  if (new Set(selection).size !== selection.length || selection.some((code) => !draft.choices.some((choice) => choice.code === code))) throw new PackdeckError("invalid selection");
-  if (draft.choices.length > 0 && selection.length === 0) throw new PackdeckError("select at least one skill");
+  if (new Set(selection).size !== selection.length || selection.some((code) => !draft.choices.some((choice) => choice.code === code))) throw new PackdeckError("invalid selection", "INVALID_USAGE");
+  if (draft.choices.length > 0 && selection.length === 0) throw new PackdeckError("select at least one skill", "INVALID_USAGE");
   const selected = draft.choices.filter((choice) => selection.includes(choice.code));
   const files = path.join(directory(home, id), "files");
   // Each path as the disk spells it, compared exactly as confirm's copy filter compares the folders it walks: a
@@ -1265,9 +1271,9 @@ function validated(home: string, id: string, value: unknown, write = true): { dr
   if (selected.some((choice) => {
     const folder = canonical(choice.folder);
     return links.some((link) => within(link, folder) && !omitted.some((skipped) => skipped !== folder && within(skipped, folder) && within(link, skipped)));
-  })) throw new PackdeckError("links are not allowed inside selected skills");
+  })) throw new PackdeckError("links are not allowed inside selected skills", "REFUSED");
   const names = selected.map((choice) => skillLinkName(choice.name).toLowerCase());
-  if (new Set(names).size !== names.length) throw new PackdeckError("selected skills have conflicting names");
+  if (new Set(names).size !== names.length) throw new PackdeckError("selected skills have conflicting names", "CONFLICT");
   const existing = assertCanImportDraft(home, draft);
   if (existing) assertRestoredSkills(home, existing, selected, undefined, draft.choices);
   checkPackSlot(home, draft.packId);
@@ -1298,13 +1304,13 @@ export function previewImport(home: string, id: string): { pack: ReturnType<type
 export function checkImport(home: string, id: string, review?: { kind: "security" | "compatibility"; reply: unknown }, send?: unknown) {
   const dir = directory(home, id);
   if (fs.existsSync(path.join(dir, "running"))) {
-    if (runningAlive(dir)) throw new PackdeckError("import is still running");
+    if (runningAlive(dir)) throw new PackdeckError("import is still running", "REFUSED");
     removeTree(dir, true);
-    throw new PackdeckError("import was interrupted; stage again");
+    throw new PackdeckError("import was interrupted; stage again", "CONFLICT");
   }
   const draft = read(home, id);
-  if (Date.now() > draft.expires) throw new PackdeckError("preview expired; stage again");
-  if (treeHash(path.join(dir, "files")) !== draft.hash) throw new PackdeckError("preview changed; stage again");
+  if (Date.now() > draft.expires) throw new PackdeckError("preview expired; stage again", "CONFLICT");
+  if (treeHash(path.join(dir, "files")) !== draft.hash) throw new PackdeckError("preview changed; stage again", "CONFLICT");
   let checks = runChecks(home, draft, withRetention(home, draft));
   if (review) checks = attachReview(checks, review.kind, review.reply, pluginEffects(home).prompts);
   draft.checks = checks;
@@ -1318,14 +1324,14 @@ export function checkImport(home: string, id: string, review?: { kind: "security
 export function reviewFilesOfImport(home: string, id: string) {
   const dir = directory(home, id);
   if (fs.existsSync(path.join(dir, "running"))) {
-    if (runningAlive(dir)) throw new PackdeckError("import is still running");
+    if (runningAlive(dir)) throw new PackdeckError("import is still running", "REFUSED");
     removeTree(dir, true);
-    throw new PackdeckError("import was interrupted; stage again");
+    throw new PackdeckError("import was interrupted; stage again", "CONFLICT");
   }
   const draft = read(home, id);
-  if (Date.now() > draft.expires) throw new PackdeckError("preview expired; stage again");
+  if (Date.now() > draft.expires) throw new PackdeckError("preview expired; stage again", "CONFLICT");
   const files = path.join(dir, "files");
-  if (treeHash(files) !== draft.hash) throw new PackdeckError("preview changed; stage again");
+  if (treeHash(files) !== draft.hash) throw new PackdeckError("preview changed; stage again", "CONFLICT");
   const chosen = draft.selection ?? draft.choices.map((choice) => choice.code);
   // Git writes a link as a plain file holding its target, a path that may name a place on the author's computer.
   const links = new Set((draft.links ?? []).map((link) => link.replaceAll("\\", "/")));
@@ -1525,16 +1531,16 @@ function importRecord(draft: ImportDraft, dir: string, target: string) {
 
 export function confirmImport(home: string, id: string, roots: () => Iterable<string>, folderRoots?: WholeFolderRoots) {
   const draft = read(home, id);
-  if (!draft.selection) throw new PackdeckError("validate the draft first");
+  if (!draft.selection) throw new PackdeckError("validate the draft first", "REFUSED");
   const { draft: valid, retained: keptParts } = validated(home, id, { selection: draft.selection });
-  if (valid.checks!.blocked) throw new PackdeckError(`fix or drop the blockers first: ${describeBlockers(valid.checks!)}`);
+  if (valid.checks!.blocked) throw new PackdeckError(`fix or drop the blockers first: ${describeBlockers(valid.checks!)}`, "REFUSED");
   const dir = directory(home, id);
   const sourceFiles = path.join(dir, "files");
   ensureHome(home);
   checkImportSlot(home, valid.packId, roots, "locked");
   const target = packDir(home, valid.packId);
   // Pack IDs come from links, so the saved pack is checked to land directly inside the library.
-  if (path.dirname(target) !== path.join(home, "library")) throw new PackdeckError("invalid pack id");
+  if (path.dirname(target) !== path.join(home, "library")) throw new PackdeckError("invalid pack id", "INVALID_USAGE");
   const existingBefore = assertCanImportDraft(home, valid);
   const restoreBinding = existingBefore ? bindLostCopySlot(home, existingBefore) : null;
   const selected = valid.choices.filter((choice) => valid.selection!.includes(choice.code));
@@ -1546,9 +1552,9 @@ export function confirmImport(home: string, id: string, roots: () => Iterable<st
     const unselected = new Set(leftOut(valid, valid.selection!).map((folder) => path.resolve(sourceFiles, folder)));
     for (const choice of selected) {
       const from = path.resolve(sourceFiles, choice.folder);
-      if (from !== sourceFiles && !from.startsWith(sourceFiles + path.sep)) throw new PackdeckError("skill is outside the source");
+      if (from !== sourceFiles && !from.startsWith(sourceFiles + path.sep)) throw new PackdeckError("skill is outside the source", "REFUSED");
       const to = path.resolve(output, choice.folder);
-      if (to !== output && !to.startsWith(output + path.sep)) throw new PackdeckError("skill is outside the source");
+      if (to !== output && !to.startsWith(output + path.sep)) throw new PackdeckError("skill is outside the source", "REFUSED");
       fs.mkdirSync(path.dirname(to), { recursive: true });
       fs.cpSync(from, to, { recursive: true, filter: (entry) => entry === from || (path.basename(entry).toLowerCase() !== ".git" && !unselected.has(path.resolve(entry))) });
     }
@@ -1565,8 +1571,8 @@ export function confirmImport(home: string, id: string, roots: () => Iterable<st
         fs.copyFileSync(path.join(sourceFiles, manifest), targetManifest);
       }
     }
-    if (treeHash(sourceFiles) !== valid.hash) throw new PackdeckError("preview changed; stage again");
-    if (valid.originalHash !== null && treeHash(valid.source) !== valid.originalHash) throw new PackdeckError("source changed; stage again");
+    if (treeHash(sourceFiles) !== valid.hash) throw new PackdeckError("preview changed; stage again", "CONFLICT");
+    if (valid.originalHash !== null && treeHash(valid.source) !== valid.originalHash) throw new PackdeckError("source changed; stage again", "CONFLICT");
     const gitTrees = selected.flatMap(({ folder, gitTree }) => gitTree ? [{
       folder, sha: gitTree,
       ...([...unselected].some((left) => insideSource(left, path.resolve(sourceFiles, folder))) ? { filtered: true as const } : {}),
@@ -1579,11 +1585,11 @@ export function confirmImport(home: string, id: string, roots: () => Iterable<st
     checkPackSlot(home, valid.packId);
     const existing = assertCanImportDraft(home, valid);
     if (restoreBinding) {
-      if (!existing) throw new PackdeckError(`${valid.packId} changed while staging; try again`);
+      if (!existing) throw new PackdeckError(`${valid.packId} changed while staging; try again`, "CONFLICT");
       assertRestoredSkills(home, restoreBinding.record, selected, output, valid.choices);
       commitRecoveredPack(home, valid.packId, temporary, restoreBinding, () => assertProfilesCompatibleWithPack(home, pack, folderRoots));
     } else {
-      if (existing) throw new PackdeckError(`${valid.packId} changed while staging; try again`);
+      if (existing) throw new PackdeckError(`${valid.packId} changed while staging; try again`, "CONFLICT");
       assertProfilesCompatibleWithPack(home, pack, folderRoots);
       replacePluginPath(target, temporary);
     }

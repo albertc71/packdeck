@@ -11,7 +11,7 @@ import { isRefusedCodexHook, scanHooks } from "./hooks.ts";
 import { scanMcpServers } from "./mcp.ts";
 import { scanNativePlugins } from "./native-plugins.ts";
 import { readBoundedFile, realPath, skillRootMeta } from "./paths.ts";
-import { isWholePackMember, loadQuarantine, PackdeckError, presentSkills, profileSkills, recordedName, rootSkills } from "./store.ts";
+import { isWholePackMember, loadQuarantine, PackdeckError, presentSkills, profileSkills, recordedName, rootSkills, type CliErrorCode } from "./store.ts";
 import { PROFILE_TERMINAL_HARNESS_IDS, type OutsideProfile } from "./terminal-command.ts";
 import { codexPluginIds, formatTomlKey, quoteToml, readTomlTopLevel, tomlPaths } from "./toml-edit.ts";
 import { atomicWrite } from "./transaction.ts";
@@ -19,6 +19,17 @@ import type { EntityStateStatus, HarnessEntityState, HarnessId, ProfileMember } 
 
 export type WindowAgent = (typeof PROFILE_TERMINAL_HARNESS_IDS)[number];
 export const isWindowAgent = (value: string): value is WindowAgent => (PROFILE_TERMINAL_HARNESS_IDS as readonly string[]).includes(value);
+
+const blockedCodes = new WeakMap<object, CliErrorCode>();
+
+export function markBlockedCode<T extends object>(target: T, code: CliErrorCode): T {
+  blockedCodes.set(target, code);
+  return target;
+}
+
+export function blockedCodeOf(target: object | null | undefined): CliErrorCode | undefined {
+  return target ? blockedCodes.get(target) : undefined;
+}
 
 export interface ProfileWindow {
   profile: string;

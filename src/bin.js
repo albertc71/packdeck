@@ -1,16 +1,27 @@
 #!/usr/bin/env node
-// Plain JavaScript, importing only Node's own modules statically: a TypeScript file read before the compile cache is
-// enabled loads Node's type stripper on every start.
+// Plain JavaScript, importing only Node's own modules and JSON statically: a TypeScript file read before the compile
+// cache is enabled loads Node's type stripper on every start.
 import fs from "node:fs";
 import module from "node:module";
 import os from "node:os";
 import path from "node:path";
+import discovery from "./cli-discovery.json" with { type: "json" };
 
 try {
   const home = process.env.PACKDECK_HOME ?? path.join(os.homedir(), ".packdeck");
-  const command = process.argv.slice(2).find((arg) => arg !== "--json");
-  // A diagnostic run must not write cache files even when the Packdeck home already exists.
-  if (home && command !== "blind-spots" && command !== "doctor" && command !== "trigger") {
+  const argv = process.argv.slice(2);
+  const command = argv.find((arg) => arg !== "--json");
+  const noCacheCommands = new Set([
+    ...discovery.diagnosticNoCacheCommands,
+    ...discovery.discoveryCommands,
+    ...discovery.helpFlags,
+    ...discovery.versionFlags,
+  ]);
+  const asksHelp = argv.some((arg, index) =>
+    discovery.helpFlags.includes(arg) && !discovery.freeTextFlags.includes(argv[index - 1] ?? ""),
+  );
+  // A diagnostic, help, version, or schema run must not write cache files even when the Packdeck home already exists.
+  if (home && command && !noCacheCommands.has(command) && !asksHelp) {
     const cache = path.join(home, "compile-cache");
     // Caching must not be what creates the home (a refused command leaves none behind), and a linked cache folder
     // would have Node write outside it.
