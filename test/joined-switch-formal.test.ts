@@ -378,17 +378,22 @@ for (const { what, how, stay, skip, block, undo } of blocked) {
   });
 }
 
-// Every setting and folder goes back here, so only Grok Build terminal's own copy of the plugin says that the skill is gone.
+// The settings go back before the plugin does, so here only Grok Build terminal's own copy of it says that the skill is gone.
 test("a refused switch names the skill that only Grok Build terminal's copy of a plugin lost", (t) => {
   const lab = library(t, true), state = path.join(lab.homes.packdeck, "state.json"), move = fs.renameSync;
   const before = lab.loads(), held = () => lab.loads()["sql-review"].plugin.grok;
   assert.ok(held());
+  let refused = false;
   const mock = t.mock.method(fs, "renameSync", ((from: fs.PathLike, to: fs.PathLike) => {
     if (to !== state || held()) return move(from, to);
-    // Someone edits the new copy just as the record of it cannot be saved, so the earlier copy cannot take its place again.
+    if (!refused) {
+      refused = true;
+      throw fault();
+    }
+    // Someone edits the new copy just after the settings went back, so the earlier copy cannot take its place again.
     mock.mock.restore();
     fs.writeFileSync(path.join(lab.homes.grok, "plugins", "pd-daily", "notes.md"), "Ask support first.\n");
-    throw fault();
+    move(from, to);
   }) as never);
   let refusal = "";
   try { lab.open().allPacksOff(); } catch (error) { refusal = (error as Error).message; }
