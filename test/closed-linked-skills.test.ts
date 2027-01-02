@@ -8,7 +8,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import { closedSkillFolders } from "../src/closed-folders.ts";
+import { closedSkillFolders, whileShowing } from "../src/closed-folders.ts";
 import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes, homesFromEnv } from "../src/paths.ts";
@@ -116,9 +116,9 @@ function assertCleanNotice(lines: readonly string[], folder: string, code: "EACC
 
 // Bounded check across all 13 built-in skills roots: when any built-in skills folder links into a closed dotfiles
 // directory while its agent home stays open, profile edits, switches, change sets, Undo, dedupe --fix, settings
-// changes, Restore, and direct harnesses()/installed() reads never crash with raw EACCES in isFolder, keep updating
-// open agent settings, name the unopened skills folder cleanly, refuse direct switches in that folder by name, and
-// recover cleanly once reopened.
+// changes, Restore, and showing-mode harnesses()/installed() reads never crash with raw EACCES in isFolder, keep
+// updating open agent settings, name the unopened skills folder cleanly, refuse direct switches in that folder by
+// name, keep bare installed() strict outside a switch, and recover cleanly once reopened.
 test("bounded check: all 13 built-in skills roots linked into a closed folder work across profile edits, switches, change sets, Restore, and reads", { skip }, (t) => {
   let checked = 0;
   for (const rootId of BUILTIN_ROOT_IDS) {
@@ -215,7 +215,7 @@ test("bounded check: all 13 built-in skills roots linked into a closed folder wo
         `${label} closed root toggle refuses by name`,
       );
 
-      const reports = engine.harnesses();
+      const reports = whileShowing(() => engine.harnesses());
       const agentId = ROOT_AGENT_ID[rootId];
       if (agentId) {
         const agentReport = reports.find((item) => item.id === agentId)!;
@@ -223,9 +223,12 @@ test("bounded check: all 13 built-in skills roots linked into a closed folder wo
         assert.equal(agentReport.roots.find((item) => item.id === rootId)!.exists, false, `${label}: closed linked root exists=false`);
       }
 
-      const installedKeys = engine.installed().map((item) => item.key);
+      const seenUnopened: string[] = [];
+      const installedKeys = engine.installed(undefined, (dir) => seenUnopened.push(dir)).map((item) => item.key);
+      assert.ok(seenUnopened.includes(targetRoot.path), `${label}: installed(unopened) reported ${targetRoot.path}`);
       assert.ok(installedKeys.includes(`installed:${openRootId}:open-skill`), `${label}: open skill listed`);
       assert.equal(installedKeys.some((key) => key.startsWith(`installed:${rootId}:`)), false, `${label}: closed linked root skills omitted`);
+      assert.throws(() => engine.installed(), /EACCES/, `${label}: bare installed() stays strict outside a switch`);
 
       const restoreNotices = engine.restore();
       assertCleanNotice(restoreNotices, targetRoot.path, "EACCES", `${label} restore`);
@@ -378,9 +381,10 @@ test("bounded check: closure modes and controls on ~/.claude/skills across profi
         const checkRes = engine.plugins.check({ operations: [{ op: "switch", id: "profile:Daily", enabled: on }] });
         assert.equal(checkRes.ok, true, `${label}: plugins.check`);
         const applyRes = engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Daily", enabled: on }] }, checkRes.digest);
-        const claudeHarness = engine.harnesses().find((item) => item.id === "claude")!;
+        const claudeHarness = whileShowing(() => engine.harnesses()).find((item) => item.id === "claude")!;
         assert.equal(claudeHarness.folderFound, true, `${label}: open ~/.claude stays folderFound`);
-        engine.installed();
+        const seenUnopened: string[] = [];
+        engine.installed(undefined, (dir) => seenUnopened.push(dir));
         const restoreRes = engine.restore();
 
         if (mode.expectedCode) {
@@ -391,6 +395,7 @@ test("bounded check: closure modes and controls on ~/.claude/skills across profi
           assertCleanNotice(applyRes.effects, claudeSkills, mode.expectedCode, `${label} apply`);
           assertCleanNotice(restoreRes, claudeSkills, mode.expectedCode, `${label} restore`);
           assert.equal(claudeHarness.roots[0].exists, false, `${label}: root exists=false`);
+          assert.ok(seenUnopened.includes(claudeSkills), `${label}: installed(unopened) reported ${claudeSkills}`);
           assert.throws(
             () => engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: "code-review", enabled: false }),
             (error: unknown) =>
@@ -474,9 +479,9 @@ test("whole held linked skills root, Kimi-only root, relocated root, closed pare
     engine.scan();
 
     closed([dotfiles], () => {
-      const directKimi = engine.harnesses().find((item) => item.id === "kimi")!;
-      assert.equal(directKimi.folderFound, false);
-      assert.equal(directKimi.folderClosed, true);
+      const showingKimi = whileShowing(() => engine.harnesses()).find((item) => item.id === "kimi")!;
+      assert.equal(showingKimi.folderFound, false);
+      assert.equal(showingKimi.folderClosed, true);
 
       const snapKimi = createPanelRequests(engine)["packdeck.snapshot"]().agents.find((item) => item.id === "kimi")!;
       assert.equal(snapKimi.folderFound, false);
@@ -488,15 +493,22 @@ test("whole held linked skills root, Kimi-only root, relocated root, closed pare
           error instanceof PackdeckError &&
           error.message === `Packdeck could not open ${configAgentsSkills} (EACCES), so it does not switch skills for Kimi Code CLI`,
       );
+
+      const kimiPlan = engine.restorePlan({ kind: "agent", agent: "kimi" });
+      assert.ok(kimiPlan.changes.some((c) => c.group === "kept" && c.file === configAgentsSkills), "Kimi scoped restore plan names ~/.config/agents/skills");
+      const kimiRestore = engine.restore(false, { scope: { kind: "agent", agent: "kimi" } });
+      assertCleanNotice(kimiRestore, configAgentsSkills, "EACCES", "Kimi scoped restore");
+      const codexRestore = engine.restore(false, { scope: { kind: "agent", agent: "codex" } });
+      assert.equal(codexRestore.some((line) => line.includes(configAgentsSkills)), false, "unrelated Codex restore omits Kimi's closed skills folder");
     });
 
     // Replace the link with a plain chmod-000 directory: stat() succeeds on it, so only isOpenFolder() catches it.
     fs.unlinkSync(configAgentsSkills);
     writeSkill(path.join(configAgentsSkills, "onboarding"), "onboarding");
     closed([configAgentsSkills], () => {
-      const directKimi = engine.harnesses().find((item) => item.id === "kimi")!;
-      assert.equal(directKimi.folderFound, false);
-      assert.equal(directKimi.folderClosed, true);
+      const showingKimi = whileShowing(() => engine.harnesses()).find((item) => item.id === "kimi")!;
+      assert.equal(showingKimi.folderFound, false);
+      assert.equal(showingKimi.folderClosed, true);
       const snapKimi = createPanelRequests(engine)["packdeck.snapshot"]().agents.find((item) => item.id === "kimi")!;
       assert.equal(snapKimi.folderFound, false);
       assert.equal(snapKimi.folderClosed, true);
@@ -524,11 +536,18 @@ test("whole held linked skills root, Kimi-only root, relocated root, closed pare
     engine.addToProfile("Daily", "notes");
 
     closed([dotfiles], () => {
-      const claudeReport = engine.harnesses().find((item) => item.id === "claude")!;
+      const claudeReport = whileShowing(() => engine.harnesses()).find((item) => item.id === "claude")!;
       assert.equal(claudeReport.folderFound, false);
       assert.equal(claudeReport.folderClosed, true);
       const onRes = engine.on("Daily");
       assertCleanNotice(onRes.effects, linked, "EACCES", "relocated on");
+
+      const claudePlan = engine.restorePlan({ kind: "agent", agent: "claude" });
+      assert.ok(claudePlan.changes.some((c) => c.group === "kept" && c.file === linked), "Claude scoped restore plan names relocated PACKDECK_CLAUDE_SKILLS");
+      const claudeRestore = engine.restore(false, { scope: { kind: "agent", agent: "claude" } });
+      assertCleanNotice(claudeRestore, linked, "EACCES", "Claude scoped restore");
+      const codexRestore = engine.restore(false, { scope: { kind: "agent", agent: "codex" } });
+      assert.equal(codexRestore.some((line) => line.includes(linked)), false, "unrelated Codex restore omits relocated PACKDECK_CLAUDE_SKILLS");
     });
   }
 
@@ -770,6 +789,20 @@ test("whole held linked skills root, Kimi-only root, relocated root, closed pare
         moved.effects.includes(`Packdeck moved refactor out of its folder and could not check ${claudeSkills} for a link to it; such a link leads nowhere until you switch it back on`),
         `expected quarantine link notice naming ${claudeSkills} in ${JSON.stringify(moved.effects)}`,
       );
+
+      assert.throws(
+        () => engine.previewTerminalLaunch({ target: { kind: "skill", packId: "installed:claude", name: "code-review" }, harness: "claude", cwd: root }),
+        (error: unknown) =>
+          error instanceof PackdeckError &&
+          error.message === `no skill found: code-review in installed:claude; Packdeck could not open ${claudeSkills} (EACCES)`,
+      );
+
+      const openLaunch = engine.previewTerminalLaunch({ target: { kind: "skill", packId: "installed:codex", name: "deploy-checks" }, harness: "codex", cwd: root });
+      assert.equal(openLaunch.target.name, "deploy-checks");
+
+      const profileLaunch = engine.previewTerminalLaunch({ target: { kind: "profile", name: "Daily" }, harness: "claude", cwd: root });
+      assert.equal(profileLaunch.profile?.name, "Daily");
+      assert.equal(profileLaunch.profile?.blocked, null);
     });
   }
 
@@ -865,6 +898,28 @@ test("real packdeck CLI profile edits, switches, harnesses, installed, dedupe --
     const dedupeFix = runCli(root, ["dedupe", "--fix"]);
     assert.equal(dedupeFix.status, 0, dedupeFix.stderr);
     assert.ok(dedupeFix.stderr.includes(`Packdeck could not open ${claudeSkills} (EACCES)`), dedupeFix.stderr);
+
+    const launchClosedSkill = runCli(root, ["launch-cmd", "--skill", "code-review", "--harness", "claude", "--cwd", root]);
+    assert.equal(launchClosedSkill.status, 1);
+    assert.ok(launchClosedSkill.stderr.includes(`no skill found: code-review; Packdeck could not open ${claudeSkills} (EACCES)`), launchClosedSkill.stderr);
+    assert.doesNotMatch(launchClosedSkill.stderr, /, stat '/);
+
+    const launchClosedPos = runCli(root, ["launch-cmd", "code-review", "--harness", "claude", "--cwd", root]);
+    assert.equal(launchClosedPos.status, 1);
+    assert.ok(launchClosedPos.stderr.includes(`no skill or agent found: code-review; Packdeck could not open ${claudeSkills} (EACCES)`), launchClosedPos.stderr);
+    assert.doesNotMatch(launchClosedPos.stderr, /, stat '/);
+
+    const launchOpenSkill = runCli(root, ["launch-cmd", "--skill", "deploy-checks", "--harness", "codex", "--cwd", root, "--json"]);
+    assert.equal(launchOpenSkill.status, 0, launchOpenSkill.stderr);
+    assert.equal(JSON.parse(launchOpenSkill.stdout).target.name, "deploy-checks");
+
+    const launchProfile = runCli(root, ["launch-cmd", "--profile", "Daily", "--harness", "claude", "--cwd", root, "--json"]);
+    assert.equal(launchProfile.status, 0, launchProfile.stderr);
+    assert.equal(JSON.parse(launchProfile.stdout).profile.name, "Daily");
+
+    const restoreClaudeDry = runCli(root, ["restore", "--agent", "claude", "--dry-run"]);
+    assert.equal(restoreClaudeDry.status, 0, restoreClaudeDry.stderr);
+    assert.ok(restoreClaudeDry.stdout.includes(claudeSkills), restoreClaudeDry.stdout);
 
     const restoreRes = runCli(root, ["restore"]);
     assert.equal(restoreRes.status, 0, restoreRes.stderr);

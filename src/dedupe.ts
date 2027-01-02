@@ -126,7 +126,6 @@ export interface DedupeApplyPreview {
   folders: PlannedSkills;
   // The agents' folders this fix passes over, such as a closed one.
   leftOut: ClosedFolder[];
-  leftOutExact?: ClosedFolder[];
 }
 
 export interface DedupeOmission {
@@ -4587,7 +4586,7 @@ export function runDedupeCheck(
       collectingSettingsErrors(undefined, () => {
         const preview = options.previewFix!();
         if (preview) {
-          leavingOut(preview.leftOut, () => markRemovableSkillOverlaps(home, registered, homes, grokMode, publishedBefore, antigravitySkills, plugins, harnesses, preview), preview.leftOutExact);
+          leavingOut(preview.leftOut, () => markRemovableSkillOverlaps(home, registered, homes, grokMode, publishedBefore, antigravitySkills, plugins, harnesses, preview));
         }
       });
     } catch {

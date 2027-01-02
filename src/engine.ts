@@ -152,7 +152,7 @@ import {
   type PackdeckSettings,
   type SwitchReceiptKind,
 } from "./store.ts";
-import type { AgentId, AgentKind, AgentRecord, AntigravityHookFileRejection, ApplyReport, AskPerson, Clash, GrokDedupeMode, OnText, HarnessId, HarnessSkillState, Homes, HookRecord, KeptByPlugin, McpServerRecord, PackRecord, Profile, ProfileMember, ProfileMemberKind, EntityQuarantineEntry, QuarantineEntry, SavedCopy, SkillRecord, SkillSwitch, SlashCommandRecord, UnreadPackFile } from "./types.ts";
+import type { AgentId, AgentKind, AgentRecord, AntigravityHookFileRejection, ApplyReport, AskPerson, Clash, GrokDedupeMode, OnText, HarnessId, HarnessSkillState, Homes, HookRecord, KeptByPlugin, McpServerRecord, PackRecord, Profile, ProfileMember, ProfileMemberKind, EntityQuarantineEntry, QuarantineEntry, SavedCopy, SkillRecord, SkillRoot, SkillSwitch, SlashCommandRecord, UnreadPackFile } from "./types.ts";
 import { atomicWrite, LOCK_WARNING, withWriteLock, withWriteLockYielding } from "./transaction.ts";
 import { assertMixCurrent, cancelMix, checkMix, confirmMix, inspectMix, stageMix, validateMix } from "./mix-draft.ts";
 import { cancelImport, checkImport, confirmImport, inspectImport, listTree, previewImport, reviewFilesOfImport, stageFolder, stageImport, validateImport } from "./import-draft.ts";
@@ -179,7 +179,7 @@ import { FILES_REPLY_LIMITS, parseReplyText, PASTED_DRAFT_BYTES, REVIEW_REPLY_LI
 import { guardedNetwork, type NetworkOptions } from "./net-guard.ts";
 import { addMessage, closeThread, createThread, deleteThread, ensureThread, listDrafts, readThread } from "./threads.ts";
 import { applyPortableProfileImport, exportPortableProfiles, previewPortableProfileImport, type ExportProfilesResult, type ImportMode, type ImportProfilesResult, type ProfileImportPreview } from "./profile-sync.ts";
-import { appendRestoreOther, exclusiveOwner, journalAgents, normalizeRestoreScope, pathOwnerAgent, quarantineOwnerAgent, RestoreChanged, RestoreRun, withRestoreDetail, type RestoreLeftoverDetail, type RestorePlan, type RestoreScope, type RestoreUntouched } from "./restore-plan.ts";
+import { appendRestoreOther, exclusiveOwner, journalAgents, normalizeRestoreScope, pathOwnerAgent, quarantineOwnerAgent, rootOwnerAgent, RestoreChanged, RestoreRun, withRestoreDetail, type RestoreLeftoverDetail, type RestorePlan, type RestoreScope, type RestoreUntouched } from "./restore-plan.ts";
 import { RESTORED_SETTINGS } from "./restore-leftovers.ts";
 
 export interface EngineOptions extends ApplyOptions {
@@ -374,15 +374,20 @@ export function openEngine(options: EngineOptions) {
     return {
       agents,
       subagents: closedSubagentFolders(homes).filter((folder) => !insideClosed(agents, folder.path)),
-      skills: closedSkillFolders(homes).filter((folder) => !insideClosed(agents, folder.path)),
+      skills: closedSkillFolders(homes, agents),
       geminiCliFiles: unreadableGeminiCliFiles(homes).filter((file) => !insideClosed(agents, file.path)),
     };
   };
   const restoredWhat = (scope: RestoreScope): string => scope.kind === "switched-off"
     ? "Returned switched-off items"
     : scope.kind === "agent" ? `Restored ${nameOf(scope.agent)}` : RESTORED_SETTINGS;
+  const skillRootOwner = (root: SkillRoot): HarnessId | null =>
+    rootOwnerAgent(root.id) ?? (root.manifest && root.harnesses?.length === 1 ? root.harnesses[0] : null);
   const relevantFolder = (scope: RestoreScope, folder: ClosedFolder) => scope.kind === "all" ||
-    (scope.kind === "agent" && pathOwnerAgent(folder.path, options.homes) === scope.agent);
+    (scope.kind === "agent" && (
+      pathOwnerAgent(folder.path, options.homes) === scope.agent ||
+      options.homes.skillRoots.some((root) => !root.custom && skillRootOwner(root) === scope.agent && insideClosed([folder], root.path))
+    ));
   // Only All agents takes back the yes for local code views.
   const noteBefore = (run: RestoreRun, views: boolean, closed: ClosedFolder[]) => {
     if (run.scope.kind === "all" && views) run.note("permission", "your yes for local code views");
@@ -549,12 +554,11 @@ export function openEngine(options: EngineOptions) {
   };
   onWithdrawnRecovery(options.home, (withheld) => {
     const { agents, subagents, skills, geminiCliFiles } = closedFolders(options.homes);
-    return leavingOut([...agents, ...subagents], () => refreshAfterWithdrawal(options.home, options, withheld), [...skills, ...geminiCliFiles]);
+    return leavingOut([...agents, ...subagents, ...skills, ...geminiCliFiles], () => refreshAfterWithdrawal(options.home, options, withheld));
   }, (file) => pluginOutput(options.home, options, file), path.join(options.home, "generated", "marketplace", "plugins"), (folder, name, saved) => savedPluginPublished(options.home, saved, name, folder), (folder, name, saved, withdrawn) => savedPluginUnsafe(options.home, saved, name, folder, withdrawn));
   onChangedWhileWaiting(options.home, (book) => {
     const agents = foldersToLeaveOut(options.home, options.homes);
-    const skills = closedSkillFolders(options.homes).filter((folder) => !insideClosed(agents, folder.path));
-    return leavingOut(agents, () => keepStoppedWrite(options.home, options, book), skills);
+    return leavingOut([...agents, ...closedSkillFolders(options.homes, agents)], () => keepStoppedWrite(options.home, options, book));
   });
   const promptCopies = () => pluginEffects(options.home).prompts;
   // The person's own copies of the texts a Send adds to a request are shown with it, and its sha256 covers them, so a
@@ -1152,12 +1156,11 @@ export function openEngine(options: EngineOptions) {
     // Undo has taken effect by now, so a folder that closed meanwhile is left out of these lines instead of failing it.
     notices: (files, coveredClosed) => {
       const agents = foldersToLeaveOut(options.home, options.homes);
-      const skills = closedSkillFolders(options.homes).filter((folder) => !insideClosed(agents, folder.path));
-      return leavingOut(agents, () => [
+      return leavingOut([...agents, ...closedSkillFolders(options.homes, agents)], () => [
         ...settingsReloads(options.homes, files),
         "Agent commands the set ran are not run backwards; reload or reinstall in an agent that still shows the change",
         ...stillActive(options.home, undoneHomes(), loadApprovals(options.home), undefined, undefined, false, [], [], undefined, coveredClosed),
-      ], skills);
+      ]);
     },
   });
   const crewEnv = options.crewEnv ?? process.env;
@@ -1313,7 +1316,7 @@ export function openEngine(options: EngineOptions) {
   const nextSwitch: Outcome = (once) => `${kept} ${once}, your next profile switch brings it up to date.`;
   type Skip = { folder: ClosedFolder; line: string };
   const leavingClosed = <T,>(
-    run: (closed: ClosedFolder[], skips: Skip[], exact: ClosedFolder[]) => T,
+    run: (closed: ClosedFolder[], skips: Skip[]) => T,
     name: (result: T, lines: string[]) => T,
     outcome = switchAgain,
     subagentOutcome = outcome,
@@ -1321,10 +1324,8 @@ export function openEngine(options: EngineOptions) {
     fileOutcome = "it changed nothing for Gemini CLI.",
     report: (folder: ClosedFolder) => boolean = () => true,
   ) => {
-    const closed = [...agents, ...subagents];
-    const noted = [...closed, ...skills];
-    const exact = [...skills, ...geminiCliFiles];
-    if (!closed.length && !exact.length) return run(noted, [], exact);
+    const closed = [...agents, ...subagents, ...skills];
+    if (!closed.length && !geminiCliFiles.length) return run(closed, []);
     const line = (folder: ClosedFolder, said: Outcome) => {
       if (folder.emptied) return `${couldNotOpen(folder)}, so ${said("Once its files are back")} If you emptied it yourself, put any file in it first.`;
       if (folder.missing) return `${couldNotOpen(folder)}, so ${said("Once that folder is back")} If you removed it yourself, make it again with any file in it first.`;
@@ -1336,7 +1337,7 @@ export function openEngine(options: EngineOptions) {
       ...skills.map((folder) => ({ folder, line: line(folder, subagentOutcome) })),
       ...geminiCliFiles.map((folder) => ({ folder, line: `${couldNotOpen(folder)}, so ${fileOutcome}` })),
     ];
-    const result = leavingOut(closed, () => run(noted, skips, exact), exact);
+    const result = leavingOut([...closed, ...geminiCliFiles], () => run(closed, skips));
     // A scoped Restore learns only while it runs whether it needed a folder it skipped.
     return name(result, skips.filter(({ folder }) => report(folder)).map(({ line }) => line));
   };
@@ -1356,7 +1357,7 @@ export function openEngine(options: EngineOptions) {
       undefined, {
         agents: allAgents.filter((folder) => folder.record || folder.emptied || folder.missing),
         subagents: [],
-        skills: closedSkillFolders(homes).filter((folder) => !insideClosed(allAgents, folder.path)),
+        skills: closedSkillFolders(homes, allAgents),
         geminiCliFiles: [],
       });
   };
@@ -1399,8 +1400,7 @@ export function openEngine(options: EngineOptions) {
   };
   const leftOutFolders = () => {
     const agents = foldersToLeaveOut(options.home, options.homes);
-    return [...agents, ...closedSkillFolders(options.homes).filter((folder) => !insideClosed(agents, folder.path))]
-      .filter((folder) => isLeftOut(folder.path));
+    return [...agents, ...closedSkillFolders(options.homes, agents)].filter((folder) => isLeftOut(folder.path));
   };
   const unseen = () => leftOutFolders().map((folder) => `; ${couldNotOpen(folder)}`).join("");
   const unseenCode = (fallback: CliErrorCode): CliErrorCode => {
@@ -1593,7 +1593,7 @@ export function openEngine(options: EngineOptions) {
     const profile = loadProfiles(options.home).find((item) => item.name === name);
     if (!profile) throw new PackdeckError(`no profile ${name}`, "NOT_FOUND");
     assertCanTurnOn(options.home, profile);
-    const { agents, subagents, geminiCliFiles } = closedFolders(options.homes);
+    const { agents, subagents, skills, geminiCliFiles } = closedFolders(options.homes);
     const own = agents.find((folder) => insideClosed([folder], options.homes[agent]));
     // Answered rather than thrown, so the dialog keeps its choice of agent when only this one's folder is left out.
     if (own) {
@@ -1601,7 +1601,7 @@ export function openEngine(options: EngineOptions) {
       return markBlockedCode({ profile: name, agent, argv: [], env: [], outside: [], blocked, notices: [] }, closedFolderCliCode(own));
     }
     // Beside another agent's folder it goes on as a switch does: the plugin both load keeps what was found there before.
-    return leavingOut([...agents, ...subagents], () => profileWindow(options.home, options, { name, agent, cwd, write }), geminiCliFiles);
+    return leavingOut([...agents, ...subagents, ...skills, ...geminiCliFiles], () => profileWindow(options.home, options, { name, agent, cwd, write }));
   };
   const resolveTerminalLaunchTarget = (
     target: TerminalTestTarget,
@@ -1678,7 +1678,10 @@ export function openEngine(options: EngineOptions) {
     if (typeof target.packId !== "string" || !target.packId.trim() || typeof target.name !== "string" || !target.name.trim()) {
       throw new PackdeckError("skill target needs a packId and skill name", "INVALID_USAGE");
     }
-    const installedMatch = engine.installed().find(
+    const unopened: ClosedFolder[] = [];
+    const installedMatch = engine.installed(undefined, (folder, error) => {
+      if (!unopened.some((item) => item.path === folder)) unopened.push({ path: folder, error });
+    }).find(
       (item) =>
         item.packId === target.packId &&
         item.name === target.name &&
@@ -1710,6 +1713,12 @@ export function openEngine(options: EngineOptions) {
       };
     }
 
+    const closedAgents = closedAgentFolders(options.homes);
+    const unseen = [...closedAgents, ...unopened.filter((folder) => !insideClosed(closedAgents, folder.path))]
+      .map((folder) => `; ${couldNotOpen(folder)}`).join("");
+    if (target.packId.startsWith("installed:")) {
+      throw new PackdeckError(`no skill found: ${target.name} in ${target.packId}${unseen}`);
+    }
     const pack = loadPacks(options.home).find((item) => item.id === target.packId);
     const skill = pack?.skills.find(
       (item) =>
@@ -1718,7 +1727,7 @@ export function openEngine(options: EngineOptions) {
         (!target.studioKey || item.studioKey === target.studioKey),
     );
     if (!pack || !skill) {
-      throw new PackdeckError(`no skill found: ${target.name} in ${target.packId}`, "NOT_FOUND");
+      throw new PackdeckError(`no skill found: ${target.name} in ${target.packId}${unseen}`, "NOT_FOUND");
     }
     const skillHarnesses = skillRootMeta({
       packId: pack.id,
@@ -3292,11 +3301,10 @@ export function openEngine(options: EngineOptions) {
           try {
             // apply() wrote the profiles back while the folders were still moved.
             const agents = foldersToLeaveOut(base, options.homes);
-            const skills = closedSkillFolders(options.homes).filter((folder) => !insideClosed(agents, folder.path));
-            leavingOut(agents, () => {
+            leavingOut([...agents, ...closedSkillFolders(options.homes, agents)], () => {
               scanInstalled(options.homes, base);
               writeProfilePlugins(base, loadApprovals(base), undefined, undefined, undefined, options.homes, { only: changed, leftOut });
-            }, skills);
+            });
           } catch (rebuildError) {
             failures.push(rebuildError);
           }
@@ -3398,27 +3406,20 @@ export function openEngine(options: EngineOptions) {
     },
     closedSkillFolders() {
       const homes = registry().homes;
-      const agents = closedAgentFolders(homes);
-      return closedSkillFolders(homes).filter((folder) => !insideClosed(agents, folder.path));
+      return closedSkillFolders(homes, closedAgentFolders(homes));
     },
     emptiedAgentFolders() {
       return emptiedAgentFolders(options.home, registry().homes, { showing: true });
     },
     harnesses() {
       const { homes, all, specs } = registry(baseHomes, true);
-      const merged = { ...homes, skillRoots: all };
-      if (isShowing()) return harnessReports(merged, specs);
-      const agents = closedAgentFolders(merged);
-      const skills = closedSkillFolders(merged).filter((folder) => !insideClosed(agents, folder.path));
-      return leavingOut([], () => harnessReports(merged, specs), skills);
+      return harnessReports({ ...homes, skillRoots: all }, specs);
     },
     installed(filters?: { harness?: string; status?: string }, unopened?: DiscoverOptions["unopened"], library?: LibraryReads): InstalledSkillView[] {
       const skills = scanInstalled(options.homes, options.home, { unopened });
       // Only a caller told which folders could not be opened goes on without them.
       let items = collectingSettingsErrors(library, () => {
-        const absent = unopened
-          ? whileShowing(() => absentAgents(options.homes), library ? library.closed.filter((folder) => folder.emptied) : engine.emptiedAgentFolders())
-          : leavingOut([], () => absentAgents(options.homes), closedSkillFolders(options.homes).filter((folder) => !insideClosed(closedAgentFolders(options.homes), folder.path)));
+        const absent = unopened ? whileShowing(() => absentAgents(options.homes), library ? library.closed.filter((folder) => folder.emptied) : engine.emptiedAgentFolders()) : absentAgents(options.homes);
         return buildInstalledInventory(options.homes, options.home, skills, absent);
       });
       if (filters?.harness && filters.harness !== "all") {
@@ -3678,16 +3679,14 @@ export function openEngine(options: EngineOptions) {
       }
       if (!opts?.fix) return { ...check(registry().homes), ...(opts?.forecastFix ? { fixRefused: !fix } : {}) };
       let left: ClosedFolder[] = [];
-      let leftExact: ClosedFolder[] = [];
-      const applied = locked(() => leavingClosed((closed, _skips, exact) => {
-        left = closed.filter((folder) => !exact.includes(folder));
-        leftExact = exact;
+      const applied = locked(() => leavingClosed((closed) => {
+        left = closed;
         assertPluginsOpen(options.home, registry().homes, antigravitySwitchPreview);
         return apply(options.home, options);
       }, named, (once) => `it changed nothing there and kept its record of what it wrote there. ${once}, run packdeck dedupe --fix again.`));
       // Only the folders the fix named are left out, so one that closed since then stops the check by name. The writer
       // can omit recorded duplicates for a closed agent, but the report cannot check what that agent currently loads.
-      const report = leavingOut(left, () => check(registry().homes), leftExact);
+      const report = leavingOut(left, () => check(registry().homes));
       const warnings = applied.effects.length
         ? report.warnings.map((warn) => closedPluginWarningCovered(warn, applied.effects) ? { ...warn, inEffects: true as const } : warn)
         : report.warnings;
@@ -5499,14 +5498,13 @@ function reapply(options: EngineOptions, packId: string, approvals: Approval[], 
         outOfReach = copies.map((copy) => `the copy at ${copy}, which Packdeck could not reach`);
         // An agent's folder that closed during the write would stop this too, and leave the part in the other agents' plugins.
         const agents = foldersToLeaveOut(base, options.homes);
-        const skills = closedSkillFolders(options.homes).filter((folder) => !insideClosed(agents, folder.path));
-        leavingOut([...agents, ...folders], () => {
+        leavingOut([...agents, ...closedSkillFolders(options.homes, agents), ...folders], () => {
           const plugins = { base, only: changed, leftOut };
           // If the marketplace name moved, it is no longer safe to register it. Rebuild locally and audit any copies
           // still holding the part before withdrawing its approval.
           if (holds && current()) apply(options.home, options, { approvals: previous, plugins });
           else writeProfilePlugins(base, previous, undefined, undefined, undefined, options.homes, plugins);
-        }, skills);
+        });
       } catch (reconcileError) {
         problems.push(`the plugins could not all be put back without it: ${message(reconcileError)}`);
       }

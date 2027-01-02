@@ -99,7 +99,7 @@ export function unreadableGeminiCliFiles(homes: Homes): ClosedFolder[] {
     try {
       if (isRegularFile(file)) return unreadable;
     } catch (error) {
-      unreadable.push({ path: file, error: error as NodeJS.ErrnoException });
+      unreadable.push({ path: file, error: error as NodeJS.ErrnoException, exact: true });
     }
   }
   return unreadable;
