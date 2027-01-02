@@ -445,30 +445,31 @@ for (const [other, from] of [["sql-review", "the library"], ["code-review", "Cla
 
 // A plugin has one folder for lint:sql and lint-sql, as Windows allows no colon in a name, and the first that is on gets it.
 // A profile refuses a second such skill, and a second of one name, but takes one that turns up in a folder it holds whole.
-// Once the first goes off the second takes its place: the folder stays, and only the skill in it is another one.
-for (const [names, first] of [["two names", "lint:sql"], ["one name", "lint-sql"]]) test(`a refused switch names the skills that changed places in one folder of a plugin: ${names}`, (t) => {
+// Once the first goes off the second takes its place: the folder stays, and only the skill in it is another one. A plugin
+// keeps an agent's own skill while that is off, so the second gets the place when every skill goes off too.
+for (const [names, first, others] of [["two names", "lint:sql", []], ["one name", "lint-sql", [SHARED, "sql-review"]]] as const) test(`a refused switch names the skills that changed places in one folder of a plugin: ${names}`, (t) => {
   const lab = library(t, true), state = path.join(lab.homes.packdeck, "state.json"), { mkdirSync, renameSync } = fs, engine = lab.open();
-  const source = path.join(lab.root, "work", "lint"), [held, more] = ["skills", "more"].map((folder) => path.join(lab.root, ".deepseek", folder));
+  const source = path.join(lab.root, "work", "lint"), added = path.join(lab.root, ".deepseek", "skills");
   const write = (folder: string, name: string, way: number) => {
     fs.mkdirSync(folder, { recursive: true });
     fs.writeFileSync(path.join(folder, "SKILL.md"), `---\nname: ${name}\ndescription: Checks a query, way ${way}\n---\n\nRead the schema first.\n`);
   };
-  // The first is in an agent's folder and the library, or only in a folder of the added agent.
+  // With two names the first is in an agent's folder too. Grok Build terminal reads that one itself, so its plugin has none.
   const shared = first === "lint:sql";
-  for (const folder of shared ? [path.join(source, "skills"), lab.cursor] : [more]) write(path.join(folder, "sql"), first, 0);
-  write(path.join(held, "explain"), "explain-sql", 2);
-  const skills = [held, more].map((folder) => ({ path: `~/.deepseek/${path.basename(folder)}`, switch: "quarantine" as const }));
-  engine.plugins.apply({ operations: [{ op: "add", id: "agent:deepseek", manifest: { id: "deepseek", name: "DeepSeek Harness", reload: "open a fresh session", skills } }] });
-  const id = shared ? engine.add(source).id : "installed:agent-deepseek-1";
+  for (const folder of [path.join(source, "skills"), ...(shared ? [lab.cursor] : [])]) write(path.join(folder, "sql"), first, 0);
+  write(path.join(added, "explain"), "explain-sql", 2);
+  engine.plugins.apply({ operations: [{ op: "add", id: "agent:deepseek", manifest: { id: "deepseek", name: "DeepSeek Harness", reload: "open a fresh session", skills: [{ path: "~/.deepseek/skills", switch: "quarantine" }] } }] });
+  const { id } = engine.add(source);
   engine.scan();
   for (const pack of [id, "installed:agent-deepseek-0"]) engine.addToProfile("Daily", pack);
-  write(path.join(held, "sql"), "lint-sql", 1);
+  write(path.join(added, "sql"), "lint-sql", 1);
   engine.scan();
   const own = path.join(lab.homes.packdeck, "generated", "marketplace", "plugins", "pd-daily");
   const way = (plugin: string, agent: HarnessId) => ["skills", `${agent}-skills`].map((root) => path.join(plugin, root, "lint-sql", "SKILL.md")).filter((file) => fs.existsSync(file))
     .map((file) => /way \d/.exec(fs.readFileSync(file, "utf8"))![0]).join();
   const ways = () => ({ codex: way(own, "codex"), grok: way(path.join(lab.homes.grok, "plugins", "pd-daily"), "grok") });
-  assert.deepEqual(ways(), { codex: "way 0", grok: "way 0" });
+  const before = { codex: "way 0", grok: shared ? "" : "way 0" };
+  assert.deepEqual(ways(), before);
   // The record cannot be saved, and then Packdeck's own copy of the plugin cannot be written again.
   let refused = false;
   t.mock.method(fs, "renameSync", ((from: fs.PathLike, to: fs.PathLike) => {
@@ -481,10 +482,10 @@ for (const [names, first] of [["two names", "lint:sql"], ["one name", "lint-sql"
     return mkdirSync(folder, options);
   }) as never);
   let refusal = "";
-  try { lab.open().skillSwitch(first, false, shared ? undefined : id); } catch (error) { refusal = (error as Error).message; }
+  try { shared ? lab.open().skillSwitch(first, false) : lab.open().allPacksOff(); } catch (error) { refusal = (error as Error).message; }
   t.mock.restoreAll();
-  assert.deepEqual(ways(), { codex: "way 1", grok: "way 0" }, refusal);
-  assert.deepEqual([...new Set(told(refusal))].sort(), [...new Set([first, "lint-sql"])].sort(), refusal);
+  assert.deepEqual(ways(), { ...before, codex: "way 1" }, refusal);
+  assert.deepEqual([...new Set(told(refusal))].sort(), [...new Set([first, "lint-sql", ...others])].sort(), refusal);
   assert.deepEqual(steps(refusal), [reload("claude"), reload("codex")].sort(), refusal);
 });
 
