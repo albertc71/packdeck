@@ -67,7 +67,7 @@ function undoOrReport(cause: unknown, remaining: string, undo: () => void): neve
 // A rename takes the place of an empty folder, or of any file when it moves one, so what somebody has put there by now
 // would be gone.
 function refuseTaken(from: string, to: string): void {
-  if (fs.lstatSync(to, { throwIfNoEntry: false })) throw new PackdeckError(`${to} already exists, so Packdeck could not move ${from} there`);
+  if (fs.lstatSync(to, { throwIfNoEntry: false })) throw new PackdeckError(`${to} already exists, so Packdeck could not move ${from} there`, "CONFLICT");
 }
 
 function moveInto(from: string, to: string): void {
@@ -128,7 +128,7 @@ function asCopied(directory: string): { check: () => void; remove: () => void } 
   };
   const found = route(), held = writeDigest(directory);
   const confirm = (same: boolean) => {
-    if (!same || route() !== found) throw new PackdeckError(`${directory} changed while Packdeck copied it, so Packdeck left it there`);
+    if (!same || route() !== found) throw new PackdeckError(`${directory} changed while Packdeck copied it, so Packdeck left it there`, "CONFLICT");
   };
   return { check: () => confirm(writeDigest(directory) === held), remove: () => removeTree(directory, true, () => confirm(true)) };
 }
@@ -648,7 +648,7 @@ export function restoreQuarantinedSkill(home: string, entry: QuarantineEntry, al
     const same = (places: string[]) => {
       for (const place of places) {
         const now = identity(place), before = kept.get(place);
-        if (!now || now !== before) throw new PackdeckError(`${place} ${before ? "is no longer the same folder" : "could not be checked"}, so Packdeck left it alone`);
+        if (!now || now !== before) throw new PackdeckError(`${place} ${before ? "is no longer the same folder" : "could not be checked"}, so Packdeck left it alone`, "CONFLICT");
       }
     };
     const check = () => same(folders.map(beside));

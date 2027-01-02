@@ -6,7 +6,7 @@ import test, { mock } from "node:test";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { restoreQuarantinedSkill, switchRoutes, undoMergedRestore } from "../src/quarantine.ts";
-import { loadQuarantine } from "../src/store.ts";
+import { cliCodeOf, loadQuarantine } from "../src/store.ts";
 
 // VISION: switches must match what Packdeck found, including after a sync replaces a parent.
 // Schedule the sync at completed filesystem operations so no case depends on a timer.
@@ -295,8 +295,9 @@ for (const [what, arrive] of Object.entries(arrivals)) for (const [way, { enable
       for (const { mock } of mocks) mock.restore();
       arrive(from);
     };
-    let said = "";
-    assert.throws(move, (error: Error) => /triage.* changed /.test(said = error.message));
+    let said = "", code: string | undefined;
+    assert.throws(move, (error: Error) => (code = cliCodeOf(error), /triage.* changed /.test(said = error.message)));
+    if (way === "off") assert.equal(code, "CONFLICT");
     // Off: the copy goes again. On: the skill is back, so only Packdeck's own folder is left over.
     assert.equal(read(from), text("triage", "support"));
     assert.equal(fs.existsSync(path.join(from, "notes.md")), what === "is edited");
@@ -527,7 +528,11 @@ for (const [what, { put, said }] of Object.entries(refusals)) test(`a switch bac
     there = put({ kept, own, held, elsewhere });
     left = [inside(own), inside(kept), inside(elsewhere)];
   });
-  assert.throws(() => turn("triage", true), (error: Error) => error.message.includes(`${there} ${said ?? "is no longer the same folder, so Packdeck left it alone"}`));
+  assert.throws(() => turn("triage", true), (error: Error) => {
+    assert.ok(error.message.includes(`${there} ${said ?? "is no longer the same folder, so Packdeck left it alone"}`), error.message);
+    // A skill that could not be switched back makes it a failure, not a refusal.
+    return cliCodeOf(error) === (error.message.includes("could not switch") ? undefined : "CONFLICT");
+  });
   assert.deepEqual([held, own, elsewhere].map(inside), left);
   assert.deepEqual(fs.readdirSync(path.dirname(own)), ["triage"]);
   assert.deepEqual(loadQuarantine(homes.packdeck).map(({ name }) => name), ["triage"]);
