@@ -62,9 +62,9 @@ export function Ask() {
       <Note>A private conversation that remembers. Each request shows the conversation so far and leaves only when you copy or send it. Antigravity is not offered here.</Note>
       {refused ? <div role="alert" className="text-xs text-destructive-foreground [overflow-wrap:anywhere]">{`Your conversations could not be read: ${refused}`}</div> : null}
       <div role="group" aria-label="Conversations" className="flex flex-wrap items-center gap-1.5">
-        <Button type="button" size="sm" variant={current ? "outline" : "secondary"} disabled={state.busy || Boolean(sending)} onClick={() => open(null)}>New conversation</Button>
+        <Button type="button" size="sm" variant={current ? "outline" : "secondary"} aria-current={current ? undefined : "true"} disabled={state.busy || Boolean(sending)} onClick={() => open(null)}>New conversation</Button>
         {list.map((item) => (
-          <Button key={item.id} type="button" size="sm" variant={current?.id === item.id ? "secondary" : "outline"} disabled={state.busy || Boolean(sending)} onClick={() => open(item.id)}>{item.title || "Conversation"}</Button>
+          <Button key={item.id} type="button" size="sm" variant={current?.id === item.id ? "secondary" : "outline"} aria-current={current?.id === item.id ? "true" : undefined} disabled={state.busy || Boolean(sending)} onClick={() => open(item.id)}>{item.title || "Conversation"}</Button>
         ))}
       </div>
       {current ? (

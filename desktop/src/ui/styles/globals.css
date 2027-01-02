@@ -339,6 +339,41 @@
   }
 }
 
+/* A high contrast theme keeps no colours but the system's own, so there whatever is chosen is filled with the system's
+   highlight, and an outline is left to say where the keyboard is. The browser would put a plate of the page's colour
+   behind the words on that fill, which forced-color-adjust stops; the parts inside then give up their own colours.
+   A dot whose colour alone says something takes the colour of the words around it. */
+@media (forced-colors: active) {
+  .mark-dot {
+    forced-color-adjust: none;
+    background-color: currentcolor;
+    border-color: currentcolor;
+    box-shadow: none;
+    color: CanvasText;
+  }
+  [aria-pressed="true"],
+  [aria-current="page"],
+  [aria-current="true"],
+  [role="tab"][aria-selected="true"],
+  [role="radio"][aria-checked="true"],
+  [role="option"][aria-selected="true"] > button {
+    forced-color-adjust: none;
+    background-color: Highlight;
+    border-color: Highlight;
+    box-shadow: none;
+    color: HighlightText;
+    outline-color: Highlight;
+    outline-offset: 2px;
+    & * {
+      border-color: currentcolor;
+      color: inherit;
+    }
+    & :not(:empty) {
+      background-color: transparent;
+    }
+  }
+}
+
 /* A profile on Home is a small deck of cards. One that is off lies flat; one that is on is raised, with two more edges
    behind it in the profile's own colour, mixed into the sheet. */
 @layer components {

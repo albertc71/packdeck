@@ -468,7 +468,7 @@ export function TerminalLaunchDialog({ target }: { target: TerminalTestTarget })
                         </span>
                         <span
                           aria-label={item.detected ? "Detected" : "Not found"}
-                          className={`size-2 shrink-0 rounded-full ${item.detected ? "bg-success" : "border border-muted-foreground/50 bg-transparent"}`}
+                          className={`size-2 shrink-0 rounded-full ${item.detected ? "bg-success mark-dot" : "border border-muted-foreground/50 bg-transparent"}`}
                         />
                       </button>
                     )
