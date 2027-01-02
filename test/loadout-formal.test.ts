@@ -2208,6 +2208,11 @@ test("bounded check: Loadout counts an eligible grouped Codex settings hook as l
   write(standaloneScript, "#!/bin/sh\nexit 0\n");
   fs.chmodSync(standaloneScript, 0o755);
   write(
+    path.join(homes.codex, "hooks", "commented.json"),
+    "// comment keeps file JSONC read-only\n" +
+      declared([{ event: "pre_tool_use", command: "echo jsonc-dir-pre" }]),
+  );
+  write(
     codexFile,
     "// comment keeps file JSONC read-only\n" +
       declared([{ event: "pre_tool_use", command: "echo jsonc-pre" }]),
@@ -2217,6 +2222,7 @@ test("bounded check: Loadout counts an eligible grouped Codex settings hook as l
   const extraNotes = dirCodex.entries.filter((e) => e.sourceLabel === "codex/hooks/extra.json" && e.event === "Notification");
   const extraStops = dirCodex.entries.filter((e) => e.sourceLabel === "codex/hooks/extra.json" && e.event === "Stop");
   const scriptRow = dirCodex.entries.find((e) => e.sourceLabel === "codex/hooks/guard.sh");
+  const commentedDirRow = dirCodex.entries.find((e) => e.sourceLabel === "codex/hooks/commented.json");
   const jsoncRow = dirCodex.entries.find((e) => e.sourceLabel === "codex/hooks.json");
   assert.deepEqual(extraNotes.map((r) => [r.resolution, r.statusDetail]), [
     ["disabled", "Codex ignores Notification in settings"],
@@ -2224,12 +2230,16 @@ test("bounded check: Loadout counts an eligible grouped Codex settings hook as l
   ]);
   assert.deepEqual(extraStops.map((r) => r.resolution).sort(), ["active", "duplicate"]);
   assert.equal(scriptRow?.resolution, "active", "standalone script in ~/.codex/hooks stays active");
+  assert.equal(commentedDirRow?.resolution, "disabled");
+  assert.equal(commentedDirRow?.event, "pre_tool_use");
+  assert.equal(commentedDirRow?.statusDetail, "Codex ignores pre_tool_use in settings");
   assert.equal(jsoncRow?.resolution, "disabled");
   assert.equal(jsoncRow?.event, "pre_tool_use");
-  assert.equal(jsoncRow?.statusDetail, "Codex ignores pre_tool_use in settings");
+  assert.equal(jsoncRow?.statusDetail, `Codex could not read ${codexFile}`);
   const textOut = formatLoadoutText(dirReport, "codex");
   assert.match(textOut, /\[DISABLED\] hook Notification · echo — \d+ B config-only · codex\/hooks\/extra\.json \(Codex ignores Notification in settings\)/);
-  assert.match(textOut, /\[DISABLED\] hook pre_tool_use · echo — \d+ B config-only · codex\/hooks\.json \(Codex ignores pre_tool_use in settings\)/);
+  assert.match(textOut, /\[DISABLED\] hook pre_tool_use · echo — \d+ B config-only · codex\/hooks\/commented\.json \(Codex ignores pre_tool_use in settings\)/);
+  assert.match(textOut, /\[DISABLED\] hook pre_tool_use · echo — \d+ B config-only · codex\/hooks\.json \(Codex could not read /);
   assert.doesNotMatch(textOut, /\[(?:ON|DUPLICATE)\] hook Notification/);
   fs.rmSync(path.join(homes.codex, "hooks"), { recursive: true, force: true });
 
