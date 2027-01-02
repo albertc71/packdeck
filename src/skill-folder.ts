@@ -16,6 +16,14 @@ export function holdsSkill(folders: string[], name: string): boolean {
   return folders.some((folder) => folder.toLowerCase() === key);
 }
 
+// Whether folders of a saved copy hold a skill, by folder name or SKILL.md name, whatever case is used.
+export function copyHoldsFolders(folders: string[], names: Record<string, string> | undefined, skill: string): boolean {
+  if (holdsSkill(folders, skill)) return true;
+  if (!names) return false;
+  const lower = skill.toLowerCase();
+  return folders.some((folder) => names[folder]?.toLowerCase() === lower);
+}
+
 // A saved copy knows its skills by folder, and the rest of Packdeck by name, since a folder cannot hold every character
 // a name can. A folder no known name gives stands for itself.
 export function skillNamesIn(folders: string[], names: string[]): string[] {

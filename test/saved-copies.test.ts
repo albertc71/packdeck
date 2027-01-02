@@ -201,3 +201,84 @@ test("taking a skill out of a profile, and switching off one whose folder is not
 
   names(engine.skillSwitch("team:notes", false, pack.id).effects, "team:notes", "Daily");
 });
+
+// Turning a profile back on after editing it while off, removing a pack whose skill a saved copy still holds, or
+// rebuilding an active profile after a gone installed skill names the renew commands using real skill names, without
+// repeating unrelated already-stale profiles or firing when the app is absent.
+test("turning an edited profile back on, rebuilding after a gone skill, and removing a pack name renew commands", (t) => {
+  const { root, homes, engine, snapshot, install } = library(t);
+  const source = path.join(root, "kit");
+  for (const [folder, name] of [["notes", "team:notes"], ["plain", "plain"]]) {
+    fs.mkdirSync(path.join(source, "skills", folder), { recursive: true });
+    fs.writeFileSync(path.join(source, "skills", folder, "SKILL.md"), `---\nname: ${name}\ndescription: ${name} notes.\n---\nNotes.\n`);
+  }
+  const pack = engine.add(source);
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", pack.id, "team:notes");
+  engine.addToProfile("Daily", pack.id, "plain");
+  engine.on("Daily");
+  install();
+
+  engine.off("Daily");
+  engine.removeFromProfile("Daily", pack.id, "team:notes");
+  const turnedOn = engine.on("Daily").effects;
+  const expectRenew = (effects: string[], skill: string, profile: string) => {
+    const found = effects.find((effect) => effect.startsWith(`Grok Build desktop still loads ${skill} from Claude Code's saved copy of ${profile}.`));
+    assert.ok(found, `${skill} in ${profile}: ${effects.join("\n")}`);
+    assert.ok(found.includes(`\`claude plugin uninstall pd-${profile.toLowerCase()}@packdeck --scope user --keep-data\``), found);
+    assert.ok(found.includes(`\`claude plugin install pd-${profile.toLowerCase()}@packdeck --scope user\``), found);
+  };
+  expectRenew(turnedOn, "team:notes", "Daily");
+
+  engine.createProfile("Extra");
+  engine.addToProfile("Extra", pack.id, "plain");
+  const extraOn = engine.on("Extra").effects;
+  assert.ok(!extraOn.some((effect) => effect.includes("Daily")), extraOn.join("\n"));
+
+  engine.off("Daily");
+  const used = engine.useProfile("Daily", { exclusive: false }).report.effects;
+  expectRenew(used, "team:notes", "Daily");
+
+  engine.off("Extra");
+  engine.removeFromProfile("Extra", pack.id, "plain");
+  engine.removeFromProfile("Daily", pack.id, "plain");
+  const removedNotices = engine.removePack(pack.id);
+  expectRenew(removedNotices, "plain, team:notes", "Daily");
+  const snap = snapshot();
+  assert.deepEqual(snap.skillsLoaded.cursor, ["plain", "team:notes"]);
+  assert.equal(snap.savedCopies[0].names?.["team-notes"], "team:notes");
+
+  const installedDir = path.join(root, ".codex", "skills", "audit");
+  fs.mkdirSync(installedDir, { recursive: true });
+  fs.writeFileSync(path.join(installedDir, "SKILL.md"), "---\nname: team:audit\ndescription: Audit.\n---\nAudit.\n");
+  const keepSrc = path.join(root, "keep");
+  fs.mkdirSync(path.join(keepSrc, "skills", "helper"), { recursive: true });
+  fs.writeFileSync(path.join(keepSrc, "skills", "helper", "SKILL.md"), "---\nname: helper\ndescription: Helper.\n---\nHelper.\n");
+  const keepPack = engine.add(keepSrc);
+  engine.scan();
+  engine.addToProfile("Daily", "installed:codex", "team:audit");
+  install();
+  fs.rmSync(installedDir, { recursive: true, force: true });
+  engine.scan();
+  const rebuilt = engine.addToProfile("Daily", keepPack.id, "helper").report!.effects;
+  expectRenew(rebuilt, "team:audit", "Daily");
+
+  const secondDir = path.join(root, ".codex", "skills", "lint");
+  fs.mkdirSync(secondDir, { recursive: true });
+  fs.writeFileSync(path.join(secondDir, "SKILL.md"), "---\nname: team:lint\ndescription: Lint.\n---\nLint.\n");
+  engine.scan();
+  engine.addToProfile("Daily", "installed:codex", "team:lint");
+  install();
+  fs.rmSync(secondDir, { recursive: true, force: true });
+  engine.scan();
+  const deduped = engine.dedupe({ fix: true }).applied!.effects;
+  expectRenew(deduped, "team:lint", "Daily");
+
+  engine.off("Daily");
+  engine.plugins.apply({ title: "Pause Grok Build desktop", operations: [{ op: "switch", id: "agent:cursor", enabled: false }] });
+  assert.ok(!engine.on("Daily").effects.some((effect) => effect.includes("Grok Build desktop")), "paused cursor emits no renew notice");
+  engine.off("Daily");
+  engine.plugins.apply({ title: "Resume Grok Build desktop", operations: [{ op: "switch", id: "agent:cursor", enabled: true }] });
+  fs.rmSync(path.join(root, ".cursor"), { recursive: true, force: true });
+  assert.ok(!engine.on("Daily").effects.some((effect) => effect.includes("Grok Build desktop")), "absent ~/.cursor emits no renew notice");
+});

@@ -55,8 +55,8 @@ export type LibraryEntry = EntryBase & (
   | { kind: "mods"; record: ModRecord }
 )
 export type EntryKind = LibraryEntry["kind"]
-// Packdeck only reads a mod: nothing switches it, tags it or adds it to a profile.
-export const canPick = (entry: LibraryEntry) => entry.kind !== "mods"
+// Packdeck only reads a mod or a saved-copy-only skill: nothing switches it, tags it or adds it to a profile.
+export const canPick = (entry: LibraryEntry) => entry.kind !== "mods" && !(entry.kind === "skills" && entry.record.savedOnly)
 
 export const waitsForYes = (part: { sourceKind: string; approvalStatus?: string; refused?: string | null }) =>
   part.sourceKind === "library" && !part.refused &&
@@ -135,6 +135,19 @@ export const serverLine = (mcp: Pick<McpServerRecord, "url" | "host" | "command"
   mcp.url ? `Connects to ${mcp.host || mcp.url}` : mcp.command ? "Starts a program on this computer" : "Set up in your agent's own settings"
 
 export function skillEntry(item: CatalogSkill, duplicate: DuplicateStatus | undefined): LibraryEntry {
+  if (item.savedOnly) {
+    const stale = Boolean(item.saved?.refresh.length)
+    const line = item.saved ? `On ${item.saved.through}` : "On in Grok Build desktop"
+    return {
+      kind: "skills", record: item, key: item.key, name: item.name, packId: item.packId, line,
+      agents: item.harnesses, on: true,
+      control: { type: "fixed", text: stale ? "Still on" : "Saved copy", warn: stale, why: `${line}. Packdeck no longer holds this skill.` },
+      waits: false, trouble: null, duplicate,
+      tags: item.tags, tagKey: item.key, source: item.sourceKind, event: "", transport: "",
+      search: item.searchText,
+      signature: `${item.signature}|${duplicate?.status ?? ""}|${duplicate?.detail ?? ""}`,
+    }
+  }
   const idle = !item.installed && item.isOn && !item.activeInProfile
   const unread = Boolean(item.installed && readerless(item))
   const on = item.isOn && !idle && !unread
@@ -305,7 +318,7 @@ const STATUSES: Record<LibraryKind, Array<[string, string]>> = {
   commands: [["on", "On"], ["off", "Off"], ["quarantined", "Moved aside"], ["duplicate", "More than one copy"], ["collision", "Same name as a skill"]],
 }
 const SOURCES: Record<LibraryKind, Array<[string, string]>> = {
-  skills: [["installed", "Installed"], ["github", "GitHub"], ["local", "Local"]],
+  skills: [["installed", "Installed"], ["github", "GitHub"], ["local", "Local"], ["saved-copy", "Saved copy"]],
   hooks: [["installed", "Installed"], ["library", "Packs"], ["policy", "Policy"]],
   agents: [["installed", "Installed"], ["library", "Packs"]],
   mcp: [["installed", "Installed"], ["library", "Packs"]],

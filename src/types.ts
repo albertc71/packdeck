@@ -174,6 +174,8 @@ export interface SavedCopy {
   // Skills the copy still holds that Claude Code's plugin no longer does, and the commands that bring the copy up to date.
   behind: string[];
   refresh: string[];
+  // Declared SKILL.md names for folders whose name differs from the folder name.
+  names?: Record<string, string>;
 }
 
 // on-elsewhere is a copy Packdeck moved away while the agent still loads a same-named one from another folder.

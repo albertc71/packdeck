@@ -87,7 +87,7 @@ function useTypeCounts() {
 }
 
 export function Library() {
-  const { state, set, packs, installed, hooks, subagents, mcpServers, commands, enabled, librarySearch, actions } = usePanel()
+  const { state, set, packs, installed, hooks, subagents, mcpServers, commands, enabled, librarySearch, getCatalog, actions } = usePanel()
   const { hubTab, filters, onlyOn, skillsLayout: layout } = state
   const query = React.useSyncExternalStore(librarySearch.subscribe, librarySearch.get)
   const deferred = React.useDeferredValue(query)
@@ -114,10 +114,11 @@ export function Library() {
     return files.length ? unreadPackTitle(files) : ""
   }
   const snapCount = (id: LibraryKind, n: number) => ready ? n : id === hubTab || id === "skills" || id === "hooks" ? null : 0
+  const savedOnlyCount = getCatalog().filter((item) => item.savedOnly).length
   const types = typeButtons({
     counts: {
       // Without a snapshot, only Skills, Hooks and the open type stay (with unknown counts); Plugins and Instructions still read their own files.
-      skills: snapCount("skills", packs.reduce((n, pack) => n + pack.skills.length, 0)),
+      skills: snapCount("skills", packs.reduce((n, pack) => n + pack.skills.length, 0) + savedOnlyCount),
       hooks: snapCount("hooks", hooks.length),
       agents: snapCount("agents", subagents.length),
       mcp: snapCount("mcp", mcpServers.length),

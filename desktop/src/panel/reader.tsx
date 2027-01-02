@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 
 import { agentName } from "../../../src/harness-registry"
+import { skillNameKey } from "../../../src/skill-folder"
 import { AgentInspector } from "./agent-inspector"
 import { CommandInspector } from "./command-inspector"
 import { clashEffect, type ClashNeed } from "./home-model"
@@ -28,6 +29,7 @@ import {
   packTitle,
   readerless,
   request,
+  SAVED_COPY_PACK_ID,
   SHARED_FOLDER_WARNING,
   skillTagKey,
   switchedCopies,
@@ -61,7 +63,9 @@ function useSkill(r: SkillReaderTarget) {
   const folder = installed.find((item) => item.packId === r.pack && item.name === r.skill && (!r.relativePath || item.relativePath === r.relativePath))
   const key = r.key ?? folder?.key ?? skillTagKey(r.pack, r.skill, r.relativePath ?? pack?.skills.find((s) => s.name === r.skill)?.relativePath)
   const catalog = getCatalog()
-  const item = catalog.find((entry) => entry.key === key) ?? catalog.find((entry) => entry.packId === r.pack && entry.name === r.skill && (!r.relativePath || entry.relativePath === r.relativePath))
+  const item = catalog.find((entry) => entry.key === key)
+    ?? catalog.find((entry) => entry.packId === r.pack && entry.name === r.skill && (!r.relativePath || entry.relativePath === r.relativePath))
+    ?? catalog.find((entry) => entry.savedOnly && skillNameKey(entry.name) === skillNameKey(r.skill))
   return { pack, key, item, duplicate: getSkillDuplicates().get(key), path: folder?.relativePath ?? r.relativePath }
 }
 
@@ -84,6 +88,31 @@ function SkillReader({ r }: { r: SkillReaderTarget }) {
   const failed = state.copyFailed
   const renaming = failed && failed.studioKey === r.studioKey && failed.pack === r.pack && failed.skill === r.skill && failed.relativePath === path ? failed : null
   const details = state.skillDetails
+  if (item?.savedOnly) {
+    return (
+      <PanelShell name={item.name}>
+        <StateBox
+          tone="warn"
+          title={`Still on in ${agentName("cursor")}`}
+          detail={`On ${item.saved?.through ?? "from Claude Code's saved copy"}. Packdeck no longer holds this skill.`}
+          testId="skill-state"
+        />
+        {item.saved?.refresh.length ? (
+          <div className="mt-4 grid gap-3 text-[13px] text-muted-foreground">
+            {item.saved.refresh.map((copy) => <SavedRefresh key={copy.profile} skill={item.name} {...copy} />)}
+          </div>
+        ) : null}
+        <SkillAgents r={r} item={item} />
+      </PanelShell>
+    )
+  }
+  if (!item && r.pack === SAVED_COPY_PACK_ID) {
+    return (
+      <PanelShell name={r.skill}>
+        <StateBox title="No longer loaded" detail="Claude Code's saved copy no longer holds this skill." testId="skill-state" />
+      </PanelShell>
+    )
+  }
   return (
     <PanelShell name={r.skill}>
       {said ? <Said>{said}</Said> : null}
@@ -233,8 +262,8 @@ function SkillAgents({ r, item }: { r: SkillReaderTarget; item: CatalogSkill }) 
         onToggle: !(s.canToggle || s.offAnyway) ? null : () => installed ? actions.toggleInstalled(r.pack, installed.relativePath, !on, s.harness) : actions.toggleSkillFor(r.pack, r.skill, s.harness, !on),
       }
     })}>
-      {installed ? null : <SwitchReason r={r} item={item} />}
-      {item.saved?.refresh.map((copy) => <SavedRefresh key={copy.profile} skill={r.skill} {...copy} />)}
+      {installed || item.savedOnly ? null : <SwitchReason r={r} item={item} />}
+      {item.savedOnly ? null : item.saved?.refresh.map((copy) => <SavedRefresh key={copy.profile} skill={r.skill} {...copy} />)}
       {item.crew ? <p title={item.crew.detail}>{item.crew.text}</p> : null}
       {item.crew?.warning ? <p className="text-warning-foreground">{item.crew.warning}</p> : null}
     </AgentsPart>

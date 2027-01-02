@@ -4,7 +4,7 @@ import { TriangleAlertIcon } from "@/components/icons"
 import { Button } from "@/components/ui/button"
 
 import { agentName } from "../../../src/harness-registry"
-import { holdsSkill } from "../../../src/skill-folder"
+import { copyHoldsFolders } from "../../../src/skill-folder"
 import { desktopLeftovers } from "./home-model"
 import { SMALL } from "./home-parts"
 import { wordList } from "./model"
@@ -17,7 +17,7 @@ export function DesktopNotice() {
   const names = [...new Set(left.map((item) => item.name))].sort((a, b) => a.localeCompare(b))
   const one = names.length === 1
   const app = agentName("cursor")
-  const held = names.filter((name) => state.data?.savedCopies?.some((copy) => holdsSkill(copy.skills, name)))
+  const held = names.filter((name) => state.data?.savedCopies?.some((copy) => copyHoldsFolders(copy.skills, copy.names, name)))
   return (
     <section
       aria-label={`Skills still on in ${app}`}
