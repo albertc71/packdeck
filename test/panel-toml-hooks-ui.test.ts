@@ -170,7 +170,7 @@ test("the Library's list, tiles, Who has what and hook panel show parted Grok an
   assert.match(codexMatrixRow.textContent!, /^npm run docsPreToolUse/);
   const codexMatrixCell = codexMatrixRow.querySelector<HTMLElement>('td[data-matrix-state="read-only"]')!;
   assert.ok(codexMatrixCell, "Codex config.toml matrix cell has read-only state");
-  assert.equal(codexMatrixCell.querySelector("button"), null);
+  assert.ok(!codexMatrixCell.querySelector("button"));
   assert.equal(codexMatrixCell.textContent?.trim(), "Read-only");
 
   await chooseMenu(doc, "View", "List");

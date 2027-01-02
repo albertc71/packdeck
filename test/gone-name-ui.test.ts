@@ -80,7 +80,7 @@ test("A profile's page says Packdeck could not open a closed whole folder instea
     assert.ok(content.includes(`Packdeck could not open ${claudeHome} (permission denied, EACCES). Its skills' names stay taken until the folder opens.`), content);
     assert.doesNotMatch(content, /Gone from Claude Code, name still taken/);
     assert.doesNotMatch(content, /Whole pack\. It has nothing a profile can turn on\./);
-    assert.equal(doc.querySelector('button[aria-label="Remove code-review from Daily"]'), null);
+    assert.ok(!doc.querySelector('button[aria-label="Remove code-review from Daily"]'));
     assert.deepEqual(service.status().goneNames, []);
     assert.deepEqual(service.status().unopenedWholeFolders, [{ profile: 'Daily', packId: 'installed:claude', path: claudeHome, code: 'EACCES' }]);
   } finally {
@@ -95,7 +95,7 @@ test("A profile's page says Packdeck could not open a closed whole folder instea
     assert.match(content, /sql-tuning/);
     assert.match(content, /Can't open folder/);
     assert.doesNotMatch(content, /Gone from Claude Code, name still taken/);
-    assert.equal(doc.querySelector('button[aria-label="Remove code-review from Daily"]'), null);
+    assert.ok(!doc.querySelector('button[aria-label="Remove code-review from Daily"]'));
     assert.deepEqual(service.status().goneNames, []);
   } finally {
     reopenSub();

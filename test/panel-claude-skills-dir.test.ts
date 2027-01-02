@@ -60,6 +60,6 @@ test("Third-party plugins lists a claude plugin init folder with root SKILL.md a
   await waitForDom(doc, "release-helper card", () => doc.querySelector('[data-native-plugin="claude:release-helper@skills-dir"]'));
   const card = doc.querySelector('[data-native-plugin="claude:release-helper@skills-dir"]')!;
   assert.match(card.textContent ?? "", /1 skill.*1 tool server \(release-api\)/);
-  assert.equal(doc.querySelector('[data-native-plugin="claude:plain-notes@skills-dir"]'), null);
+  assert.ok(!doc.querySelector('[data-native-plugin="claude:plain-notes@skills-dir"]'));
   assert.equal([...doc.querySelectorAll("[data-native-plugin]")].some((el) => el.textContent?.includes("plain-notes")), false);
 });

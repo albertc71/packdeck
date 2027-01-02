@@ -38,7 +38,7 @@ test("Update pack opens the review; Escape and Not now replace nothing, and Upda
 
   await open();
   assert.equal(review()!.querySelector("h1")!.textContent, "Update matt?");
-  assert.equal(doc.activeElement, review()!.querySelector("h1"));
+  assert.ok(doc.activeElement === review()!.querySelector("h1"));
   // A mod's name, file and what it can do are read without opening anything.
   assert.match(review()!.textContent!, /hooks\/watch\.tsNew: mod hooks\/watch\.ts of the plugin matt\./);
   assert.equal(review()!.textContent!.split(MOD_WARNING).length - 1, 1);
