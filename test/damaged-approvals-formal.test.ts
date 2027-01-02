@@ -658,8 +658,8 @@ test("Restore that a second damaged file stops says that no yes was taken back w
   assert.deepEqual(files(), before);
 });
 
-// README.md: after a switch of a hook, "Packdeck says that it could not write your profiles again". With no profile saved
-// there is nothing to write, so a line about them would be untrue.
+// docs/library.md, Batch switching: after a switch of a hook, "Packdeck says that it could not write your profiles again".
+// With no profile saved there is nothing to write, so a line about them would be untrue.
 test("a switch of an agent's own hook while approvals.json is damaged says the saved profiles were not written again", (t) => {
   const { engine, at, remind, inSettings } = library(t);
   const [, text, error] = both[0].damaged.at(-1)!;
