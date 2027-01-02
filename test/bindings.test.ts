@@ -97,7 +97,7 @@ test("read-only bind list, bind resolve, and use --dry-run create zero files in 
   assert.equal(fs.existsSync(packdeck), false);
 
   const dryUse = runCli(["use", "--dry-run", "--json"], env, repo);
-  assert.equal(dryUse.status, 1);
+  assert.equal(dryUse.status, 3);
   assert.match(dryUse.stderr, /no folder binding matches/);
   assert.equal(fs.existsSync(packdeck), false);
   assert.deepEqual(dirSnapshot(repo), beforeRepo);
@@ -186,7 +186,7 @@ test("packdeck bind and use manage bindings strictly in ~/.packdeck, switch excl
 
   // Explicit profile name rejects combining with --dir.
   const badCombo = runCli(["use", "Daily", "--dir", repo], env);
-  assert.equal(badCombo.status, 1);
+  assert.equal(badCombo.status, 64);
   assert.match(badCombo.stderr, /cannot combine a profile name with --dir/);
 
   // Portable profile export never leaks local bound directory paths.

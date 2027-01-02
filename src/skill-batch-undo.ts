@@ -37,7 +37,7 @@ export function skillUndoKey(item: Installed | Library, states: States, skills: 
 export function checkSkillUndo<T extends Installed | Library>(items: T[], before: (item: T) => States, skills: PackRecord["skills"]) {
   for (const item of items) {
     if (item.expect !== undefined && skillUndoKey(item, before(item), skills) !== item.expect) {
-      throw new PackdeckError(`Cannot undo ${item.relativePath ?? ("name" in item ? item.name : item.packId)}: the skill or its readers changed since the switch`);
+      throw new PackdeckError(`Cannot undo ${item.relativePath ?? ("name" in item ? item.name : item.packId)}: the skill or its readers changed since the switch`, "CONFLICT");
     }
   }
 }

@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { applyAfterMove, checkGrokSubagentToggle, editGrokSubagentToggles, grokConfigFile, journalHasPointer, settingsPlace, type ApplyOptions } from "./apply.ts";
-import { couldNotOpen, folderEntries, isLeftOut, leftOutItem, leftOutSwitch, reportClosedEntry } from "./closed-folders.ts";
+import { closedFolderCliCode, couldNotOpen, folderEntries, isLeftOut, leftOutItem, leftOutSwitch, reportClosedEntry } from "./closed-folders.ts";
 import {
   AGENT_ROOTS,
   readGrokCompatState,
@@ -23,7 +23,7 @@ import { checkedMove, quarantineEntity, restoreQuarantinedEntity, runAllOrNone, 
 import { resolveLinks, spellOut } from "./resolve-links.ts";
 import { assertPlainWritableSettingsTarget } from "./settings-access.ts";
 import type { DiscoverOptions } from "./skills.ts";
-import { loadEntityQuarantine, loadPacks, nothingSwitched, packageRunnersAllowed, PackdeckError, readState, settingsRead, unreadInLibrary } from "./store.ts";
+import { cliCodeOf, combineCliErrorCodes, loadEntityQuarantine, loadPacks, nothingSwitched, packageRunnersAllowed, PackdeckError, readState, settingsRead, unreadInLibrary, type CliErrorCode } from "./store.ts";
 import { readTomlTopLevel, tomlTableHeaders } from "./toml-edit.ts";
 import type {
   AgentKind,
@@ -316,18 +316,18 @@ function scanAgentDir(
         (opts.rootId === "grok" || opts.rootId === "claude" || opts.rootId === "cursor")
       ) {
         if (unreadInLibrary(opts.grokConfigFile)) {
-          return { harness, status: "read-only", canToggle: false, mode: "config", detail: "Packdeck could not read this agent’s settings." };
+          return markAgentState({ harness, status: "read-only", canToggle: false, mode: "config", detail: "Packdeck could not read this agent’s settings." }, "RUNTIME_ERROR");
         }
         const disabled = opts.grokToggles[meta.name] === false;
         if (disabled && opts.stateError) {
-          return {
+          return markAgentState({
             harness,
             status: "read-only",
             canToggle: false,
             mode: "config",
             knownOff: true,
             detail: `Disabled in ~/.grok/config.toml; Packdeck cannot tell whether it switched this subagent off: ${opts.stateError}`,
-          };
+          }, "RUNTIME_ERROR");
         }
         const byPackdeck = disabled && journalHasPointer(
           opts.state,
@@ -757,10 +757,18 @@ function withProfiles(home: string, options: ApplyOptions, effects: string[], mo
   return { effects: [...new Set([...effects, ...(report?.effects ?? []), ...(unwritten ? [unwritten] : [])])], commands: report?.commands ?? [], unwritten };
 }
 
+const agentStateErrorCodes = new WeakMap<HarnessEntityState, CliErrorCode>();
+
+function markAgentState(state: HarnessEntityState, code: CliErrorCode): HarnessEntityState {
+  agentStateErrorCodes.set(state, code);
+  return state;
+}
+
 function agentTarget(agent: AgentRecord, harness?: HarnessId, named?: { enabled: boolean }) {
   if (agent.sourceKind === "library") {
     throw new PackdeckError(
       `library agent ${agent.name} (${agent.packId}) is controlled through profiles; use packdeck profile add/remove --agent`,
+      "REFUSED",
     );
   }
 
@@ -768,11 +776,12 @@ function agentTarget(agent: AgentRecord, harness?: HarnessId, named?: { enabled:
     ? agent.states.find((s) => s.harness === harness)
     : agent.states[0];
   if (!targetState) {
-    throw new PackdeckError(`agent ${agent.id} does not apply to harness ${harness}`);
+    throw new PackdeckError(`agent ${agent.id} does not apply to harness ${harness}`, "REFUSED");
   }
   if ((!targetState.canToggle || targetState.mode === "read-only") && !(named?.enabled && targetState.status === "on")) {
     throw new PackdeckError(
       targetState.detail ?? `agent ${agent.name} cannot be toggled for ${targetState.harness}`,
+      agentStateErrorCodes.get(targetState) ?? "REFUSED",
     );
   }
 
@@ -809,13 +818,13 @@ function switchAgent(
   mode?: "named",
 ): Omit<AgentToggleResult, "commands"> & { moved: boolean } {
   const closed = leftOutSwitch(options.homes, id, harness);
-  if (closed) throw new PackdeckError(`${couldNotOpen(closed)}, so it cannot switch ${leftOutItem(options.homes, id) ? "the subagents in it" : `subagents for ${agentName("grok")}`}`);
+  if (closed) throw new PackdeckError(`${couldNotOpen(closed)}, so it cannot switch ${leftOutItem(options.homes, id) ? "the subagents in it" : `subagents for ${agentName("grok")}`}`, closedFolderCliCode(closed));
   const agent = scanAgents(options.homes, home).find((item) => item.id === id);
-  if (!agent) throw new PackdeckError(`no agent found with id ${id}`);
+  if (!agent) throw new PackdeckError(`no agent found with id ${id}`, "NOT_FOUND");
   const targetState = agentTarget(agent, harness);
   if (harness && mode === "named") {
     const shared = sharedAgentHarness(agentReaders(options.homes), agent, enabled, harness);
-    if (shared) throw new PackdeckError(`${shared}; nothing was changed`);
+    if (shared) throw new PackdeckError(`${shared}; nothing was changed`, "REFUSED");
   }
   const allowRoots = options.allowRoots;
   let changed = false;
@@ -832,7 +841,7 @@ function switchAgent(
       const qEntry = loadEntityQuarantine(home).find((item) => item.entityKind === "agent" && item.id === agent.id);
       if (!qEntry) {
         if (!agent.quarantined) return { agent, changed: false, effects: [], notices: [], moved };
-        throw new PackdeckError(`quarantined agent record missing for ${agent.id}`);
+        throw new PackdeckError(`quarantined agent record missing for ${agent.id}`, "NOT_FOUND");
       }
       restoreQuarantinedEntity(home, qEntry, allowRoots);
       changed = moved = true;
@@ -891,6 +900,7 @@ function switchNamedAgents(home: string, options: ApplyOptions, items: AgentSwit
   const moves: Array<{ agent: AgentRecord; enabled: boolean; run: SwitchStep["run"] }> = [];
   const native: Array<{ agent: AgentRecord; enabled: boolean }> = [];
   const reasons: string[] = [];
+  const codes: Array<CliErrorCode | undefined> = [];
   const { allowRoots } = options;
   const readBy = items.some((item) => item.harness) ? agentReaders(options.homes) : [];
   const grokConfig = grokConfigFile(options);
@@ -899,15 +909,18 @@ function switchNamedAgents(home: string, options: ApplyOptions, items: AgentSwit
     const closed = leftOutSwitch(options.homes, id, harness);
     if (closed) {
       reasons.push(`${id} cannot be switched${harness ? ` for ${harness}` : ""}: ${couldNotOpen(closed)}`);
+      codes.push(closedFolderCliCode(closed));
       continue;
     }
     const agent = agents.find((item) => item.id === id);
     if (!agent) {
       reasons.push(`no agent found with id ${id}`);
+      codes.push("NOT_FOUND");
       continue;
     }
     if (agent.sourceKind !== "library" && !agent.states.some((state) => !harness || state.harness === harness)) {
       reasons.push(harness ? `${id} is not loaded by ${harness}` : `no agent Packdeck found on this computer reads ${id}`);
+      codes.push("REFUSED");
       continue;
     }
     try {
@@ -915,6 +928,7 @@ function switchNamedAgents(home: string, options: ApplyOptions, items: AgentSwit
       const shared = harness && sharedAgentHarness(readBy, agent, enabled, harness);
       if (shared) {
         reasons.push(shared);
+        codes.push("REFUSED");
         continue;
       }
       if (targetState.mode === "quarantine") {
@@ -930,14 +944,15 @@ function switchNamedAgents(home: string, options: ApplyOptions, items: AgentSwit
         assertPlainWritableSettingsTarget(place, fs.lstatSync(place, { throwIfNoEntry: false }));
         native.push({ agent, enabled });
       } else if (!(enabled && targetState.status === "on")) {
-        throw new PackdeckError(`unsupported toggle mode ${targetState.mode}`);
+        throw new PackdeckError(`unsupported toggle mode ${targetState.mode}`, "REFUSED");
       }
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       reasons.push(`${id} cannot be switched${harness ? ` for ${harness}` : ""}: ${reason}`);
+      codes.push(cliCodeOf(error) ?? "RUNTIME_ERROR");
     }
   }
-  if (reasons.length) throw new PackdeckError(nothingSwitched(reasons));
+  if (reasons.length) throw new PackdeckError(nothingSwitched(reasons), combineCliErrorCodes(codes));
 
   // The settings go last, since their own write undoes itself. Profiles are published only after both parts succeed.
   const effects = new Set(moves.flatMap(({ agent }) => agent.harnesses.map(harnessReloadLine)).filter((line) => line !== null));
@@ -1002,7 +1017,7 @@ export interface AgentSourceRead {
 
 export function readAgentSource(homes: Homes, home: string, id: string, unopened?: DiscoverOptions["unopened"]): AgentSourceRead {
   const agent = scanAgents(homes, home, { unopened }).find((item) => item.id === id);
-  if (!agent) throw new PackdeckError(`no agent found with id ${id}`);
+  if (!agent) throw new PackdeckError(`no agent found with id ${id}`, "NOT_FOUND");
 
   const allowRoots = [
     ...entityAllowRoots(homes),
@@ -1013,9 +1028,9 @@ export function readAgentSource(homes: Homes, home: string, id: string, unopened
   let targetFile = agent.sourceFile;
   if (agent.quarantined) {
     const q = loadEntityQuarantine(home).find((item) => item.entityKind === "agent" && item.id === id);
-    if (!q) throw new PackdeckError(`quarantined agent record missing for ${id}`);
+    if (!q) throw new PackdeckError(`quarantined agent record missing for ${id}`, "NOT_FOUND");
     if (q.isSymlink) {
-      if (!q.symlinkTarget) throw new PackdeckError(`quarantined symlink agent ${id} is missing its target`);
+      if (!q.symlinkTarget) throw new PackdeckError(`quarantined symlink agent ${id} is missing its target`, "REFUSED");
       targetFile = spellOut(path.dirname(q.originalPath), q.isDirectory ? `${q.symlinkTarget}${path.sep}agent.md` : q.symlinkTarget);
     } else {
       targetFile = q.isDirectory ? path.join(q.quarantinePath, "agent.md") : q.quarantinePath;
@@ -1024,7 +1039,7 @@ export function readAgentSource(homes: Homes, home: string, id: string, unopened
 
   const resolved = safeRealPath(targetFile);
   if (!resolved || !insideRoot(resolved, allowRoots)) {
-    throw new PackdeckError(`refusing to read agent source outside allowed folders: ${targetFile}`);
+    throw new PackdeckError(`refusing to read agent source outside allowed folders: ${targetFile}`, "REFUSED");
   }
   const stat = fs.statSync(resolved);
   if (!stat.isFile() || stat.size > SOURCE_LIMITS.bytes) {

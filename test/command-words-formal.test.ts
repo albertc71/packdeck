@@ -35,6 +35,14 @@ const FORMS: Record<string, [number, string?]> = {
   "setting single-skill-switch": [1], "setting withdraw-before-removal": [1], "setting package-runners": [1], "setting grok-dedupe": [1], "setting pack-updates": [1],
   "launch-cmd": [1, "--list-harnesses --skill= --agent= --profile= --pack= --path= --harness= --cwd= --prompt= --command= --terminal= --launch --preview-hash="],
   "stage import": [1, "--entry= --source= --destination="], "stage folder": [1], "stage mix": [0, "--name= --profile="], "stage build": [0, "--text= --for= --kind="],
+  drafts: [0, "--status= --kind="], "drafts list": [0, "--status= --kind="], "drafts read": [1, "--file="],
+  tags: [0, "--key= --tag="], "tags list": [0, "--key= --tag="], "tags set": [MANY, "--clear"], "tags add": [MANY], "tags remove": [MANY], "tags clear": [1],
+  "tags batch": [0, "--key= --add= --remove= --set="],
+  organize: [0, "--page="], "organize audit": [0, "--page="], "organize request": [0, "--page="],
+  "organize check": [0, "--page= --request= --snapshot= --reply="],
+  "organize send": [0, "--page= --agent= --request= --snapshot= --model="],
+  "organize apply": [0, "--page= --request= --snapshot= --picks= --from-reply"],
+  schema: [2], help: [2], version: [0],
   inspect: [1], check: [1, "--review= --reply="], prompts: [1], confirm: [1], cancel: [1], validate: [1, "--draft= --folder="],
   request: [1, "--text= --fix --review= --route="], send: [1, "--agent= --route= --request= --destination= --text= --fix --review= --model="],
   "account connect": [1], "account list": [0], "account disconnect": [1],
@@ -47,6 +55,10 @@ const VALUES: Record<string, string> = { "--threshold=": "0.5", "--context-windo
 // Any text may follow these, so what comes next is never a flag.
 const FREE = ["--text=", "--prompt=", "--stdin="];
 const UNKNOWN = ["--bogus", "-x", "--bogus=1"];
+// Global semantic exit codes: usage errors exit 64, not-found exits 3, and --json error responses print a structured
+// JSON envelope on stderr.
+const EX_USAGE = 64;
+const EX_NOT_FOUND = 3;
 const WORDS = ["first-word", "second-word", "third-word"];
 
 type Part = { words: string[]; unknown?: string };
@@ -80,7 +92,7 @@ test("every command stops at a flag it does not know or a word it would not use,
         const words = [...form.split(" "), ...said.flat()];
         const { status, stdout, stderr } = await packdeck(...words);
         const run = `packdeck ${words.join(" ")}: ${stderr}`;
-        assert.equal(status, 1, run);
+        assert.equal(status, EX_USAGE, run);
         assert.equal(stdout, "", run);
         if (form in IN_ORDER) {
           const repeats = said.map(([word], index) => valued.includes(`${word}=`) && said.slice(0, index).some(([other]) => other === word));
@@ -116,7 +128,7 @@ test("a line that names two things where the command reads one stops before it s
   const lines: Array<[string, string]> = [
     ["remove team-pack other-pack", "remove does not take other-pack; it takes only <pack>"],
     ["remove team-pack --dry-run", "remove does not take --dry-run; its only flag is --json"],
-    ["--dry-run remove team-pack", "packdeck does not take --dry-run before a command; commands: plugins, add,"],
+    ["--dry-run remove team-pack", "packdeck does not take --dry-run before a command; commands: help, version, schema,"],
     ["on work drafts", "on does not take drafts; it takes only <profile>"],
     ["restore now", "restore does not take now; use --dry-run, --hash, --agent or --switched-off"],
     ["profile creat plans", "profile does not take creat; use profile create, profile add, profile remove, profile export or profile import"],
@@ -140,8 +152,9 @@ test("a line that names two things where the command reads one stops before it s
   ];
   for (const [line, message] of lines) {
     const { status, stdout, stderr } = await packdeck(...line.split(" "));
+    const expected = message.startsWith("no hook found") || message.startsWith("no agent found") ? EX_NOT_FOUND : EX_USAGE;
     assert.ok(stderr.startsWith(message), `${line}: ${stderr}`);
-    assert.deepEqual({ status, stdout }, { status: 1, stdout: "" }, line);
+    assert.deepEqual({ status, stdout }, { status: expected, stdout: "" }, line);
     assert.deepEqual(files(), before, line);
   }
   // A pack beside the start of a skill's key, and text that is the name of a flag, are both read.
@@ -181,7 +194,7 @@ test("a flag that is read only beside another, or never beside one that is given
   ];
   for (const [line, message] of lines) {
     const { status, stdout, stderr } = await packdeck(...line.split(" "));
-    assert.deepEqual({ status, stdout, stderr }, { status: 1, stdout: "", stderr: message }, line);
+    assert.deepEqual({ status, stdout, stderr }, { status: EX_USAGE, stdout: "", stderr: message }, line);
     assert.deepEqual(files(), before, line);
   }
 });
@@ -205,8 +218,10 @@ test("--json right after a flag that takes a value is that value, which only fre
         for (const words of [parts.flat(), ...withJson(parts)]) {
           const { status, stdout, stderr } = await packdeck(...words);
           const run = `packdeck ${words.join(" ")}: ${stderr}`;
-          assert.deepEqual({ status, stdout }, { status: 1, stdout: "" }, run);
-          assert.ok(stderr.startsWith(free ? `${form} does not take --bogus;` : `${name} needs a`), run);
+          const isJsonMode = words.filter((w) => w === "--json").length > 1;
+          assert.deepEqual({ status, stdout }, { status: EX_USAGE, stdout: "" }, run);
+          const msg = isJsonMode ? (JSON.parse(stderr) as { error: { message: string } }).error.message : stderr;
+          assert.ok(msg.startsWith(free ? `${form} does not take --bogus;` : `${name} needs a`), run);
         }
       }
     }

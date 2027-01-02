@@ -24,7 +24,10 @@ import {
 // The lock is named within the Packdeck folder, never by its full path: a refused AI request prints this message as
 // it stands, and requests never carry the person's own folders.
 function busy(): never {
-  throw new Error("Packdeck is writing this library; try again. If no Packdeck process is running, inspect .write-lock in the Packdeck folder");
+  throw Object.assign(
+    new Error("Packdeck is writing this library; try again. If no Packdeck process is running, inspect .write-lock in the Packdeck folder"),
+    { cliCode: "REFUSED" as const },
+  );
 }
 
 // Active lock tokens held by this process. A lock this process owns whose token is no longer active is one

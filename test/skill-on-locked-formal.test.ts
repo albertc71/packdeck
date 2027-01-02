@@ -222,7 +222,7 @@ test("bounded check: Switching one skill on never suggests --anyway or a switch-
 
             if (expectedError) {
               refused += 1;
-              assert.equal(result.status, 1, `${said}: expected refusal, got status 0`);
+              assert.equal(result.status, spec.unreadable ? 1 : 4, `${said}: expected error, got status ${result.status}`);
               assert.equal(result.stdout, "", said);
               assert.match(result.stderr, expectedError, `${said}: ${result.stderr}`);
               assert.deepEqual(files(), before, `${said}: refusal changed disk`);
@@ -329,7 +329,7 @@ test("skill off still offers --anyway, restores via skill on and stays idempoten
 
   for (const args of [["suite"], ["suite", "--harness", "copilot"], ["mixed"], ["mixed", "--harness", "cursor"]]) {
     const res = await packdeck("skill", "off", ...args);
-    assert.equal(res.status, 1, args.join(" "));
+    assert.equal(res.status, 4, args.join(" "));
     assert.match(res.stderr, /To do that, run the same command with --anyway\.$/, args.join(" "));
   }
 
@@ -350,7 +350,7 @@ test("skill off still offers --anyway, restores via skill on and stays idempoten
   assert.ok(mixedRestored.stderr.split("\n").includes("mixed was not switched for Grok Build terminal: Disabled in ~/.grok/config.toml."), mixedRestored.stderr);
   assert.equal(fs.existsSync(path.join(mixedDir, "related", "SKILL.md")), true);
   const mixedAgain = await packdeck("skill", "on", "mixed");
-  assert.equal(mixedAgain.status, 1);
+  assert.equal(mixedAgain.status, 4);
   assert.equal(mixedAgain.stderr, "mixed was not switched for Grok Build terminal: Disabled in ~/.grok/config.toml");
 
   const customOn = await packdeck("skill", "on", "custom-suite");
@@ -358,14 +358,14 @@ test("skill off still offers --anyway, restores via skill on and stays idempoten
   assert.equal(customOn.stderr, "");
 
   const withFlag = await packdeck("skill", "on", "suite", "--anyway");
-  assert.equal(withFlag.status, 1);
+  assert.equal(withFlag.status, 64);
   assert.equal(withFlag.stderr, "--anyway goes with skill off");
 
   const empty = setup(t, []);
   empty.skill(".agents/skills/ghost");
   assert.equal((await empty.packdeck("scan")).status, 0);
   const ghost = await empty.packdeck("skill", "on", "ghost");
-  assert.equal(ghost.status, 1);
+  assert.equal(ghost.status, 4);
   assert.match(ghost.stderr, /^no agent Packdeck found on this computer reads ghost/);
 });
 
@@ -383,12 +383,12 @@ test("packdeck skill off still offers --anyway beside an uncheckable Codex confi
 
   const before = files();
   const offRefused = await packdeck("skill", "off", "suite");
-  assert.equal(offRefused.status, 1);
+  assert.equal(offRefused.status, 4);
   assert.match(offRefused.stderr, /^suite was not switched for Codex: more than one Codex setting names this skill file; suite was not switched for GitHub Copilot CLI: suite links to another skill \(plain\), so Packdeck leaves its folder in place\..*To do that, run the same command with --anyway\.$/);
   assert.deepEqual(files(), before);
 
   const onRefused = await packdeck("skill", "on", "suite");
-  assert.equal(onRefused.status, 1);
+  assert.equal(onRefused.status, 4);
   assert.equal(onRefused.stderr, "suite was not switched for Codex: more than one Codex setting names this skill file");
   assert.doesNotMatch(onRefused.stderr, /--anyway|off anyway/i);
   assert.deepEqual(files(), before);

@@ -70,7 +70,12 @@ export interface ConverseRequest {
 
 export type ConverseInput = { conversation: string | null; text: string; library: boolean; attachment?: string };
 
-export class AskRequestChanged extends PackdeckError {}
+export class AskRequestChanged extends PackdeckError {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, { ...options, code: "CONFLICT" });
+    this.name = "AskRequestChanged";
+  }
+}
 
 type Attachment = { directory: string; boundary: string; sourceRoot?: import("./import-draft.ts").StudioSource };
 type LibraryLine = { line: string; target?: ConverseTarget };
@@ -82,7 +87,7 @@ const ASK_ROUTES = ["claude-code", "codex", "grok"] as const;
 type RouteTimes = Partial<Record<(typeof ASK_ROUTES)[number], number>>;
 
 function fileName(id: string): string {
-  if (!ID.test(id)) throw new PackdeckError("no such conversation");
+  if (!ID.test(id)) throw new PackdeckError("no such conversation", "NOT_FOUND");
   return `${id}.json`;
 }
 
@@ -127,7 +132,7 @@ export async function conversationRouteUses(files: PrivateFiles): Promise<Array<
 export function forgetConversation(files: PrivateFiles, id: string): Promise<{ forgotten: boolean }> {
   return files.locked(undefined, async () => {
     const found = await readConversation(files, id);
-    if (!found) throw new PackdeckError("no such conversation");
+    if (!found) throw new PackdeckError("no such conversation", "NOT_FOUND");
     await saveConversation(files, { ...found, leftOut: found.messages.length });
     return { forgotten: true };
   });
@@ -158,8 +163,8 @@ export function saveConversation(files: PrivateFiles, conversation: Conversation
 // What leaves: the person's words and the kept messages, with local paths replaced and a credential refusing the
 // request, and a list of their skills (name, tags, short description) unless they switched it off.
 export async function converseRequest(files: PrivateFiles, home: string, id: string | null, text: string, libraryNames: LibraryLine[] | null, attachment: Attachment | undefined, pause: () => Promise<void>, signal?: AbortSignal, copies: PromptCopies = {}): Promise<ConverseRequest> {
-  if (typeof text !== "string" || !text.trim()) throw new PackdeckError("write your question first");
-  if (text.length > CONVERSATION_LIMITS.messageChars) throw new PackdeckError(`a message is at most ${CONVERSATION_LIMITS.messageChars} characters`);
+  if (typeof text !== "string" || !text.trim()) throw new PackdeckError("write your question first", "INVALID_USAGE");
+  if (text.length > CONVERSATION_LIMITS.messageChars) throw new PackdeckError(`a message is at most ${CONVERSATION_LIMITS.messageChars} characters`, "INVALID_USAGE");
   // A new conversation reads nothing, yet unsafe storage is refused before its request is shown or sent.
   if (id === null) await files.read([], signal);
   const kept = id === null ? null : await readConversation(files, id, signal);
@@ -168,7 +173,7 @@ export async function converseRequest(files: PrivateFiles, home: string, id: str
   const available = kept ? kept.messages.slice(kept.leftOut ?? 0) : [];
   const earlier = available.slice(-CONVERSATION_LIMITS.keptMessages);
   const clean = (value: string) => {
-    if (ambiguousPathIn(value)) throw new PackdeckError(`the question or its history ${AMBIGUOUS_PATH}`);
+    if (ambiguousPathIn(value)) throw new PackdeckError(`the question or its history ${AMBIGUOUS_PATH}`, "REFUSED");
     return withoutLocalPaths(value, home);
   };
   const history = earlier.map((message) => `${message.role === "you" ? "Person" : "Assistant"}: ${clean(message.text)}`).join("\n");
@@ -214,24 +219,24 @@ export async function converseRequest(files: PrivateFiles, home: string, id: str
 
 export function parseConverseReply(raw: unknown, targets: ConverseTarget[]): ConverseAnswer {
   const value = parseReplyText(typeof raw === "string" || Buffer.isBuffer(raw) ? raw : JSON.stringify(raw) ?? "", CONVERSATION_LIMITS.replyBytes) as Record<string, unknown> | null;
-  if (!value || typeof value !== "object" || Array.isArray(value) || Object.keys(value).some((key) => key !== "answer" && key !== "suggestions") || typeof value.answer !== "string") throw new PackdeckError('invalid reply: it must be one object with only "answer" and optional "suggestions"');
+  if (!value || typeof value !== "object" || Array.isArray(value) || Object.keys(value).some((key) => key !== "answer" && key !== "suggestions") || typeof value.answer !== "string") throw new PackdeckError('invalid reply: it must be one object with only "answer" and optional "suggestions"', "INVALID_USAGE");
   const text = value.answer.trim();
-  if (!text || text.length > CONVERSATION_LIMITS.answerChars) throw new PackdeckError(`invalid reply: the answer must be 1 to ${CONVERSATION_LIMITS.answerChars} characters`);
+  if (!text || text.length > CONVERSATION_LIMITS.answerChars) throw new PackdeckError(`invalid reply: the answer must be 1 to ${CONVERSATION_LIMITS.answerChars} characters`, "INVALID_USAGE");
   const items = value.suggestions === undefined ? [] : value.suggestions;
-  if (!Array.isArray(items) || items.length > 3) throw new PackdeckError("invalid reply: suggestions must be a list of at most three actions");
+  if (!Array.isArray(items) || items.length > 3) throw new PackdeckError("invalid reply: suggestions must be a list of at most three actions", "INVALID_USAGE");
   const suggestions: ConverseSuggestion[] = [];
   for (const item of items) {
-    if (!item || typeof item !== "object" || Array.isArray(item) || Object.keys(item).length !== 2 || item.action !== "switch-off" || typeof item.skill !== "string") throw new PackdeckError("invalid reply: each suggestion must name one skill to switch off");
+    if (!item || typeof item !== "object" || Array.isArray(item) || Object.keys(item).length !== 2 || item.action !== "switch-off" || typeof item.skill !== "string") throw new PackdeckError("invalid reply: each suggestion must name one skill to switch off", "INVALID_USAGE");
     const target = targets.find((entry) => entry.id === item.skill);
-    if (!target) throw new PackdeckError("invalid reply: the suggested skill was not in the request as a switch-off target");
-    if (suggestions.some((entry) => entry.id === target.id)) throw new PackdeckError("invalid reply: suggestions repeat a target");
+    if (!target) throw new PackdeckError("invalid reply: the suggested skill was not in the request as a switch-off target", "INVALID_USAGE");
+    if (suggestions.some((entry) => entry.id === target.id)) throw new PackdeckError("invalid reply: suggestions repeat a target", "INVALID_USAGE");
     suggestions.push(target);
   }
   return { text, suggestions };
 }
 
 export async function requireConversationSpace(files: PrivateFiles, signal?: AbortSignal): Promise<void> {
-  if (await files.count(isTranscript, CONVERSATION_LIMITS.conversations, signal) >= CONVERSATION_LIMITS.conversations) throw new PackdeckError(`keep at most ${CONVERSATION_LIMITS.conversations} conversations; delete one first`);
+  if (await files.count(isTranscript, CONVERSATION_LIMITS.conversations, signal) >= CONVERSATION_LIMITS.conversations) throw new PackdeckError(`keep at most ${CONVERSATION_LIMITS.conversations} conversations; delete one first`, "REFUSED");
 }
 
 // Keeps the question and its answer together, in one write, creating the conversation on its first answer.
@@ -240,7 +245,7 @@ export async function keepExchange(files: PrivateFiles, id: string | null, quest
   const now = Date.now();
   let found = id === null ? null : await readConversation(files, id, signal);
   if (id !== null && !found) throw new PackdeckError("no such conversation");
-  if (found?.kind === "plan") throw new PackdeckError("this conversation belongs to Ask Packdeck");
+  if (found?.kind === "plan") throw new PackdeckError("this conversation belongs to Ask Packdeck", "REFUSED");
   if (!found) {
     await requireConversationSpace(files, signal);
     found = { v: 1, id: randomUUID(), title: question.trim().split(/\r?\n/)[0].slice(0, 80), createdAt: now, updatedAt: now, messages: [] };
@@ -253,11 +258,11 @@ export async function keepExchange(files: PrivateFiles, id: string | null, quest
 
 export async function decideSuggestion<T>(files: PrivateFiles, input: { conversation: string; message: number; suggestion: string; decision?: unknown }, prepare: (target: ConverseTarget) => () => T): Promise<{ conversation: Conversation; applied?: T; warning?: string }> {
   const { decision } = input;
-  if (decision !== "switch-off" && decision !== "keep") throw new PackdeckError("choose whether to switch off the skill");
+  if (decision !== "switch-off" && decision !== "keep") throw new PackdeckError("choose whether to switch off the skill", "INVALID_USAGE");
   const found = await readConversation(files, input.conversation);
   const message = Number.isSafeInteger(input.message) && input.message >= 0 ? found?.messages[input.message] : undefined;
   const target = message?.role === "ai" ? message.suggestions?.find((s) => s.id === input.suggestion && !s.decision) : undefined;
-  if (!found || !message || !target) throw new PackdeckError("no such suggestion, or you already chose what to do");
+  if (!found || !message || !target) throw new PackdeckError("no such suggestion, or you already chose what to do", "NOT_FOUND");
   const record = (choice: NonNullable<ConverseSuggestion["decision"]>): Conversation => ({ ...found, messages: found.messages.map((m) => m === message ? { ...m, suggestions: m.suggestions?.map((s) => s === target ? { ...s, decision: choice } : s) } : m) });
   const conversation = record(decision);
   if (decision === "keep") {

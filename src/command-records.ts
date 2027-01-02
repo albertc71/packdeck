@@ -59,11 +59,11 @@ function isPackdecks(record: string): boolean {
 // A record or records folder reached through a link may lead anywhere, so only a real folder is checked or changed.
 function assertRecordOnly(record: string): void {
   if (!fs.lstatSync(path.dirname(record)).isDirectory() || !fs.lstatSync(record).isDirectory() || !isPackdecks(record)) {
-    throw new PackdeckError(`${record} is not an agent command record Packdeck wrote, so Packdeck left it alone`);
+    throw new PackdeckError(`${record} is not an agent command record Packdeck wrote, so Packdeck left it alone`, "REFUSED");
   }
   for (const entry of fs.readdirSync(record, { withFileTypes: true })) {
     if (!recordFiles.includes(entry.name) || !entry.isFile()) {
-      throw new PackdeckError(`Packdeck found ${entry.name}, which it did not write, in its agent command record ${record}, so it stopped before reading or changing settings: the command may still be running`);
+      throw new PackdeckError(`Packdeck found ${entry.name}, which it did not write, in its agent command record ${record}, so it stopped before reading or changing settings: the command may still be running`, "REFUSED");
     }
   }
 }
@@ -75,7 +75,7 @@ export function removeCommandRecord(record: string): void {
 }
 
 function refuse(record: string): never {
-  throw new PackdeckError(`An agent command an earlier Packdeck started may still be running, so Packdeck stopped before reading or changing settings. Try again once it has stopped; if it has, delete ${record}`);
+  throw new PackdeckError(`An agent command an earlier Packdeck started may still be running, so Packdeck stopped before reading or changing settings. Try again once it has stopped; if it has, delete ${record}`, "REFUSED");
 }
 
 export function assertCommandsStopped(home: string, { readOnly = false } = {}): void {

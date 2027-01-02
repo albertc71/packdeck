@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { activeCopies, discoverTakeovers, placesOf, publicationHome, unlistedParts, settingsPlace, type ApplyOptions } from "./apply.ts";
 import { approvedNow, declinedNow, loadApprovals, loadRefusals } from "./approvals.ts";
-import { couldNotOpen, leftOutAt, refuseLeftOut } from "./closed-folders.ts";
+import { closedFolderCliCode, couldNotOpen, leftOutAt, refuseLeftOut } from "./closed-folders.ts";
 import { libraryCommandId } from "./commands.ts";
 import { PACKDECK_WRITES, PACKDECK_WRITES_IN_TEXT } from "./compatibility.ts";
 import { HARNESSES, reloadLine } from "./harness-registry.ts";
@@ -144,14 +144,14 @@ export function resolveSafeMcpFile(sourceFile: string, homes: Homes, allowRoots:
     if (checkedLocation(target) !== checkedLocation(path.resolve(single))) continue;
     const parentStat = fs.lstatSync(parent, { throwIfNoEntry: false });
     if (!parentStat || parentStat.isSymbolicLink() || !parentStat.isDirectory()) {
-      throw new PackdeckError(`refusing to edit ${target}: parent home folder is missing or a symbolic link`);
+      throw new PackdeckError(`refusing to edit ${target}: parent home folder is missing or a symbolic link`, "REFUSED");
     }
     const leafStat = fs.lstatSync(target, { throwIfNoEntry: false });
     if (leafStat?.isSymbolicLink()) {
-      throw new PackdeckError(`refusing to edit ${target}: it is a symbolic link`);
+      throw new PackdeckError(`refusing to edit ${target}: it is a symbolic link`, "REFUSED");
     }
     if (leafStat && !leafStat.isFile()) {
-      throw new PackdeckError(`refusing to edit ${target}: it is not a regular file`);
+      throw new PackdeckError(`refusing to edit ${target}: it is not a regular file`, "REFUSED");
     }
     return checkedLocation(target);
   }
@@ -184,15 +184,15 @@ function guardedWriteMcpFile(
   const check = () => {
     const nowPlace = resolveSafeMcpFile(sourceFile, homes, allowRoots);
     if (nowPlace !== place) {
-      throw new PackdeckError(`${path.basename(place)} moved while Packdeck was reading it; nothing was written`);
+      throw new PackdeckError(`${path.basename(place)} moved while Packdeck was reading it; nothing was written`, "CONFLICT");
     }
     const nowStat = fs.lstatSync(place, { bigint: true, throwIfNoEntry: false });
     if (!sameFileIdentity(expectedStat, nowStat)) {
-      throw new PackdeckError(`${path.basename(place)} was replaced while Packdeck was reading it; nothing was written`);
+      throw new PackdeckError(`${path.basename(place)} was replaced while Packdeck was reading it; nothing was written`, "CONFLICT");
     }
     const nowText = fs.readFileSync(place, "utf8");
     if (nowText !== expectedText) {
-      throw new PackdeckError(`${path.basename(place)} changed while Packdeck was reading it; nothing was written`);
+      throw new PackdeckError(`${path.basename(place)} changed while Packdeck was reading it; nothing was written`, "CONFLICT");
     }
   };
   beforeWrite?.(place);
@@ -393,11 +393,11 @@ function assertStashMatchesResolvedSource(entry: StashedMcpEntry, homes: Homes, 
   refuseLeftOut(entry.sourceFile);
   const expected = resolvedSourceFileForId(entry.id, homes);
   if (!expected) {
-    throw new PackdeckError(`MCP ownership record ${entry.id} does not match any supported source; leaving file and stash untouched`);
+    throw new PackdeckError(`MCP ownership record ${entry.id} does not match any supported source; leaving file and stash untouched`, "REFUSED");
   }
   const checkedExpected = resolveSafeMcpFile(expected, homes, allowRoots);
   if (entry.sourceFile !== checkedExpected) {
-    throw new PackdeckError(`MCP ownership record ${entry.id} points to ${entry.sourceFile} instead of configured source ${checkedExpected}; leaving file and stash untouched`);
+    throw new PackdeckError(`MCP ownership record ${entry.id} points to ${entry.sourceFile} instead of configured source ${checkedExpected}; leaving file and stash untouched`, "REFUSED");
   }
 }
 
@@ -501,10 +501,10 @@ function validateStashEntries(entries: unknown[], label: string): StashedMcpEntr
   const seen = new Set<string>();
   for (const entry of entries) {
     if (!isValidStashEntry(entry)) {
-      throw new PackdeckError(`MCP ownership record ${label} contains an invalid entry; refusing to overwrite backups`);
+      throw new PackdeckError(`MCP ownership record ${label} contains an invalid entry; refusing to overwrite backups`, "REFUSED");
     }
     if (seen.has(entry.id)) {
-      throw new PackdeckError(`MCP ownership record ${label} contains duplicate id "${entry.id}"; refusing to overwrite backups`);
+      throw new PackdeckError(`MCP ownership record ${label} contains duplicate id "${entry.id}"; refusing to overwrite backups`, "REFUSED");
     }
     seen.add(entry.id);
   }
@@ -517,10 +517,10 @@ export function loadStashedMcp(home: string): StashedMcpEntry[] {
   const stat = fs.lstatSync(stashPath, { throwIfNoEntry: false });
   if (!stat) return [];
   if (stat.isSymbolicLink() || !stat.isFile()) {
-    throw new PackdeckError(`MCP ownership record ${stashPath} is not a regular file; refusing to modify MCP configs`);
+    throw new PackdeckError(`MCP ownership record ${stashPath} is not a regular file; refusing to modify MCP configs`, "REFUSED");
   }
   if (stat.size > MAX_STASH_FILE_BYTES) {
-    throw new PackdeckError(`MCP ownership record ${stashPath} exceeds ${MAX_STASH_FILE_BYTES} bytes; refusing to overwrite`);
+    throw new PackdeckError(`MCP ownership record ${stashPath} exceeds ${MAX_STASH_FILE_BYTES} bytes; refusing to overwrite`, "REFUSED");
   }
   let raw: string;
   try {
@@ -553,7 +553,7 @@ export function saveStashedMcp(home: string, entries: StashedMcpEntry[]): void {
   validateStashEntries(entries, stashPath);
   const serialized = JSON.stringify({ version: 1, entries }, null, 2) + "\n";
   if (Buffer.byteLength(serialized, "utf8") > MAX_STASH_FILE_BYTES) {
-    throw new PackdeckError(`MCP ownership record would exceed ${MAX_STASH_FILE_BYTES} bytes; refusing to write an unreadable backup`);
+    throw new PackdeckError(`MCP ownership record would exceed ${MAX_STASH_FILE_BYTES} bytes; refusing to write an unreadable backup`, "REFUSED");
   }
   writeSecretFile(stashPath, serialized);
   const readBack = loadStashedMcp(home);
@@ -1654,7 +1654,7 @@ function assertJsoncEditable(text: string, containerPath: string[], serverKey?: 
   const rootSpan = findObjectSpanJsonc(text, []);
   if (!rootSpan) throw new PackdeckError("top-level JSON/JSONC value is not an editable object");
   if (hasDuplicateKeysInObjectJsonc(text, rootSpan)) {
-    throw new PackdeckError("top-level config contains duplicate keys; refusing to edit");
+    throw new PackdeckError("top-level config contains duplicate keys; refusing to edit", "REFUSED");
   }
   if (containerPath.length > 0) {
     const containerSpan = findObjectSpanJsonc(text, containerPath);
@@ -1664,13 +1664,13 @@ function assertJsoncEditable(text: string, containerPath: string[], serverKey?: 
       throw new PackdeckError(existing ? `${containerPath.join(".")} is not an object` : `missing ${containerPath.join(".")} object`);
     }
     if (hasDuplicateKeysInObjectJsonc(text, containerSpan)) {
-      throw new PackdeckError(`${containerPath.join(".")} contains duplicate keys; refusing to edit`);
+      throw new PackdeckError(`${containerPath.join(".")} contains duplicate keys; refusing to edit`, "REFUSED");
     }
   }
   if (serverKey !== undefined) {
     const entrySpan = findObjectSpanJsonc(text, [...containerPath, serverKey]);
     if (entrySpan && hasDuplicateKeysInObjectJsonc(text, entrySpan)) {
-      throw new PackdeckError(`server "${serverKey}" contains duplicate keys; refusing to edit`);
+      throw new PackdeckError(`server "${serverKey}" contains duplicate keys; refusing to edit`, "REFUSED");
     }
   }
 }
@@ -1707,7 +1707,7 @@ export function removeMcpJson(text: string, container: string, name: string, add
   const genOwner = createdContainer ? findObjectSpanJsonc(generated, ownerPath)! : genRoot;
   const genPart = findPropertyInObjectJsonc(generated, genOwner, name)!;
   if (!part || text.slice(part.keyStart, part.valueEnd) !== generated.slice(genPart.keyStart, genPart.valueEnd)) {
-    throw new PackdeckError("the translated server no longer matches the exact entry Packdeck wrote");
+    throw new PackdeckError("the translated server no longer matches the exact entry Packdeck wrote", "CONFLICT");
   }
   const outer = findPropertyInObjectJsonc(text, findObjectSpanJsonc(text, [])!, container)!;
   const genOuter = createdContainer ? findPropertyInObjectJsonc(generated, genRoot, container)! : null;
@@ -1735,7 +1735,7 @@ function removeJsonPropertyWithDelta(
   assertJsoncEditable(text, containerPath, key);
   const object = findObjectSpanJsonc(text, containerPath)!;
   const prop = findPropertyInObjectJsonc(text, object, key);
-  if (!prop) throw new PackdeckError(`MCP server "${key}" was not found in ${containerPath.join(".")}`);
+  if (!prop) throw new PackdeckError(`MCP server "${key}" was not found in ${containerPath.join(".")}`, "NOT_FOUND");
   const parsedProp = parseJsonOrJsonc(text.slice(prop.valueStart, prop.valueEnd));
   if (!parsedProp) throw new PackdeckError(`MCP server "${key}" could not be parsed cleanly`);
   const { afterText, delta } = removeSpanForProperty(text, object, prop);
@@ -1751,11 +1751,11 @@ function setJsonEnabledWithDelta(
   assertJsoncEditable(text, containerPath, key);
   const objPath = [...containerPath, key];
   const object = findObjectSpanJsonc(text, objPath);
-  if (!object) throw new PackdeckError(`MCP server "${key}" was not found`);
+  if (!object) throw new PackdeckError(`MCP server "${key}" was not found`, "NOT_FOUND");
   const existing = findPropertyInObjectJsonc(text, object, "enabled");
   const prevParsed = existing ? parseJsonOrJsonc(text.slice(existing.valueStart, existing.valueEnd)) : null;
   if (existing && typeof prevParsed?.value !== "boolean") {
-    throw new PackdeckError(`MCP server "${key}" has unsupported non-boolean enabled value; leaving it untouched`);
+    throw new PackdeckError(`MCP server "${key}" has unsupported non-boolean enabled value; leaving it untouched`, "REFUSED");
   }
   const previousEnabled = {
     existed: Boolean(existing),
@@ -1769,8 +1769,8 @@ function setJsonEnabledWithDelta(
 // Lexical TOML [mcp_servers.<name>] `enabled` edit using src/toml-edit.ts spans so multiline values and quoted keys stay safe.
 function tomlHeaderSpan(text: string, serverName: string): { headerEnd: number; bodyEnd: number } {
   const def = tomlMcpServerDefinition(text, serverName);
-  if (!def) throw new PackdeckError(`table [mcp_servers.${formatTomlKey(serverName)}] was not found`);
-  if (def.ambiguous) throw new PackdeckError(def.ambiguousReason ?? `ambiguous table [mcp_servers.${formatTomlKey(serverName)}] in TOML; refusing to edit`);
+  if (!def) throw new PackdeckError(`table [mcp_servers.${formatTomlKey(serverName)}] was not found`, "NOT_FOUND");
+  if (def.ambiguous) throw new PackdeckError(def.ambiguousReason ?? `ambiguous table [mcp_servers.${formatTomlKey(serverName)}] in TOML; refusing to edit`, "REFUSED");
   return { headerEnd: def.mainBlock.headerEnd, bodyEnd: def.mainBlock.end };
 }
 
@@ -1785,7 +1785,7 @@ function editTomlEnabledOnly(
   const nl = text.includes("\r\n") ? "\r\n" : "\n";
   const matches = findAssignments(body, "enabled");
   if (matches.length > 1) {
-    throw new PackdeckError(`duplicate "enabled" key in ${header}; refusing to edit`);
+    throw new PackdeckError(`duplicate "enabled" key in ${header}; refusing to edit`, "REFUSED");
   }
   const match = matches[0];
   let nextText: string;
@@ -1904,32 +1904,32 @@ function switchMcpServer(home: string, options: ApplyOptions, servers: McpServer
   // The look skips an agent whose folder is left out, along with its switched off servers.
   const source = resolvedSourceFileForId(id, options.homes);
   const closed = source && leftOutAt(source);
-  if (closed) throw new PackdeckError(`${couldNotOpen(closed)}, so it cannot switch the MCP servers in it`);
+  if (closed) throw new PackdeckError(`${couldNotOpen(closed)}, so it cannot switch the MCP servers in it`, closedFolderCliCode(closed));
   const target = servers.find((item) => item.id === id);
-  if (!target) throw new PackdeckError(`no MCP server found: ${id}`);
+  if (!target) throw new PackdeckError(`no MCP server found: ${id}`, "NOT_FOUND");
   // No server has a switch per agent: only its one entry, or a library server's one yes, can change. Passing over the
   // named agent would switch another agent's server.
   if (harness !== undefined && target.sourceKind === "library") {
-    throw new PackdeckError(`library MCP server ${id} has one yes for every agent, so it cannot be switched for ${harness} alone; nothing was changed`);
+    throw new PackdeckError(`library MCP server ${id} has one yes for every agent, so it cannot be switched for ${harness} alone; nothing was changed`, "REFUSED");
   }
   if (harness !== undefined && !target.harnesses.includes(harness)) {
-    throw new PackdeckError(`MCP server ${id} is in the settings of ${target.harnesses.join(", ")}, not ${harness}; nothing was changed`);
+    throw new PackdeckError(`MCP server ${id} is in the settings of ${target.harnesses.join(", ")}, not ${harness}; nothing was changed`, "REFUSED");
   }
 
   if (target.sourceKind === "library") {
     const partId = target.partId ?? target.id;
     if (enabled) {
       if (target.refused || target.approvalStatus === "refused") {
-        throw new PackdeckError(`cannot approve refused MCP server ${target.name}: ${target.refused ?? "refused by safety policy"}`);
+        throw new PackdeckError(`cannot approve refused MCP server ${target.name}: ${target.refused ?? "refused by safety policy"}`, "REFUSED");
       }
       const hash = partActions?.approvalHash;
       if (!hash || !/^[0-9a-f]{64}$/.test(hash)) {
-        throw new PackdeckError(`approving library MCP server ${target.name} requires the exact 64-character SHA-256 hash`);
+        throw new PackdeckError(`approving library MCP server ${target.name} requires the exact 64-character SHA-256 hash`, "REFUSED");
       }
-      if (!partActions?.allowPart) throw new PackdeckError("approval handler unavailable");
+      if (!partActions?.allowPart) throw new PackdeckError("approval handler unavailable", "REFUSED");
       return { mcp: target, changed: true, effects: partActions.allowPart(partId, hash).effects };
     }
-    if (!partActions?.denyPart) throw new PackdeckError("deny handler unavailable");
+    if (!partActions?.denyPart) throw new PackdeckError("deny handler unavailable", "REFUSED");
     return { mcp: target, changed: true, effects: partActions.denyPart(partId).effects };
   }
 
@@ -1940,11 +1940,11 @@ function switchMcpServer(home: string, options: ApplyOptions, servers: McpServer
 
   const effects: string[] = [];
   if (!fs.existsSync(place)) {
-    throw new PackdeckError(`${place} no longer exists; rescan MCP servers and try again`);
+    throw new PackdeckError(`${place} no longer exists; rescan MCP servers and try again`, "CONFLICT");
   }
   const beforeStat = fs.lstatSync(place, { bigint: true });
   if (beforeStat.isSymbolicLink() || !beforeStat.isFile()) {
-    throw new PackdeckError(`${place} is not a regular file`);
+    throw new PackdeckError(`${place} is not a regular file`, "REFUSED");
   }
   const beforeText = fs.readFileSync(place, "utf8");
 
@@ -1954,12 +1954,12 @@ function switchMcpServer(home: string, options: ApplyOptions, servers: McpServer
       const server = parseTomlMcpServers(raw).find((s) => s.name === target.name);
       if (!server) return null;
       if (!server.canEditEnabled) {
-        throw new PackdeckError(`cannot toggle MCP server ${target.name}: ${server.readOnlyReason ?? "TOML entry is read-only"}`);
+        throw new PackdeckError(`cannot toggle MCP server ${target.name}: ${server.readOnlyReason ?? "TOML entry is read-only"}`, "REFUSED");
       }
       const def = tomlMcpServerDefinition(raw, target.name);
       if (!def) return null;
       if (def.ambiguous) {
-        throw new PackdeckError(`cannot toggle MCP server ${target.name}: ${def.ambiguousReason ?? "ambiguous TOML server definition"}`);
+        throw new PackdeckError(`cannot toggle MCP server ${target.name}: ${def.ambiguousReason ?? "ambiguous TOML server definition"}`, "REFUSED");
       }
       const record = makeRedactedRecordFromEntry(server.rawValues, {
         id: target.id,
@@ -2013,12 +2013,12 @@ function switchMcpServer(home: string, options: ApplyOptions, servers: McpServer
   if (enabled && fresh?.enabled && !existingStash) return { mcp: fresh.record, changed: false, effects: [] };
   if (!enabled) {
     if (existingStash) {
-      throw new PackdeckError(`cannot disable MCP server "${target.name}": an unresolved ownership record already exists; restore it first`);
+      throw new PackdeckError(`cannot disable MCP server "${target.name}": an unresolved ownership record already exists; restore it first`, "CONFLICT");
     }
-    if (!fresh) throw new PackdeckError(`MCP server "${target.name}" is no longer present in ${place}; rescan and try again`);
+    if (!fresh) throw new PackdeckError(`MCP server "${target.name}" is no longer present in ${place}; rescan and try again`, "CONFLICT");
     if (!fresh.enabled) return { mcp: fresh.record, changed: false, effects: [] };
     if (fresh.fullHash !== target.sha256) {
-      throw new PackdeckError(`MCP server "${target.name}" changed since it was scanned; rescan and try again`);
+      throw new PackdeckError(`MCP server "${target.name}" changed since it was scanned; rescan and try again`, "CONFLICT");
     }
   }
   const activeTarget = fresh?.record ?? target;
@@ -2036,11 +2036,11 @@ function switchMcpServer(home: string, options: ApplyOptions, servers: McpServer
     const header = `[mcp_servers.${formatTomlKey(target.name)}]`;
     if (!enabled) {
       const def = tomlMcpServerDefinition(beforeText, target.name);
-      if (!def) throw new PackdeckError(`cannot toggle "${target.name}": expected exactly one ${header} table`);
-      if (def.ambiguous) throw new PackdeckError(def.ambiguousReason ?? `ambiguous ${header} table; refusing to edit`);
+      if (!def) throw new PackdeckError(`cannot toggle "${target.name}": expected exactly one ${header} table`, "REFUSED");
+      if (def.ambiguous) throw new PackdeckError(def.ambiguousReason ?? `ambiguous ${header} table; refusing to edit`, "REFUSED");
       const rawPrevToken = def.hasEnabled ? (def.enabledRaw ?? "") : "absent";
       if (rawPrevToken !== "absent" && rawPrevToken !== "true" && rawPrevToken !== "false") {
-        throw new PackdeckError(`MCP server "${target.name}": ${TOML_INVALID_ENABLED_REASON}`);
+        throw new PackdeckError(`MCP server "${target.name}": ${TOML_INVALID_ENABLED_REASON}`, "REFUSED");
       }
       const previousEnabled = {
         existed: def.hasEnabled,
@@ -2076,7 +2076,7 @@ function switchMcpServer(home: string, options: ApplyOptions, servers: McpServer
       if (reload) effects.push(reload);
     } else {
       if (!existingStash) {
-        throw new PackdeckError(`MCP server ${target.name} is disabled externally; Packdeck did not disable it and will not overwrite it`);
+        throw new PackdeckError(`MCP server ${target.name} is disabled externally; Packdeck did not disable it and will not overwrite it`, "REFUSED");
       }
       const outcome = restoreMcpInText(beforeText, existingStash, place, target.name, "toml");
       restoreSettings(outcome);
@@ -2115,7 +2115,7 @@ function switchMcpServer(home: string, options: ApplyOptions, servers: McpServer
       if (reload) effects.push(reload);
     } else {
       if (!existingStash) {
-        throw new PackdeckError(`MCP server ${target.name} is disabled externally; Packdeck did not disable it and will not overwrite it`);
+        throw new PackdeckError(`MCP server ${target.name} is disabled externally; Packdeck did not disable it and will not overwrite it`, "REFUSED");
       }
       const outcome = restoreMcpInText(beforeText, existingStash, place, target.name, "json-opencode");
       restoreSettings(outcome);
@@ -2155,7 +2155,7 @@ function switchMcpServer(home: string, options: ApplyOptions, servers: McpServer
       if (reload) effects.push(reload);
     } else {
       if (!existingStash) {
-        throw new PackdeckError(`MCP server ${target.name} is disabled externally; Packdeck did not disable it and will not overwrite it`);
+        throw new PackdeckError(`MCP server ${target.name} is disabled externally; Packdeck did not disable it and will not overwrite it`, "REFUSED");
       }
       const outcome = restoreMcpEntryInJson(beforeText, existingStash, place);
       restoreSettings(outcome);
@@ -2186,7 +2186,7 @@ type RestoreOutcome = { kind: "write"; nextText: string } | { kind: "drop-stale-
 
 function assertSameDestination(stash: StashedMcpEntry, place: string): void {
   if (stash.sourceFile !== place) {
-    throw new PackdeckError(`destination changed (${place} vs recorded ${stash.sourceFile}); leaving file and stash untouched`);
+    throw new PackdeckError(`destination changed (${place} vs recorded ${stash.sourceFile}); leaving file and stash untouched`, "REFUSED");
   }
 }
 
@@ -2215,23 +2215,23 @@ function restoreMcpInText(
     const header = `[mcp_servers.${formatTomlKey(serverName)}]`;
     const def = tomlMcpServerDefinition(currentText, serverName);
     if (!def) {
-      throw new PackdeckError(`MCP server "${serverName}" table was removed or could not be parsed cleanly; leaving file untouched`);
+      throw new PackdeckError(`MCP server "${serverName}" table was removed or could not be parsed cleanly; leaving file untouched`, "REFUSED");
     }
     if (def.ambiguous) {
-      throw new PackdeckError(`MCP server "${serverName}" table is ambiguous (${def.ambiguousReason}); leaving file untouched`);
+      throw new PackdeckError(`MCP server "${serverName}" table is ambiguous (${def.ambiguousReason}); leaving file untouched`, "REFUSED");
     }
     if (!def.hasEnabled || def.enabledRaw !== "false") {
-      throw new PackdeckError(`MCP server "${serverName}" enabled flag was edited by hand; leaving it untouched`);
+      throw new PackdeckError(`MCP server "${serverName}" enabled flag was edited by hand; leaving it untouched`, "REFUSED");
     }
     if (!stash.serverSnapshot.definitionHash) {
-      throw new PackdeckError(`MCP server "${serverName}" ownership record lacks a full definition hash; leaving file and stash untouched`);
+      throw new PackdeckError(`MCP server "${serverName}" ownership record lacks a full definition hash; leaving file and stash untouched`, "REFUSED");
     }
     if (tomlNonFlagDefinitionHash(currentText, serverName) !== stash.serverSnapshot.definitionHash) {
-      throw new PackdeckError(`MCP server "${serverName}" was replaced or edited (settings changed); leaving it untouched`);
+      throw new PackdeckError(`MCP server "${serverName}" was replaced or edited (settings changed); leaving it untouched`, "REFUSED");
     }
     const parsed = parseTomlMcpServers(currentText).find((s) => s.name === serverName);
     if (!parsed) {
-      throw new PackdeckError(`MCP server "${serverName}" could not be parsed cleanly; leaving it untouched`);
+      throw new PackdeckError(`MCP server "${serverName}" could not be parsed cleanly; leaving it untouched`, "REFUSED");
     }
     if (stash.previousEnabled && !stash.previousEnabled.existed) {
       return { kind: "write", nextText: editTomlEnabledOnly(currentText, header, serverName, "remove") };
@@ -2240,7 +2240,7 @@ function restoreMcpInText(
       return { kind: "write", nextText: currentText };
     }
     if (stash.previousEnabled && stash.previousEnabled.value !== true) {
-      throw new PackdeckError(`MCP server "${serverName}" had an unsupported previous enabled value; leaving it untouched`);
+      throw new PackdeckError(`MCP server "${serverName}" had an unsupported previous enabled value; leaving it untouched`, "REFUSED");
     }
     return { kind: "write", nextText: editTomlEnabledOnly(currentText, header, serverName, true) };
   }
@@ -2248,23 +2248,23 @@ function restoreMcpInText(
   assertJsoncEditable(currentText, ["mcp"], serverName);
   const span = findObjectSpanJsonc(currentText, ["mcp", serverName]);
   if (!span) {
-    throw new PackdeckError(`MCP server "${serverName}" was removed from OpenCode config; leaving file untouched`);
+    throw new PackdeckError(`MCP server "${serverName}" was removed from OpenCode config; leaving file untouched`, "REFUSED");
   }
   const existing = findPropertyInObjectJsonc(currentText, span, "enabled");
   const parsedVal = existing ? parseJsonOrJsonc(currentText.slice(existing.valueStart, existing.valueEnd)) : null;
   if (!existing || parsedVal?.value !== false) {
-    throw new PackdeckError(`MCP server "${serverName}" enabled flag was edited by hand; leaving it untouched`);
+    throw new PackdeckError(`MCP server "${serverName}" enabled flag was edited by hand; leaving it untouched`, "REFUSED");
   }
   const parsedWhole = parseJsonOrJsonc(currentText);
   const rawEntry = parsedWhole && isRecord(parsedWhole.value) && isRecord(parsedWhole.value.mcp) ? parsedWhole.value.mcp[serverName] : null;
   if (!isRecord(rawEntry)) {
-    throw new PackdeckError(`MCP server "${serverName}" could not be parsed cleanly; leaving it untouched`);
+    throw new PackdeckError(`MCP server "${serverName}" could not be parsed cleanly; leaving it untouched`, "REFUSED");
   }
   if (!stash.serverSnapshot.definitionHash) {
-    throw new PackdeckError(`MCP server "${serverName}" ownership record lacks a full definition hash; leaving file and stash untouched`);
+    throw new PackdeckError(`MCP server "${serverName}" ownership record lacks a full definition hash; leaving file and stash untouched`, "REFUSED");
   }
   if (definitionHashFromRaw(rawEntry) !== stash.serverSnapshot.definitionHash) {
-    throw new PackdeckError(`MCP server "${serverName}" was replaced or edited (settings changed); leaving it untouched`);
+    throw new PackdeckError(`MCP server "${serverName}" was replaced or edited (settings changed); leaving it untouched`, "REFUSED");
   }
   if (stash.previousEnabled && !stash.previousEnabled.existed) {
     return { kind: "write", nextText: setPropertyInObjectJsonc(currentText, ["mcp", serverName], "enabled", undefined) };
@@ -2273,7 +2273,7 @@ function restoreMcpInText(
     return { kind: "write", nextText: currentText };
   }
   if (stash.previousEnabled && stash.previousEnabled.value !== true) {
-    throw new PackdeckError(`MCP server "${serverName}" had an unsupported previous enabled value; leaving it untouched`);
+    throw new PackdeckError(`MCP server "${serverName}" had an unsupported previous enabled value; leaving it untouched`, "REFUSED");
   }
   return { kind: "write", nextText: setPropertyInObjectJsonc(currentText, ["mcp", serverName], "enabled", true) };
 }
@@ -2312,14 +2312,14 @@ function parseDeltaEntryValue(stash: StashedMcpEntry, verifyKey = false): unknow
   const hasOffset = typeof delta.valueOffset === "number";
   const hasLength = typeof delta.valueLength === "number";
   if (verifyKey && hasOffset !== hasLength) {
-    throw new PackdeckError(`stash record for ${stash.serverKey} has an incomplete value span; refusing to restore`);
+    throw new PackdeckError(`stash record for ${stash.serverKey} has an incomplete value span; refusing to restore`, "REFUSED");
   }
   // Use the recorded lexical value span when present so quoted text inside preceding comments cannot mislead parsing.
   if (hasOffset && hasLength && delta.valueOffset! >= 0 && delta.valueOffset! + delta.valueLength! <= delta.removed.length) {
     if (verifyKey) {
       const prop = parseDeltaProperty(delta.removed, { offset: delta.valueOffset!, length: delta.valueLength! });
       if (!prop || prop.key !== stash.serverKey) {
-        throw new PackdeckError(`stash record for ${stash.serverKey} does not match the recorded property name or value span; refusing to restore`);
+        throw new PackdeckError(`stash record for ${stash.serverKey} does not match the recorded property name or value span; refusing to restore`, "REFUSED");
       }
     }
     const rawValue = delta.removed.slice(delta.valueOffset!, delta.valueOffset! + delta.valueLength!);
@@ -2330,7 +2330,7 @@ function parseDeltaEntryValue(stash: StashedMcpEntry, verifyKey = false): unknow
   const prop = parseDeltaProperty(delta.removed);
   if (!prop) throw new PackdeckError(`could not reconstruct backup for ${stash.serverKey} from delta`);
   if (verifyKey && prop.key !== stash.serverKey) {
-    throw new PackdeckError(`stash record for ${stash.serverKey} does not match the recorded property name; refusing to restore`);
+    throw new PackdeckError(`stash record for ${stash.serverKey} does not match the recorded property name; refusing to restore`, "REFUSED");
   }
   const parsed = parseJsonOrJsonc(delta.removed.slice(prop.valueStart, prop.valueEnd));
   if (!parsed) throw new PackdeckError(`could not parse backup for ${stash.serverKey} from delta`);
@@ -2341,15 +2341,15 @@ function extractEntryValueFromStash(stash: StashedMcpEntry, verifyKey = false): 
   const fromDelta = stash.delta?.removed ? parseDeltaEntryValue(stash, verifyKey) : undefined;
   if (stash.entryValue !== undefined) {
     if (!isRecord(stash.entryValue)) {
-      throw new PackdeckError(`stash record for ${stash.serverKey} has a non-object entryValue; refusing to restore`);
+      throw new PackdeckError(`stash record for ${stash.serverKey} has a non-object entryValue; refusing to restore`, "REFUSED");
     }
     if (fromDelta !== undefined && JSON.stringify(sortKeysDeep(stash.entryValue)) !== JSON.stringify(sortKeysDeep(fromDelta))) {
-      throw new PackdeckError(`stash record for ${stash.serverKey} entryValue does not match its saved delta; refusing to restore`);
+      throw new PackdeckError(`stash record for ${stash.serverKey} entryValue does not match its saved delta; refusing to restore`, "REFUSED");
     }
     return stash.entryValue;
   }
   if (!isRecord(fromDelta)) {
-    throw new PackdeckError(`stash record for ${stash.serverKey} backup is not a server object; refusing to restore`);
+    throw new PackdeckError(`stash record for ${stash.serverKey} backup is not a server object; refusing to restore`, "REFUSED");
   }
   return fromDelta;
 }
@@ -2379,15 +2379,15 @@ function restoreMcpEntryInJson(currentText: string, stash: StashedMcpEntry, plac
     const object = findObjectSpanJsonc(currentText, stash.containerPath)!;
     const existing = findPropertyInObjectJsonc(currentText, object, stash.serverKey);
     if (existing) {
-      throw new PackdeckError(`cannot restore ${stash.serverKey}: an entry with that name was added by hand in ${stash.sourceFile}`);
+      throw new PackdeckError(`cannot restore ${stash.serverKey}: an entry with that name was added by hand in ${stash.sourceFile}`, "CONFLICT");
     }
   }
   const entryValue = extractEntryValueFromStash(stash, true);
   if (!stash.serverSnapshot.definitionHash) {
-    throw new PackdeckError(`MCP server "${stash.serverKey}" ownership record lacks a full definition hash; leaving file and stash untouched`);
+    throw new PackdeckError(`MCP server "${stash.serverKey}" ownership record lacks a full definition hash; leaving file and stash untouched`, "REFUSED");
   }
   if (definitionHashFromRaw(entryValue, false) !== stash.serverSnapshot.definitionHash) {
-    throw new PackdeckError(`MCP server "${stash.serverKey}" backup does not match its recorded definition; leaving file and stash untouched`);
+    throw new PackdeckError(`MCP server "${stash.serverKey}" backup does not match its recorded definition; leaving file and stash untouched`, "REFUSED");
   }
   if (missingTopContainer) {
     return {
@@ -2579,7 +2579,7 @@ export function readMcpServerSource(homes: Homes, home: string, id: string): Mcp
       }
     }
   }
-  if (!mcp) throw new PackdeckError(`no MCP server found: ${id}`);
+  if (!mcp) throw new PackdeckError(`no MCP server found: ${id}`, "NOT_FOUND");
   const preview: Record<string, unknown> = {
     name: mcp.name,
     transport: mcp.transport,

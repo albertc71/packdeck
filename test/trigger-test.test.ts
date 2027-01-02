@@ -216,16 +216,16 @@ test("trigger test refuses arguments it does not know, naming the usage, and an 
   skill(home, ".claude", "release-notes", RELEASE_NOTES);
   for (const args of [[], ["test"], ["test", "draft", "notes"], ["test", "draft notes", "--expects", "release-notes"], ["tset", "draft notes"]]) {
     const refused = run(home, args);
-    assert.equal(refused.status, 1, args.join(" "));
+    assert.equal(refused.status, 64, args.join(" "));
     assert.match(refused.stderr, /usage: packdeck trigger test "<request>" \[--expect <skill>\]/, args.join(" "));
   }
-  for (const [args, reason] of [
-    [["test", "draft notes", "--expect"], /--expect needs a skill name/],
-    [["test", "draft notes", "--expect", "a", "--expect", "b"], /--expect is given more than once/],
-    [["test", "draft notes", "--agent", "codex"], /codex is not set up here, or is paused; agents to test here: claude/],
+  for (const [args, reason, code] of [
+    [["test", "draft notes", "--expect"], /--expect needs a skill name/, 64],
+    [["test", "draft notes", "--expect", "a", "--expect", "b"], /--expect is given more than once/, 64],
+    [["test", "draft notes", "--agent", "codex"], /codex is not set up here, or is paused; agents to test here: claude/, 64],
   ] as const) {
     const refused = run(home, [...args]);
-    assert.equal(refused.status, 1);
+    assert.equal(refused.status, code);
     assert.match(refused.stderr, reason);
   }
 });

@@ -451,7 +451,7 @@ test("a hook that another agent reads through a link that steps back is not swit
     const { id, sourceFile } = hooks.find((hook) => hook.id.startsWith("codex:"))!;
     const { status, stderr } = await packdeck("hooks", "off", id, "--harness", "codex");
     assert.deepEqual({ status, stderr }, {
-      status: 1, stderr: `hook ${id} comes from ${sourceFile}, which codex and copilot read, so it cannot be switched for codex alone; nothing was changed`,
+      status: 4, stderr: `hook ${id} comes from ${sourceFile}, which codex and copilot read, so it cannot be switched for codex alone; nothing was changed`,
     }, text);
     assert.equal(fs.readFileSync(borrowed, "utf8"), "#!/bin/sh\nnpm run lint\n");
   }

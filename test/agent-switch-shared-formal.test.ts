@@ -420,7 +420,7 @@ for (const [title, layout] of Object.entries(LAYOUTS)) {
               counts.switched += 1;
               continue;
             }
-            assert.deepEqual([status, stdout, now], [1, "", start], context);
+            assert.deepEqual([status, stdout, now], [4, "", start], context);
           }
         }
       }

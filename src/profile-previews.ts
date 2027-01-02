@@ -20,7 +20,7 @@ export const PROFILE_PREVIEWS_FILE = "profile-previews.json";
 // moved it.
 export function profileScope(home: string, name: string, homes: Homes, allowRoots: string[]): string {
   const profile = loadProfiles(home).find((item) => item.name === name);
-  if (!profile) throw new PackdeckError(`no profile ${name}`);
+  if (!profile) throw new PackdeckError(`no profile ${name}`, "NOT_FOUND");
   const packs = new Map(loadPacks(home).map((pack) => [pack.id, pack]));
   const members = profile.members.map((m) => JSON.stringify([m.kind ?? "skill", m.packId, m.skillName ?? null, m.relativePath ?? null, m.memberId ?? null, m.memberName ?? null])).sort();
   // The pack of an installed subagent or slash command is left aside: it lists every skill in that agent's folder,
@@ -30,7 +30,7 @@ export function profileScope(home: string, name: string, homes: Homes, allowRoot
   const ownFiles = profile.members.filter(isOwnFile);
   const contents = [...new Set(profile.members.filter((member) => !isOwnFile(member)).map((member) => member.packId))].sort().map((id) => {
     const pack = packs.get(id);
-    if (!pack) throw new PackdeckError(`profile ${name} names a pack that is not in the library: ${id}`);
+    if (!pack) throw new PackdeckError(`profile ${name} names a pack that is not in the library: ${id}`, "NOT_FOUND");
     const skills = pack.skills.map((skill) => [skill.name, skill.relativePath ?? null]);
     if (packStorage(home, pack) === "copy") return [id, skills, writeDigest(packFilesRoot(home, id))];
     // An installed skill can be a link to its folder; the digest of a link is only where it points.
@@ -93,9 +93,9 @@ function save(home: string, scopes: Record<string, string>): void {
 }
 
 export function markPreviewed(home: string, name: string, scope: string): void {
-  if (!/^[0-9a-f]{64}$/.test(scope)) throw new PackdeckError("a confirmed preview needs the scope it was shown with");
+  if (!/^[0-9a-f]{64}$/.test(scope)) throw new PackdeckError("a confirmed preview needs the scope it was shown with", "INVALID_USAGE");
   const names = new Set(loadProfiles(home).map((profile) => profile.name));
-  if (!names.has(name)) throw new PackdeckError(`no profile ${name}`);
+  if (!names.has(name)) throw new PackdeckError(`no profile ${name}`, "NOT_FOUND");
   save(home, { ...Object.fromEntries(Object.entries(load(home)).filter(([known]) => names.has(known))), [name]: scope });
 }
 

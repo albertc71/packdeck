@@ -169,7 +169,7 @@ export interface ClaudeSend {
 // job (Windows) or process group (macOS and Linux); the call settles once that is confirmed, or rejects with
 // StopNotConfirmed when it cannot be.
 export async function sendWithClaude(program: ClaudeProgram, spec: ClaudeSend): Promise<{ model: string; text: string; usage: Record<string, number> | null }> {
-  if (!/^[A-Za-z0-9][A-Za-z0-9._:[\]-]{0,99}$/.test(spec.model)) throw new PackdeckError("--model needs a Claude model name or alias, such as sonnet");
+  if (!/^[A-Za-z0-9][A-Za-z0-9._:[\]-]{0,99}$/.test(spec.model)) throw new PackdeckError("--model needs a Claude model name or alias, such as sonnet", "INVALID_USAGE");
   spec.signal.throwIfAborted();
   try {
     const stream = claudeStream(spec);

@@ -56,6 +56,7 @@ const runner = app.isPackaged ? path.join(process.resourcesPath, "runner") : pat
 if (invocation.mode === "cli") {
   const cliProfile = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-cli-"));
   app.setPath("userData", cliProfile);
+  app.commandLine.appendSwitch("log-level", "3");
   if (process.platform === "darwin") app.dock?.hide();
   (globalThis as { __packdeckDesktopCli?: boolean }).__packdeckDesktopCli = true;
   void (async () => {

@@ -61,7 +61,7 @@ const FORMS: Record<string, string[]> = {
   "profile add": ["--pack", "--skill", "--hook", "--agent", "--mcp", "--command", "--kind", "--member"],
   restore: ["--dry-run", "--hash", "--agent", "--switched-off"], pack: [],
 };
-const UNKNOWN = ["--dry-run", "--help", "-harness", "--harness=codex"];
+const UNKNOWN = ["--dry-run", "--unknown", "-harness", "--harness=codex"];
 
 // Bounded check of one rule: whatever words follow these commands, a flag they do not know stops them, is the one named,
 // and nothing on disk changes. Every line of up to three words is run after each form. One of the words names a real item,
@@ -93,7 +93,7 @@ test("the switch commands refuse a flag they do not know wherever it stands, nam
         if (!unknown) continue;
         const result = await packdeck(...form.split(" "), ...line);
         const said = `packdeck ${form} ${line.join(" ")}`;
-        assert.equal(result.status, 1, said);
+        assert.equal(result.status, 64, said);
         const named = unknown === "--harness=codex" && flags.includes("--harness") ? "--harness takes its value as the next argument" : `${form} does not take ${unknown};`;
         assert.ok(result.stderr.startsWith(named), `${said}: ${result.stderr}`);
         assert.equal(result.stdout, "", said);
@@ -127,7 +127,7 @@ test("a switch command refuses an unknown flag, or one without its value, before
     ["profile add work --hook --pack team-pack", "--hook needs a value"],
   ];
   for (const [line, message] of forms) {
-    assert.deepEqual(await packdeck(...line.split(" ")), { status: 1, stdout: "", stderr: message }, line);
+    assert.deepEqual(await packdeck(...line.split(" ")), { status: 64, stdout: "", stderr: message }, line);
   }
   assert.equal(fs.existsSync(path.join(home, ".packdeck")), false);
 });

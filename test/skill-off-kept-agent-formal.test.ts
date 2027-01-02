@@ -147,7 +147,7 @@ test("packdeck skill off with one name and no agent names every kept-on agent an
         commands += 1;
 
         if (!canSwitchAny) {
-          assert.equal(off.status, 1, label);
+          assert.equal(off.status, 4, label);
           assert.equal(off.stdout, "", label);
           assert.deepEqual(files(), before, label);
           const expectedAgents = listFormat.format(keptAgents.map((id) => agentName(id)));
@@ -242,7 +242,7 @@ test("packdeck skill off with one name and no agent names every kept-on agent an
     const before = files();
     const off = await packdeck("skill", "off", "builtin");
     commands += 1;
-    assert.equal(off.status, 1);
+    assert.equal(off.status, 4);
     assert.equal(off.stderr, `builtin was not switched for ${agentName("cursor")}: Built-in system skill cannot be quarantined`);
     assert.deepEqual(files(), before);
   }
@@ -301,7 +301,7 @@ test("packdeck skill off with one name names kept-on agents for multi-copy, libr
   const beforeLocked = files();
   for (const args of [["locked"], ["locked", "--harness", "all"]]) {
     const bothLocked = await packdeck("skill", "off", ...args);
-    assert.equal(bothLocked.status, 1, bothLocked.stderr);
+    assert.equal(bothLocked.status, 4, bothLocked.stderr);
     assert.equal(bothLocked.stderr, "locked was not switched for GitHub Copilot CLI and Kimi Code CLI: Contains nested skills; cannot quarantine");
     assert.deepEqual(files(), beforeLocked);
   }
@@ -364,7 +364,7 @@ test("packdeck skill off with Grok external ignore does not falsely name Grok an
     assert.equal((await packdeck("scan")).status, 0);
     const before = files();
     const res = await packdeck("skill", "off", "outer");
-    assert.equal(res.status, 1, res.stderr);
+    assert.equal(res.status, 4, res.stderr);
     assert.equal(res.stderr, `outer was not switched for ${agentName("cursor")}: Contains nested skills; cannot quarantine`);
     assert.deepEqual(files(), before);
   }
@@ -396,7 +396,7 @@ test("single-agent --harness switches do not print unrelated kept-on agents, and
   assert.deepEqual(codexOnly.stderr.split("\n").filter((line) => line.includes(" was not switched for ")), []);
 
   const copilotOnly = await packdeck("skill", "off", "outer", "--harness", "copilot");
-  assert.equal(copilotOnly.status, 1);
+  assert.equal(copilotOnly.status, 4);
   assert.equal(copilotOnly.stderr, "Contains nested skills; cannot quarantine");
 
   const engine = openEngine({ home: path.join(home, ".packdeck"), homes: homesFromEnv(process.env), allowRoots: [home], registerWithCli: false });

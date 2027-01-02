@@ -775,7 +775,7 @@ test("with no Packdeck sign-in the routes are off and Send refuses before any ca
   assert.deepEqual(routes.filter((route) => route.agent !== "antigravity").map((route) => [route.agent, route.state]), [["codex", "off"], ["grok", "off"], ["claude", "off"]]);
   assert.equal(routes.find((route) => route.agent === "claude")!.note, "Claude Code was not found on this computer; install it, or copy the request instead");
   const refused = run("send", "00000000-0000-4000-8000-000000000000", "--agent", "codex", "--request", "0".repeat(64), "--text", "x");
-  assert.equal(refused.status, 1);
+  assert.equal(refused.status, 4);
   assert.match(refused.stderr, /the codex route is off: no Packdeck sign-in/);
   assert.doesNotMatch(refused.stderr + refused.stdout, /sk-test|xai-test|pi-refresh|codex-refresh|grok-program-token/);
   // The Claude Code route is asked when its Send starts, after the draft and its request are read.

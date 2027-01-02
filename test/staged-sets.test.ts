@@ -104,7 +104,7 @@ test("a staged set that touches the locked core, or any locked record, is refuse
     [{ op: "switch", id: "view:plugins", enabled: false }, "view:plugins is locked and is never changed by a set"],
   ] as const) {
     const refused = run("plugins", "stage", write("locked.json", { operations: [valid, operation] }));
-    assert.equal(refused.status, 1, `${operation.id} is refused`);
+    assert.equal(refused.status, 4, `${operation.id} is refused`);
     assert.equal(refused.stderr.trim(), `the set is refused, so nothing was staged: operation 2: ${reason}`);
     assert.equal(refused.stdout, "");
   }
@@ -113,7 +113,7 @@ test("a staged set that touches the locked core, or any locked record, is refuse
   // A file that is not a change set is refused the same way.
   for (const [text, reason] of [["not json", "the change set file is not valid JSON"], [JSON.stringify({ operations: [valid], extra: 1 }), /unknown field|extra/]] as const) {
     const refused = run("plugins", "stage", write("bad.json", text));
-    assert.equal(refused.status, 1);
+    assert.equal(refused.status, 64);
     assert.match(refused.stderr, typeof reason === "string" ? new RegExp(`^${reason}`) : reason);
   }
   assert.equal(fs.existsSync(stagedDir(home)), false);

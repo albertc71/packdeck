@@ -158,7 +158,7 @@ test("doctor writes no compile-cache or other files when ~/.packdeck or PACKDECK
     { argv: ["--json", "doctor"], format: "json", expectedStatus: () => 0 },
     { argv: ["doctor", "--check", "--threshold", "0.7"], format: "text", expectedStatus: (populated) => (populated ? 2 : 0) },
     { argv: ["--json", "doctor", "--check"], format: "json", expectedStatus: (populated) => (populated ? 2 : 0) },
-    { argv: ["doctor", "--fix"], format: "error", expectedStatus: () => 1 },
+    { argv: ["doctor", "--fix"], format: "error", expectedStatus: () => 64 },
   ];
   for (const homeMode of ["default", "custom"] as const) {
     for (const homeState of ["empty", "populated"] as const) {
@@ -458,15 +458,15 @@ test("an MCP file the doctor may not open, and each folder beside it, is named a
 test("doctor refuses an unknown option, a threshold without a number in range or given twice, and names unreadable Packdeck settings", (t) => {
   const home = scratch(t);
   const unknown = cli(home, ["--fix"]);
-  assert.equal(unknown.status, 1);
+  assert.equal(unknown.status, 64);
   assert.match(unknown.stderr, /doctor does not take --fix/);
   for (const args of [["--threshold"], ["--threshold", "high"], ["--threshold", "0"], ["--threshold", "--check"]]) {
     const refused = cli(home, args);
-    assert.equal(refused.status, 1, args.join(" "));
+    assert.equal(refused.status, 64, args.join(" "));
     assert.match(refused.stderr, /--threshold needs a number above 0 and at most 1/);
   }
   const twice = cli(home, ["--threshold", "0.5", "--threshold", "0.9"]);
-  assert.equal(twice.status, 1);
+  assert.equal(twice.status, 64);
   assert.match(twice.stderr, /--threshold is given more than once/);
   write(path.join(home, ".packdeck", "settings.json"), "{ not json");
   const report = JSON.parse(cli(home, ["--json"]).stdout) as DoctorReport;

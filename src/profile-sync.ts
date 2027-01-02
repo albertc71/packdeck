@@ -852,7 +852,7 @@ function orderForPicks(
       // placing holds each pack after the one that must go after it, so the cycle reads backwards.
       const cycle = [packId, ...placing.slice(placing.indexOf(packId) + 1).reverse(), packId];
       const kept = cycle.slice(1).some((then, index) => before.get(then)?.get(cycle[index]) === "keep");
-      throw new PackdeckError(`the packs picked for ${profile} cannot all go first: a profile reads each pack once, and the picks${kept ? `, with the order ${profile} already reads packs in for parts this import does not ask about,` : ""} put ${cycle.join(" before ")}`);
+      throw new PackdeckError(`the packs picked for ${profile} cannot all go first: a profile reads each pack once, and the picks${kept ? `, with the order ${profile} already reads packs in for parts this import does not ask about,` : ""} put ${cycle.join(" before ")}`, "CONFLICT");
     }
     placing.push(packId);
     for (const first of packs) if (before.get(packId)?.has(first)) place(first);
@@ -1131,7 +1131,7 @@ export function exportPortableProfiles(
   if (selectedNames) {
     for (const name of selectedNames) {
       if (!allProfiles.some((profile) => profile.name === name)) {
-        throw new PackdeckError(`no profile ${name}`);
+        throw new PackdeckError(`no profile ${name}`, "NOT_FOUND");
       }
     }
   }
@@ -1288,7 +1288,7 @@ export function exportPortableProfiles(
 
 function asPlainObject(value: unknown, label: string): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new PackdeckError(`${label} must be a JSON object`);
+    throw new PackdeckError(`${label} must be a JSON object`, "INVALID_USAGE");
   }
   return value as Record<string, unknown>;
 }
@@ -1298,13 +1298,13 @@ function rejectUnknownKeys(obj: Record<string, unknown>, allowed: ReadonlySet<st
   if (unknown.length === 0) return;
   const sensitive = unknown.filter((key) => FORBIDDEN_TOP_KEY_HINT.test(key));
   if (sensitive.length > 0) {
-    throw new PackdeckError(`${label} must not include local-only fields: ${sensitive.join(", ")}`);
+    throw new PackdeckError(`${label} must not include local-only fields: ${sensitive.join(", ")}`, "INVALID_USAGE");
   }
-  throw new PackdeckError(`${label} contains unexpected fields: ${unknown.join(", ")}`);
+  throw new PackdeckError(`${label} contains unexpected fields: ${unknown.join(", ")}`, "INVALID_USAGE");
 }
 
 function expectString(value: unknown, label: string): string {
-  if (typeof value !== "string") throw new PackdeckError(`${label} must be a string`);
+  if (typeof value !== "string") throw new PackdeckError(`${label} must be a string`, "INVALID_USAGE");
   return value;
 }
 
@@ -1320,10 +1320,10 @@ function expectNullableString(value: unknown, label: string): string | null {
 
 function assertPortableText(value: string, label: string): void {
   if (isLocalMachinePath(value)) {
-    throw new PackdeckError(`${label} must not contain a local machine path`);
+    throw new PackdeckError(`${label} must not contain a local machine path`, "INVALID_USAGE");
   }
   if (containsSensitiveMarker(value)) {
-    throw new PackdeckError(`${label} must not reference local-only state files`);
+    throw new PackdeckError(`${label} must not reference local-only state files`, "INVALID_USAGE");
   }
 }
 
@@ -1377,20 +1377,20 @@ export function parsePortableProfileBundle(input: string | unknown): PortablePro
     try {
       raw = JSON.parse(input);
     } catch {
-      throw new PackdeckError("profile import file is not valid JSON");
+      throw new PackdeckError("profile import file is not valid JSON", "INVALID_USAGE");
     }
   }
   const obj = asPlainObject(raw, "profile bundle");
   rejectUnknownKeys(obj, ALLOWED_TOP_KEYS, "profile bundle");
   if (obj.format !== PORTABLE_PROFILE_FORMAT) {
-    throw new PackdeckError(`expected format "${PORTABLE_PROFILE_FORMAT}"`);
+    throw new PackdeckError(`expected format "${PORTABLE_PROFILE_FORMAT}"`, "INVALID_USAGE");
   }
   if (obj.version !== PORTABLE_PROFILE_VERSION) {
-    throw new PackdeckError(`unsupported portable profile version: ${String(obj.version)}`);
+    throw new PackdeckError(`unsupported portable profile version: ${String(obj.version)}`, "INVALID_USAGE");
   }
 
-  if (!Array.isArray(obj.packs)) throw new PackdeckError("profile bundle packs must be a list");
-  if (!Array.isArray(obj.profiles)) throw new PackdeckError("profile bundle profiles must be a list");
+  if (!Array.isArray(obj.packs)) throw new PackdeckError("profile bundle packs must be a list", "INVALID_USAGE");
+  if (!Array.isArray(obj.profiles)) throw new PackdeckError("profile bundle profiles must be a list", "INVALID_USAGE");
   const rawTags = asPlainObject(obj.tags, "profile bundle tags");
 
   const seenPacks = new Set<string>();
@@ -1398,30 +1398,30 @@ export function parsePortableProfileBundle(input: string | unknown): PortablePro
     const item = asPlainObject(entry, `packs[${idx}]`);
     rejectUnknownKeys(item, ALLOWED_PACK_KEYS, `packs[${idx}]`);
     const id = expectString(item.id, `packs[${idx}].id`).trim();
-    if (!id) throw new PackdeckError(`packs[${idx}].id must not be empty`);
-    if (seenPacks.has(id)) throw new PackdeckError(`duplicate pack in bundle: ${id}`);
+    if (!id) throw new PackdeckError(`packs[${idx}].id must not be empty`, "INVALID_USAGE");
+    if (seenPacks.has(id)) throw new PackdeckError(`duplicate pack in bundle: ${id}`, "INVALID_USAGE");
     seenPacks.add(id);
     assertPortableText(id, `packs[${idx}].id`);
-    if (isInstalledPackId(id)) throw new PackdeckError(`packs[${idx}].id names what one computer has installed, which a portable profile cannot carry`);
+    if (isInstalledPackId(id)) throw new PackdeckError(`packs[${idx}].id names what one computer has installed, which a portable profile cannot carry`, "INVALID_USAGE");
 
     const sourceKind = item.sourceKind;
     if (sourceKind !== "github" && sourceKind !== "git" && sourceKind !== "local") {
-      throw new PackdeckError(`packs[${idx}].sourceKind must be github, git, or local`);
+      throw new PackdeckError(`packs[${idx}].sourceKind must be github, git, or local`, "INVALID_USAGE");
     }
     const rawSource = expectNullableString(item.source, `packs[${idx}].source`);
     let source: string | null = null;
     if (rawSource !== null) {
       assertPortableText(rawSource, `packs[${idx}].source`);
       const sanitized = sanitizeRemoteSource(rawSource);
-      if (!sanitized) throw new PackdeckError(`packs[${idx}].source is not a valid remote source`);
+      if (!sanitized) throw new PackdeckError(`packs[${idx}].source is not a valid remote source`, "INVALID_USAGE");
       source = sanitized.source;
     } else if (sourceKind !== "local") {
-      throw new PackdeckError(`packs[${idx}].source is required for ${sourceKind} packs`);
+      throw new PackdeckError(`packs[${idx}].source is required for ${sourceKind} packs`, "INVALID_USAGE");
     }
 
     const commit = expectNullableString(item.commit, `packs[${idx}].commit`);
     if (commit !== null && !SHA_OR_NULL_RE.test(commit)) {
-      throw new PackdeckError(`packs[${idx}].commit must be a git commit SHA or null`);
+      throw new PackdeckError(`packs[${idx}].commit must be a git commit SHA or null`, "INVALID_USAGE");
     }
     const branch = expectNullableString(item.branch, `packs[${idx}].branch`);
     if (branch !== null) assertPortableText(branch, `packs[${idx}].branch`);
@@ -1434,29 +1434,29 @@ export function parsePortableProfileBundle(input: string | unknown): PortablePro
     const version = expectOptionalString(item.version, `packs[${idx}].version`);
     if (version !== undefined) assertPortableText(version, `packs[${idx}].version`);
     if (item.libraryOnly !== undefined && typeof item.libraryOnly !== "boolean") {
-      throw new PackdeckError(`packs[${idx}].libraryOnly must be a boolean`);
+      throw new PackdeckError(`packs[${idx}].libraryOnly must be a boolean`, "INVALID_USAGE");
     }
 
-    if (!Array.isArray(item.skills)) throw new PackdeckError(`packs[${idx}].skills must be a list`);
+    if (!Array.isArray(item.skills)) throw new PackdeckError(`packs[${idx}].skills must be a list`, "INVALID_USAGE");
     const skills: PortableSkillSummary[] = item.skills.map((rawSkill, sIdx) => {
       const skill = asPlainObject(rawSkill, `packs[${idx}].skills[${sIdx}]`);
       rejectUnknownKeys(skill, ALLOWED_SKILL_KEYS, `packs[${idx}].skills[${sIdx}]`);
       const name = expectString(skill.name, `packs[${idx}].skills[${sIdx}].name`).trim();
-      if (!name) throw new PackdeckError(`packs[${idx}].skills[${sIdx}].name must not be empty`);
+      if (!name) throw new PackdeckError(`packs[${idx}].skills[${sIdx}].name must not be empty`, "INVALID_USAGE");
       assertPortableText(name, `packs[${idx}].skills[${sIdx}].name`);
       const relativePath = expectOptionalString(skill.relativePath, `packs[${idx}].skills[${sIdx}].relativePath`);
       if (relativePath !== undefined) assertPortableText(relativePath, `packs[${idx}].skills[${sIdx}].relativePath`);
       return { name, ...(relativePath !== undefined ? { relativePath } : {}) };
     });
 
-    if (!Array.isArray(item.parts)) throw new PackdeckError(`packs[${idx}].parts must be a list`);
+    if (!Array.isArray(item.parts)) throw new PackdeckError(`packs[${idx}].parts must be a list`, "INVALID_USAGE");
     const parts: PortablePartSummary[] = item.parts.map((rawPart, pIdx) => {
       const part = asPlainObject(rawPart, `packs[${idx}].parts[${pIdx}]`);
       rejectUnknownKeys(part, ALLOWED_PART_KEYS, `packs[${idx}].parts[${pIdx}]`);
       const partId = expectString(part.id, `packs[${idx}].parts[${pIdx}].id`);
       const kind = part.kind;
       if (kind !== "hook" && kind !== "server") {
-        throw new PackdeckError(`packs[${idx}].parts[${pIdx}].kind must be hook or server`);
+        throw new PackdeckError(`packs[${idx}].parts[${pIdx}].kind must be hook or server`, "INVALID_USAGE");
       }
       const root = expectString(part.root, `packs[${idx}].parts[${pIdx}].root`);
       const config = expectString(part.config, `packs[${idx}].parts[${pIdx}].config`);
@@ -1467,22 +1467,22 @@ export function parsePortableProfileBundle(input: string | unknown): PortablePro
       if (part.hash === null) {
         hash = null;
         unreadable = expectString(part.unreadable, `packs[${idx}].parts[${pIdx}].unreadable`);
-        if (!unreadable.trim()) throw new PackdeckError(`packs[${idx}].parts[${pIdx}].unreadable must not be empty`);
+        if (!unreadable.trim()) throw new PackdeckError(`packs[${idx}].parts[${pIdx}].unreadable must not be empty`, "INVALID_USAGE");
         assertPortableText(unreadable, `packs[${idx}].parts[${pIdx}].unreadable`);
       } else {
         hash = expectString(part.hash, `packs[${idx}].parts[${pIdx}].hash`);
         if (!SHA256_RE.test(hash)) {
-          throw new PackdeckError(`packs[${idx}].parts[${pIdx}].hash must be a 64-character hex SHA-256`);
+          throw new PackdeckError(`packs[${idx}].parts[${pIdx}].hash must be a 64-character hex SHA-256`, "INVALID_USAGE");
         }
         if (part.unreadable !== undefined) {
-          throw new PackdeckError(`packs[${idx}].parts[${pIdx}].unreadable is allowed only when hash is null`);
+          throw new PackdeckError(`packs[${idx}].parts[${pIdx}].unreadable is allowed only when hash is null`, "INVALID_USAGE");
         }
       }
       if (typeof part.refused !== "boolean") {
-        throw new PackdeckError(`packs[${idx}].parts[${pIdx}].refused must be a boolean`);
+        throw new PackdeckError(`packs[${idx}].parts[${pIdx}].refused must be a boolean`, "INVALID_USAGE");
       }
       if (part.embedded !== undefined && part.embedded !== true) {
-        throw new PackdeckError(`packs[${idx}].parts[${pIdx}].embedded may only be true`);
+        throw new PackdeckError(`packs[${idx}].parts[${pIdx}].embedded may only be true`, "INVALID_USAGE");
       }
       for (const [field, val] of [["id", partId], ["root", root], ["config", config], ["key", key], ["label", label]] as const) {
         assertPortableText(val, `packs[${idx}].parts[${pIdx}].${field}`);
@@ -1492,41 +1492,41 @@ export function parsePortableProfileBundle(input: string | unknown): PortablePro
 
     let unsearched: string[] | undefined;
     if (item.unsearched !== undefined) {
-      if (!Array.isArray(item.unsearched) || item.unsearched.length === 0) throw new PackdeckError(`packs[${idx}].unsearched must be a list of folders`);
+      if (!Array.isArray(item.unsearched) || item.unsearched.length === 0) throw new PackdeckError(`packs[${idx}].unsearched must be a list of folders`, "INVALID_USAGE");
       unsearched = item.unsearched.map((folder, fIdx) => {
         const text = expectString(folder, `packs[${idx}].unsearched[${fIdx}]`);
         const problem = portableFolderProblem(text);
-        if (problem) throw new PackdeckError(`packs[${idx}].unsearched[${fIdx}] ${problem}`);
+        if (problem) throw new PackdeckError(`packs[${idx}].unsearched[${fIdx}] ${problem}`, "INVALID_USAGE");
         return text;
       });
     }
 
     let unread: PortableUnreadConfig[] | undefined;
     if (item.unread !== undefined) {
-      if (!Array.isArray(item.unread) || item.unread.length === 0) throw new PackdeckError(`packs[${idx}].unread must be a list of unreadable files`);
+      if (!Array.isArray(item.unread) || item.unread.length === 0) throw new PackdeckError(`packs[${idx}].unread must be a list of unreadable files`, "INVALID_USAGE");
       unread = item.unread.map((rawUnread, uIdx) => {
         const entry = asPlainObject(rawUnread, `packs[${idx}].unread[${uIdx}]`);
         rejectUnknownKeys(entry, ALLOWED_UNREAD_KEYS, `packs[${idx}].unread[${uIdx}]`);
         const place = expectString(entry.place, `packs[${idx}].unread[${uIdx}].place`);
         const problem = portableFolderProblem(place);
-        if (problem) throw new PackdeckError(`packs[${idx}].unread[${uIdx}].place ${problem}`);
+        if (problem) throw new PackdeckError(`packs[${idx}].unread[${uIdx}].place ${problem}`, "INVALID_USAGE");
         const is = entry.is;
         if (is !== "config" && is !== "manifest" && is !== "folder") {
-          throw new PackdeckError(`packs[${idx}].unread[${uIdx}].is must be config, manifest, or folder`);
+          throw new PackdeckError(`packs[${idx}].unread[${uIdx}].is must be config, manifest, or folder`, "INVALID_USAGE");
         }
         if (!Array.isArray(entry.kinds) || entry.kinds.length === 0) {
-          throw new PackdeckError(`packs[${idx}].unread[${uIdx}].kinds must be a list of hook or server`);
+          throw new PackdeckError(`packs[${idx}].unread[${uIdx}].kinds must be a list of hook or server`, "INVALID_USAGE");
         }
         const kinds: PortableUnreadKind[] = entry.kinds.map((kind, kIdx) => {
           if (kind !== "hook" && kind !== "server") {
-            throw new PackdeckError(`packs[${idx}].unread[${uIdx}].kinds[${kIdx}] must be hook or server`);
+            throw new PackdeckError(`packs[${idx}].unread[${uIdx}].kinds[${kIdx}] must be hook or server`, "INVALID_USAGE");
           }
           return kind;
         });
         const reason = expectString(entry.reason, `packs[${idx}].unread[${uIdx}].reason`);
-        if (!reason.trim()) throw new PackdeckError(`packs[${idx}].unread[${uIdx}].reason must not be empty`);
-        if (isLocalMachinePath(reason)) throw new PackdeckError(`packs[${idx}].unread[${uIdx}].reason must not contain a local machine path`);
-        if (reasonNamesLocalState(reason)) throw new PackdeckError(`packs[${idx}].unread[${uIdx}].reason must not reference local-only state files`);
+        if (!reason.trim()) throw new PackdeckError(`packs[${idx}].unread[${uIdx}].reason must not be empty`, "INVALID_USAGE");
+        if (isLocalMachinePath(reason)) throw new PackdeckError(`packs[${idx}].unread[${uIdx}].reason must not contain a local machine path`, "INVALID_USAGE");
+        if (reasonNamesLocalState(reason)) throw new PackdeckError(`packs[${idx}].unread[${uIdx}].reason must not reference local-only state files`, "INVALID_USAGE");
         return { place, is, kinds, reason };
       });
     }
@@ -1555,29 +1555,29 @@ export function parsePortableProfileBundle(input: string | unknown): PortablePro
     const item = asPlainObject(entry, `profiles[${idx}]`);
     rejectUnknownKeys(item, ALLOWED_PROFILE_KEYS, `profiles[${idx}]`);
     const name = expectString(item.name, `profiles[${idx}].name`).trim();
-    if (!name) throw new PackdeckError(`profiles[${idx}].name must not be empty`);
-    if (seenProfiles.has(name)) throw new PackdeckError(`duplicate profile in bundle: ${name}`);
+    if (!name) throw new PackdeckError(`profiles[${idx}].name must not be empty`, "INVALID_USAGE");
+    if (seenProfiles.has(name)) throw new PackdeckError(`duplicate profile in bundle: ${name}`, "INVALID_USAGE");
     const slug = pluginSlug(name);
     const colliding = seenSlugs.get(slug);
-    if (colliding) throw new PackdeckError(`profile ${name} uses the same plugin as ${colliding}`);
+    if (colliding) throw new PackdeckError(`profile ${name} uses the same plugin as ${colliding}`, "INVALID_USAGE");
     seenProfiles.add(name);
     seenSlugs.set(slug, name);
 
-    if (!Array.isArray(item.members)) throw new PackdeckError(`profiles[${idx}].members must be a list`);
+    if (!Array.isArray(item.members)) throw new PackdeckError(`profiles[${idx}].members must be a list`, "INVALID_USAGE");
     const members: PortableProfileMember[] = item.members.map((rawMember, mIdx) => {
       const member = asPlainObject(rawMember, `profiles[${idx}].members[${mIdx}]`);
       rejectUnknownKeys(member, ALLOWED_MEMBER_KEYS, `profiles[${idx}].members[${mIdx}]`);
       const packId = expectString(member.packId, `profiles[${idx}].members[${mIdx}].packId`).trim();
-      if (!packId) throw new PackdeckError(`profiles[${idx}].members[${mIdx}].packId must not be empty`);
+      if (!packId) throw new PackdeckError(`profiles[${idx}].members[${mIdx}].packId must not be empty`, "INVALID_USAGE");
       assertPortableText(packId, `profiles[${idx}].members[${mIdx}].packId`);
       // Export leaves out what is installed in an agent's own folders; a member naming it would turn on whatever the
       // importing computer keeps under that name.
       if (isInstalledPackId(packId)) {
-        throw new PackdeckError(`profiles[${idx}].members[${mIdx}].packId names what one computer has installed, which a portable profile cannot carry`);
+        throw new PackdeckError(`profiles[${idx}].members[${mIdx}].packId names what one computer has installed, which a portable profile cannot carry`, "INVALID_USAGE");
       }
       const kind = member.kind;
       if (kind !== "skill" && kind !== "hook" && kind !== "agent" && kind !== "mcp" && kind !== "command") {
-        throw new PackdeckError(`profiles[${idx}].members[${mIdx}].kind must be skill, hook, agent, mcp, or command`);
+        throw new PackdeckError(`profiles[${idx}].members[${mIdx}].kind must be skill, hook, agent, mcp, or command`, "INVALID_USAGE");
       }
       const skillName = expectOptionalString(member.skillName, `profiles[${idx}].members[${mIdx}].skillName`);
       const relativePath = expectOptionalString(member.relativePath, `profiles[${idx}].members[${mIdx}].relativePath`);
@@ -1602,9 +1602,9 @@ export function parsePortableProfileBundle(input: string | unknown): PortablePro
   const tags: Record<string, string[]> = {};
   for (const [rawKey, rawValue] of Object.entries(rawTags)) {
     const key = rawKey.trim();
-    if (!key) throw new PackdeckError("profile bundle tags cannot contain empty keys");
+    if (!key) throw new PackdeckError("profile bundle tags cannot contain empty keys", "INVALID_USAGE");
     assertPortableText(key, `tags[${key}]`);
-    if (!Array.isArray(rawValue)) throw new PackdeckError(`tags[${key}] must be a list of strings`);
+    if (!Array.isArray(rawValue)) throw new PackdeckError(`tags[${key}] must be a list of strings`, "INVALID_USAGE");
     const list = rawValue.map((item, idx) => {
       const value = expectString(item, `tags[${key}][${idx}]`);
       assertPortableText(value, `tags[${key}][${idx}]`);
@@ -1620,7 +1620,7 @@ export function parsePortableProfileBundle(input: string | unknown): PortablePro
     rejectUnknownKeys(rawExcluded, new Set<string>(requiredFlags), "profile bundle excluded");
     for (const flag of requiredFlags) {
       if (rawExcluded[flag] !== true) {
-        throw new PackdeckError(`profile bundle excluded.${flag} must be true`);
+        throw new PackdeckError(`profile bundle excluded.${flag} must be true`, "INVALID_USAGE");
       }
     }
   }
@@ -1632,7 +1632,7 @@ export function parsePortableProfileBundle(input: string | unknown): PortablePro
     const nonNegativeInt = (value: unknown, label: string): number => {
       if (value === undefined) return 0;
       if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
-        throw new PackdeckError(`${label} must be a non-negative integer`);
+        throw new PackdeckError(`${label} must be a non-negative integer`, "INVALID_USAGE");
       }
       return value;
     };
@@ -2255,27 +2255,27 @@ export function applyPortableProfileImport(
   const preview = computeImportPreview(home, bundle, mode, reading, options.homes);
 
   if (options.digest !== undefined && options.digest !== preview.digest) {
-    throw new PackdeckError("profile import bundle changed since the preview was shown; preview it again");
+    throw new PackdeckError("profile import bundle changed since the preview was shown; preview it again", "CONFLICT");
   }
   if (!preview.canApply) {
     const clash = preview.profiles.find((p) => p.blockReason === "clash" && p.blockDetail);
-    if (clash) throw new PackdeckError(clash.blockDetail!);
+    if (clash) throw new PackdeckError(clash.blockDetail!, "CONFLICT");
     const activeBlocked = preview.profiles.filter((p) => p.blockReason === "active").map((p) => p.name);
     if (activeBlocked.length > 0) {
-      throw new PackdeckError(`turn off active profile(s) before importing changes: ${activeBlocked.join(", ")}`);
+      throw new PackdeckError(`turn off active profile(s) before importing changes: ${activeBlocked.join(", ")}`, "REFUSED");
     }
     const slugBlocked = preview.profiles.filter((p) => p.blockReason === "plugin-id").map((p) => p.name);
-    throw new PackdeckError(`profile name(s) conflict with an existing profile's plugin id: ${slugBlocked.join(", ")}`);
+    throw new PackdeckError(`profile name(s) conflict with an existing profile's plugin id: ${slugBlocked.join(", ")}`, "CONFLICT");
   }
   const picks = options.picks ?? {};
   for (const id of Object.keys(picks)) {
-    if (!preview.packChoices.some((choice) => choice.id === id)) throw new PackdeckError(`this import has no pack choice ${id}; preview it again`);
+    if (!preview.packChoices.some((choice) => choice.id === id)) throw new PackdeckError(`this import has no pack choice ${id}; preview it again`, "INVALID_USAGE");
   }
   const describeChoice = (choice: PackChoice) => `${choice.profile} (${choice.names.join(", ")}: ${choice.packs.join(" or ")})`;
   const unpicked = preview.packChoices.filter((choice) => picks[choice.id] === undefined);
-  if (unpicked.length > 0) throw new PackdeckError(`pick the pack that goes first before importing: ${unpicked.map(describeChoice).join("; ")}`);
+  if (unpicked.length > 0) throw new PackdeckError(`pick the pack that goes first before importing: ${unpicked.map(describeChoice).join("; ")}`, "REFUSED");
   for (const choice of preview.packChoices) {
-    if (!choice.packs.includes(picks[choice.id])) throw new PackdeckError(`${picks[choice.id]} is not one of the packs to pick from for ${describeChoice(choice)}`);
+    if (!choice.packs.includes(picks[choice.id])) throw new PackdeckError(`${picks[choice.id]} is not one of the packs to pick from for ${describeChoice(choice)}`, "INVALID_USAGE");
   }
   const ordered = (name: string, members: ProfileMember[]) =>
     orderForPicks(name, members, preview.packChoices.filter((choice) => choice.profile === name).map((choice) => ({
@@ -2293,7 +2293,7 @@ export function applyPortableProfileImport(
     const existing = profiles.find((profile) => profile.name === incoming.name);
     if (!existing) {
       const taken = profiles.find((profile) => pluginSlug(profile.name) === pluginSlug(incoming.name));
-      if (taken) throw new PackdeckError(`${incoming.name} uses the same plugin as ${taken.name}`);
+      if (taken) throw new PackdeckError(`${incoming.name} uses the same plugin as ${taken.name}`, "CONFLICT");
       const created: Profile = {
         name: incoming.name,
         members: ordered(incoming.name, sortMembers(incoming.members).map(portableMemberToLocal)),

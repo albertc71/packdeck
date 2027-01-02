@@ -8,8 +8,8 @@ import { PackdeckError } from "./store.ts";
 // Folders walked before a folder of files is refused as too deep or wide to be a build.
 const FOLDER_LIMIT = 400;
 
-function fail(message: string): never {
-  throw new PackdeckError(`invalid folder: ${message}`);
+function fail(message: string, code: "INVALID_USAGE" | "NOT_FOUND" | "REFUSED" | "CONFLICT" | "RUNTIME_ERROR" = "INVALID_USAGE"): never {
+  throw new PackdeckError(`invalid folder: ${message}`, code);
 }
 
 // Reads a folder an agent wrote as a build reply: every plain file under it, by its path relative to the folder.
@@ -28,9 +28,12 @@ export function readFolderFiles(folder: string): FilesReply["files"] {
     root = fs.lstatSync(folder);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    fail(`this computer cannot open the folder${typeof code === "string" && /^[A-Z0-9_]+$/.test(code) ? ` (${code})` : ""}`);
+    fail(
+      `this computer cannot open the folder${typeof code === "string" && /^[A-Z0-9_]+$/.test(code) ? ` (${code})` : ""}`,
+      code === "ENOENT" ? "NOT_FOUND" : "RUNTIME_ERROR",
+    );
   }
-  if (root.isSymbolicLink()) fail("the folder is a link; give the folder itself");
+  if (root.isSymbolicLink()) fail("the folder is a link; give the folder itself", "REFUSED");
   if (!root.isDirectory()) fail("not a folder");
   const found: { relative: string; size: number; ino: bigint; dev: bigint }[] = [];
   let folders = 0;
@@ -54,7 +57,7 @@ export function readFolderFiles(folder: string): FilesReply["files"] {
     }
   };
   visit(folder, "");
-  if (others > 0) fail("it holds a link or another entry that is not a plain file or folder; write plain files only");
+  if (others > 0) fail("it holds a link or another entry that is not a plain file or folder; write plain files only", "REFUSED");
   if (found.length === 0) fail("it holds no files");
   found.sort((left, right) => (left.relative < right.relative ? -1 : left.relative > right.relative ? 1 : 0));
   let total = 0;
@@ -79,7 +82,7 @@ export function readFolderFiles(folder: string): FilesReply["files"] {
 // file swapped for a link after the walk is refused, never read through. At most one byte past the measured size
 // is read.
 function readSame(full: string, item: { size: number; ino: bigint; dev: bigint }, index: number): Buffer {
-  const changed = (): never => fail(`files[${index}] changed while it was read`);
+  const changed = (): never => fail(`files[${index}] changed while it was read`, "CONFLICT");
   let handle: number;
   try { handle = fs.openSync(full, "r"); } catch { return changed(); }
   try {

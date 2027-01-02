@@ -2,6 +2,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { insideSource, resolveHarnessHomes, routeLeaf } from "./paths.ts";
+import type { CliErrorCode } from "./errors.ts";
 import { lostFolderSteps, waitingPath, type LostFolderStep } from "./plugin-writes.ts";
 import { resolveLinks, spellOut, stepsBack } from "./resolve-links.ts";
 import { isGone, walkSkillFolders, type DiscoverOptions } from "./skills.ts";
@@ -156,6 +157,10 @@ export function couldNotOpen(folder: ClosedFolder): string {
   if (folder.emptied) return `Packdeck found ${folder.path} empty`;
   if (folder.missing) return `Packdeck found ${folder.path} missing`;
   return `Packdeck could not open ${folder.path} (${folder.error.code})`;
+}
+
+export function closedFolderCliCode(folder: ClosedFolder): CliErrorCode {
+  return folder.record || folder.emptied || folder.missing ? "REFUSED" : "RUNTIME_ERROR";
 }
 
 export const isLeftOut = (target: string): boolean => leftOutAt(target) !== undefined;
