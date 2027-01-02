@@ -1358,3 +1358,233 @@ setInterval(() => {}, 1000);
     cleanup();
   }
 });
+
+test("refuses agent hooks (active, stashed, legacy stashed, explicit args, typeless prompt, TOML, and library) in preview, run, CLI, and guardrails without executing prompt text", async () => {
+  const { root, homes, env, cleanup } = makeTempEnv();
+  try {
+    const markerDir = path.join(root, "markers");
+    fs.mkdirSync(markerDir, { recursive: true });
+    const marker = (name: string) => path.join(markerDir, `${name}.txt`);
+    const touchCmd = (name: string) => `echo ran > ${JSON.stringify(marker(name))}`;
+
+    const guardScript = path.join(homes.claude, "hooks", "allow.mjs");
+    writeExecutableScript(guardScript, `${nodeLaunchLines}console.log(JSON.stringify({ decision: "allow" }));\n`);
+
+    const activePrompt = `Verify all tests pass; ${touchCmd("active")}`;
+    const upperPrompt = `Check style; ${touchCmd("upper")}`;
+    const cmdFieldPrompt = `Verify plan; ${touchCmd("cmd-field")}`;
+    const argsPrompt = `Verify build; ${touchCmd("args")}`;
+    const typelessPrompt = `Check diff; ${touchCmd("typeless")}`;
+    const toStashPrompt = `Check files; ${touchCmd("stashed")}`;
+    const legacyJsonPrompt = `Verify deploy; ${touchCmd("legacy-json")}`;
+    const tomlActivePrompt = `Verify shell; ${touchCmd("toml-active")}`;
+    const tomlStashPrompt = `Check output; ${touchCmd("toml-stashed")}`;
+    const legacyTomlPrompt = `Verify release; ${touchCmd("legacy-toml")}`;
+
+    const claudeSettings = path.join(homes.claude, "settings.json");
+    fs.writeFileSync(
+      claudeSettings,
+      JSON.stringify({
+        hooks: {
+          PreToolUse: [
+            { matcher: "Bash", hooks: [{ type: "agent", prompt: activePrompt }] },
+            { matcher: "Glob", hooks: [{ type: "AGENT", prompt: upperPrompt }] },
+            { matcher: "Grep", hooks: [{ type: "agent", command: cmdFieldPrompt }] },
+            { matcher: "Edit", hooks: [{ type: "agent", prompt: argsPrompt, args: ["--strict"] }] },
+            { matcher: "WebFetch", hooks: [{ prompt: typelessPrompt }] },
+            { matcher: "Write", hooks: [{ type: "prompt", prompt: "Check write safety" }] },
+            { matcher: "NotebookEdit", hooks: [{ type: "http", url: "http://127.0.0.1:9/hook", prompt: "ignored note" }] },
+            { matcher: "Read", hooks: [{ type: "command", command: `"${process.execPath}" "${guardScript}"` }] },
+          ],
+          PostToolUse: [
+            { matcher: "Write", hooks: [{ type: "agent", prompt: toStashPrompt }] },
+          ],
+        },
+      }, null, 2),
+    );
+
+    const grokToml = path.join(homes.grok, "config.toml");
+    fs.writeFileSync(
+      grokToml,
+      [
+        "[[hooks.PreToolUse]]",
+        'matcher = "Bash"',
+        `hooks = [{ type = "agent", command = ${JSON.stringify(tomlActivePrompt)} }]`,
+        "",
+        "[[hooks.PostToolUse]]",
+        'matcher = "Write"',
+        `hooks = [{ type = "AGENT", command = ${JSON.stringify(tomlStashPrompt)} }]`,
+        "",
+      ].join("\n"),
+    );
+
+    // Simulate disabled-hooks.json entries written before hookSnapshot recorded prompt.
+    fs.writeFileSync(
+      path.join(homes.packdeck, "disabled-hooks.json"),
+      JSON.stringify([
+        {
+          id: "claude:settings.json:Stop:11111111",
+          harness: "claude",
+          harnesses: ["claude"],
+          rootId: "claude",
+          sourceFile: claudeSettings,
+          format: "json",
+          event: "Stop",
+          matcher: "*",
+          entryJson: { type: "agent", prompt: legacyJsonPrompt },
+          groupIndex: 0,
+          hookIndex: 0,
+          removedGroup: true,
+          removedEvent: true,
+          removedHooksContainer: false,
+          beforeFileSha256: "0".repeat(64),
+          afterFileSha256: "1".repeat(64),
+          stashedAt: "2026-12-20T00:00:00.000Z",
+          hookSnapshot: { name: `Stop:*:${legacyJsonPrompt}`, kind: "command", command: legacyJsonPrompt },
+        },
+        {
+          id: "grok:config.toml:Stop:22222222",
+          harness: "grok",
+          harnesses: ["grok"],
+          rootId: "grok",
+          sourceFile: grokToml,
+          format: "toml",
+          event: "Stop",
+          matcher: "*",
+          tomlBlock: `[[hooks.Stop]]\nmatcher = "*"\nhooks = [{ type = "agent", command = ${JSON.stringify(legacyTomlPrompt)} }]\n`,
+          tomlSplice: "block",
+          removedGroup: true,
+          removedEvent: true,
+          beforeFileSha256: "2".repeat(64),
+          afterFileSha256: "3".repeat(64),
+          stashedAt: "2026-12-20T00:00:00.000Z",
+          hookSnapshot: { name: `Stop:*:${legacyTomlPrompt}`, kind: "command", command: legacyTomlPrompt },
+        },
+      ], null, 2),
+    );
+
+    const packDir = path.join(root, "agent-hook-pack");
+    fs.mkdirSync(path.join(packDir, ".claude-plugin"), { recursive: true });
+    fs.mkdirSync(path.join(packDir, "hooks"), { recursive: true });
+    fs.writeFileSync(path.join(packDir, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "agent-hook-pack", version: "1.0.0" }));
+    fs.writeFileSync(
+      path.join(packDir, "hooks", "hooks.json"),
+      JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "agent", prompt: `Verify; ${touchCmd("library")}` }] }] } }),
+    );
+
+    const engine = openTestEngine(homes, env);
+    engine.add(packDir, []);
+
+    const initial = engine.hooks();
+    const jsonToStash = initial.find((h) => h.rootId === "claude" && h.event === "PostToolUse")!;
+    const tomlToStash = initial.find((h) => h.rootId === "grok" && h.event === "PostToolUse")!;
+    engine.toggleHook(jsonToStash.id, false);
+    engine.toggleHook(tomlToStash.id, false);
+
+    const hooks = engine.hooks();
+    const agentCases = [
+      ["active JSON agent", hooks.find((h) => h.rootId === "claude" && h.matcher === "Bash")!, 60_000],
+      ["uppercase JSON AGENT", hooks.find((h) => h.rootId === "claude" && h.matcher === "Glob")!, 60_000],
+      ["JSON agent with command field", hooks.find((h) => h.rootId === "claude" && h.matcher === "Grep")!, 60_000],
+      ["JSON agent with explicit args", hooks.find((h) => h.rootId === "claude" && h.matcher === "Edit")!, 60_000],
+      ["typeless prompt-only hook", hooks.find((h) => h.rootId === "claude" && h.matcher === "WebFetch")!, 60_000],
+      ["stashed JSON agent", hooks.find((h) => h.rootId === "claude" && h.event === "PostToolUse" && h.stashed)!, 60_000],
+      ["legacy stashed JSON agent", hooks.find((h) => h.id === "claude:settings.json:Stop:11111111")!, 60_000],
+      ["active TOML agent", hooks.find((h) => h.rootId === "grok" && h.event === "PreToolUse")!, 5_000],
+      ["stashed TOML agent", hooks.find((h) => h.rootId === "grok" && h.event === "PostToolUse" && h.stashed)!, 600_000],
+      ["legacy stashed TOML agent", hooks.find((h) => h.id === "grok:config.toml:Stop:22222222")!, 600_000],
+    ] as const;
+
+    for (const [label, hook, expectedTimeoutMs] of agentCases) {
+      assert.ok(hook, `missing hook for ${label}`);
+      assert.equal(hook.prompt, true, `${label}: HookRecord must carry prompt: true`);
+      const preview = engine.previewHookTest(hook.id);
+      assert.equal(preview.runnable, false, `${label}: preview must not be runnable`);
+      assert.match(preview.refusedReason ?? "", /Agent hooks are evaluated by an LLM/, `${label}: refusedReason`);
+      assert.equal(preview.rawCommand, null, `${label}: rawCommand must be null`);
+      assert.equal(preview.resolvedCommand, null, `${label}: resolvedCommand must be null`);
+      assert.deepEqual(preview.argv, [], `${label}: argv must be empty`);
+      assert.equal(preview.useShell, false, `${label}: useShell must be false`);
+      assert.equal(preview.scriptPath, null, `${label}: scriptPath must be null`);
+      assert.equal(preview.scriptSha256, null, `${label}: scriptSha256 must be null`);
+      assert.equal(preview.timeoutMs, expectedTimeoutMs, `${label}: timeoutMs`);
+      assert.ok(preview.warnings.includes(preview.refusedReason!), `${label}: warning must include refusedReason`);
+      await assert.rejects(
+        () => engine.runHookTest(hook.id, { confirmed: true, previewHash: preview.previewHash }),
+        /Agent hooks are evaluated by an LLM/,
+        `${label}: runHookTest must refuse even with matching previewHash`,
+      );
+      assert.throws(
+        () => engine.saveHookGuardrail(hook.id, { name: "Block", expect: "deny", stdinJson: "{}" }),
+        /Agent hooks are evaluated by an LLM/,
+        `${label}: saveHookGuardrail must refuse`,
+      );
+    }
+
+    const libAgent = hooks.find((h) => h.sourceKind === "library")!;
+    const libPreview = engine.previewHookTest(libAgent.id);
+    assert.equal(libPreview.runnable, false);
+    assert.match(libPreview.refusedReason ?? "", /agent/i);
+    await assert.rejects(() => engine.runHookTest(libAgent.id, { confirmed: true, previewHash: libPreview.previewHash }));
+
+    for (const hook of [agentCases[0][1], agentCases[5][1], agentCases[6][1]]) {
+      const cliJson = runCli(["hooks", "test", hook.id, "--json"], env);
+      assert.equal(cliJson.status, 0, cliJson.stderr);
+      const parsed = JSON.parse(cliJson.stdout);
+      assert.equal(parsed.runnable, false);
+      assert.deepEqual(parsed.argv, []);
+      assert.equal(parsed.useShell, false);
+      assert.equal(parsed.resolvedCommand, null);
+      assert.match(parsed.refusedReason ?? "", /Agent hooks are evaluated by an LLM/);
+
+      const cliText = runCli(["hooks", "test", hook.id], env);
+      assert.equal(cliText.status, 0, cliText.stderr);
+      assert.doesNotMatch(cliText.stdout, /^\s+command:/m);
+      assert.doesNotMatch(cliText.stdout, /^\s+argv:/m);
+      assert.match(cliText.stderr, /^refused: Agent hooks are evaluated by an LLM/m);
+      assert.doesNotMatch(cliText.stderr, /Pass --run --preview-hash/);
+
+      const cliRun = runCli(["hooks", "test", hook.id, "--run", "--preview-hash", parsed.previewHash], env);
+      assert.notEqual(cliRun.status, 0);
+      assert.match(cliRun.stderr, /Agent hooks are evaluated by an LLM/);
+
+      const cliSave = runCli(["hooks", "test", hook.id, "--save-case", "Deny", "--expect", "deny", "--stdin", "{}"], env);
+      assert.notEqual(cliSave.status, 0);
+      assert.match(cliSave.stderr, /Agent hooks are evaluated by an LLM/);
+    }
+
+    const promptHook = hooks.find((h) => h.kind === "prompt")!;
+    const promptPreview = engine.previewHookTest(promptHook.id);
+    assert.equal(promptPreview.runnable, false);
+    assert.match(promptPreview.refusedReason ?? "", /Prompt hooks are evaluated by an LLM/);
+
+    const httpHook = hooks.find((h) => h.kind === "http")!;
+    const httpPreview = engine.previewHookTest(httpHook.id);
+    assert.equal(httpPreview.runnable, true);
+    assert.equal(httpPreview.httpRequest?.dryRun, true);
+
+    const cmdHook = hooks.find((h) => h.rootId === "claude" && h.matcher === "Read")!;
+    const cmdPreview = engine.previewHookTest(cmdHook.id);
+    assert.equal(cmdPreview.runnable, true);
+    const cmdRes = await engine.runHookTest(cmdHook.id, { confirmed: true, previewHash: cmdPreview.previewHash });
+    assert.equal(cmdRes.exitCode, 0);
+    assert.equal(cmdRes.verdict.kind, "allow");
+
+    const editedDoc = JSON.parse(fs.readFileSync(claudeSettings, "utf8"));
+    const readEntry = editedDoc.hooks.PreToolUse.find((g: { matcher?: string }) => g.matcher === "Read");
+    readEntry.hooks[0] = { type: "agent", prompt: readEntry.hooks[0].command };
+    fs.writeFileSync(claudeSettings, JSON.stringify(editedDoc, null, 2));
+    await assert.rejects(
+      () => engine.runHookTest(cmdHook.id, { confirmed: true, previewHash: cmdPreview.previewHash }),
+      /preview changed/i,
+    );
+    const afterEditPreview = engine.previewHookTest(cmdHook.id);
+    assert.equal(afterEditPreview.runnable, false);
+    assert.match(afterEditPreview.refusedReason ?? "", /Agent hooks are evaluated by an LLM/);
+
+    assert.deepEqual(fs.readdirSync(markerDir), [], "no agent hook prompt text may ever execute");
+    assert.equal(fs.existsSync(path.join(homes.packdeck, "approvals.json")), false);
+  } finally {
+    cleanup();
+  }
+});
