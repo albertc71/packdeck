@@ -12,7 +12,7 @@ import { EFFECTS, GROK_EFFECT } from '../src/apply.ts';
 import { CHECK_TIMEOUT_MS as STORAGE_CHECK_TIMEOUT_MS, openAccounts } from '../src/accounts.ts';
 import { skillsConfigValue } from '../src/toml-edit.ts';
 import { codexAccess, json, providerStandIn, token } from './provider-stand-in.ts';
-import { chooseFilter, chooseMenu, closePanel, confirmProfileImpact, confirmRestore, fixtures, itemPanel, markProfileConfirmed, nameProfile, openAgentSwitches, openItem, openPart, openProfile, panel, panelWindow, profileSwitch, profileTitle, reloadSteps, restoreButton, root, setup, showDetails, skillRow, tick, type Answer, waitForDom, waitForResults } from './panel-setup.ts';
+import { chooseFilter, chooseMenu, closePanel, confirmProfileImpact, confirmRestore, fixtures, holdColorClock, itemPanel, markProfileConfirmed, nameProfile, openAgentSwitches, openItem, openPart, openProfile, panel, panelWindow, profileSwitch, profileTitle, reloadSteps, restoreButton, root, setup, showDetails, skillRow, tick, type Answer, waitForDom, waitForResults } from './panel-setup.ts';
 
 const GROK = agentName('grok');
 
@@ -3406,6 +3406,7 @@ test('Ask names the Codex command that failed after its Switch off changed a pro
     const run = (command: string) => command === 'codex' && refused ? { code: 1, stdout: '', stderr: 'Error: failed to install plugin: disk quota exceeded' } : { code: 0, stdout: '', stderr: '' };
     return { homes, agy: () => null, registerWithCli: true, runner: { run } };
   });
+  holdColorClock(doc);
   const wait = (label: string, ready: () => unknown) => until(label, ready, 10 * STORAGE_CHECK_TIMEOUT_MS);
   requests['packdeck.profile.create']({ name: 'Testing' });
   requests['packdeck.profile.add']({ name: 'Testing', pack: 'installed:codex', skill: 'tdd' });
@@ -3456,6 +3457,7 @@ const pressCtrlJ = (doc: Document) => doc.defaultView!.dispatchEvent(new doc.def
 
 test('Ctrl+J docks Ask Packdeck beside every view; a sent answer shows its change card, Apply changes the list and Undo takes it back', async t => {
   const { requests, doc, dir, button, nav, until, type } = await studioWith(t, undefined, withReplyFile);
+  holdColorClock(doc);
   const wait = (label: string, ready: () => unknown) => until(label, ready, 10 * STORAGE_CHECK_TIMEOUT_MS);
   const dock = () => doc.querySelector('[aria-label="Ask Packdeck dock"]');
   const inDock = (selector: string) => dock()?.querySelector(selector) ?? null;

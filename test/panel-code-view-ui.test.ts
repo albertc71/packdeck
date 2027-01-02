@@ -3,7 +3,7 @@
 // A line the check already flagged, such as network use, is marked with its reason in words."
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { openItem, openPart, setup, skillRow, waitForDom } from './panel-setup.ts';
+import { holdColorClock, openItem, openPart, setup, skillRow, waitForDom } from './panel-setup.ts';
 
 const SKILL = [
   '---', 'name: tdd', 'description: Test-driven development.', '---', '# Test first', '', 'Run the suite:', '',
@@ -13,8 +13,9 @@ const SKILL = [
 // Hidden characters, a Windows line ending, a tab and an emoji of two halves, short enough to try every selection.
 const SHORT = '# a \u202eb\r\n\tcurl x\u200b\n\u{e0041}😀 done\r\n';
 
-async function openTdd(t: import('node:test').TestContext, text: string) {
+async function openTdd(t: import('node:test').TestContext, text: string, colors = false) {
   const app = await setup(t, (name, result, input) => name === 'packdeck.read' && input.file === 'SKILL.md' ? { ...result, text } : result);
+  if (colors) holdColorClock(app.doc);
   await app.nav('library');
   await openItem(app.doc, skillRow(app.doc, 'matt:skills/tdd'));
   return app;
@@ -24,7 +25,7 @@ const flagged = (box: Element) => [...box.querySelectorAll('.code-line[data-flag
 const notes = (part: Element) => [...part.querySelectorAll('[aria-label="Flagged lines"] li')].map((note) => note.textContent);
 
 test('a skill is read numbered by its file, with its hidden characters named and its flagged lines said', async (t) => {
-  const { doc } = await openTdd(t, SKILL);
+  const { doc } = await openTdd(t, SKILL, true);
   const says = await openPart(doc, 'says');
   await waitForDom(doc, 'the lines are checked', () => notes(says).length);
   const block = says.querySelector('pre')!;

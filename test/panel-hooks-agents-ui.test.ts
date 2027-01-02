@@ -11,7 +11,7 @@ import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { homesFromEnv } from "../src/paths.ts";
 import { loadProfiles, loadTags } from "../src/store.ts";
-import { chooseFilter, chooseMenu, closePanel, itemPanel, openItem, openPart, openProfile, panelWindow, tick, waitForDom, waitForResults } from "./panel-setup.ts";
+import { chooseFilter, chooseMenu, closePanel, holdColorClock, itemPanel, openItem, openPart, openProfile, panelWindow, tick, waitForDom, waitForResults } from "./panel-setup.ts";
 
 function writeSkill(dir: string, name: string, description: string) {
   fs.mkdirSync(dir, { recursive: true });
@@ -359,6 +359,7 @@ test("An empty skills list still leads to Hooks and Subagents", async (t) => {
 
 test("A hook's panel supports a hash-bound yes, taking it back and an interactive Test Run without auto-run or approval mutation", async (t) => {
   const { doc, packdeckHome, nav, type, selectOption, calls, idle } = await setupHub(t);
+  holdColorClock(doc);
 
   nav("skills");
   doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:hooks"]')!.click();
@@ -629,6 +630,7 @@ test("Hook Test Run refuses a Claude Code agent hook, hides Saved guardrails and
 
 test("A subagent's panel shows frontmatter, model, tools, raw prompt and toggles Grok natively and Claude via quarantine", async (t) => {
   const { doc, grokHome, claudeHome, nav, idle } = await setupHub(t);
+  holdColorClock(doc);
 
   nav("skills");
   doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:agents"]')!.click();

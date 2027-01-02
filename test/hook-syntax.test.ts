@@ -1,14 +1,16 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { codeLines, languageOf } from "../desktop/src/panel/code/text.ts";
 
-// The highlighter stops coloring after 200 ms; with the clock held, a busy computer cannot change what is colored.
-performance.now = () => 0;
+// The highlighter stops coloring after 200 ms. A test of the colors holds its clock, so a busy computer cannot change
+// what is colored.
+const holdClock = (t: TestContext) => t.mock.method(performance, "now", () => 0);
 const pieces = (text: string, path: string) => codeLines(text, languageOf(path, text)).flat();
 const colored = (text: string, path: string) => pieces(text, path).filter(({ kind }) => kind).map(({ kind, text }) => [kind, text]);
 
 // Intent: the hook Inspector should distinguish JSON keys and values, and script syntax, without rewriting either source.
-test("hook source distinguishes syntax even when strings contain comment markers", () => {
+test("hook source distinguishes syntax even when strings contain comment markers", (t) => {
+  holdClock(t);
   assert.deepEqual(colored(String.raw`{"command": "node \"~/hooks/check.mjs\"", "timeout": 10, "async": true}`, "settings.json"), [
     ["function", '"command"'], ["string", String.raw`"node \"~/hooks/check.mjs\""`], ["function", '"timeout"'], ["number", "10"], ["function", '"async"'], ["keyword", "true"],
   ]);
@@ -19,7 +21,8 @@ test("hook source distinguishes syntax even when strings contain comment markers
 });
 
 // A shell glob in a hook used to color every command after it as a block comment.
-test("hook comments follow the file or its interpreter, not operators in another language", () => {
+test("hook comments follow the file or its interpreter, not operators in another language", (t) => {
+  holdClock(t);
   const shell = "for file in scripts/*; do echo $#; exit 2; done # stop";
   for (const [path, code] of [["guard.sh", shell], ["guard", "#!/usr/bin/env bash\n" + shell]]) {
     const found = pieces(code, path);
@@ -35,7 +38,8 @@ test("hook comments follow the file or its interpreter, not operators in another
 });
 
 // A hook script is often named for no language, or for another one than its first line hands it to.
-test("a hook's source is colored by its interpreter, else by its ending", () => {
+test("a hook's source is colored by its interpreter, else by its ending", (t) => {
+  holdClock(t);
   const comments = (text: string, path: string) => pieces(text, path).filter((piece) => piece.kind === "comment").map((piece) => piece.text);
   for (const path of ["guard.pyw", "guard.dash", "guard.ksh", "guard.fish", "guard.pl"]) assert.deepEqual(comments("exit 2 # stop", path), ["# stop"], path);
   for (const line of ["#!/usr/bin/env python3", "#!/usr/bin/perl -w", "#!/bin/ksh", "#!/usr/bin/env -S bash -e"]) {

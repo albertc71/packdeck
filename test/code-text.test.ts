@@ -10,6 +10,10 @@ const HIDDEN = ['\r', '\u202e', '\u200b', '\ufeff', '\u00ad', '\u0000', '\u2028'
 // What opens, closes or breaks a token in the languages above, and each kind of hidden character.
 const FRAGMENTS = ['a', ' ', '\n', '\r\n', '\t', '"', "'", '#', '$x', '`', '```', '{', '}', ':', '<<E\n', '/*', '\\', '<!--', 'https://a.test', '\ufe0f', ...HIDDEN];
 
+// The highlighter stops coloring after 200 ms. A test of the colors holds its clock, so a busy computer cannot change
+// what is colored.
+const holdClock = (t: TestContext) => t.mock.method(performance, 'now', () => 0);
+
 const readBack = (lines: Piece[][]) => lines.flat().map((piece) => piece.hidden === undefined ? piece.text : String.fromCodePoint(piece.hidden)).join('');
 
 test('every short text reads back exactly in every language, with each hidden character named', () => {
@@ -32,7 +36,8 @@ test('every short text reads back exactly in every language, with each hidden ch
   }
 });
 
-test('a color boundary inside a hidden character moves nothing after it', () => {
+test('a color boundary inside a hidden character moves nothing after it', (t) => {
+  holdClock(t);
   // The Ruby grammar ends a token between the two halves of the tag character here.
   const text = '":$\u{e0041}\nputs "b"\u200b\n';
   const lines = codeLines(text, 'ruby');
@@ -81,7 +86,8 @@ test('a preview cuts no character in half, and a short text loses nothing', () =
   assert.equal(previewStart(`${'x'.repeat(499)}\ud800tail`), `${'x'.repeat(499)}\ud800`);
 });
 
-test('a script is colored by what its words are', () => {
+test('a script is colored by what its words are', (t) => {
+  holdClock(t);
   const kinds = (text: string, lang: Lang) => Object.fromEntries(codeLines(text, lang).flat().filter((piece) => piece.kind).map((piece) => [piece.text.trim(), piece.kind]));
   const shell = kinds('#!/bin/sh\n# check\nif [ -n "$1" ]; then curl -s https://a.test; fi\n', 'bash');
   assert.equal(shell['# check'], 'comment');
@@ -94,10 +100,6 @@ test('a script is colored by what its words are', () => {
   assert.equal(settings['"npx"'], 'string');
   assert.equal(settings['3'], 'number');
 });
-
-// The highlighter stops coloring after 200 ms. A test of the colors holds its clock, so a busy computer cannot change
-// what is colored.
-const holdClock = (t: TestContext) => t.mock.method(performance, 'now', () => 0);
 
 test('a script of many parts keeps its text, and its colors past the first part', (t) => {
   holdClock(t);
@@ -158,7 +160,9 @@ test('output that holds no code or JSON has no colors', (t) => {
   assert.deepEqual(colored('[ ] rename "a" to "b"\n[x] run the 2 checks\n[INFO] "done" after 5 s\n'), []);
   // What a hook prints after its JSON answer stays plain, on the same line and on the next.
   const json = '{"hookSpecificOutput": {"permissionDecision": "allow"}}';
-  assert.deepEqual(colored(`${json} checked "rm" in 5 ms\nskipped "git" and 2 others\n`), colored(json));
+  assert.deepEqual(colored(`${json} checked "rm" in 5 ms\nskipped "git" and 2 others\n`), [
+    ['"hookSpecificOutput"', 'function'], ['"permissionDecision"', 'function'], ['"allow"', 'string'],
+  ]);
 });
 
 test('a very large or long-lined text stays plain', () => {
