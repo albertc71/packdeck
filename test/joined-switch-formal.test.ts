@@ -419,13 +419,13 @@ test("a refused switch names the skill that the profile's plugin did not hold be
   assert.deepEqual(steps(refusal), [reload("claude"), reload("codex")].sort(), refusal);
 });
 
-// A switch writes what the library says of its other skills too, here of one that Claude Code's settings no longer had off.
-test("a refused switch names the other skill whose setting it wrote and could not put back", (t) => {
-  const lab = library(t, false), state = path.join(lab.homes.packdeck, "state.json"), move = fs.renameSync;
-  lab.open().skillSwitch("sql-review", false);
-  const { skillOverrides, ...rest } = JSON.parse(fs.readFileSync(lab.settings, "utf8"));
-  assert.equal(skillOverrides["sql-review"], "off");
-  fs.writeFileSync(lab.settings, `${JSON.stringify(rest)}\n`);
+// A switch writes what Packdeck saved of every other skill too, here of one that Claude Code's settings no longer had off.
+for (const [other, from] of [["sql-review", "the library"], ["code-review", "Claude Code's own folder"]]) test(`a refused switch names the other skill whose setting it wrote and could not put back, one in ${from}`, (t) => {
+  const own = other === "code-review", lab = library(t, own), state = path.join(lab.homes.packdeck, "state.json"), move = fs.renameSync;
+  lab.open().skillSwitch(other, false, ...(own ? ["installed:claude", { harness: "claude" as const }] as const : []));
+  const { skillOverrides: { [other]: was, ...others }, ...rest } = JSON.parse(fs.readFileSync(lab.settings, "utf8"));
+  assert.equal(was, "off");
+  fs.writeFileSync(lab.settings, `${JSON.stringify({ ...rest, skillOverrides: others })}\n`);
   const before = lab.loads();
   const mock = t.mock.method(fs, "renameSync", ((from: fs.PathLike, to: fs.PathLike) => {
     if (to !== state || lab.loads()[SHARED].claude !== "off") return move(from, to);
@@ -438,9 +438,71 @@ test("a refused switch names the other skill whose setting it wrote and could no
   try { lab.open().skillSwitch(SHARED, false); } catch (error) { refusal = (error as Error).message; }
   assert.match(refusal, /settings\.json changed before rollback/);
   const now = lab.loads();
-  assert.deepEqual(NAMES.filter((name) => !isDeepStrictEqual(now[name], before[name])), [SHARED, "sql-review"], refusal);
-  assert.deepEqual([...new Set(told(refusal))].sort(), [SHARED, "sql-review"], refusal);
+  assert.deepEqual(NAMES.filter((name) => !isDeepStrictEqual(now[name], before[name])), [SHARED, other], refusal);
+  assert.deepEqual([...new Set(told(refusal))].sort(), [SHARED, other].sort(), refusal);
   assert.deepEqual(steps(refusal), [reload("claude")], refusal);
+});
+
+// A plugin has one folder for lint:sql and lint-sql, as Windows allows no colon in a name, and the first that is on gets it.
+// A profile refuses a second such skill, and a second of one name, but takes one that turns up in a folder it holds whole.
+// Once the first goes off the second takes its place: the folder stays, and only the skill in it is another one.
+for (const [names, first] of [["two names", "lint:sql"], ["one name", "lint-sql"]]) test(`a refused switch names the skills that changed places in one folder of a plugin: ${names}`, (t) => {
+  const lab = library(t, true), state = path.join(lab.homes.packdeck, "state.json"), { mkdirSync, renameSync } = fs, engine = lab.open();
+  const source = path.join(lab.root, "work", "lint"), [held, more] = ["skills", "more"].map((folder) => path.join(lab.root, ".deepseek", folder));
+  const write = (folder: string, name: string, way: number) => {
+    fs.mkdirSync(folder, { recursive: true });
+    fs.writeFileSync(path.join(folder, "SKILL.md"), `---\nname: ${name}\ndescription: Checks a query, way ${way}\n---\n\nRead the schema first.\n`);
+  };
+  // The first is in an agent's folder and the library, or only in a folder of the added agent.
+  const shared = first === "lint:sql";
+  for (const folder of shared ? [path.join(source, "skills"), lab.cursor] : [more]) write(path.join(folder, "sql"), first, 0);
+  write(path.join(held, "explain"), "explain-sql", 2);
+  const skills = [held, more].map((folder) => ({ path: `~/.deepseek/${path.basename(folder)}`, switch: "quarantine" as const }));
+  engine.plugins.apply({ operations: [{ op: "add", id: "agent:deepseek", manifest: { id: "deepseek", name: "DeepSeek Harness", reload: "open a fresh session", skills } }] });
+  const id = shared ? engine.add(source).id : "installed:agent-deepseek-1";
+  engine.scan();
+  for (const pack of [id, "installed:agent-deepseek-0"]) engine.addToProfile("Daily", pack);
+  write(path.join(held, "sql"), "lint-sql", 1);
+  engine.scan();
+  const own = path.join(lab.homes.packdeck, "generated", "marketplace", "plugins", "pd-daily");
+  const way = (plugin: string, agent: HarnessId) => ["skills", `${agent}-skills`].map((root) => path.join(plugin, root, "lint-sql", "SKILL.md")).filter((file) => fs.existsSync(file))
+    .map((file) => /way \d/.exec(fs.readFileSync(file, "utf8"))![0]).join();
+  const ways = () => ({ codex: way(own, "codex"), grok: way(path.join(lab.homes.grok, "plugins", "pd-daily"), "grok") });
+  assert.deepEqual(ways(), { codex: "way 0", grok: "way 0" });
+  // The record cannot be saved, and then Packdeck's own copy of the plugin cannot be written again.
+  let refused = false;
+  t.mock.method(fs, "renameSync", ((from: fs.PathLike, to: fs.PathLike) => {
+    if (refused || to !== state || ways().codex !== "way 1") return renameSync(from, to);
+    refused = true;
+    throw fault();
+  }) as never);
+  t.mock.method(fs, "mkdirSync", ((folder: fs.PathLike, options?: fs.MakeDirectoryOptions) => {
+    if (refused && path.basename(String(folder)) === "pd-daily.next") throw fault();
+    return mkdirSync(folder, options);
+  }) as never);
+  let refusal = "";
+  try { lab.open().skillSwitch(first, false, shared ? undefined : id); } catch (error) { refusal = (error as Error).message; }
+  t.mock.restoreAll();
+  assert.deepEqual(ways(), { codex: "way 1", grok: "way 0" }, refusal);
+  assert.deepEqual([...new Set(told(refusal))].sort(), [...new Set([first, "lint-sql"])].sort(), refusal);
+  assert.deepEqual(steps(refusal), [reload("claude"), reload("codex")].sort(), refusal);
+});
+
+// Without the record of what is off nothing can go back or be looked at, so each skill that the switch moved is named.
+test("a refused switch names the skills it could not look at again, one inside another too", (t) => {
+  const lab = library(t, false, true), { run, first } = switches["a shared name on, around a skill that is on"];
+  first?.(lab.open());
+  let damaged = false;
+  const engine = lab.open(undefined, (file) => {
+    if (damaged) return;
+    damaged = true;
+    fs.appendFileSync(file, "\n");
+    fs.writeFileSync(path.join(lab.homes.packdeck, "disabled", "manifest.json"), "{");
+  });
+  assert.throws(() => run(engine), (error: Error) => {
+    assert.deepEqual(/could not check whether it switched (.+?) back/.exec(error.message)?.[1].split(" and ").sort(), [INNER, SHARED], error.message);
+    return true;
+  });
 });
 
 // Intent: the maintainer's ruling that a skill whose folder links to another is locked, and may be switched off after a

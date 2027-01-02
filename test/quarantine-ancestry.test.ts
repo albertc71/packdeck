@@ -376,3 +376,68 @@ for (const refused of ["its record cannot be saved", "what follows its record fa
   assert.equal(read(path.join(group, "notes")), text("notes", "release"));
   assert.deepEqual(loadQuarantine(homes.packdeck).map(({ name }) => name).sort(), ["release", "triage"]);
 });
+
+// Until the switch is over, Packdeck keeps the folders that the inner skill was in beside the skill around it. Somebody
+// can put others in their place meanwhile, which must stay as they are, as must what a link there leads to.
+const other = (folder: string) => { fs.renameSync(folder, `${folder}-before`); fs.cpSync(`${folder}-before`, folder, { recursive: true }); };
+const linked = (folder: string, to: string) => { fs.renameSync(folder, `${folder}-before`); fs.symlinkSync(to, folder, linkType); };
+const around = "the skill around it holds a link", fresh = "the kept folder holds a new one";
+const swaps: Record<string, (shell: string, own: string, elsewhere: string) => string> = {
+  "the kept folder is another one": (shell) => { other(shell); return shell; },
+  "the kept folder is a link": (shell, _, elsewhere) => { linked(shell, elsewhere); return shell; },
+  "the kept folder holds another one": (shell) => { other(path.join(shell, "ops")); return path.join(shell, "ops"); },
+  "the kept folder holds a link": (shell, _, elsewhere) => { linked(path.join(shell, "ops"), path.join(elsewhere, "ops")); return path.join(shell, "ops"); },
+  [fresh]: (shell) => { fs.mkdirSync(path.join(shell, "ops", "drafts")); return shell; },
+  [around]: (_, own, elsewhere) => { linked(path.join(own, "ops"), path.join(elsewhere, "ops")); return path.join(own, "ops"); },
+};
+for (const [what, swap] of Object.entries(swaps)) for (const moment of ["its record cannot be saved", "what follows its record fails", "it goes back off", "it went through"]) {
+  // By the last two only the kept folder is still to be used, and a new one in it can go back with it.
+  if (what === around && moment.startsWith("it ") || what === fresh && moment !== "it went through") continue;
+  test(`a switch back on around a skill that is on leaves alone and names what somebody put there: ${what} when ${moment}`, (t) => {
+    const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-swapped-")));
+    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+    const homes = defaultHomes(base);
+    const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [base], registerWithCli: false });
+    const own = path.join(homes.skillRoots.find((r) => r.id === "cursor")!.path, "triage"), elsewhere = path.join(base, "elsewhere");
+    const turn = (relativePath: string, enabled: boolean) => engine.toggleInstalledSkill({ packId: "installed:cursor", relativePath, harness: "cursor", enabled });
+    skill(own, "triage", "support");
+    skill(path.join(own, "ops", "notes"), "notes", "release");
+    skill(path.join(path.dirname(own), "release"), "release", "release");
+    skill(path.join(elsewhere, "ops", "notes"), "notes", "sales");
+    fs.mkdirSync(path.join(elsewhere, "drafts"));
+    for (const [place, enabled] of [["release", false], ["triage/ops/notes", false], ["triage", false], ["triage/ops/notes", true]] as const) turn(place, enabled);
+    // Every folder and file beside the skills and in the folder a link leads to, each with what makes it the same one.
+    const all = () => [path.dirname(own), elsewhere].flatMap((root) => (fs.readdirSync(root, { recursive: true }) as string[]).map((name) => path.join(root, name)))
+      .map((file) => `${file} ${fs.lstatSync(file, { bigint: true }).ino}`).sort();
+    const rename = fs.renameSync, held = loadQuarantine(homes.packdeck).find(({ name }) => name === "triage")!.quarantinePath;
+    let saved = false, failed = false, swapped = "", left: string[] = [];
+    const arrive = () => {
+      mock.mock.restore();
+      const shell = fs.readdirSync(path.dirname(own)).find((name) => name.startsWith(".packdeck-merge-"))!;
+      swapped = swap(path.join(path.dirname(own), shell), own, elsewhere);
+      left = all();
+    };
+    const mock = t.mock.method(fs, "renameSync", (from: string, to: string) => {
+      const record = to === path.join(homes.packdeck, "disabled", "manifest.json");
+      if (!failed && moment !== "it went through" && (moment === "its record cannot be saved" ? record : saved)) {
+        failed = true;
+        if (moment !== "it goes back off") arrive();
+        throw new Error("no space left");
+      }
+      rename(from, to);
+      saved ||= record;
+      if (moment === "it went through" ? saved : to === held) arrive();
+    });
+    assert.throws(() => turn("triage", true), (error: Error) => {
+      assert.ok(error.message.includes(what === fresh ? `removal of ${swapped} did not finish` : `${swapped} is no longer the folder that held the skills inside triage`), error.message);
+      assert.match(error.message, moment === "it went through" ? /triage is switched on at/ : moment === "it goes back off" ? /no space left.*could not switch notes back/ : /no space left.*could not switch triage( and notes)? back/);
+      return true;
+    });
+    // With nothing wrong in it, the kept folder can go.
+    const stays = (file: string) => what !== around || !file.includes(".packdeck-merge-");
+    assert.deepEqual(all().filter(stays), left.filter(stays));
+    const off = moment === "it goes back off";
+    assert.equal(read(off ? held : own), text("triage", "support"));
+    assert.equal(loadQuarantine(homes.packdeck).some(({ name }) => name === "triage"), off || moment === "its record cannot be saved");
+  });
+}

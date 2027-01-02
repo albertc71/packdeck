@@ -1589,14 +1589,22 @@ export function openEngine(options: EngineOptions) {
   };
   // The skill folders in the plugin of each profile that is on, by the agent that loads them from there: Claude Code and
   // Codex take theirs from Packdeck's own copy, and Grok Build terminal has one in its own folder. A folder that cannot be
-  // read holds none, as a switch must not stop for it here.
-  const inPlugins = (missing: ReadonlySet<HarnessId>) => loadProfiles(options.home).filter(({ on }) => on).flatMap(({ name }) => {
+  // read holds none, as a switch must not stop for it here. Two skills can have one folder there, as lint:sql and lint-sql
+  // do, and the first that is on gets it. So its text says which it holds, by its name or whole when several have that name.
+  const inPlugins = (skills: SkillRecord[], missing: ReadonlySet<HarnessId>) => loadProfiles(options.home).filter(({ on }) => on).flatMap(({ name, members }) => {
     const slug = pluginSlug(name), own = path.join(options.home, "generated", "marketplace", "plugins", slug);
+    const held = skills.filter(({ packId }) => members.some((member) => member.packId === packId));
+    const holds = (directory: string, folder: string) => {
+      let text = "";
+      try { text = readSkillText({ directory }).toString("utf8"); } catch {}
+      const name = frontmatter(text, "name") ?? skills.find((skill) => skillLinkName(skill.name) === folder)?.name ?? folder;
+      return { folder, name, ...(held.filter((skill) => skill.name === name).length > 1 ? { text } : {}) };
+    };
     const copies: Array<[HarnessId, string]> = [["claude", own], ["codex", own], ["grok", path.join(options.homes.grok, "plugins", slug)]];
     return copies.filter(([harness]) => !missing.has(harness)).flatMap(([harness, copy]) => ["skills", `${harness}-skills`].flatMap((root) => {
       let folders: string[] = [];
       try { folders = fs.readdirSync(path.join(copy, root)); } catch {}
-      return folders.filter((folder) => fs.existsSync(path.join(copy, root, folder, "SKILL.md"))).map((folder) => ({ slug, harness, folder }));
+      return folders.filter((folder) => fs.existsSync(path.join(copy, root, folder, "SKILL.md"))).map((folder) => ({ slug, harness, ...holds(path.join(copy, root, folder), folder) }));
     }));
   });
   // Which agents load each of these skills and what Packdeck's own records say of it, as the files are now. The skill is
@@ -3205,10 +3213,10 @@ export function openEngine(options: EngineOptions) {
       // A folder is put back around the skills already in it, so those move too and a failure can leave them elsewhere.
       const around = quarantineOps.flatMap((op) => (op.enabled && op.originalPath ? [op.originalPath] : []));
       for (const skill of allPackSkills) if (around.some((folder) => isStrictDescendant(skill.directory, folder))) asked.add(skill);
-      // A switch writes the settings of the library's other skills too, and a profile's plugin whole, so a failure can leave
-      // any of those switched, or a skill in a plugin that did not hold it before.
-      const watched = [...new Set([...asked, ...allPackSkills.filter(({ packId }) => !packId.startsWith("installed:"))])];
-      const standings = () => ({ skills: standing(watched, missing), plugins: inPlugins(missing) });
+      // A switch writes the saved settings of every other skill too, and a profile's plugin whole, so a failure can leave any
+      // of those switched, or a skill in a plugin that did not hold it before.
+      const watched = [...new Set([...asked, ...allPackSkills])];
+      const standings = () => ({ skills: standing(watched, missing), plugins: inPlugins(watched, missing) });
       const before = standings();
       let rescanned = false;
       // Restore outer skills before skills inside them using their live originalPath (not quarantinePath or symlinkTarget)
@@ -3366,11 +3374,7 @@ export function openEngine(options: EngineOptions) {
         const kept = before.skills.map((was, index) => ({ was, is: now?.skills[index] })).filter(({ was, is }, index) => now ? !isDeepStrictEqual(was, is) : index < asked.size);
         const missingFrom = (some: typeof before.plugins, all: typeof before.plugins) => some.filter((one) => !all.some((other) => isDeepStrictEqual(one, other)));
         const moved = now ? [...missingFrom(before.plugins, now.plugins), ...missingFrom(now.plugins, before.plugins)] : [];
-        const named = (folder: string) => {
-          const names = watched.filter(({ name }) => skillLinkName(name) === folder).map(({ name }) => name);
-          return names.length > 0 ? names : [folder];
-        };
-        const held = nameList.format(new Set([...kept.map(({ was }) => was.name), ...moved.flatMap(({ folder }) => named(folder))]));
+        const held = nameList.format(new Set([...kept.map(({ was }) => was.name), ...moved.map(({ name }) => name)]));
         if (failures.length === 1 && !settled && !held) throw error;
         const reloads = registry().specs.filter((spec) => !options.homes.inactiveAgents?.includes(spec.id) && (moved.some(({ harness }) => harness === spec.id) ||
           kept.some(({ was, is }) => is && is.readers.includes(spec.id) !== was.readers.includes(spec.id)))).map(reloadLine);
