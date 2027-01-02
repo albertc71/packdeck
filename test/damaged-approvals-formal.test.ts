@@ -14,6 +14,8 @@
 //   left out, and texts that are no JSON. The error and one refused change are checked on every damage. A damaged file
 //   reads the same whatever is wrong inside it, so every view and change is checked on each damage of the file as a whole.
 //   A switch under way is one hook, or two in two settings files, the file damaged before the first or the second is written.
+//   Identical hooks are two, one of them off, in the settings of three agents, and the file is also damaged for every run of
+//   the reads that one view or change of their saved guardrails makes of it.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -27,7 +29,8 @@ import { saveApprovals, type Approval } from "../src/approvals.ts";
 import { openEngine } from "../src/engine.ts";
 import { formatLoadoutText } from "../src/loadout.ts";
 import { claudeJsonPath } from "../src/mcp.ts";
-import type { StashedHookEntry } from "../src/types.ts";
+import type { Homes } from "../src/paths.ts";
+import type { HookRecord, StashedHookEntry } from "../src/types.ts";
 import { closed, passesThrough } from "./agent-folders.ts";
 import { readsEverything } from "./deny-read.ts";
 import { ADVICE, damageCases, hookedLibrary, whole } from "./hooked-library.ts";
@@ -485,77 +488,168 @@ test("bounded check: a hook switch that finds disabled-hooks.json damaged on its
   assert.deepEqual([notices.length, JSON.parse(claude), codex, fs.readFileSync(stash, "utf8")], [2, { hooks: remind }, off[1], text], notices.join("\n"));
 });
 
-// docs/library.md: whose a saved guardrail of a hook in an agent's settings is stays unknown while disabled-hooks.json is
-// damaged, as it may belong to an identical hook that is off. Only those are kept back, in every view and every change.
-test("bounded check: beside a damaged disabled-hooks.json no hook shows, runs or changes a saved guardrail that may be an identical hook's, and every other hook's works", async (t) => {
-  const { root, engine, homes, claudeSettings, at, files, part, remind } = library(t);
-  const script = (name: string, does = "process.exit(0);") => {
+// docs/library.md: whose a saved guardrail of a hook is stays unknown while disabled-hooks.json, where the hook goes when it is
+// off, is damaged, as it may belong to an identical hook that is off. Only those are kept back, in every view and every change.
+const before = (command: string, matcher = "Bash") => ({ matcher, hooks: [{ type: "command", command }] });
+const namedGroup = (command: string) => JSON.stringify({ guard: { enabled: true, PreToolUse: [before(command, "run_command")] } });
+// Where hooks are that Packdeck moves to disabled-hooks.json, with a file there that runs these commands before a tool.
+const MOVED: Record<string, (homes: Homes, commands: string[]) => [file: string, text: string]> = {
+  "Claude Code's settings": (homes, commands) => {
+    const file = path.join(homes.claude, "settings.json"), settings = JSON.parse(fs.readFileSync(file, "utf8")) as { hooks: object };
+    return [file, JSON.stringify({ ...settings, hooks: { ...settings.hooks, PreToolUse: commands.map((command) => before(command)) } })];
+  },
+  "Grok Build's settings": (homes, commands) => [path.join(homes.grok, "config.toml"), commands.map((command) => `[[hooks.PreToolUse]]\nmatcher = "Bash"\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(command)}\n`).join("\n")],
+  "Antigravity's file without named groups": (homes, commands) => [path.join(homes.gemini, "hooks.json"), JSON.stringify({ hooks: { PreToolUse: commands.map((command) => before(command, "run_command")) } })],
+};
+// Two identical hooks on one event, then two others, and a hook on that event in one of Antigravity's named groups when its
+// file holds those.
+function identicalHooks(t: TestContext, where: string) {
+  const found = library(t);
+  const { root, engine, homes, at } = found;
+  const stash = at(STASH), flag = path.join(root, "damage"), ran = path.join(root, "ran"), [, text] = both[1].damaged.at(-1)!;
+  // Each runs a copy of one script, which damages the record once asked to, with its bytes, and so each hook's ID, as they were.
+  const script = `import fs from "node:fs";\nif (fs.existsSync(${JSON.stringify(flag)})) {\n  fs.writeFileSync(${JSON.stringify(stash)}, ${JSON.stringify(text)});\n  fs.appendFileSync(${JSON.stringify(ran)}, "ran ");\n}\n`;
+  const [alike, other, bare, antigravity] = ["guard.mjs", "format.mjs", "audit.mjs", "antigravity.mjs"].map((name) => {
     const file = path.join(root, "work", name);
-    fs.writeFileSync(file, `${does}\n`);
+    fs.writeFileSync(file, script);
     return `${JSON.stringify(process.execPath)} ${JSON.stringify(file)}`;
-  };
-  const alike = script("guard.mjs"), other = script("format.mjs"), bare = script("audit.mjs"), antigravity = script("antigravity.mjs");
-  const before = (command: string, matcher = "Bash") => ({ matcher, hooks: [{ type: "command", command }] });
-  const settings = JSON.parse(fs.readFileSync(claudeSettings, "utf8")) as { hooks: object };
-  fs.writeFileSync(claudeSettings, JSON.stringify({ ...settings, hooks: { ...settings.hooks, PreToolUse: [alike, alike, other, bare].map((command) => before(command)) } }));
+  });
   fs.mkdirSync(homes.gemini, { recursive: true });
-  fs.writeFileSync(path.join(homes.gemini, "hooks.json"), JSON.stringify({ guard: { enabled: true, PreToolUse: [before(antigravity, "run_command")] } }));
+  fs.writeFileSync(path.join(homes.gemini, "hooks.json"), namedGroup(antigravity));
+  const [file, settings] = MOVED[where](homes, [alike, alike, other, bare]);
+  fs.writeFileSync(file, settings);
   const on = (command: string) => engine.hooks().filter((item) => item.command === command && !item.stashed).map((item) => item.id);
   const save = (id: string, name: string) => engine.saveHookGuardrail(id, { name, expect: "allow" });
   const names = (id: string) => engine.hookGuardrails(id).map((item) => item.name);
   const [first, second] = on(alike), [third] = on(other);
-  // A pack's hook is never in the record, and Antigravity's own file keeps the hooks that are off in it.
-  const apart = [part("Stop").id, on(antigravity)[0]];
+  // A pack's hook is never in the record, and a named group's stays in Antigravity's file when it is off.
+  const apart = [found.part("Stop").id, ...on(antigravity)];
   const saved = [[first, "first"], [second, "second"], [third, "third"], ...apart.map((id) => [id, "apart"])].map(([id, name]) => save(id, name));
   engine.toggleHook(first, false);
-  assert.deepEqual([on(alike), names(second)], [[second], ["second"]]);
+  const own = () => [first, second, third].map(names);
+  assert.deepEqual([on(alike), own()], [[second], [["first"], ["second"], ["third"]]]);
+  return { ...found, alike, other, bare, on, save, names, own, first, second, third, apart, saved, stash, record: fs.readFileSync(stash, "utf8"), flag, ran, text, guardrails: at("hook-guardrails.json") };
+}
+// Older versions of Packdeck kept a case by its hook's place among the event's hooks.
+const olderKey = ({ rootId, sourceFile, event, matcher, kind, command, argv }: HookRecord, place: number) =>
+  createHash("sha256").update(JSON.stringify([rootId, sourceFile, null, null, event, matcher, place, 0, rootId === "grok" ? `config.toml:${event}[${place}].hooks[0]` : null, kind, command, argv])).digest("hex");
 
-  // Older versions of Packdeck kept a case by its hook's place among the event's hooks, which was 1 for second and is now 0.
-  // The ID beside it is from before the script was last edited.
-  const { rootId, sourceFile, event, matcher, kind, command, argv } = engine.hooks().find((item) => item.id === second)!;
-  const older = { ...saved[1], hookId: second.replace(/:[0-9a-f]{8}:/, ":5f0c11d2:"), hookKey: createHash("sha256").update(JSON.stringify([rootId, sourceFile, null, null, event, matcher, 1, 0, null, kind, command, argv])).digest("hex") };
-  const guardrails = at("hook-guardrails.json"), stash = at(STASH), record = fs.readFileSync(stash, "utf8");
-  for (const [which, left] of [["of both", saved], ["of the one that is off", saved.filter((item) => item !== saved[1])], ["of the one still on", saved.slice(1)], ["of the one still on, as older versions saved it", [older, ...saved.slice(2)]]] as const) {
-    fs.writeFileSync(guardrails, JSON.stringify({ version: 1, cases: left }));
-    const reviewed = new Map([second, third].filter((id) => names(id).length).map((id) => [id, engine.previewHookGuardrails(id).previewHash]));
-    // Whose cases are saved changes nothing in how the record reads, so every damage is checked with both hooks' cases.
-    const damaged = both[1].damaged.filter(whole);
-    for (const [what, text, error] of left === saved ? damaged : [damaged.find(([, half]) => half === "{")!, damaged.at(-1)!]) {
-      fs.writeFileSync(stash, text);
-      const label = `cases ${which}, ${what}`, all = files();
-      // The scripts are the same, so with the record gone each ID after the first names the next hook, and third's the fourth.
-      const [[survivor], [moved], [none]] = [alike, other, bare].map(on);
-      assert.deepEqual([survivor, none], [first, third], label);
-      const refused = (run: () => unknown, change: string) => assert.throws(run, (thrown: Error) => thrown.message.includes(error), `${label}: ${change}`);
-      for (const id of [survivor, moved]) refused(() => engine.hookGuardrails(id), "list");
-      for (const id of [survivor, moved, none]) {
-        refused(() => engine.previewHookGuardrails(id), "preview");
-        for (const item of left) refused(() => engine.removeHookGuardrail(id, item.id), "remove");
-        await assert.rejects(engine.verifyHookGuardrails(id, reviewed.get(id) ?? digest), (thrown: Error) => thrown.message.includes(error), `${label}: verify`);
+for (const where of Object.keys(MOVED)) {
+  test(`bounded check: beside a damaged disabled-hooks.json no hook in ${where} shows, runs or changes a saved guardrail that may be an identical hook's, and every other hook's works`, async (t) => {
+    const { engine, files, remind, alike, other, bare, on, save, names, own, first, second, third, apart, saved, stash, record, guardrails } = identicalHooks(t, where);
+    assert.equal(apart.length, where.startsWith("Antigravity") ? 1 : 2);
+    // second's place was 1 and is now 0. The ID beside it is from before the script was last edited.
+    const older = { ...saved[1], hookId: second.replace(/:[0-9a-f]{8}:/, ":5f0c11d2:"), hookKey: olderKey(engine.hooks().find((item) => item.id === second)!, 1) };
+    for (const [which, left] of [["of both", saved], ["of the one that is off", saved.filter((item) => item !== saved[1])], ["of the one still on", saved.slice(1)], ["of the one still on, as older versions saved it", [older, ...saved.slice(2)]]] as const) {
+      fs.writeFileSync(guardrails, JSON.stringify({ version: 1, cases: left }));
+      const theirs = ["first", "second", "third"].map((name) => left.filter((item) => item.name === name).map(() => name));
+      assert.deepEqual(own(), theirs, `cases ${which}, as the file was`);
+      const reviewed = new Map([second, third].filter((id) => names(id).length).map((id) => [id, engine.previewHookGuardrails(id).previewHash]));
+      // Neither whose cases are saved nor where the hooks are changes how the record reads, so every damage is checked once.
+      const damaged = both[1].damaged.filter(whole);
+      for (const [what, text, error] of left === saved && where.startsWith("Claude") ? damaged : [damaged.find(([, half]) => half === "{")!, damaged.at(-1)!]) {
+        fs.writeFileSync(stash, text);
+        const label = `cases ${which}, ${what}`, all = files();
+        // The scripts are the same, so with the record gone each ID after the first names the next hook, and third's the fourth.
+        const [[survivor], [moved], [none]] = [alike, other, bare].map(on);
+        assert.deepEqual([survivor, none], [first, third], label);
+        const refused = (run: () => unknown, change: string) => assert.throws(run, (thrown: Error) => thrown.message.includes(error), `${label}: ${change}`);
+        for (const id of [survivor, moved]) refused(() => engine.hookGuardrails(id), "list");
+        for (const id of [survivor, moved, none]) {
+          refused(() => engine.previewHookGuardrails(id), "preview");
+          for (const item of left) refused(() => engine.removeHookGuardrail(id, item.id), "remove");
+          await assert.rejects(engine.verifyHookGuardrails(id, reviewed.get(id) ?? digest), (thrown: Error) => thrown.message.includes(error), `${label}: verify`);
+        }
+        for (const id of [survivor, moved, none, remind]) refused(() => save(id, "new"), "save");
+        // No case can be theirs, whatever the record held.
+        assert.deepEqual([none, remind].map(names), [[], []], label);
+        assert.deepEqual(files(), all, label);
+        for (const id of apart) {
+          const { id: added } = save(id, "new");
+          assert.deepEqual([names(id), engine.previewHookGuardrails(id).cases.length], [["apart", "new"], 2], label);
+          engine.removeHookGuardrail(id, added);
+          assert.deepEqual(names(id), ["apart"], label);
+        }
+        assert.equal(fs.readFileSync(stash, "utf8"), text, label);
       }
-      for (const id of [survivor, moved, none, remind]) refused(() => save(id, "new"), "save");
-      // No case can be theirs, whatever the record held.
-      assert.deepEqual([none, remind].map(names), [[], []], label);
-      assert.deepEqual(files(), all, label);
-      for (const id of apart) {
-        const { id: added } = save(id, "new");
-        assert.deepEqual([names(id), engine.previewHookGuardrails(id).cases.length], [["apart", "new"], 2], label);
-        engine.removeHookGuardrail(id, added);
-        assert.deepEqual(names(id), ["apart"], label);
-      }
-      assert.equal(fs.readFileSync(stash, "utf8"), text, label);
+      fs.writeFileSync(stash, record);
+      assert.deepEqual(own(), theirs, `cases ${which}, once the file reads again`);
     }
-    fs.writeFileSync(stash, record);
-    assert.deepEqual([names(first), names(second), names(third)].flat(), left.map((item) => item.name).filter((name) => name !== "apart"), `cases ${which}, once the file reads again`);
-  }
+  });
+}
 
-  // The record is damaged by the first of two cases that run, so the second is not run for a hook it may not belong to.
-  const [, text, error] = both[1].damaged.at(-1)!;
-  save(third, "again");
-  script("format.mjs", `import fs from "node:fs";\nfs.writeFileSync(${JSON.stringify(stash)}, ${JSON.stringify(text)});\nfs.appendFileSync(${JSON.stringify(path.join(root, "ran"))}, "ran ");`);
-  const [edited] = on(other), { previewHash, cases } = engine.previewHookGuardrails(edited);
-  await assert.rejects(engine.verifyHookGuardrails(edited, previewHash), (thrown: Error) => thrown.message.includes(error));
-  assert.deepEqual([cases.length, fs.readFileSync(path.join(root, "ran"), "utf8"), fs.readFileSync(stash, "utf8")], [2, "ran ", text]);
+// Another program may damage the file and put it back at any moment, so each run of the reads a view or change makes of it
+// finds it damaged. What is then shown or changed is as with the file whole, or nothing and the file named.
+test("bounded check: a saved guardrail is never taken for an identical hook's when disabled-hooks.json is damaged and put back between two reads of it", async (t) => {
+  const { engine, save, own, first, second, saved, stash, text, guardrails } = identicalHooks(t, "Claude Code's settings");
+  const error = both[1].damaged.at(-1)![2], cases = fs.readFileSync(guardrails, "utf8"), read = fs.readFileSync;
+  let reads = 0, from = Infinity, until = Infinity;
+  t.mock.method(fs, "readFileSync", ((...args: Parameters<typeof read>) => {
+    if (args[0] !== stash) return read(...args);
+    reads += 1;
+    return reads >= from && reads <= until ? text : read(...args);
+  }) as typeof read);
+  for (const [id, { id: caseId, name }] of [[first, saved[0]], [second, saved[1]]] as const) {
+    const { previewHash } = engine.previewHookGuardrails(id);
+    const uses: Record<string, () => unknown> = {
+      list: () => engine.hookGuardrails(id).map((item) => item.name),
+      save: () => save(id, "new").name,
+      remove: () => engine.removeHookGuardrail(id, caseId),
+      preview: () => engine.previewHookGuardrails(id).previewHash,
+      verify: async () => (await engine.verifyHookGuardrails(id, previewHash)).map((item) => [item.name, item.passed]),
+    };
+    for (const [use, run] of Object.entries(uses)) {
+      const attempt = async (start: number, end: number) => {
+        [reads, from, until] = [0, start, end];
+        let answer: unknown;
+        try { answer = await run(); } catch (thrown) { answer = (thrown as Error).message.includes(error) ? "named" : thrown; }
+        const made = reads;
+        from = Infinity;
+        const after = own();
+        fs.writeFileSync(guardrails, cases);
+        return { made, told: { answer, after } };
+      };
+      const { made, told } = await attempt(Infinity, Infinity), refused = { answer: "named", after: [["first"], ["second"], ["third"]] };
+      assert.ok(made > 0 && told.answer !== "named", `${use} reads the file`);
+      for (let start = 1; start <= made; start += 1) {
+        for (let end = start; end <= made; end += 1) {
+          const { told: found } = await attempt(start, end);
+          assert.deepEqual(found, found.answer === "named" ? refused : told, `${use} for ${name}, damaged from read ${start} to ${end} of ${made}`);
+        }
+      }
+    }
+  }
+});
+
+// The record is damaged by the first of two cases that run, so the second is not run for a hook it may not belong to.
+for (const where of Object.keys(MOVED)) {
+  test(`a verification for a hook in ${where} stops and names disabled-hooks.json when it is damaged under way, also when the hook's ID moves with it`, async (t) => {
+    const { engine, alike, on, save, second, stash, flag, ran, text } = identicalHooks(t, where);
+    save(second, "again");
+    const { previewHash, cases } = engine.previewHookGuardrails(second);
+    fs.writeFileSync(flag, "");
+    await assert.rejects(engine.verifyHookGuardrails(second, previewHash), { message: both[1].damaged.at(-1)![2] });
+    assert.deepEqual([cases.length, fs.readFileSync(ran, "utf8"), fs.readFileSync(stash, "utf8"), on(alike).includes(second)], [2, "ran ", text, false]);
+  });
+}
+
+// An older case is looked for up to a limit, which says nothing about a hook further down its event.
+test("beside a damaged disabled-hooks.json a case an older version saved for the 66th hook of an event is not called missing", (t) => {
+  const { engine, homes, at, remind } = library(t);
+  const [file, settings] = MOVED["Claude Code's settings"](homes, [...Array.from({ length: 65 }, (_, place) => `npm run check-${place}`), "npm run guard"]);
+  fs.writeFileSync(file, settings);
+  const find = (command: string) => engine.hooks().find((item) => item.command === command)!;
+  const hook = find("npm run guard"), stash = at(STASH), [, text, error] = both[1].damaged.at(-1)!;
+  fs.writeFileSync(at("hook-guardrails.json"), JSON.stringify({ version: 1, cases: [{ id: "0b7e5c52-6a53-4c0e-9f0e-5a8f1f1c2d3e", hookId: hook.id.replace(/:[0-9a-f]{8}$/, ":5f0c11d2"), hookKey: olderKey(hook, 65), name: "older", expect: "deny", dialect: "claude", event: "PreToolUse", stdinJson: "{}" }] }));
+  engine.toggleHook(find("npm run check-0").id, false);
+  const names = (id: string) => engine.hookGuardrails(id).map((item) => item.name);
+  assert.deepEqual(names(hook.id), ["older"]);
+  const record = fs.readFileSync(stash, "utf8");
+  fs.writeFileSync(stash, text);
+  assert.throws(() => names(find("npm run guard").id), { message: error });
+  assert.deepEqual(names(remind), [], "no case was saved on this hook's event");
+  fs.writeFileSync(stash, record);
+  assert.deepEqual(names(hook.id), ["older"]);
 });
 
 // The window's Enable takes every hook ticked, those already on too, which a switch of each alone passes over.

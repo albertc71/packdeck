@@ -37,7 +37,8 @@ import {
 import { isSensitiveEnvVar, publicHookRecord, REDACTED_HOOK_ENV_VALUE } from "./hook-env.ts";
 import { readSessionEndTimeoutOverride, resolveTimeoutMs } from "./hook-timeouts.ts";
 import { jobLauncher, launcherEnv, POWERSHELL_LIMITED, powershellLimitedNote } from "./windows-job.ts";
-import { detectHookPluginRoot, legacyHookRefOf, loadStashedHooks, noSuchHook, parseJsonOrJsonc, readStashedHooks, scanHooks } from "./hooks.ts";
+import { movesToRecordWhenOff } from "./hook-record-rule.ts";
+import { detectHookPluginRoot, legacyHookRefOf, loadStashedHooks, noSuchHook, parseJsonOrJsonc, readStashedHooks, scanHooks, type StashedHooksReading } from "./hooks.ts";
 import { classifyClaudeToolMatcher, HOOK_MATCHER_MAX } from "./hook-trigger-preview.ts";
 import { DIFF_MAX_LINES, splitLines } from "./line-diff.ts";
 import { expandV6 } from "./net-guard.ts";
@@ -1840,6 +1841,7 @@ function resolvePreviewInternal(
   home: string,
   id: string,
   options: HookTestOptions = {},
+  stash = readStashedHooks(home),
 ): {
   preview: HookTestPreview;
   childEnv: NodeJS.ProcessEnv;
@@ -1858,9 +1860,9 @@ function resolvePreviewInternal(
   if (options.extraEnv !== undefined && (!isRecord(options.extraEnv) || !Object.values(options.extraEnv).every((v) => typeof v === "string"))) {
     throw new PackdeckError("extraEnv must be an object of string values", "INVALID_USAGE");
   }
-  const hooks = scanHooks(homes, home);
+  const hooks = scanHooks(homes, home, { stash });
   const hook = hooks.find((item) => item.id === id);
-  if (!hook) throw noSuchHook(home, id);
+  if (!hook) throw noSuchHook(home, id, [], stash);
 
   const dialect: HookDialect = options.dialect !== undefined
     ? (isHookDialect(options.dialect) ? options.dialect : (() => { throw new PackdeckError(`unsupported hook dialect "${String(options.dialect)}"; expected ${HOOK_DIALECTS.join(", ")}`, "INVALID_USAGE"); })())
@@ -2426,6 +2428,11 @@ function inlineIdBase(id: string): string | null {
   return INLINE_ID_BASE.exec(id)?.[1] ?? null;
 }
 
+// The same for every hook on one event of one file.
+function inlineIdStem(id: string): string {
+  return id.replace(INLINE_ID_HASH, "");
+}
+
 function guardrailSourceFile(sourceFile: string): string {
   const dir = resolvedPlace(path.dirname(sourceFile));
   return dir ? path.join(dir, path.basename(sourceFile)) : sourceFile;
@@ -2536,7 +2543,9 @@ function addHookBucket(map: Map<string, HookRecord[]>, key: string, hook: HookRe
   }
 }
 
-function indexGuardrailHooks(hooks: readonly HookRecord[], home: string): GuardrailHookIndex {
+// stash is the reading of disabled-hooks.json the hooks were scanned with: another one, made before or after the file was
+// damaged, would tie an ID from the one to a hook from the other.
+function indexGuardrailHooks(hooks: readonly HookRecord[], stash: StashedHooksReading): GuardrailHookIndex {
   const keyOf = new Map<HookRecord, string>();
   const byCurrentKey = new Map<string, HookRecord[]>();
   const byLegacyKey = new Map<string, HookRecord[]>();
@@ -2547,7 +2556,6 @@ function indexGuardrailHooks(hooks: readonly HookRecord[], home: string): Guardr
   const eventStats = new Map<string, { count: number; maxGi: number; maxHi: number; stashed: number }>();
 
   const stashedByEvent = new Map<string, StashedHookEntry[]>();
-  const stash = readStashedHooks(home);
   for (const entry of stash.entries) {
     const scope = eventScopeKey(entry.rootId, entry.sourceFile, entry.event);
     const list = stashedByEvent.get(scope);
@@ -2716,15 +2724,15 @@ function resolveGuardrailFixture(
   return { status: "ambiguous", candidates };
 }
 
-// Packdeck switches a hook in an agent's settings file off by moving it to disabled-hooks.json (Antigravity's stay where they
-// are). Without that record an identical hook still on takes the ID and key of the one that is off, and a hook that never had
-// an identical one looks just the same. So whose a saved case is stays unknown, and this is the reason to give.
+// Without the record of the hooks that are off, an identical hook still on takes the ID and key of one that is off, and a
+// hook that never had an identical one looks just the same. So whose a saved case is stays unknown, and this is the reason
+// to give.
 function ownerUnread({ stashError }: GuardrailHookIndex, hook: HookRecord): PackdeckError | undefined {
-  const held = (hook.storage === "inline-json" || hook.storage === "inline-toml") && hook.rootId !== "gemini";
-  return held && stashError !== undefined ? new PackdeckError(stashError) : undefined;
+  return stashError !== undefined && movesToRecordWhenOff(hook) ? new PackdeckError(stashError) : undefined;
 }
 
-// Every key a case of this hook or of an identical one can have, whichever of them are off.
+// The keys a case of this hook or of an identical one can have, whichever of them are off. One that is missing says nothing:
+// a hook further down its event than is looked for has others.
 function keysOfIdentical(hook: HookRecord): Set<string> {
   const base = guardrailDeclarationBase(hook, hook.matcher);
   const keys = new Set<string>();
@@ -2741,6 +2749,23 @@ function keysOfIdentical(hook: HookRecord): Set<string> {
   return keys;
 }
 
+// Tells whether a saved case may belong to target or to an identical hook that is off, for while disabled-hooks.json cannot
+// be read. A case of no listed hook may be theirs when it was saved on their event, unless its key is that of another there.
+function mayBelongTo(index: GuardrailHookIndex, target: HookRecord): (fixture: HookGuardrail, resolved: GuardrailResolution) => boolean {
+  const baseOf = (hook: HookRecord) => guardrailDeclarationBase(hook, hook.matcher);
+  const own = baseOf(target), event = inlineIdStem(target.id);
+  let others: Set<string>[] | undefined;
+  const isOfAnother = (key: string) => {
+    others ??= [...new Map(index.hooks.filter((hook) => inlineIdStem(hook.id) === event).map((hook) => [baseOf(hook), hook]))]
+      .filter(([base]) => base !== own).map(([, hook]) => keysOfIdentical(hook));
+    return others.some((keys) => keys.has(key));
+  };
+  return ({ hookId, hookKey }, resolved) => {
+    if (resolved.status === "none") return inlineIdStem(hookId) === event && !isOfAnother(hookKey);
+    return (resolved.status === "unique" ? [resolved.hook] : resolved.candidates).some((hook) => baseOf(hook) === own);
+  };
+}
+
 function guardrailsForHook(
   index: GuardrailHookIndex,
   target: HookRecord,
@@ -2748,15 +2773,14 @@ function guardrailsForHook(
 ): HookGuardrail[] {
   const owned: HookGuardrail[] = [];
   const unread = ownerUnread(index, target);
-  const unsure = unread && fixtures.length ? keysOfIdentical(target) : undefined;
+  const unsure = unread && mayBelongTo(index, target);
   for (const fixture of fixtures) {
     const resolved = resolveGuardrailFixture(index, fixture);
-    const own = resolved.status === "unique" && resolved.hook === target;
-    if (unsure && (own || unsure.has(fixture.hookKey))) throw unread;
+    if (unsure?.(fixture, resolved)) throw unread;
     if (resolved.status === "ambiguous" && resolved.candidates.includes(target)) {
       throw new PackdeckError(AMBIGUOUS_GUARDRAIL_MESSAGE, "CONFLICT");
     }
-    if (own) owned.push(fixture);
+    if (resolved.status === "unique" && resolved.hook === target) owned.push(fixture);
   }
   return owned;
 }
@@ -2767,18 +2791,18 @@ function guardrailTarget(
   id: string,
   fixtures: HookGuardrail[],
   unopened?: DiscoverOptions["unopened"],
-): { id: string; key: string; hook: HookRecord; hooks: HookRecord[]; index: GuardrailHookIndex } {
-  const hooks = scanHooks(homes, home, { unopened });
-  const index = indexGuardrailHooks(hooks, home);
+): { id: string; key: string; hook: HookRecord; index: GuardrailHookIndex; stash: StashedHooksReading } {
+  const stash = readStashedHooks(home);
+  const hooks = scanHooks(homes, home, { unopened, stash });
+  const index = indexGuardrailHooks(hooks, stash);
   const exact = hooks.find((hook) => hook.id === id);
-  if (exact) return { id, key: index.keyOf.get(exact)!, hook: exact, hooks, index };
+  if (exact) return { id, key: index.keyOf.get(exact)!, hook: exact, index, stash };
   // The ID the cases were saved under names their declaration. An ID read after a later edit no longer matches it and
   // only shares the file and event with every hook declared there, so it stands for a hook only when that hook is the
   // one declaration on that event; otherwise it could be a sibling's ID and pick up the wrong hook's cases.
-  const stem = (hookId: string) => hookId.replace(INLINE_ID_HASH, "");
   const savedUnder = fixtures.filter((fixture) => fixture.hookId === id);
-  const alone = INLINE_ID_HASH.test(id) && hooks.filter((hook) => stem(hook.id) === stem(id)).length === 1;
-  const prior = savedUnder.length || !alone ? savedUnder : fixtures.filter((fixture) => stem(fixture.hookId) === stem(id));
+  const alone = INLINE_ID_HASH.test(id) && hooks.filter((hook) => inlineIdStem(hook.id) === inlineIdStem(id)).length === 1;
+  const prior = savedUnder.length || !alone ? savedUnder : fixtures.filter((fixture) => inlineIdStem(fixture.hookId) === inlineIdStem(id));
   const resolved = new Set<HookRecord>();
   for (const fixture of prior) {
     const match = resolveGuardrailFixture(index, fixture);
@@ -2791,11 +2815,11 @@ function guardrailTarget(
       throw new PackdeckError(`hook ${id} changed ID after its group matcher was restored; refresh the hook list and preview again.`, "CONFLICT");
     }
     // As for noSuchHook, a hook Packdeck switched off is missing from the list while its record cannot be read.
-    loadStashedHooks(home);
+    if (stash.error !== undefined) throw new PackdeckError(stash.error);
     throw new PackdeckError("Could not match this hook to its current declaration. Refresh the hook list and preview again.", "NOT_FOUND");
   }
   const [target] = resolved;
-  return { id: target.id, key: index.keyOf.get(target)!, hook: target, hooks, index };
+  return { id: target.id, key: index.keyOf.get(target)!, hook: target, index, stash };
 }
 
 export function hookGuardrails(homes: Homes, home: string, hookId: string, unopened?: DiscoverOptions["unopened"]): HookGuardrail[] {
@@ -2820,8 +2844,8 @@ export function saveHookGuardrail(homes: Homes, home: string, hookId: string, in
   const options = { dialect: input.dialect, event: input.event, stdinJson: input.stdinJson, baseEnv };
   const fixtures = readGuardrails(home);
   const target = guardrailTarget(homes, home, hookId, fixtures);
-  const { preview, hooks: previewHooks, rawHook } = resolvePreviewInternal(homes, home, target.id, options);
-  const index = indexGuardrailHooks(previewHooks, home);
+  const { preview, hooks: previewHooks, rawHook } = resolvePreviewInternal(homes, home, target.id, options, target.stash);
+  const index = indexGuardrailHooks(previewHooks, target.stash);
   const unread = ownerUnread(index, rawHook);
   if (unread) throw unread;
   requireLocalGuardrail(preview);
@@ -2850,21 +2874,21 @@ export function removeHookGuardrail(homes: Homes, home: string, hookId: string, 
   writeGuardrails(home, remaining);
 }
 
-function previewHookGuardrailsInternal(homes: Homes, home: string, hookId: string, baseEnv?: NodeJS.ProcessEnv): { review: HookGuardrailReview; targetKey: string } {
+function previewHookGuardrailsInternal(homes: Homes, home: string, hookId: string, baseEnv?: NodeJS.ProcessEnv): { review: HookGuardrailReview; target: ReturnType<typeof guardrailTarget> } {
   const all = readGuardrails(home);
   const target = guardrailTarget(homes, home, hookId, all);
   const fixtures = guardrailsForHook(target.index, target.hook, all);
   if (!fixtures.length) throw ownerUnread(target.index, target.hook) ?? new PackdeckError("Save a guardrail for this hook before verifying it.", "REFUSED");
   const cases = fixtures.map((fixture) => {
     const { dialect, event, stdinJson } = fixture;
-    const { preview, hooks: previewHooks, rawHook } = resolvePreviewInternal(homes, home, target.id, { dialect, event, stdinJson, baseEnv });
+    const { preview, hooks: previewHooks, rawHook } = resolvePreviewInternal(homes, home, target.id, { dialect, event, stdinJson, baseEnv }, target.stash);
     requireLocalGuardrail(preview);
-    const previewKey = indexGuardrailHooks(previewHooks, home).keyOf.get(rawHook);
+    const previewKey = indexGuardrailHooks(previewHooks, target.stash).keyOf.get(rawHook);
     if (previewKey !== target.key) throw new PackdeckError("Hook declaration changed while building the preview. Preview again.", "CONFLICT");
     return { fixture, preview };
   });
   return {
-    targetKey: target.key,
+    target,
     review: { cases, previewHash: sha256Text(JSON.stringify(["hook-guardrails-v1", cases.map(({ fixture, preview }) => [fixture, preview.previewHash])])) },
   };
 }
@@ -2879,21 +2903,24 @@ export function guardrailPasses(expect: HookExpectation, actual: HookVerdictKind
 
 export async function verifyHookGuardrails(homes: Homes, home: string, hookId: string, previewHash: string, signal?: AbortSignal, baseEnv?: NodeJS.ProcessEnv): Promise<HookGuardrailResult[]> {
   if (typeof previewHash !== "string" || !/^[0-9a-f]{64}$/.test(previewHash)) throw new PackdeckError("Preview the saved guardrails first and pass their exact preview hash.", "INVALID_USAGE");
-  const { review, targetKey } = previewHookGuardrailsInternal(homes, home, hookId, baseEnv);
+  const { review, target } = previewHookGuardrailsInternal(homes, home, hookId, baseEnv);
   const changed = "Saved guardrails or hook bytes changed since preview; preview again before verifying.";
   if (previewHash !== review.previewHash) throw new PackdeckError(changed, "CONFLICT");
   const saved = JSON.stringify(review.cases.map(({ fixture }) => fixture));
-  const targetId = review.cases[0].preview.hook.id;
   const results: HookGuardrailResult[] = [];
   for (const { fixture, preview } of review.cases) {
     if (signal?.aborted) throw new PackdeckError("Guardrail verification cancelled.");
-    const currentHooks = scanHooks(homes, home);
-    const currentHook = currentHooks.find((item) => item.id === targetId);
-    const currentIndex = indexGuardrailHooks(currentHooks, home);
-    if (!currentHook || currentIndex.keyOf.get(currentHook) !== targetKey) throw new PackdeckError(changed, "CONFLICT");
+    const stash = readStashedHooks(home);
+    const currentHooks = scanHooks(homes, home, { stash });
+    const currentIndex = indexGuardrailHooks(currentHooks, stash);
+    // Asked before the ID and key, which the reviewed hook may have lost because the record cannot be read.
+    const unread = ownerUnread(currentIndex, target.hook);
+    if (unread) throw unread;
+    const currentHook = currentHooks.find((item) => item.id === target.id);
+    if (!currentHook || currentIndex.keyOf.get(currentHook) !== target.key) throw new PackdeckError(changed, "CONFLICT");
     if (JSON.stringify(guardrailsForHook(currentIndex, currentHook, readGuardrails(home))) !== saved) throw new PackdeckError(changed, "CONFLICT");
     const { id, name, expect, dialect, event, stdinJson } = fixture;
-    const result = await runHookTest(homes, home, preview.hook.id, { dialect, event, stdinJson, baseEnv, previewHash: preview.previewHash, signal });
+    const result = await runHookTest(homes, home, preview.hook.id, { dialect, event, stdinJson, baseEnv, previewHash: preview.previewHash, signal }, stash);
     if (result.cancelled) throw new PackdeckError("Guardrail verification cancelled.");
     if (!result.scratchCleanedUp) throw new PackdeckError(`Guardrail verification stopped: Packdeck could not remove scratch folder ${result.cwd}.`);
     if (result.stdoutTruncated) throw new PackdeckError(`Guardrail verification stopped: output was truncated for ${name}.`);
@@ -4644,6 +4671,7 @@ export async function runHookTest(
   home: string,
   id: string,
   options: HookRunOptions = {},
+  stash?: StashedHooksReading,
 ): Promise<HookTestResult> {
   if (options.confirmed === false || !options.previewHash) {
     throw new PackdeckError("Hook tests never auto-run; preview first and pass the exact 64-character previewHash returned by previewHookTest.", "REFUSED");
@@ -4652,7 +4680,7 @@ export async function runHookTest(
     throw new PackdeckError("previewHash must be the exact 64-character SHA-256 hash returned by previewHookTest.", "INVALID_USAGE");
   }
 
-  const resolved = resolvePreviewInternal(homes, home, id, options);
+  const resolved = resolvePreviewInternal(homes, home, id, options, stash);
   const { preview, rawHttpHeaders } = resolved;
 
   if (options.previewHash !== preview.previewHash) {

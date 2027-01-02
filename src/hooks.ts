@@ -568,15 +568,16 @@ export function loadStashedHooks(home: string): StashedHookEntry[] {
   return parseStash(readText(path.join(home, STASH_FILE)));
 }
 
-export function readStashedHooks(home: string): { entries: StashedHookEntry[]; error?: string } {
+export type StashedHooksReading = { entries: StashedHookEntry[]; error?: string };
+
+export function readStashedHooks(home: string): StashedHooksReading {
   const { value: entries, ...rest } = readSaved(STASH_FILE, () => loadStashedHooks(home), [], FIX_OR_PUT_BACK);
   return { entries, ...rest };
 }
 
 // A hook Packdeck switched off is known only from its record, so while that cannot be read, the record is the reason
 // no hook has this id.
-export function noSuchHook(home: string, id: string, hooks: readonly HookRecord[] = []): PackdeckError {
-  const { error } = readStashedHooks(home);
+export function noSuchHook(home: string, id: string, hooks: readonly HookRecord[] = [], { error } = readStashedHooks(home)): PackdeckError {
   return displacedHookError(hooks, id) ?? (error === undefined ? new PackdeckError(`no hook found with id ${id}`, "NOT_FOUND") : new PackdeckError(error));
 }
 
@@ -4768,7 +4769,7 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[], rea
   return { parts: declared, ...copies };
 }
 
-function appendQuarantinedAndStashedHooks(home: string, records: HookRecord[]): void {
+function appendQuarantinedAndStashedHooks(home: string, records: HookRecord[], stash: StashedHooksReading): void {
   const existingIds = new Set(records.map((item) => item.id));
 
   for (const entry of loadEntityQuarantine(home)) {
@@ -4814,7 +4815,7 @@ function appendQuarantinedAndStashedHooks(home: string, records: HookRecord[]): 
     existingIds.add(entry.id);
   }
 
-  for (const entry of readStashedHooks(home).entries) {
+  for (const entry of stash.entries) {
     const normEvent = displayHookEvent(entry.event);
     const identity = buildHookIdentity(
       entry.event,
@@ -5215,15 +5216,17 @@ type HookScanOptions = Pick<DiscoverOptions, "unopened"> & {
   unopenedPlugins?: UnopenedHookPlugin;
   readSettings?: SettingsReader;
   rejectedAntigravityFile?: AntigravityRejectionReader;
+  // What the caller read from disabled-hooks.json, when it goes on to use that together with this scan.
+  stash?: StashedHooksReading;
 };
 
 // unopened hears of each folder of hooks, or folder inside one that holds a hook, that Packdeck cannot look inside.
 // unopenedPlugins hears of an agent's plugins folder, or a profile's plugin, that could not be checked for the hooks an
 // agent loads from it. The duplicate check asks about the same folders, so whoever shows that check too names them from
 // there.
-function scanHookInventory(homes: Homes, home: string, { unopened, unopenedPlugins, readSettings, rejectedAntigravityFile }: HookScanOptions) {
+function scanHookInventory(homes: Homes, home: string, { unopened, unopenedPlugins, readSettings, rejectedAntigravityFile, stash = readStashedHooks(home) }: HookScanOptions) {
   let rejected: AntigravityHookFileRejection | undefined;
-  const records = scanInstalledHooks(homes, home, [], unopened, (issue) => { rejected = issue; });
+  const records = scanInstalledHooks(homes, home, [], unopened, (issue) => { rejected = issue; }, stash);
   if (rejected) {
     const { file, reason } = rejected;
     rejectedAntigravityFile?.(rejected);
@@ -5245,7 +5248,7 @@ function scanHookInventory(homes: Homes, home: string, { unopened, unopenedPlugi
   }
   // Plugin discovery's third argument describes a parent folder, not the kind of hooks being checked.
   const library = scanLibraryHooks(homes, home, records, readSettings, unopenedPlugins && ((folder, error) => unopenedPlugins(folder, error)));
-  appendQuarantinedAndStashedHooks(home, records);
+  appendQuarantinedAndStashedHooks(home, records, stash);
   return { records, library };
 }
 
@@ -5437,11 +5440,11 @@ export function hookReads(homes: Homes, home: string): { scripts: string[]; mark
   return { scripts: [...scripts], markers: [...markers], programFolders: [...programFolders], shells: [...shells] };
 }
 
-function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[], unopened: DiscoverOptions["unopened"], reject?: AntigravityRejectionReader): HookRecord[];
+function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[], unopened: DiscoverOptions["unopened"], reject: AntigravityRejectionReader, stash: StashedHooksReading): HookRecord[];
 function scanInstalledHooks(homes: Homes, home: string, records: FoundCommands): FoundCommands;
-function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | FoundCommands, unopened?: DiscoverOptions["unopened"], reject?: AntigravityRejectionReader): HookRecord[] | FoundCommands {
+function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | FoundCommands, unopened?: DiscoverOptions["unopened"], reject?: AntigravityRejectionReader, stash = readStashedHooks(home)): HookRecord[] | FoundCommands {
   const seenIds = new Map<string, number>();
-  const reservedIds = new Set(readStashedHooks(home).entries.map((item) => item.id));
+  const reservedIds = new Set(stash.entries.map((item) => item.id));
   const resolved = resolveHarnessHomes(homes);
   const { state, error: stateError } = Array.isArray(records) ? readState(home) : { state: { version: 1, files: {}, takeovers: [] } as StateFile, error: undefined };
   const grokDisabledFile = path.join(homes.grok, "disabled-hooks");
