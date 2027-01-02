@@ -72,8 +72,14 @@ for (const folder of folders) test(`Restore names ${folder} while it is missing,
   const { home, engine, original } = prepared(t);
   const at = inHome(home, folder);
   const putBack = takeAway(t, at);
-  assert.deepEqual(named(engine.restore()), [folder === ".pi/agent" ? restored(inHome(home, ".pi"), "empty") : restored(at, "missing")]);
-  assert.deepEqual(agentFiles(home), new Map([...original].filter(([file]) => !inside(file, [folder]))), "the other agents");
+  const notices = engine.restore();
+  assert.deepEqual(named(notices), [folder === ".pi/agent" ? restored(inHome(home, ".pi"), "empty") : restored(at, "missing")]);
+  const cursorHooks = inHome(home, ".cursor/hooks.json");
+  const cursorHookRefusal = `Packdeck could not restore stashed hook afterFileEdit:*:npm run format in ${cursorHooks}: ${inHome(home, ".grok/disabled-hooks")} could not be read (Packdeck found ${at} missing), so Packdeck cannot check whether editing ${cursorHooks} would shift a disabled hook`;
+  assert.deepEqual(notices.filter((line) => line.includes("disabled-hooks could not be read")), folder === ".grok" ? [cursorHookRefusal] : [], folder);
+  const expectedFiles = new Map([...original].filter(([file]) => !inside(file, [folder])));
+  if (folder === ".grok") expectedFiles.set(".cursor/hooks.json", '{\n  "version": 1,\n  "hooks": {}\n}\n');
+  assert.deepEqual(agentFiles(home), expectedFiles, "the other agents");
   putBack();
   assert.deepEqual(named(engine.restore()), []);
   assert.deepEqual(agentFiles(home), original);
@@ -124,7 +130,13 @@ for (const [way, { linked, link }] of Object.entries(ways)) for (const found of 
       fs.mkdirSync(drive);
       assert.deepEqual(named(engine.on("Release").effects), linked.map((folder) => switched(inHome(home, folder))).sort());
     }
-    assert.deepEqual(named(engine.restore()), linked.map((folder) => restored(inHome(home, folder), found)).sort());
+    const notices = engine.restore();
+    assert.deepEqual(named(notices), linked.map((folder) => restored(inHome(home, folder), found)).sort());
+    const cursorHooks = inHome(home, ".cursor/hooks.json");
+    const grokBlocksCursor = linked.includes(".grok") && !linked.includes(".cursor");
+    const cursorHookRefusal = `Packdeck could not restore stashed hook afterFileEdit:*:npm run format in ${cursorHooks}: ${inHome(home, ".grok/disabled-hooks")} could not be read (Packdeck found ${inHome(home, ".grok")} ${found}), so Packdeck cannot check whether editing ${cursorHooks} would shift a disabled hook`;
+    assert.deepEqual(notices.filter((line) => line.includes("disabled-hooks could not be read")), grokBlocksCursor ? [cursorHookRefusal] : [], `${way}, ${found}`);
+    if (grokBlocksCursor) assert.equal(fs.readFileSync(cursorHooks, "utf8"), '{\n  "version": 1,\n  "hooks": {}\n}\n', `${way}, ${found}`);
     if (found === "empty") fs.rmdirSync(drive);
     putBack();
     assert.deepEqual(named(engine.restore()), []);
@@ -360,19 +372,28 @@ test("Grok Build: sibling switches and Undo work while its folder links onto a m
   const { home, engine, original, snapshot } = prepared(t, (at) => {
     fs.mkdirSync(path.join(at, "media/disk"), { recursive: true });
     fs.writeFileSync(inHome(at, "media/readme.txt"), "Where drives go\n");
+    fs.writeFileSync(inHome(at, ".codex/hooks.json"), JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "npm run audit" }] }] } }));
     ways["one link"].link(at, ".grok");
   }, false);
   const grok = inHome(home, ".grok");
   const drive = inHome(home, "media/disk");
+  const claudeSettings = inHome(home, ".claude/settings.json");
   const lintHook = snapshot().hooks.find((hook) => hook.command === "npm run lint")!.id;
+  const auditHook = snapshot().hooks.find((hook) => hook.command === "npm run audit")!.id;
   const applied = agentFiles(drive);
   const putBack = takeAway(t, drive);
 
   const nextProfileSwitch = `Packdeck found ${grok} missing, so it changed nothing there and kept its record of what it wrote there. Once that folder is back, your next profile switch brings it up to date. If you removed it yourself, make it again with any file in it first.`;
   assert.deepEqual(named(engine.allPacksOff().effects), [switched(grok, "missing")]);
-  assert.deepEqual(named(engine.toggleHook(lintHook, false).effects), [nextProfileSwitch]);
-  const claudeAfterHook = JSON.parse(fs.readFileSync(inHome(home, ".claude/settings.json"), "utf8"));
-  assert.equal(claudeAfterHook.hooks?.PostToolUse, undefined, "Claude Code hook was switched off");
+  const claudeBeforeHook = fs.readFileSync(claudeSettings, "utf8");
+  assert.throws(
+    () => engine.toggleHook(lintHook, false),
+    { message: `${grok}/disabled-hooks could not be read (Packdeck found ${grok} missing), so Packdeck cannot check whether editing ${claudeSettings} would shift a disabled hook` },
+  );
+  assert.equal(fs.readFileSync(claudeSettings, "utf8"), claudeBeforeHook, "Claude Code compat hook stayed untouched while linked .grok is missing");
+  assert.deepEqual(named(engine.toggleHook(auditHook, false).effects), [nextProfileSwitch]);
+  const codexAfterHook = JSON.parse(fs.readFileSync(inHome(home, ".codex/hooks.json"), "utf8"));
+  assert.equal(codexAfterHook.hooks?.PreToolUse, undefined, "unrelated Codex hook was switched off");
 
   assert.deepEqual(named(engine.dedupe({ fix: true }).applied?.effects ?? []), [
     `Packdeck found ${grok} missing, so it changed nothing there and kept its record of what it wrote there. Once that folder is back, run packdeck dedupe --fix again. If you removed it yourself, make it again with any file in it first.`,
@@ -391,11 +412,11 @@ test("Grok Build: sibling switches and Undo work while its folder links onto a m
   putBack();
   assert.deepEqual(agentFiles(drive), applied, "the absent folder stayed untouched");
   assert.deepEqual(named(engine.restore()), []);
-  // Restoring a stashed inline hook pretty-prints the originally minified JSON written by agentFolders.
+  // Restoring a stashed inline hook pretty-prints the originally minified .codex/hooks.json written in laidOut above.
   const afterRestore = agentFiles(home);
-  assert.deepEqual(JSON.parse(afterRestore.get(".claude/settings.json")!), JSON.parse(original.get(".claude/settings.json")!));
-  afterRestore.delete(".claude/settings.json");
+  assert.deepEqual(JSON.parse(afterRestore.get(".codex/hooks.json")!), JSON.parse(original.get(".codex/hooks.json")!));
+  afterRestore.delete(".codex/hooks.json");
   const expectedRestore = new Map(original);
-  expectedRestore.delete(".claude/settings.json");
+  expectedRestore.delete(".codex/hooks.json");
   assert.deepEqual(afterRestore, expectedRestore);
 });
